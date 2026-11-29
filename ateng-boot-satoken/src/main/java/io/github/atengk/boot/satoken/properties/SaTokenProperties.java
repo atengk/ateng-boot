@@ -208,6 +208,21 @@ public class SaTokenProperties {
          */
         private boolean autoInjectClient = true;
 
+        /**
+         * 是否开启全局 HTTP 请求级 Same-Token 零信任入站校验（默认 false 保持向后兼容）。
+         * 开启后将在 Servlet 最前沿自动挂载 {@code SameTokenGlobalFilter}，无需在业务 Controller 逐一添加 {@code @CheckSameToken}。
+         */
+        private boolean globalCheck = false;
+
+        /**
+         * 开启全局 HTTP Same-Token 校验时默认跳过拦截的 AntPath 白名单路径列表
+         */
+        private List<String> excludes = new ArrayList<>(Arrays.asList(
+                "/actuator/**",
+                "/error",
+                "/favicon.ico"
+        ));
+
         public boolean isAutoInjectClient() {
             return autoInjectClient;
         }

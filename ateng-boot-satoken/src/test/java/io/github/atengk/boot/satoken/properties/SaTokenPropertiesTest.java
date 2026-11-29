@@ -167,6 +167,27 @@ class SaTokenPropertiesTest {
         assertThat(io.github.atengk.boot.satoken.constant.SaTokenConstant.SAME_TOKEN_HEADER).isEqualTo("SA-SAME-TOKEN");
         SaTokenProperties properties = new SaTokenProperties();
         assertThat(properties.getSameToken().getHeaderName()).isEqualTo("SA-SAME-TOKEN");
+        assertThat(properties.getSameToken().isGlobalCheck()).isFalse();
+        assertThat(properties.getSameToken().getExcludes())
+                .containsExactly("/actuator/**", "/error", "/favicon.ico");
+    }
+
+    @Test
+    @DisplayName("验证 same-token.global-check 与 excludes 配置绑定")
+    void testSameTokenGlobalCheckBinding() {
+        contextRunner
+                .withPropertyValues(
+                        "ateng.boot.satoken.same-token.global-check=true",
+                        "ateng.boot.satoken.same-token.excludes[0]=/actuator/health",
+                        "ateng.boot.satoken.same-token.excludes[1]=/open/**"
+                )
+                .run(context -> {
+                    assertThat(context).hasNotFailed();
+                    SaTokenProperties props = context.getBean(SaTokenProperties.class);
+                    assertThat(props.getSameToken().isGlobalCheck()).isTrue();
+                    assertThat(props.getSameToken().getExcludes())
+                            .containsExactly("/actuator/health", "/open/**");
+                });
     }
 
     @Test

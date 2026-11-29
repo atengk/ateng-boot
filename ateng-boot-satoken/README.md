@@ -30,7 +30,7 @@
 | **在线会话** | 增量游标与跨租户防越权治理 | `LoginHelper`<br>`OnlineUser`<br>`OnlineUserQuery` | `online-session.max-scan-limit` | `getOnlineUserCount([loginType])` / `searchOnlineUsers(...)` / `searchOnlineUserPage([loginType,] keyword, page, size)` / `searchOnlineUserPage(page, size, OnlineUserQuery)` / `searchOnlineUserPage(loginType, OnlineUserQuery, page, size)` / `getOnlineUserByToken([loginType,] token)` / `getTokenTenantId([loginType,] token)` / `isTokenBelongsToTenant([loginType,] token, tenantId)` / `kickoutByTokenForTenant` / `logoutByTokenValueForTenant`（CIDR IP 匹配、可配置扫描上限默认 `2000`） | `LoginHelperOnlineUserTest` / `SaTokenPropertiesTest` / `OnlineSessionController` / `SampleSaTokenTenantIsolationIntegrationTest` |
 | **身份模拟** | 双维模拟与原始人追踪 | `LoginHelper`<br>`SaTokenCurrentUserProvider` | - | `switchTo([loginType,] String / Long targetUserId)` / `endSwitch([loginType])` / `runAs(String / Long targetUserId, Supplier<T> / Runnable)` / `isRunAs([loginType])` / `getRealUserId([loginType])` / `getOriginalUserId([loginType])` | `LoginHelperTest` / `ImpersonateAuditController` |
 | **上下文 SPI** | Core / 持久层审计贯通 | `SaTokenCurrentUserProvider`<br>`SaTokenCurrentTenantProvider` | - | 实现 Core `CurrentUserProvider` 与 `CurrentTenantProvider` SPI，自动贯通 MyBatis-Plus 审计字段填充与行级租户隔离 | `SampleSaTokenIntegrationTest` / `AuthSessionController` |
-| **内部零信任** | Same-Token 防伪全闭环 | `@CheckSameToken`<br>`SameTokenClientHttpRequestInterceptor` | `same-token.enabled`<br>`same-token.header-name`<br>`same-token.token-value`<br>`same-token.auto-inject-client` | 无参标记注解 `@CheckSameToken`（切面触发 `MessageDigest.isEqual` 常数时间验签）；自动注入 `RestClientCustomizer` / `RestTemplateCustomizer` | `SaCheckSameTokenAspectTest` / `SameTokenClientHttpRequestInterceptorTest` / `InternalClusterController` |
+| **内部零信任** | Same-Token 防伪全闭环 | `@CheckSameToken`<br>`SameTokenGlobalFilter`<br>`SameTokenCheckSupport`<br>`SameTokenClientHttpRequestInterceptor` | `same-token.enabled`<br>`same-token.header-name`<br>`same-token.token-value`<br>`same-token.auto-inject-client`<br>`same-token.global-check`<br>`same-token.excludes` | 无参标记注解 `@CheckSameToken`（切面校验）；开启 `same-token.global-check=true` 时注册高优先级 Servlet 全局过滤器统一校验入站请求（自动放行 `excludes` 并防御 `..` 路径穿越，兼容 `SA-SAME-TOKEN`/`Same-Token`/`SAME_TOKEN`，拒访返回 HTTP 200 + `Result(403)`）；自动注入 `RestClientCustomizer` / `RestTemplateCustomizer` | `SaCheckSameTokenAspectTest` / `SameTokenGlobalFilterTest` / `SameTokenClientHttpRequestInterceptorTest` / `InternalClusterController` / `SampleSaTokenGlobalSameTokenIntegrationTest` |
 | **安全事件** | Spring 原生事件总线桥接 | `SaTokenEventPublisher` | - | 桥接发布 8 类事件：`SaLoginEvent`、`SaLogoutEvent`、`SaKickoutEvent`、`SaReplacedEvent`、`SaDisableEvent`、`SaUntieDisableEvent`、`SaOpenSafeEvent`、`SaCloseSafeEvent` | `SaTokenEventPublisherTest` / `ImpersonateAuditController` |
 | **分布式 DAO** | 纯 JSON 会话持久层 | `SaTokenRedisDao` | `ateng.boot.redis.enabled` | `get` / `set` / `update` / `delete` / `getTimeout` / `updateTimeout` / `searchData`（`ScanOptions.count(1000)`，纯 JSON 无 `@class`、`SET KEEPTTL`；并继承 `SaTokenDao` 提供的 `getObject` / `setObject` / `updateObject` / `deleteObject` / `getObjectTimeout` / `updateObjectTimeout`） | `SaTokenRedisDaoTest` / `SampleSaTokenIntegrationTest` |
 | **OpenAPI** | Knife4j 全局鉴权弹窗 | `SaTokenOpenApiCustomizer` | `openapi.enabled`<br>`openapi.token-name` | 自动挂载 APIKey `SecurityScheme` 与全局 `SecurityRequirement` | `SaTokenOpenApiCustomizerTest` |
@@ -1551,6 +1551,11 @@ ateng:
         header-name: SA-SAME-TOKEN # 请求头名称 (默认: SA-SAME-TOKEN)
         token-value: "${SAME_TOKEN_SECRET:}" # 可选固定密钥（留空时采用 Sa-Token 动态轮转凭据；开启后使用 MessageDigest.isEqual 常数时间比对）
         auto-inject-client: true  # 自动为 RestClient.Builder 与 RestTemplate 注入 SameTokenClientHttpRequestInterceptor (默认: true)
+        global-check: false       # 是否开启全局 HTTP 请求级入站零信任校验（默认 false；开启后无需在 Controller 逐一添加 @CheckSameToken）
+        excludes:                 # 开启 global-check=true 时默认跳过拦截的 AntPath 白名单
+          - "/actuator/**"
+          - "/error"
+          - "/favicon.ico"
 ```
 
 ### 10.2 1:1 实战代码（源自 `InternalClusterController.java`）
@@ -1983,6 +1988,8 @@ public class DatabaseUserRolePermissionLoader implements UserRolePermissionLoade
 | `same-token.header-name` | `String` | `"SA-SAME-TOKEN"` | Same-Token 请求头名称 |
 | `same-token.token-value` | `String` | `null` | 可选固定密钥（留空使用动态轮转凭据） |
 | `same-token.auto-inject-client` | `boolean` | `true` | 是否为受管 HTTP 客户端自动注入拦截器 |
+| `same-token.global-check` | `boolean` | `false` | 是否开启全局 HTTP 入站过滤器 `SameTokenGlobalFilter` 统一校验 |
+| `same-token.excludes` | `List<String>` | `["/actuator/**", "/error", "/favicon.ico"]` | 开启全局 HTTP 校验时的 AntPath 白名单排除列表（内置 `..` 路径穿越防卫） |
 | `permission-cache.enabled` | `boolean` | `true` | 是否开启权限与角色缓存 |
 | `permission-cache.tenant-scoped` | `boolean` | `false` | 是否开启角色权限缓存多租户维度隔离（开启后生成 `ateng:satoken:cache:[<loginType>:]role-perms:<tenantId>:<roleCode>`） |
 | `permission-cache.timeout` | `Duration` | `5m` (`300s`) | 权限缓存基础有效期 |
@@ -2069,6 +2076,11 @@ ateng:
         header-name: SA-SAME-TOKEN
         token-value: "${SAME_TOKEN_SECRET:}"
         auto-inject-client: true
+        global-check: false
+        excludes:
+          - "/actuator/**"
+          - "/error"
+          - "/favicon.ico"
       permission-cache:
         enabled: true
         tenant-scoped: false

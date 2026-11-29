@@ -781,6 +781,36 @@ public class AtengSaTokenAutoConfiguration implements SmartInitializingSingleton
     }
 
     /**
+     * 微服务内部全局 HTTP Same-Token 零信任入站过滤器自动装配（默认关闭，通过 global-check=true 显式开启）
+     */
+    @Configuration(proxyBeanMethods = false)
+    @org.springframework.boot.autoconfigure.condition.ConditionalOnWebApplication(type = org.springframework.boot.autoconfigure.condition.ConditionalOnWebApplication.Type.SERVLET)
+    @ConditionalOnClass({org.springframework.web.filter.OncePerRequestFilter.class, FilterRegistrationBean.class, jakarta.servlet.DispatcherType.class})
+    @ConditionalOnProperty(prefix = "ateng.boot.satoken.same-token", name = "enabled", havingValue = "true", matchIfMissing = true)
+    static class SameTokenGlobalFilterConfiguration {
+
+        @Bean
+        @ConditionalOnMissingBean(io.github.atengk.boot.satoken.filter.SameTokenGlobalFilter.class)
+        @ConditionalOnProperty(prefix = "ateng.boot.satoken.same-token", name = "global-check", havingValue = "true", matchIfMissing = false)
+        public io.github.atengk.boot.satoken.filter.SameTokenGlobalFilter sameTokenGlobalFilter(SaTokenProperties properties) {
+            return new io.github.atengk.boot.satoken.filter.SameTokenGlobalFilter(properties);
+        }
+
+        @Bean(name = "sameTokenGlobalFilterRegistration")
+        @ConditionalOnMissingBean(name = "sameTokenGlobalFilterRegistration")
+        @ConditionalOnProperty(prefix = "ateng.boot.satoken.same-token", name = "global-check", havingValue = "true", matchIfMissing = false)
+        public FilterRegistrationBean<io.github.atengk.boot.satoken.filter.SameTokenGlobalFilter> sameTokenGlobalFilterRegistration(
+                io.github.atengk.boot.satoken.filter.SameTokenGlobalFilter filter) {
+            FilterRegistrationBean<io.github.atengk.boot.satoken.filter.SameTokenGlobalFilter> registration =
+                    new FilterRegistrationBean<>(filter);
+            registration.setOrder(io.github.atengk.boot.satoken.filter.SameTokenGlobalFilter.ORDER);
+            registration.addUrlPatterns("/*");
+            registration.setDispatcherTypes(java.util.EnumSet.of(jakarta.servlet.DispatcherType.REQUEST));
+            return registration;
+        }
+    }
+
+    /**
      * 微服务内部 Same-Token 客户端出站拦截与自动注入配置
      */
     @Configuration(proxyBeanMethods = false)
