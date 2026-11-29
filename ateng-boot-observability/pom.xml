@@ -48,6 +48,13 @@
             <optional>true</optional>
         </dependency>
 
+        <!-- 可选依赖：Spring WebFlux (用于响应式容器端点安全过滤器与双端口桥接，Servlet 场景免配) -->
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-webflux</artifactId>
+            <optional>true</optional>
+        </dependency>
+
         <!-- 可选依赖：Storage 对象存储底座 (用于编译与装配 StorageHealthIndicator) -->
         <dependency>
             <groupId>io.github.atengk</groupId>
