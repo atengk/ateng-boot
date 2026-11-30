@@ -1,7 +1,10 @@
 package io.github.atengk.boot.core.jackson;
 
+import com.fasterxml.jackson.annotation.JsonTypeInfo;
+import com.fasterxml.jackson.databind.JavaType;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.jsontype.impl.LaissezFaireSubTypeValidator;
 import io.github.atengk.boot.core.audit.OperateLogModel;
 import io.github.atengk.boot.core.audit.SqlLogModel;
 import io.github.atengk.boot.core.id.SnowflakeIdInfo;
@@ -13,6 +16,7 @@ import io.github.atengk.boot.core.util.JsonUtil;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
+import java.math.BigInteger;
 import java.time.Instant;
 import java.time.LocalDateTime;
 import java.util.List;
@@ -104,5 +108,84 @@ class NumericLongSerializerTest {
         assertTrue(idNode.get("workerId").isNumber());
         assertTrue(idNode.get("sequence").isNumber());
         assertTrue(idNode.get("epoch").isNumber());
+    }
+
+    static class PolymorphicPayload {
+        private Long id;
+        private BigInteger bigValue;
+        @com.fasterxml.jackson.databind.annotation.JsonSerialize(using = NumericLongSerializer.class)
+        private Long timestamp;
+
+        public PolymorphicPayload() {
+        }
+
+        PolymorphicPayload(Long id, BigInteger bigValue, Long timestamp) {
+            this.id = id;
+            this.bigValue = bigValue;
+            this.timestamp = timestamp;
+        }
+
+        public Long getId() {
+            return id;
+        }
+
+        public void setId(Long id) {
+            this.id = id;
+        }
+
+        public BigInteger getBigValue() {
+            return bigValue;
+        }
+
+        public void setBigValue(BigInteger bigValue) {
+            this.bigValue = bigValue;
+        }
+
+        public Long getTimestamp() {
+            return timestamp;
+        }
+
+        public void setTimestamp(Long timestamp) {
+            this.timestamp = timestamp;
+        }
+    }
+
+    @Test
+    @DisplayName("开启 DefaultTyping 多态类型标识时，ContextualLongToStringSerializer 与 NumericLongSerializer 均支持往返序列化")
+    void shouldSupportPolymorphicTypeSerializationAndDeserialization() throws Exception {
+        ObjectMapper polymorphicMapper = JsonUtil.createLongToStringObjectMapper();
+        // 模拟 Redisson JsonJacksonCodec：对 Long 及非 final 类型启用 @class 类型标识
+        ObjectMapper.DefaultTypeResolverBuilder typer = new ObjectMapper.DefaultTypeResolverBuilder(
+                ObjectMapper.DefaultTyping.NON_FINAL, LaissezFaireSubTypeValidator.instance) {
+            private static final long serialVersionUID = 1L;
+
+            @Override
+            public boolean useForType(JavaType t) {
+                if (t.getRawClass() == Long.class) {
+                    return true;
+                }
+                return super.useForType(t);
+            }
+        };
+        typer.init(JsonTypeInfo.Id.CLASS, null);
+        typer.inclusion(JsonTypeInfo.As.PROPERTY);
+        polymorphicMapper.setDefaultTyping(typer);
+
+        PolymorphicPayload source = new PolymorphicPayload(
+                1846123456789012345L,
+                new BigInteger("99999999999999999999999"),
+                1761000000000L
+        );
+
+        String json = polymorphicMapper.writeValueAsString(source);
+        PolymorphicPayload restored = polymorphicMapper.readValue(json, PolymorphicPayload.class);
+        assertEquals(source.getId(), restored.getId());
+        assertEquals(source.getBigValue(), restored.getBigValue());
+        assertEquals(source.getTimestamp(), restored.getTimestamp());
+
+        Object genericRestored = polymorphicMapper.readValue(json, Object.class);
+        assertInstanceOf(PolymorphicPayload.class, genericRestored);
+        assertEquals(source.getId(), ((PolymorphicPayload) genericRestored).getId());
+        assertEquals(source.getTimestamp(), ((PolymorphicPayload) genericRestored).getTimestamp());
     }
 }

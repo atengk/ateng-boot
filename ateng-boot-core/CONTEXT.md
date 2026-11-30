@@ -89,11 +89,11 @@ _Avoid_: TreeBuilder, NodeUtil, MenuTreeUtil
 _Avoid_: JacksonUtil, JSON, FastJsonUtil, JsonHelper
 
 **NumericLongSerializer**:
-纯原生零参 Jackson 长整型数值保真序列化器，始终将 `Long`/`long` 以 JSON `number` 输出；配合 `@JsonSerialize(using = NumericLongSerializer.class)` 标注于非主键统计与契约字段（如 `Result.timestamp`、`PageResult` 分页要素、`PageQuery`、审计耗时与行数、`ThreadPoolStatus.completedTaskCount` 及 `SnowflakeIdInfo` 非 `id` 元数据），覆盖全局 `longToString` 策略且保持与 `JacksonCustomizer` / `JsonUtil` 上下文感知转串机制正交。
+纯原生零参 Jackson 长整型数值保真序列化器，始终将 `Long`/`long` 以 JSON `number` 输出；配合 `@JsonSerialize(using = NumericLongSerializer.class)` 标注于非主键统计与契约字段（如 `Result.timestamp`、`PageResult` 分页要素、`PageQuery`、审计耗时与行数、`ThreadPoolStatus.completedTaskCount` 及 `SnowflakeIdInfo` 非 `id` 元数据），覆盖全局 `longToString` 策略且保持与 `JacksonCustomizer` / `JsonUtil` 上下文感知转串机制正交，同时支持 `DefaultTyping` 多态类型序列化（`serializeWithType`）。
 _Avoid_: LongAsNumberSerializer, NumberLongSerializer, RawLongSerializer
 
 **ContextualLongToStringSerializer**:
-上下文感知的长整型转字符串 Jackson 序列化器，供 `JsonUtil` 与 `JacksonCustomizer` 统一复用；默认将 `Long`/`long`/`BigInteger` 输出为 JSON 字符串防前端精度丢失，并在字段或类型标注 `@JsonFormat(shape = JsonFormat.Shape.NUMBER / NUMBER_INT)` 时让位输出 JSON `number`。
+上下文感知的长整型转字符串 Jackson 序列化器，供 `JsonUtil` 与 `JacksonCustomizer` 统一复用；默认将 `Long`/`long`/`BigInteger` 输出为 JSON 字符串防前端精度丢失，并在字段或类型标注 `@JsonFormat(shape = JsonFormat.Shape.NUMBER / NUMBER_INT)` 时让位输出 JSON `number`，同时继承 `StdScalarSerializer` 原生支持 Redisson `JsonJacksonCodec` 等多态 `DefaultTyping` 场景下的 `serializeWithType`。
 _Avoid_: SmartLongSerializer, AdaptiveLongSerializer
 
 **TenantContextHolder**:
