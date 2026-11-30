@@ -2,21 +2,32 @@ package io.github.atengk.boot.sample.admin;
 
 import ch.qos.logback.classic.Level;
 import ch.qos.logback.classic.LoggerContext;
+import com.sun.net.httpserver.HttpServer;
 import de.codecentric.boot.admin.server.domain.entities.Instance;
 import de.codecentric.boot.admin.server.domain.entities.InstanceRepository;
+import io.github.atengk.boot.admin.eventstore.AtengInMemoryEventStore;
 import io.github.atengk.boot.admin.notifier.AtengAdminNotificationNotifier;
 import io.github.atengk.boot.admin.properties.AtengAdminServerProperties;
 import io.github.atengk.boot.sample.admin.config.RecordingNotificationTemplate;
 import org.slf4j.LoggerFactory;
 import reactor.core.publisher.Mono;
 
+import java.io.IOException;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.net.ServerSocket;
+import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 
 /**
- * Sample 沙箱测试共享环境清理辅助工具
- * 在用例结束后注销演练实例、重置通知器内存状态（避免写入 60s 发版静默窗跨用例污染）并恢复默认配置基线
+ * Sample 沙箱测试共享环境清理与宿主中立桩辅助工具
+ * 在用例结束后注销/清理演练实例、重置通知器内存状态并恢复默认配置基线，同时提供无 8080 端口耦合的本地探针桩
  *
  * @author Ateng
  * @since 2026-11-12
@@ -26,7 +37,59 @@ final class SampleAdminTestSupport {
     private SampleAdminTestSupport() {
     }
 
+    static int allocateUnusedLoopbackPort() {
+        try (ServerSocket socket = new ServerSocket(0, 1, InetAddress.getLoopbackAddress())) {
+            return socket.getLocalPort();
+        } catch (IOException ex) {
+            throw new IllegalStateException("无法分配可用的本地临时环回端口", ex);
+        }
+    }
+
+    static String localBaseUrl(int port) {
+        return "http://127.0.0.1:" + port + "/";
+    }
+
+    static String localHealthUrl(int port) {
+        return "http://127.0.0.1:" + port + "/actuator/health";
+    }
+
+    static String localManagementUrl(int port) {
+        return "http://127.0.0.1:" + port + "/actuator";
+    }
+
+    static LocalHealthStub startHealthyHealthStub() {
+        try {
+            HttpServer server = HttpServer.create(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 0);
+            LocalHealthStub stub = new LocalHealthStub(server);
+            server.createContext("/", exchange -> {
+                String path = exchange.getRequestURI().getPath();
+                if (path != null && path.endsWith("/actuator/health")) {
+                    stub.recordHealthProbe(path);
+                    byte[] body = "{\"status\":\"UP\"}".getBytes(StandardCharsets.UTF_8);
+                    exchange.getResponseHeaders().set("Content-Type", "application/json");
+                    exchange.sendResponseHeaders(200, body.length);
+                    exchange.getResponseBody().write(body);
+                } else {
+                    exchange.sendResponseHeaders(404, -1);
+                }
+                exchange.close();
+            });
+            server.start();
+            return stub;
+        } catch (IOException ex) {
+            throw new IllegalStateException("无法启动本地健康探针 HTTP 桩服务", ex);
+        }
+    }
+
     static void resetSandboxState(InstanceRepository instanceRepository,
+                                  AtengAdminNotificationNotifier notificationNotifier,
+                                  AtengAdminServerProperties properties,
+                                  RecordingNotificationTemplate recordingNotificationTemplate) {
+        resetSandboxState(instanceRepository, null, notificationNotifier, properties, recordingNotificationTemplate);
+    }
+
+    static void resetSandboxState(InstanceRepository instanceRepository,
+                                  AtengInMemoryEventStore eventStore,
                                   AtengAdminNotificationNotifier notificationNotifier,
                                   AtengAdminServerProperties properties,
                                   RecordingNotificationTemplate recordingNotificationTemplate) {
@@ -38,11 +101,16 @@ final class SampleAdminTestSupport {
         List<Instance> instances = instanceRepository.findAll().collectList().block();
         if (instances != null) {
             for (Instance instance : instances) {
-                if (instance.isRegistered()) {
+                if (eventStore != null) {
+                    eventStore.evict(instance.getId());
+                } else if (instance.isRegistered()) {
                     instanceRepository.computeIfPresent(
                             instance.getId(),
                             (id, curr) -> Mono.just(curr.deregister())
                     ).block();
+                }
+                if (notificationNotifier != null) {
+                    notificationNotifier.purgeInstanceState(instance.getId());
                 }
             }
         }
@@ -73,6 +141,67 @@ final class SampleAdminTestSupport {
                 properties.getAlert().getStormAggregation().setThreshold(5);
                 properties.getAlert().getRoutes().clear();
             }
+        }
+    }
+
+    static final class LocalHealthStub implements AutoCloseable {
+
+        private final HttpServer server;
+        private final int port;
+        private final Map<String, CountDownLatch> probeLatches = new ConcurrentHashMap<>();
+
+        private LocalHealthStub(HttpServer server) {
+            this.server = server;
+            this.port = server.getAddress().getPort();
+        }
+
+        int port() {
+            return port;
+        }
+
+        String baseUrl() {
+            return localBaseUrl(port);
+        }
+
+        String baseUrl(String tag) {
+            return "http://127.0.0.1:" + port + "/" + tag + "/";
+        }
+
+        String managementUrl() {
+            return localManagementUrl(port);
+        }
+
+        String healthUrl() {
+            return localHealthUrl(port);
+        }
+
+        void prepareProbeLatch(String tag) {
+            probeLatches.put("/" + tag + "/actuator/health", new CountDownLatch(1));
+        }
+
+        boolean awaitProbe(String tag, Duration timeout) {
+            CountDownLatch latch = probeLatches.get("/" + tag + "/actuator/health");
+            if (latch == null) {
+                return false;
+            }
+            try {
+                return latch.await(Math.max(1L, timeout.toMillis()), TimeUnit.MILLISECONDS);
+            } catch (InterruptedException ex) {
+                Thread.currentThread().interrupt();
+                return false;
+            }
+        }
+
+        private void recordHealthProbe(String path) {
+            CountDownLatch latch = probeLatches.get(path);
+            if (latch != null) {
+                latch.countDown();
+            }
+        }
+
+        @Override
+        public void close() {
+            server.stop(0);
         }
     }
 }

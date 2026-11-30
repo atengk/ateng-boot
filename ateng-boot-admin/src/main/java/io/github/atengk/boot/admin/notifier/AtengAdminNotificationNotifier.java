@@ -102,6 +102,11 @@ public class AtengAdminNotificationNotifier extends AbstractStatusChangeNotifier
     private final Map<InstanceId, Long> deregisteredInstances = new ConcurrentHashMap<>();
 
     /**
+     * 实例最近已通知状态缓存：替代父类非线程安全 HashMap 消除 Reactor 与调度线程并发读写竞态
+     */
+    private final Map<InstanceId, String> instanceLastStatuses = new ConcurrentHashMap<>();
+
+    /**
      * 微窗口告警雪崩聚合状态（仅在 lifecycleLock 持锁期间读写）
      */
     private Instant stormWindowStart;
@@ -187,10 +192,74 @@ public class AtengAdminNotificationNotifier extends AbstractStatusChangeNotifier
      */
     @Override
     public Mono<Void> notify(InstanceEvent event) {
+        if (event == null) {
+            return Mono.empty();
+        }
         if (event instanceof InstanceDeregisteredEvent deregisteredEvent) {
             onInstanceDeregistered(deregisteredEvent);
         }
         return super.notify(event);
+    }
+
+    /**
+     * 基于线程安全的实例最近状态映射校验跃迁规则，消除父类非同步 {@code HashMap} 并发读写竞态
+     *
+     * @param event    实例事件
+     * @param instance 当前实例快照
+     * @return true 若允许流转至 {@link #doNotify(InstanceEvent, Instance)}
+     */
+    @Override
+    protected boolean shouldNotify(InstanceEvent event, Instance instance) {
+        if (event instanceof InstanceStatusChangedEvent statusChangedEvent && statusChangedEvent.getInstance() != null) {
+            String from = this.instanceLastStatuses.getOrDefault(statusChangedEvent.getInstance(), "UNKNOWN");
+            StatusInfo statusInfo = statusChangedEvent.getStatusInfo();
+            String to = statusInfo != null && StringUtils.hasText(statusInfo.getStatus())
+                    ? statusInfo.getStatus()
+                    : "UNKNOWN";
+            return !isIgnoredStatusChange(getIgnoreChanges(), from, to);
+        }
+        return false;
+    }
+
+    /**
+     * 线程安全更新实例最近状态缓存，避免 {@code NotificationTrigger}、Servlet 与调度线程并发写入引发丢通知或异常
+     *
+     * @param event 实例事件
+     */
+    @Override
+    protected void updateLastStatus(InstanceEvent event) {
+        if (event == null || event.getInstance() == null) {
+            return;
+        }
+        InstanceId id = event.getInstance();
+        if (event instanceof InstanceDeregisteredEvent) {
+            this.instanceLastStatuses.remove(id);
+            return;
+        }
+        if (event instanceof InstanceStatusChangedEvent statusChangedEvent) {
+            StatusInfo statusInfo = statusChangedEvent.getStatusInfo();
+            String status = statusInfo != null ? statusInfo.getStatus() : null;
+            if (StringUtils.hasText(status)) {
+                this.instanceLastStatuses.put(id, status);
+            } else {
+                this.instanceLastStatuses.remove(id);
+            }
+        }
+    }
+
+    private static boolean isIgnoredStatusChange(String[] ignoreChanges, String from, String to) {
+        if (ignoreChanges == null || ignoreChanges.length == 0) {
+            return false;
+        }
+        String exactChange = from + ":" + to;
+        String anyToChange = ":" + to;
+        String anyFromChange = from + ":";
+        for (String rule : ignoreChanges) {
+            if (exactChange.equals(rule) || anyToChange.equals(rule) || anyFromChange.equals(rule)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**
@@ -232,6 +301,7 @@ public class AtengAdminNotificationNotifier extends AbstractStatusChangeNotifier
         try {
             clearFaultCycleLocked(id);
             deregisteredInstances.remove(id);
+            this.instanceLastStatuses.remove(id);
         } finally {
             lifecycleLock.unlock();
         }
@@ -941,6 +1011,7 @@ public class AtengAdminNotificationNotifier extends AbstractStatusChangeNotifier
             this.faultCycleVersions.clear();
             this.alertedInstances.clear();
             this.deregisteredInstances.clear();
+            this.instanceLastStatuses.clear();
             this.stormWindowEntries.clear();
             this.stormWindowStart = null;
             this.stormSummaryTriggered = false;
@@ -1002,5 +1073,9 @@ public class AtengAdminNotificationNotifier extends AbstractStatusChangeNotifier
 
     public Map<InstanceId, Long> getDeregisteredInstances() {
         return Collections.unmodifiableMap(deregisteredInstances);
+    }
+
+    Map<InstanceId, String> getLastStatuses() {
+        return Collections.unmodifiableMap(instanceLastStatuses);
     }
 }

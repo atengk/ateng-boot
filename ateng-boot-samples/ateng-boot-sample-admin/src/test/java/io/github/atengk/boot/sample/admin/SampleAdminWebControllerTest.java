@@ -1,12 +1,16 @@
 package io.github.atengk.boot.sample.admin;
 
 import de.codecentric.boot.admin.server.domain.entities.InstanceRepository;
+import io.github.atengk.boot.admin.eventstore.AtengInMemoryEventStore;
 import io.github.atengk.boot.admin.notifier.AtengAdminNotificationNotifier;
 import io.github.atengk.boot.admin.properties.AtengAdminServerProperties;
 import io.github.atengk.boot.admin.silence.AdminSilenceManager;
 import io.github.atengk.boot.admin.silence.SilenceRule;
 import io.github.atengk.boot.sample.admin.config.RecordingNotificationTemplate;
+import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -15,11 +19,10 @@ import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.http.MediaType;
 import org.springframework.test.web.servlet.MockMvc;
 
-import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
-import com.sun.net.httpserver.HttpServer;
 
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.greaterThanOrEqualTo;
@@ -43,6 +46,8 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 @DisplayName("Spring Boot Admin 样例 4 领域 Controller 黑盒测试")
 class SampleAdminWebControllerTest {
 
+    private static SampleAdminTestSupport.LocalHealthStub healthyProbeStub;
+
     @Autowired
     private MockMvc mockMvc;
 
@@ -51,6 +56,9 @@ class SampleAdminWebControllerTest {
 
     @Autowired
     private InstanceRepository instanceRepository;
+
+    @Autowired(required = false)
+    private AtengInMemoryEventStore eventStore;
 
     @Autowired
     private AtengAdminNotificationNotifier notificationNotifier;
@@ -61,6 +69,24 @@ class SampleAdminWebControllerTest {
     @Autowired(required = false)
     private AdminSilenceManager silenceManager;
 
+    @BeforeAll
+    static void startProbeStub() {
+        healthyProbeStub = SampleAdminTestSupport.startHealthyHealthStub();
+    }
+
+    @AfterAll
+    static void stopProbeStub() {
+        if (healthyProbeStub != null) {
+            healthyProbeStub.close();
+            healthyProbeStub = null;
+        }
+    }
+
+    @BeforeEach
+    void setUp() {
+        tearDown();
+    }
+
     @AfterEach
     void tearDown() {
         if (silenceManager != null) {
@@ -70,6 +96,7 @@ class SampleAdminWebControllerTest {
         }
         SampleAdminTestSupport.resetSandboxState(
                 instanceRepository,
+                eventStore,
                 notificationNotifier,
                 properties,
                 recordingNotificationTemplate
@@ -79,14 +106,16 @@ class SampleAdminWebControllerTest {
     @Test
     @DisplayName("准入领域控制器：评估合规/违规/SSRF 实例、认证 SPI 与路径规范化，且拦截空入参")
     void shouldVerifyAdmissionControllerContracts() throws Exception {
+        String baseUrl = healthyProbeStub.baseUrl();
+        String healthUrl = healthyProbeStub.healthUrl();
         String validReq = """
                 {
                     "serviceName": "order-core-service",
-                    "serviceUrl": "http://127.0.0.1:8080/",
-                    "healthUrl": "http://127.0.0.1:8080/actuator/health",
+                    "serviceUrl": "%s",
+                    "healthUrl": "%s",
                     "clientSecret": "CLUSTER_SECRET_DEMO_2026"
                 }
-                """;
+                """.formatted(baseUrl, healthUrl);
         mockMvc.perform(post("/sample/admin/admission/evaluate")
                         .contentType(MediaType.APPLICATION_JSON)
                         .content(validReq))
@@ -100,10 +129,10 @@ class SampleAdminWebControllerTest {
         String forbiddenReq = """
                 {
                     "serviceName": "forbidden-order-svc",
-                    "serviceUrl": "http://127.0.0.1:8080/",
+                    "serviceUrl": "%s",
                     "clientSecret": "CLUSTER_SECRET_DEMO_2026"
                 }
-                """;
+                """.formatted(baseUrl);
         mockMvc.perform(post("/sample/admin/admission/evaluate")
                         .contentType(MediaType.APPLICATION_JSON)
                         .content(forbiddenReq))
@@ -278,91 +307,82 @@ class SampleAdminWebControllerTest {
                 .andExpect(jsonPath("$.code").value(400))
                 .andExpect(jsonPath("$.success").value(false));
 
-        // 2. 启动本地轻量健康探针桩以维持 SBA 后台 StatusUpdater 轮询为 UP，并置登记 UP 与 OFFLINE 僵尸实例
-        HttpServer healthyProbeStub = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
-        healthyProbeStub.createContext("/actuator/health", exchange -> {
-            byte[] respBytes = "{\"status\":\"UP\"}".getBytes(StandardCharsets.UTF_8);
-            exchange.getResponseHeaders().set("Content-Type", "application/json");
-            exchange.sendResponseHeaders(200, respBytes.length);
-            exchange.getResponseBody().write(respBytes);
-            exchange.close();
-        });
-        healthyProbeStub.start();
-        try {
-            int healthyPort = healthyProbeStub.getAddress().getPort();
-            String healthyUpReq = """
-                    {
-                        "instanceId": "sample-healthy-up-01",
-                        "serviceName": "order-core-service",
-                        "serviceUrl": "http://127.0.0.1:%d/",
-                        "version": "v3.0.0",
-                        "zone": "cn-hangzhou-a",
-                        "status": "UP"
-                    }
-                    """.formatted(healthyPort);
-            mockMvc.perform(post("/sample/admin/lifecycle/instances/mock")
-                            .contentType(MediaType.APPLICATION_JSON)
-                            .content(healthyUpReq))
-                    .andExpect(status().isOk())
-                    .andExpect(jsonPath("$.data.status").value("UP"));
+        // 2. 使用宿主中立的本地健康探针桩与不可达临时关闭端口隔离 StatusUpdater 轮询，登记 UP 与 OFFLINE 僵尸实例
+        healthyProbeStub.prepareProbeLatch("lifecycle-up");
+        int closedPort = SampleAdminTestSupport.allocateUnusedLoopbackPort();
+        String healthyUpReq = """
+                {
+                    "instanceId": "sample-healthy-up-01",
+                    "serviceName": "order-core-service",
+                    "serviceUrl": "%s",
+                    "version": "v3.0.0",
+                    "zone": "cn-hangzhou-a",
+                    "status": "UP"
+                }
+                """.formatted(healthyProbeStub.baseUrl("lifecycle-up"));
+        mockMvc.perform(post("/sample/admin/lifecycle/instances/mock")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(healthyUpReq))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.status").value("UP"));
 
-            String zombieMockReq = """
-                    {
-                        "instanceId": "sample-zombie-pod-01",
-                        "serviceName": "settlement-batch-service",
-                        "serviceUrl": "http://127.0.0.1:8080/",
-                        "version": "v2.4.0",
-                        "zone": "cn-hangzhou-a",
-                        "status": "OFFLINE"
-                    }
-                    """;
-            mockMvc.perform(post("/sample/admin/lifecycle/instances/mock")
-                            .contentType(MediaType.APPLICATION_JSON)
-                            .content(zombieMockReq))
-                    .andExpect(status().isOk())
-                    .andExpect(jsonPath("$.data.instanceId").value("sample-zombie-pod-01"))
-                    .andExpect(jsonPath("$.data.serviceName").value("settlement-batch-service"))
-                    .andExpect(jsonPath("$.data.status").value("OFFLINE"))
-                    .andExpect(jsonPath("$.data.registered").value(true));
+        String zombieMockReq = """
+                {
+                    "instanceId": "sample-zombie-pod-01",
+                    "serviceName": "settlement-batch-service",
+                    "serviceUrl": "%s",
+                    "version": "v2.4.0",
+                    "zone": "cn-hangzhou-a",
+                    "status": "OFFLINE"
+                }
+                """.formatted(SampleAdminTestSupport.localBaseUrl(closedPort));
+        mockMvc.perform(post("/sample/admin/lifecycle/instances/mock")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(zombieMockReq))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.instanceId").value("sample-zombie-pod-01"))
+                .andExpect(jsonPath("$.data.serviceName").value("settlement-batch-service"))
+                .andExpect(jsonPath("$.data.status").value("OFFLINE"))
+                .andExpect(jsonPath("$.data.registered").value(true));
 
-            mockMvc.perform(get("/sample/admin/lifecycle/instances"))
-                    .andExpect(status().isOk())
-                    .andExpect(jsonPath("$.data[*].instanceId", hasItem("sample-zombie-pod-01")))
-                    .andExpect(jsonPath("$.data[*].instanceId", hasItem("sample-healthy-up-01")));
+        healthyProbeStub.awaitProbe("lifecycle-up", Duration.ofSeconds(2));
 
-            // 负阈值覆盖入参触发 JSR-303 400 Fail-Fast
-            mockMvc.perform(post("/sample/admin/lifecycle/zombies/clean")
-                            .contentType(MediaType.APPLICATION_JSON)
-                            .content("{\"zombieThresholdOverride\":\"-5S\"}"))
-                    .andExpect(status().isOk())
-                    .andExpect(jsonPath("$.code").value(400))
-                    .andExpect(jsonPath("$.success").value(false));
+        mockMvc.perform(get("/sample/admin/lifecycle/instances"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data[*].instanceId", hasItem("sample-zombie-pod-01")))
+                .andExpect(jsonPath("$.data[*].instanceId", hasItem("sample-healthy-up-01")));
 
-            mockMvc.perform(post("/sample/admin/lifecycle/zombies/clean")
-                            .contentType(MediaType.APPLICATION_JSON)
-                            .content("{\"zombieThresholdOverride\":\"PT0S\"}"))
-                    .andExpect(status().isOk())
-                    .andExpect(jsonPath("$.data.schedulerRunning").value(true))
-                    .andExpect(jsonPath("$.data.evictedCount", greaterThanOrEqualTo(1)))
-                    .andExpect(jsonPath("$.data.remainingRegisteredCount").value(not("0")));
+        // 负阈值覆盖入参触发 JSR-303 400 Fail-Fast
+        mockMvc.perform(post("/sample/admin/lifecycle/zombies/clean")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"zombieThresholdOverride\":\"-5S\"}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code").value(400))
+                .andExpect(jsonPath("$.success").value(false));
 
-            mockMvc.perform(get("/sample/admin/lifecycle/instances"))
-                    .andExpect(status().isOk())
-                    .andExpect(jsonPath("$.data[?(@.instanceId=='sample-healthy-up-01')].registered", hasItem(true)))
-                    .andExpect(jsonPath("$.data[?(@.instanceId=='sample-zombie-pod-01')].registered", hasItem(false)));
-        } finally {
-            healthyProbeStub.stop(0);
-        }
+        mockMvc.perform(post("/sample/admin/lifecycle/zombies/clean")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"zombieThresholdOverride\":\"PT0S\"}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.schedulerRunning").value(true))
+                .andExpect(jsonPath("$.data.evictedCount", greaterThanOrEqualTo(1)))
+                .andExpect(jsonPath("$.data.remainingRegisteredCount").value(not("0")));
+
+        mockMvc.perform(get("/sample/admin/lifecycle/instances"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data[?(@.instanceId=='sample-healthy-up-01')].registered", hasItem(true)))
+                .andExpect(jsonPath("$.data[?(@.instanceId=='sample-zombie-pod-01')].registered", hasItem(false)));
     }
 
     @Test
     @DisplayName("告警领域控制器：即时触发宕机告警卡片、恢复闭环与发版静默状态查询")
     void shouldVerifyAlertControllerContracts() throws Exception {
+        healthyProbeStub.prepareProbeLatch("alert-order");
         String registerReq = """
                 {
                     "instanceId": "sample-order-alert-01",
                     "serviceName": "order-core-service",
-                    "serviceUrl": "http://127.0.0.1:8080/",
+                    "serviceUrl": "%s",
                     "version": "v3.0.1",
                     "zone": "cn-shanghai-b",
                     "status": "UP",
@@ -370,11 +390,12 @@ class SampleAdminWebControllerTest {
                         "user.password": "HIDDEN_PASS_FOR_MASK_TEST"
                     }
                 }
-                """;
+                """.formatted(healthyProbeStub.baseUrl("alert-order"));
         mockMvc.perform(post("/sample/admin/lifecycle/instances/mock")
                         .contentType(MediaType.APPLICATION_JSON)
                         .content(registerReq))
                 .andExpect(status().isOk());
+        healthyProbeStub.awaitProbe("alert-order", Duration.ofSeconds(2));
 
         String downReq = """
                 {
@@ -433,10 +454,12 @@ class SampleAdminWebControllerTest {
 
         // 经 HTTP 触发防抖窗口内 DOWN -> UP 自愈取消告警验证（不得生成新告警卡片）
         String debounceSelfHealId = "sample-self-heal-01";
+        healthyProbeStub.prepareProbeLatch("self-heal");
         mockMvc.perform(post("/sample/admin/lifecycle/instances/mock")
                         .contentType(MediaType.APPLICATION_JSON)
-                        .content("{\"instanceId\":\"" + debounceSelfHealId + "\",\"serviceName\":\"inventory-core-service\",\"serviceUrl\":\"http://127.0.0.1:8080/\",\"status\":\"UP\"}"))
+                        .content("{\"instanceId\":\"" + debounceSelfHealId + "\",\"serviceName\":\"inventory-core-service\",\"serviceUrl\":\"" + healthyProbeStub.baseUrl("self-heal") + "\",\"status\":\"UP\"}"))
                 .andExpect(status().isOk());
+        healthyProbeStub.awaitProbe("self-heal", Duration.ofSeconds(2));
 
         mockMvc.perform(post("/sample/admin/alert/status-transition")
                         .contentType(MediaType.APPLICATION_JSON)
@@ -462,19 +485,23 @@ class SampleAdminWebControllerTest {
     @DisplayName("测试清理方法不得将清理实例写入 60s 发版静默窗以防跨用例污染")
     void shouldResetNotifierWithoutSilencingSubsequentSameInstanceTests() throws Exception {
         String reusedId = "sample-reused-id-01";
+        healthyProbeStub.prepareProbeLatch("reused-1");
         mockMvc.perform(post("/sample/admin/lifecycle/instances/mock")
                         .contentType(MediaType.APPLICATION_JSON)
-                        .content("{\"instanceId\":\"" + reusedId + "\",\"serviceName\":\"payment-core-service\",\"serviceUrl\":\"http://127.0.0.1:8080/\",\"status\":\"UP\"}"))
+                        .content("{\"instanceId\":\"" + reusedId + "\",\"serviceName\":\"payment-core-service\",\"serviceUrl\":\"" + healthyProbeStub.baseUrl("reused-1") + "\",\"status\":\"UP\"}"))
                 .andExpect(status().isOk());
+        healthyProbeStub.awaitProbe("reused-1", Duration.ofSeconds(2));
 
         tearDown();
 
         org.assertj.core.api.Assertions.assertThat(notificationNotifier.getDeregisteredInstances()).isEmpty();
 
+        healthyProbeStub.prepareProbeLatch("reused-2");
         mockMvc.perform(post("/sample/admin/lifecycle/instances/mock")
                         .contentType(MediaType.APPLICATION_JSON)
-                        .content("{\"instanceId\":\"" + reusedId + "\",\"serviceName\":\"payment-core-service\",\"serviceUrl\":\"http://127.0.0.1:8080/\",\"status\":\"UP\"}"))
+                        .content("{\"instanceId\":\"" + reusedId + "\",\"serviceName\":\"payment-core-service\",\"serviceUrl\":\"" + healthyProbeStub.baseUrl("reused-2") + "\",\"status\":\"UP\"}"))
                 .andExpect(status().isOk());
+        healthyProbeStub.awaitProbe("reused-2", Duration.ofSeconds(2));
 
         mockMvc.perform(post("/sample/admin/alert/status-transition")
                         .contentType(MediaType.APPLICATION_JSON)
@@ -488,14 +515,18 @@ class SampleAdminWebControllerTest {
     void shouldIsolateImmediateDebounceOverrideAndAwaitRecordedCardDeterministically() throws Exception {
         String immId = "sample-concurrent-imm-01";
         String debId = "sample-concurrent-deb-01";
+        healthyProbeStub.prepareProbeLatch("imm");
+        healthyProbeStub.prepareProbeLatch("deb");
         mockMvc.perform(post("/sample/admin/lifecycle/instances/mock")
                         .contentType(MediaType.APPLICATION_JSON)
-                        .content("{\"instanceId\":\"" + immId + "\",\"serviceName\":\"payment-imm-service\",\"serviceUrl\":\"http://127.0.0.1:8080/\",\"status\":\"UP\"}"))
+                        .content("{\"instanceId\":\"" + immId + "\",\"serviceName\":\"payment-imm-service\",\"serviceUrl\":\"" + healthyProbeStub.baseUrl("imm") + "\",\"status\":\"UP\"}"))
                 .andExpect(status().isOk());
         mockMvc.perform(post("/sample/admin/lifecycle/instances/mock")
                         .contentType(MediaType.APPLICATION_JSON)
-                        .content("{\"instanceId\":\"" + debId + "\",\"serviceName\":\"payment-deb-service\",\"serviceUrl\":\"http://127.0.0.1:8080/\",\"status\":\"UP\"}"))
+                        .content("{\"instanceId\":\"" + debId + "\",\"serviceName\":\"payment-deb-service\",\"serviceUrl\":\"" + healthyProbeStub.baseUrl("deb") + "\",\"status\":\"UP\"}"))
                 .andExpect(status().isOk());
+        healthyProbeStub.awaitProbe("imm", Duration.ofSeconds(2));
+        healthyProbeStub.awaitProbe("deb", Duration.ofSeconds(2));
 
         CountDownLatch startGate = new CountDownLatch(1);
         CompletableFuture<Void> immediateFuture = CompletableFuture.runAsync(() -> {
