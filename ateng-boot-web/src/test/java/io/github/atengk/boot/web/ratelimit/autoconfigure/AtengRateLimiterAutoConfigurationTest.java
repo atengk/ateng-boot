@@ -112,6 +112,23 @@ class AtengRateLimiterAutoConfigurationTest {
                 });
     }
 
+    @Test
+    @DisplayName("默认及自定义 idle-ttl 与 min-idle-ttl 正确绑定并注入 RedissonRateLimiterStore")
+    void shouldBindIdleTtlPropertiesAndWireRedissonStore() {
+        contextRunner.withUserConfiguration(RedissonAndRedisMockConfig.class)
+                .withPropertyValues(
+                        "ateng.boot.web.ratelimit.idle-ttl=180s",
+                        "ateng.boot.web.ratelimit.min-idle-ttl=45s"
+                )
+                .run(context -> {
+                    io.github.atengk.boot.web.ratelimit.properties.RateLimiterProperties props =
+                            context.getBean(io.github.atengk.boot.web.ratelimit.properties.RateLimiterProperties.class);
+                    assertThat(props.getIdleTtl()).isEqualTo(java.time.Duration.ofSeconds(180));
+                    assertThat(props.getMinIdleTtl()).isEqualTo(java.time.Duration.ofSeconds(45));
+                    assertThat(context).hasSingleBean(RedissonRateLimiterStore.class);
+                });
+    }
+
     @Configuration(proxyBeanMethods = false)
     static class RedisMockConfig {
         @Bean

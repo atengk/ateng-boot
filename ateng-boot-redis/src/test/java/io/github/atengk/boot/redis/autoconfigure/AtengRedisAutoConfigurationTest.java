@@ -15,6 +15,10 @@ import io.github.atengk.boot.redis.semaphore.RedisSemaphoreUtil;
 import io.github.atengk.boot.redis.stream.RedisStreamTemplate;
 import io.github.atengk.boot.redis.stream.RedisStreamUtil;
 import io.github.atengk.boot.redis.util.RedisUtil;
+import io.lettuce.core.ClientOptions;
+import io.lettuce.core.SocketOptions;
+import io.lettuce.core.cluster.ClusterClientOptions;
+import org.apache.commons.pool2.impl.GenericObjectPoolConfig;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.redisson.api.RedissonClient;
@@ -23,6 +27,7 @@ import org.springframework.boot.autoconfigure.AutoConfigurations;
 import org.springframework.boot.autoconfigure.AutoConfigureAfter;
 import org.springframework.boot.autoconfigure.AutoConfigureBefore;
 import org.springframework.boot.autoconfigure.cache.CacheAutoConfiguration;
+import org.springframework.boot.autoconfigure.data.redis.LettuceClientConfigurationBuilderCustomizer;
 import org.springframework.boot.autoconfigure.data.redis.RedisAutoConfiguration;
 import org.springframework.boot.test.context.FilteredClassLoader;
 import org.springframework.boot.test.context.runner.ApplicationContextRunner;
@@ -30,6 +35,9 @@ import org.springframework.cache.CacheManager;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.data.redis.connection.RedisConnectionFactory;
+import org.springframework.data.redis.connection.lettuce.LettuceClientConfiguration;
+import org.springframework.data.redis.connection.lettuce.LettuceConnectionFactory;
+import org.springframework.data.redis.connection.lettuce.LettucePoolingClientConfiguration;
 import org.springframework.data.redis.core.RedisOperations;
 import org.springframework.data.redis.core.RedisTemplate;
 import org.springframework.data.redis.serializer.Jackson2JsonRedisSerializer;
@@ -603,6 +611,204 @@ class AtengRedisAutoConfigurationTest {
                     // 8. RedisDelayedQueueUtil
                     RedisDelayedQueueUtil.size("delay:topic");
                     verify(customDelayedQueue).size("delay:topic");
+                });
+    }
+
+    @Test
+    @DisplayName("Lettuce 默认启用 TCP KeepAlive(30s/10s/3) 且保留原生 connectTimeout、timeout 与 ClusterOptions")
+    void shouldEnableLettuceTcpKeepAliveByDefaultAndPreserveSpringProperties() {
+        new ApplicationContextRunner()
+                .withConfiguration(AutoConfigurations.of(
+                        AtengCoreAutoConfiguration.class,
+                        AtengRedisAutoConfiguration.class,
+                        RedisAutoConfiguration.class
+                ))
+                .withBean(RedissonClient.class, () -> mock(RedissonClient.class))
+                .withPropertyValues(
+                        "spring.data.redis.connect-timeout=2s",
+                        "spring.data.redis.timeout=4s",
+                        "spring.data.redis.cluster.nodes[0]=127.0.0.1:7000"
+                )
+                .run(context -> {
+                    assertThat(context).hasNotFailed();
+                    LettuceConnectionFactory factory = context.getBean(LettuceConnectionFactory.class);
+                    LettuceClientConfiguration clientConfig = factory.getClientConfiguration();
+
+                    assertThat(clientConfig.getCommandTimeout()).isEqualTo(Duration.ofSeconds(4));
+                    assertThat(factory.getValidateConnection()).isFalse();
+                    assertThat(factory.getShareNativeConnection()).isTrue();
+
+                    ClientOptions clientOptions = clientConfig.getClientOptions().orElseThrow();
+                    assertThat(clientOptions).isInstanceOf(ClusterClientOptions.class);
+                    assertThat(clientOptions.isPingBeforeActivateConnection()).isTrue();
+                    assertThat(context.getBean(io.github.atengk.boot.redis.properties.RedisProperties.class)
+                            .getLettuce().getPingBeforeActivateConnection()).isNull();
+
+                    SocketOptions socketOptions = clientOptions.getSocketOptions();
+                    assertThat(socketOptions.getConnectTimeout()).isEqualTo(Duration.ofSeconds(2));
+                    assertThat(socketOptions.getKeepAlive().isEnabled()).isTrue();
+                    assertThat(socketOptions.getKeepAlive().getIdle()).isEqualTo(Duration.ofSeconds(30));
+                    assertThat(socketOptions.getKeepAlive().getInterval()).isEqualTo(Duration.ofSeconds(10));
+                    assertThat(socketOptions.getKeepAlive().getCount()).isEqualTo(3);
+                });
+    }
+
+    @Test
+    @DisplayName("Lettuce 支持自定义 KeepAlive 参数、关闭开关、连接校验选项及用户 Customizer 覆写")
+    void shouldHonorCustomLettucePropertiesDisableSwitchAndCustomCustomizer() {
+        // 1. 自定义参数与显式开启 pingBeforeActivateConnection / validateConnection / shareNativeConnection
+        new ApplicationContextRunner()
+                .withConfiguration(AutoConfigurations.of(
+                        AtengCoreAutoConfiguration.class,
+                        AtengRedisAutoConfiguration.class,
+                        RedisAutoConfiguration.class
+                ))
+                .withBean(RedissonClient.class, () -> mock(RedissonClient.class))
+                .withPropertyValues(
+                        "ateng.boot.redis.lettuce.keep-alive-enabled=true",
+                        "ateng.boot.redis.lettuce.keep-alive-idle=45s",
+                        "ateng.boot.redis.lettuce.keep-alive-interval=15s",
+                        "ateng.boot.redis.lettuce.keep-alive-count=5",
+                        "ateng.boot.redis.lettuce.ping-before-activate-connection=true",
+                        "ateng.boot.redis.lettuce.validate-connection=true",
+                        "ateng.boot.redis.lettuce.share-native-connection=false"
+                )
+                .run(context -> {
+                    assertThat(context).hasNotFailed();
+                    LettuceConnectionFactory factory = context.getBean(LettuceConnectionFactory.class);
+                    assertThat(factory.getValidateConnection()).isTrue();
+                    assertThat(factory.getShareNativeConnection()).isFalse();
+
+                    ClientOptions clientOptions = factory.getClientConfiguration().getClientOptions().orElseThrow();
+                    assertThat(clientOptions.isPingBeforeActivateConnection()).isTrue();
+                    SocketOptions.KeepAliveOptions keepAlive = clientOptions.getSocketOptions().getKeepAlive();
+                    assertThat(keepAlive.isEnabled()).isTrue();
+                    assertThat(keepAlive.getIdle()).isEqualTo(Duration.ofSeconds(45));
+                    assertThat(keepAlive.getInterval()).isEqualTo(Duration.ofSeconds(15));
+                    assertThat(keepAlive.getCount()).isEqualTo(5);
+                });
+
+        // 2. 关闭 KeepAlive 开关并显式关闭 pingBeforeActivateConnection 时按配置覆盖
+        new ApplicationContextRunner()
+                .withConfiguration(AutoConfigurations.of(
+                        AtengCoreAutoConfiguration.class,
+                        AtengRedisAutoConfiguration.class,
+                        RedisAutoConfiguration.class
+                ))
+                .withBean(RedissonClient.class, () -> mock(RedissonClient.class))
+                .withPropertyValues(
+                        "ateng.boot.redis.lettuce.keep-alive-enabled=false",
+                        "ateng.boot.redis.lettuce.ping-before-activate-connection=false"
+                )
+                .run(context -> {
+                    LettuceConnectionFactory factory = context.getBean(LettuceConnectionFactory.class);
+                    ClientOptions clientOptions = factory.getClientConfiguration().getClientOptions().orElseThrow();
+                    assertThat(clientOptions.getSocketOptions().getKeepAlive().isEnabled()).isFalse();
+                    assertThat(clientOptions.isPingBeforeActivateConnection()).isFalse();
+                });
+
+        // 3. 业务显式声明同名 Customizer Bean 时平滑让位
+        LettuceClientConfigurationBuilderCustomizer customizer = builder -> builder.clientName("custom-lettuce");
+        new ApplicationContextRunner()
+                .withConfiguration(AutoConfigurations.of(
+                        AtengCoreAutoConfiguration.class,
+                        AtengRedisAutoConfiguration.class,
+                        RedisAutoConfiguration.class
+                ))
+                .withBean(RedissonClient.class, () -> mock(RedissonClient.class))
+                .withBean("atengLettuceClientConfigurationBuilderCustomizer",
+                        LettuceClientConfigurationBuilderCustomizer.class, () -> customizer)
+                .run(context -> {
+                    LettuceConnectionFactory factory = context.getBean(LettuceConnectionFactory.class);
+                    assertThat(factory.getClientConfiguration().getClientName()).contains("custom-lettuce");
+                    assertThat(factory.getClientConfiguration().getClientOptions().orElseThrow()
+                            .getSocketOptions().getKeepAlive().isEnabled()).isFalse();
+                });
+
+        // 4. 非法非正 KeepAlive 参数快速失败
+        new ApplicationContextRunner()
+                .withConfiguration(AutoConfigurations.of(
+                        AtengCoreAutoConfiguration.class,
+                        AtengRedisAutoConfiguration.class,
+                        RedisAutoConfiguration.class
+                ))
+                .withBean(RedissonClient.class, () -> mock(RedissonClient.class))
+                .withPropertyValues("ateng.boot.redis.lettuce.keep-alive-count=0")
+                .run(context -> assertThat(context).hasFailed());
+    }
+
+    @Test
+    @DisplayName("Lettuce 池化模式支持空闲校验配置且在缺失 commons-pool2 时安全隔离退化")
+    void shouldConfigureLettucePoolingIdleValidationAndIsolateWithoutPool2() {
+        // 1. 启用连接池且未显式配置 Spring time-between-eviction-runs 时，默认注入 testWhileIdle 与兜底 30s 巡检周期
+        new ApplicationContextRunner()
+                .withConfiguration(AutoConfigurations.of(
+                        AtengCoreAutoConfiguration.class,
+                        AtengRedisAutoConfiguration.class,
+                        RedisAutoConfiguration.class
+                ))
+                .withBean(RedissonClient.class, () -> mock(RedissonClient.class))
+                .withPropertyValues(
+                        "spring.data.redis.lettuce.pool.enabled=true",
+                        "spring.data.redis.lettuce.pool.max-active=16",
+                        "spring.data.redis.lettuce.pool.min-idle=4"
+                )
+                .run(context -> {
+                    assertThat(context).hasNotFailed();
+                    LettuceConnectionFactory factory = context.getBean(LettuceConnectionFactory.class);
+                    assertThat(factory.getClientConfiguration()).isInstanceOf(LettucePoolingClientConfiguration.class);
+
+                    LettucePoolingClientConfiguration poolingConfig =
+                            (LettucePoolingClientConfiguration) factory.getClientConfiguration();
+                    GenericObjectPoolConfig<?> poolConfig = poolingConfig.getPoolConfig();
+                    assertThat(poolConfig.getMaxTotal()).isEqualTo(16);
+                    assertThat(poolConfig.getMinIdle()).isEqualTo(4);
+                    assertThat(poolConfig.getTestWhileIdle()).isTrue();
+                    assertThat(poolConfig.getTestOnBorrow()).isFalse();
+                    assertThat(poolConfig.getMinEvictableIdleDuration()).isEqualTo(Duration.ofSeconds(60));
+                    assertThat(poolConfig.getDurationBetweenEvictionRuns()).isEqualTo(Duration.ofSeconds(30));
+                });
+
+        // 2. 若 Spring 原生已配置 time-between-eviction-runs，则优先尊重 Spring 配置并叠加以太配置的其他校验项
+        new ApplicationContextRunner()
+                .withConfiguration(AutoConfigurations.of(
+                        AtengCoreAutoConfiguration.class,
+                        AtengRedisAutoConfiguration.class,
+                        RedisAutoConfiguration.class
+                ))
+                .withBean(RedissonClient.class, () -> mock(RedissonClient.class))
+                .withPropertyValues(
+                        "spring.data.redis.lettuce.pool.enabled=true",
+                        "spring.data.redis.lettuce.pool.time-between-eviction-runs=90s",
+                        "ateng.boot.redis.lettuce.pool.test-on-borrow=true",
+                        "ateng.boot.redis.lettuce.pool.min-evictable-idle-time=120s"
+                )
+                .run(context -> {
+                    LettucePoolingClientConfiguration poolingConfig =
+                            (LettucePoolingClientConfiguration) context.getBean(LettuceConnectionFactory.class)
+                                    .getClientConfiguration();
+                    GenericObjectPoolConfig<?> poolConfig = poolingConfig.getPoolConfig();
+                    assertThat(poolConfig.getDurationBetweenEvictionRuns()).isEqualTo(Duration.ofSeconds(90));
+                    assertThat(poolConfig.getTestOnBorrow()).isTrue();
+                    assertThat(poolConfig.getMinEvictableIdleDuration()).isEqualTo(Duration.ofSeconds(120));
+                });
+
+        // 3. 当类路径缺失 commons-pool2 时，池化定制类不加载且无 NoClassDefFoundError，基础 KeepAlive 正常生效
+        new ApplicationContextRunner()
+                .withConfiguration(AutoConfigurations.of(
+                        AtengCoreAutoConfiguration.class,
+                        AtengRedisAutoConfiguration.class,
+                        RedisAutoConfiguration.class
+                ))
+                .withClassLoader(new FilteredClassLoader(GenericObjectPoolConfig.class))
+                .withBean(RedissonClient.class, () -> mock(RedissonClient.class))
+                .run(context -> {
+                    assertThat(context).hasNotFailed();
+                    assertThat(context).hasBean("atengLettuceClientConfigurationBuilderCustomizer");
+                    assertThat(context).doesNotHaveBean("atengLettucePoolingClientConfigurationBuilderCustomizer");
+                    LettuceConnectionFactory factory = context.getBean(LettuceConnectionFactory.class);
+                    assertThat(factory.getClientConfiguration().getClientOptions().orElseThrow()
+                            .getSocketOptions().getKeepAlive().isEnabled()).isTrue();
                 });
     }
 }

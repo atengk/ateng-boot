@@ -465,6 +465,44 @@ class WebObservabilityAndAuditControllerTest {
         assertThat(logged).isFalse();
     }
 
+    @Test
+    @DisplayName("13. SlowRequestFilter 与 PayloadLoggingFilter 联动放行 Excel 导出流，校验失败回落 JSON 时仍正常告警")
+    void shouldSkipSlowAndPayloadLogsForExcelExportAndAlertOnJsonFailure() throws Exception {
+        // 1. 合法 Excel 导出响应：既跳过 SlowRequestFilter WARN 告警，又在 PayloadLoggingFilter 中以 [BINARY_STREAM] 占位防 OOM
+        mockMvc.perform(get("/sample/web/observability/slow-export-excel")
+                        .param("delayMs", "70"))
+                .andExpect(status().isOk())
+                .andExpect(header().string("Content-Type",
+                        org.hamcrest.Matchers.containsString("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")))
+                .andExpect(header().string("Content-Disposition",
+                        org.hamcrest.Matchers.startsWith("attachment;")));
+
+        boolean exportSlowLogged = slowAppender.list.stream()
+                .anyMatch(e -> e.getFormattedMessage().contains("/sample/web/observability/slow-export-excel"));
+        assertThat(exportSlowLogged).isFalse();
+
+        String payloadLog = payloadAppender.list.stream()
+                .map(ILoggingEvent::getFormattedMessage)
+                .filter(msg -> msg.contains("/sample/web/observability/slow-export-excel"))
+                .findFirst()
+                .orElse("");
+        assertThat(payloadLog).contains("respBody=[[BINARY_STREAM]]");
+
+        // 2. 导出参数校验失败回落 JSON：即使请求携带 Accept: application/octet-stream, application/json 仍正常触发 [SLOW_REQUEST] 告警
+        slowAppender.list.clear();
+        mockMvc.perform(get("/sample/web/observability/slow-export-excel")
+                        .param("delayMs", "70")
+                        .param("invalid", "true")
+                        .header("Accept", "application/octet-stream, application/json"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code").value(400));
+
+        boolean failedSlowLogged = slowAppender.list.stream()
+                .anyMatch(e -> e.getLevel() == Level.WARN
+                        && e.getFormattedMessage().contains("/sample/web/observability/slow-export-excel"));
+        assertThat(failedSlowLogged).isTrue();
+    }
+
     private OperateLogModel awaitLastLog() throws InterruptedException {
         for (int i = 0; i < 50; i++) {
             OperateLogModel model = storageProvider.getLastLog();

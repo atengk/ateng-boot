@@ -88,6 +88,18 @@ public class RedisProperties {
     private SemaphoreProperties semaphore = new SemaphoreProperties();
 
     /**
+     * 分布式令牌桶限流配置属性
+     */
+    @NestedConfigurationProperty
+    private RateLimitProperties ratelimit = new RateLimitProperties();
+
+    /**
+     * Lettuce 客户端连接保活与连接池校验配置属性
+     */
+    @NestedConfigurationProperty
+    private LettuceProperties lettuce = new LettuceProperties();
+
+    /**
      * 分布式锁配置详情
      */
     @Data
@@ -584,6 +596,101 @@ public class RedisProperties {
          * 分布式信号量键名前缀（默认 "semaphore:"）
          */
         private String prefix = DEFAULT_PREFIX;
+    }
+
+    /**
+     * 分布式令牌桶限流配置详情
+     */
+    @Data
+    public static class RateLimitProperties {
+
+        /**
+         * 限流键族显式固定空闲过期时长；
+         * 默认 null 表示启用自适应策略 {@code max(window * 2, minIdleTtl)}；
+         * 设为 {@code 0s}（{@link Duration#ZERO}）或负值表示关闭自动过期（保持 {@code ttl = -1}）
+         */
+        private Duration idleTtl;
+
+        /**
+         * 自适应空闲过期策略下的最小保底 TTL（默认 60s，防止极短窗口下令牌桶元数据频繁重建抖动；
+         * 设为 {@code 0s} 时退化为纯 {@code window * 2}）
+         */
+        private Duration minIdleTtl = Duration.ofSeconds(60);
+    }
+
+    /**
+     * Lettuce 客户端连接保活与空闲连接校验配置详情
+     */
+    @Data
+    public static class LettuceProperties {
+
+        /**
+         * 是否启用 TCP KeepAlive 保活探测（默认 true，防御跨网 NAT 网关或负载均衡静默切断空闲连接）
+         */
+        private boolean keepAliveEnabled = true;
+
+        /**
+         * 连接空闲多长时间后开始发送 TCP KeepAlive 探测包（默认 30s）
+         */
+        private Duration keepAliveIdle = Duration.ofSeconds(30);
+
+        /**
+         * 两次 TCP KeepAlive 探测包之间的发送间隔（默认 10s）
+         */
+        private Duration keepAliveInterval = Duration.ofSeconds(10);
+
+        /**
+         * 连续多少次 TCP KeepAlive 探测无响应后判定连接断开（默认 3）
+         */
+        private int keepAliveCount = 3;
+
+        /**
+         * 新建或激活物理连接前是否先执行 PING 握手探测（默认 null 保留 Lettuce 6.x 原生 true 默认值；显式设为 false/true 时按配置覆盖）
+         */
+        private Boolean pingBeforeActivateConnection;
+
+        /**
+         * 是否开启 LettuceConnectionFactory 借用前连接校验（默认 null 保持 Spring 原生 false，避免每次同步取连接触发 PING RTT；显式配置时生效）
+         */
+        private Boolean validateConnection;
+
+        /**
+         * 是否开启 LettuceConnectionFactory 共享单物理连接（默认 null 保持 Spring 原生 true；多连接池并发借还时可按需设为 false）
+         */
+        private Boolean shareNativeConnection;
+
+        /**
+         * Lettuce 连接池空闲校验配置（仅当类路径引入 commons-pool2 且启用连接池时生效）
+         */
+        @NestedConfigurationProperty
+        private PoolProperties pool = new PoolProperties();
+
+        /**
+         * Lettuce 连接池空闲连接探测与驱逐配置详情
+         */
+        @Data
+        public static class PoolProperties {
+
+            /**
+             * 空闲连接后台巡检时是否执行有效校验（默认 true，配合 time-between-eviction-runs 及时清理死链）
+             */
+            private boolean testWhileIdle = true;
+
+            /**
+             * 借出连接时是否同步校验（默认 false，避免高并发场景下额外 PING 开销）
+             */
+            private boolean testOnBorrow = false;
+
+            /**
+             * 空闲连接在池中可保持空闲的最短时间，超过该时长可被驱逐（默认 60s）
+             */
+            private Duration minEvictableIdleTime = Duration.ofSeconds(60);
+
+            /**
+             * 空闲连接驱逐线程巡检周期兜底值（默认 30s；仅当原生 spring.data.redis.lettuce.pool.time-between-eviction-runs 未配置时生效）
+             */
+            private Duration timeBetweenEvictionRuns = Duration.ofSeconds(30);
+        }
     }
 }
 

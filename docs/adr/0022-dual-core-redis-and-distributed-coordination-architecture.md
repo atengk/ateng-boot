@@ -233,7 +233,10 @@ flowchart TD
     - **#933**：`StreamFailureHandler.onFailed(deadLetterMessage, cause)` 双参原因链 SPI 扩展与异步消费容器（`DelayedQueueBootstrap` / `ChannelTopicBootstrap` / `StreamBootstrap`）四维上下文隔离清理加固；
     - **#934**：自动装配顺序守卫（`@AutoConfigureAfter` / `@AutoConfigureBefore`）、看门狗双层级超时配置注入（`lock.watchdog-timeout` / `redisson.lock-watchdog-timeout`）、`SemaphoreProperties` 条件装配与 `redisStaticFacadesInitializer` 全量 8 大静态门面统一桥接；
     - **#935**：Starter 五维 `README.md` 8 大能力章收敛与 `CONTEXT.md` / `ADR-0022` 同步闭环。
-- **质量门禁基准**：依赖树联动编译与端到端集成测试通过，覆盖率与工业级健壮性红线全达标（277 个模块单测 + 44 个场景端到端测试 100% 通过）。
+  - **Phase 7 跨网连接韧性与限流键自愈演进工单 (#1192, #1194)**：
+    - **#1192**：在 `RedisProperties` 新增 `LettuceProperties`（前缀 `ateng.boot.redis.lettuce`），通过 `@ConditionalOnClass` 与 `@ConditionalOnMissingBean` 守卫的 `LettuceClientConfigurationBuilderCustomizer` 对既有 `ClientOptions` 增量 `mutate()` 注入 TCP `KeepAliveOptions`（默认开启 `30s/10s/3` 防御 NAT 静默断连，保留 `connectTimeout`/`SslOptions`/`ClusterTopologyRefreshOptions`）；`pingBeforeActivateConnection` 保持可空 `null` 不覆写 Lettuce 原生 `true` 默认值（显式设 `false`/`true` 时按配置生效）；以 `<optional>true</optional>` 隔离 `commons-pool2`，在启用连接池时默认装配温和的 `testWhileIdle`（`minEvictableIdleTime=60s`、`timeBetweenEvictionRuns=30s` 兜底）；连接工厂级 `validateConnection` 与 `shareNativeConnection` 保持可空 `null` 不强改 Spring 原生默认，仅在显式配置时通过独立受卫静态 `BeanPostProcessor` 注入。
+    - **#1194**：为 `RedisRateLimiterClient` 与 `RedisProperties.RateLimitProperties`（`ateng.boot.redis.ratelimit`）补齐 `RRateLimiter` 空闲过期 TTL 机制（默认 `max(window * 2, 60s)`，覆盖 `tryAcquire`/`acquire`/`reset`，`RFuture` 判空且续期异常非致命降噪隔离）。
+- **质量门禁基准**：依赖树联动编译与端到端集成测试通过，覆盖率与工业级健壮性红线全达标（282 个模块单测 + 44 个场景端到端测试 100% 通过）。
 
 
 

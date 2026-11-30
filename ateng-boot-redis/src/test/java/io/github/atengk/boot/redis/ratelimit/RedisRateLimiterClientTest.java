@@ -1,20 +1,30 @@
 package io.github.atengk.boot.redis.ratelimit;
 
+import io.github.atengk.boot.redis.properties.RedisProperties;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.mockito.InOrder;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
+import org.redisson.api.RFuture;
 import org.redisson.api.RRateLimiter;
 import org.redisson.api.RateType;
 import org.redisson.api.RedissonClient;
 
 import java.time.Duration;
+import java.util.concurrent.CompletableFuture;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
-import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.clearInvocations;
+import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.inOrder;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -146,5 +156,83 @@ class RedisRateLimiterClientTest {
         assertThat(clientWithNoColon.tryAcquire("api:limit", 10L, Duration.ofSeconds(1))).isTrue();
         assertThat(clientWithNoColon.tryAcquire("prod:api:limit", 10L, Duration.ofSeconds(1))).isTrue();
         verify(redissonClient, org.mockito.Mockito.times(2)).getRateLimiter("prod:api:limit");
+    }
+
+    @Test
+    @DisplayName("测试 tryAcquire / acquire / reset 后按空闲 TTL 策略异步续期，且 getRateLimiter 不提前触发")
+    void shouldRefreshIdleTtlAfterLimiterOperations() {
+        when(redissonClient.getRateLimiter("ttl:api")).thenReturn(rateLimiter);
+        when(rateLimiter.tryAcquire(1L)).thenReturn(true);
+        when(rateLimiter.tryAcquire(2L, Duration.ofMillis(200))).thenReturn(true);
+
+        // 1. tryAcquire 非阻塞短窗口 1s -> 默认保底 60s，且严格发生在 tryAcquire 之后
+        assertThat(rateLimiterClient.tryAcquire("ttl:api", 10L, Duration.ofSeconds(1))).isTrue();
+        InOrder inOrder = inOrder(rateLimiter);
+        inOrder.verify(rateLimiter).trySetRate(RateType.OVERALL, 10L, Duration.ofSeconds(1));
+        inOrder.verify(rateLimiter).tryAcquire(1L);
+        inOrder.verify(rateLimiter).expireAsync(Duration.ofSeconds(60));
+
+        // 2. tryAcquire 阻塞超时长窗口 45s -> 90s
+        assertThat(rateLimiterClient.tryAcquire("ttl:api", 10L, Duration.ofSeconds(45), 2L, Duration.ofMillis(200))).isTrue();
+        verify(rateLimiter).expireAsync(Duration.ofSeconds(90));
+
+        // 3. acquire 阻塞获取后刷新 TTL
+        rateLimiterClient.acquire("ttl:api", 10L, Duration.ofSeconds(50), 1L);
+        verify(rateLimiter).expireAsync(Duration.ofSeconds(100));
+
+        // 4. reset(key, rate, interval) 重设速率后刷新 TTL
+        when(rateLimiter.trySetRate(RateType.OVERALL, 20L, Duration.ofSeconds(45))).thenReturn(true);
+        assertThat(rateLimiterClient.reset("ttl:api", 20L, Duration.ofSeconds(45))).isTrue();
+        verify(rateLimiter, org.mockito.Mockito.times(2)).expireAsync(Duration.ofSeconds(90));
+
+        // 5. getRateLimiter 直接获取不提前调用 expireAsync
+        clearInvocations(rateLimiter);
+        rateLimiterClient.getRateLimiter("ttl:api", 10L, Duration.ofSeconds(10), RateType.OVERALL);
+        verify(rateLimiter, never()).expireAsync(any(Duration.class));
+    }
+
+    @Test
+    @DisplayName("测试 RateLimitProperties 显式覆写、纯 window*2 退化、禁用 TTL 及异常隔离")
+    @SuppressWarnings("unchecked")
+    void shouldHonorRateLimitTtlOverridesDisableAndFailureIsolation() {
+        RedisProperties props = new RedisProperties();
+        props.getRatelimit().setMinIdleTtl(Duration.ZERO);
+        RedisRateLimiterClient pureDoubleClient = new RedisRateLimiterClient(redissonClient, props);
+        when(redissonClient.getRateLimiter("ttl:override")).thenReturn(rateLimiter);
+        when(rateLimiter.tryAcquire(1L)).thenReturn(true);
+
+        // minIdleTtl = 0s -> 纯 window * 2
+        assertThat(pureDoubleClient.tryAcquire("ttl:override", 5L, Duration.ofSeconds(10))).isTrue();
+        verify(rateLimiter).expireAsync(Duration.ofSeconds(20));
+
+        // 显式 idleTtl 正值与窗口下限保护
+        props.getRatelimit().setIdleTtl(Duration.ofMinutes(3));
+        assertThat(pureDoubleClient.tryAcquire("ttl:override", 5L, Duration.ofSeconds(10))).isTrue();
+        verify(rateLimiter).expireAsync(Duration.ofMinutes(3));
+
+        props.getRatelimit().setIdleTtl(Duration.ofSeconds(15));
+        assertThat(pureDoubleClient.tryAcquire("ttl:override", 5L, Duration.ofSeconds(40))).isTrue();
+        verify(rateLimiter).expireAsync(Duration.ofSeconds(40));
+
+        // idleTtl = 0s 禁用过期
+        props.getRatelimit().setIdleTtl(Duration.ZERO);
+        clearInvocations(rateLimiter);
+        assertThat(pureDoubleClient.tryAcquire("ttl:override", 5L, Duration.ofSeconds(10))).isTrue();
+        verify(rateLimiter, never()).expireAsync(any(Duration.class));
+
+        // 同步/异步 expireAsync 异常隔离不影响正常放行
+        props.getRatelimit().setIdleTtl(Duration.ofSeconds(90));
+        doThrow(new RuntimeException("sync expire failure"))
+                .when(rateLimiter).expireAsync(Duration.ofSeconds(90));
+        assertThat(pureDoubleClient.tryAcquire("ttl:override", 5L, Duration.ofSeconds(10))).isTrue();
+
+        RFuture<Boolean> failedFuture = mock(RFuture.class);
+        CompletableFuture<Boolean> completedFailure = CompletableFuture.failedFuture(new RuntimeException("async expire failure"));
+        when(failedFuture.whenComplete(any())).thenAnswer(invocation -> {
+            completedFailure.whenComplete(invocation.getArgument(0));
+            return failedFuture;
+        });
+        doReturn(failedFuture).when(rateLimiter).expireAsync(Duration.ofSeconds(90));
+        assertThat(pureDoubleClient.tryAcquire("ttl:override", 5L, Duration.ofSeconds(10))).isTrue();
     }
 }

@@ -51,6 +51,7 @@ public class SampleInMemoryRedisConfig {
     private static final Map<String, Set<Object>> BLOOM_STORE = new ConcurrentHashMap<>();
     private static final Map<String, AtomicInteger> SEMAPHORE_STORE = new ConcurrentHashMap<>();
     private static final Map<String, AtomicLong> RATE_LIMITER_STORE = new ConcurrentHashMap<>();
+    private static final Map<String, Long> RATE_LIMITER_EXPIRE_AT = new ConcurrentHashMap<>();
     private static final Map<String, ReentrantLock> LOCK_STORE = new ConcurrentHashMap<>();
     private static final Map<String, ReentrantReadWriteLock> RW_LOCK_STORE = new ConcurrentHashMap<>();
     private static final Map<MessageListener, Collection<? extends Topic>> LISTENER_STORE = new ConcurrentHashMap<>();
@@ -68,6 +69,7 @@ public class SampleInMemoryRedisConfig {
         BLOOM_STORE.clear();
         SEMAPHORE_STORE.clear();
         RATE_LIMITER_STORE.clear();
+        RATE_LIMITER_EXPIRE_AT.clear();
         LOCK_STORE.clear();
         RW_LOCK_STORE.clear();
     }
@@ -466,11 +468,73 @@ public class SampleInMemoryRedisConfig {
                     if ("availablePermits".equals(mName)) {
                         return rateLimiter.get();
                     }
+                    if ("expire".equals(mName) && args != null && args.length > 0) {
+                        long ttlMillis = args[0] instanceof Duration d ? d.toMillis()
+                                : (args.length >= 2 && args[0] instanceof Long v && args[1] instanceof TimeUnit u ? u.toMillis(v) : -1L);
+                        if (ttlMillis > 0) {
+                            RATE_LIMITER_EXPIRE_AT.put(name, System.currentTimeMillis() + ttlMillis);
+                            return true;
+                        }
+                        return false;
+                    }
+                    if ("expireAsync".equals(mName) && args != null && args.length > 0) {
+                        long ttlMillis = args[0] instanceof Duration d ? d.toMillis()
+                                : (args.length >= 2 && args[0] instanceof Long v && args[1] instanceof TimeUnit u ? u.toMillis(v) : -1L);
+                        boolean updated = false;
+                        if (ttlMillis > 0) {
+                            RATE_LIMITER_EXPIRE_AT.put(name, System.currentTimeMillis() + ttlMillis);
+                            updated = true;
+                        }
+                        return completedRFuture(updated);
+                    }
+                    if ("remainTimeToLive".equals(mName)) {
+                        Long expireAt = RATE_LIMITER_EXPIRE_AT.get(name);
+                        if (expireAt == null) {
+                            return -1L;
+                        }
+                        long remaining = expireAt - System.currentTimeMillis();
+                        return remaining > 0 ? remaining : -2L;
+                    }
                     if ("delete".equals(mName)) {
                         RATE_LIMITER_STORE.remove(name);
+                        RATE_LIMITER_EXPIRE_AT.remove(name);
                         return true;
                     }
                     return defaultValue(method.getReturnType());
+                }
+        );
+    }
+
+    @SuppressWarnings("unchecked")
+    private static <V> RFuture<V> completedRFuture(V value) {
+        CompletableFuture<V> future = CompletableFuture.completedFuture(value);
+        return (RFuture<V>) Proxy.newProxyInstance(
+                RFuture.class.getClassLoader(),
+                new Class<?>[]{RFuture.class},
+                (proxy, method, args) -> {
+                    String mName = method.getName();
+                    if ("isSuccess".equals(mName)) {
+                        return !future.isCompletedExceptionally();
+                    }
+                    if ("cause".equals(mName)) {
+                        return null;
+                    }
+                    if ("getNow".equals(mName)) {
+                        return future.getNow(null);
+                    }
+                    if ("onComplete".equals(mName) && args != null && args.length == 1
+                            && args[0] instanceof java.util.function.BiConsumer consumer) {
+                        future.whenComplete(consumer);
+                        return null;
+                    }
+                    if ("sync".equals(mName) || "syncUninterruptibly".equals(mName)
+                            || "await".equals(mName) || "awaitUninterruptibly".equals(mName)) {
+                        if (method.getReturnType() == boolean.class) {
+                            return true;
+                        }
+                        return proxy;
+                    }
+                    return method.invoke(future, args);
                 }
         );
     }

@@ -23,6 +23,8 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.Locale;
+import java.util.Set;
 import java.util.regex.Pattern;
 
 /**
@@ -45,6 +47,26 @@ public class PayloadLoggingFilter extends OncePerRequestFilter implements Ordere
     public static final DataSize DEFAULT_MAX_PAYLOAD_SIZE = DataSize.ofKilobytes(4);
     public static final String BINARY_STREAM_PLACEHOLDER = "[BINARY_STREAM]";
     public static final String TRUNCATED_SUFFIX = " ... [TRUNCATED]";
+
+    /**
+     * 常见文件下载与导出流媒体类型集合（归一化小写基础 MIME，不含参数后缀）
+     */
+    public static final Set<String> DOWNLOAD_EXPORT_CONTENT_TYPES = Set.of(
+            "application/octet-stream",
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            "application/vnd.ms-excel",
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            "application/msword",
+            "text/csv",
+            "application/csv",
+            "application/pdf",
+            "application/zip",
+            "application/x-zip-compressed",
+            "application/x-tar",
+            "application/gzip",
+            "application/x-gzip",
+            "application/x-7z-compressed"
+    );
 
     // JSON 键值对掩码正则：匹配 "key": "value" 或 "key": value（支持嵌套转义双引号）
     private static final Pattern JSON_SENSITIVE_PATTERN = Pattern.compile(
@@ -378,22 +400,45 @@ public class PayloadLoggingFilter extends OncePerRequestFilter implements Ordere
     }
 
     /**
-     * 校验是否为二进制流、大文件或分块下载
+     * 提取并归一化 Content-Type 基础媒体类型（剥离 {@code ;charset=...} 等参数并转为小写）
+     *
+     * @param contentType 原始 Content-Type 标头
+     * @return 归一化后的媒体类型；为空时返回空串
+     */
+    public static String normalizeMediaType(String contentType) {
+        if (contentType == null || contentType.isBlank()) {
+            return "";
+        }
+        int semicolonIndex = contentType.indexOf(';');
+        String base = semicolonIndex >= 0 ? contentType.substring(0, semicolonIndex) : contentType;
+        return base.trim().toLowerCase(Locale.ROOT);
+    }
+
+    /**
+     * 校验是否为文件下载或 Office/CSV/PDF/归档等导出流媒体类型
+     *
+     * @param contentType 原始或已归一化的 Content-Type
+     * @return true 表示属于常见下载/导出流媒体类型
+     */
+    public static boolean isDownloadOrExportContentType(String contentType) {
+        String mediaType = normalizeMediaType(contentType);
+        return !mediaType.isEmpty() && DOWNLOAD_EXPORT_CONTENT_TYPES.contains(mediaType);
+    }
+
+    /**
+     * 校验是否为二进制流、大文件、导出文件或分块传输流
      */
     public static boolean isBinaryOrMultipart(String contentType) {
-        if (contentType == null || contentType.isBlank()) {
+        String mediaType = normalizeMediaType(contentType);
+        if (mediaType.isEmpty()) {
             return false;
         }
-        String lower = contentType.toLowerCase();
-        return lower.startsWith("multipart/")
-                || lower.contains("application/octet-stream")
-                || lower.startsWith("image/")
-                || lower.startsWith("audio/")
-                || lower.startsWith("video/")
-                || lower.contains("application/pdf")
-                || lower.contains("application/zip")
-                || lower.contains("application/gzip")
-                || lower.contains("text/event-stream");
+        return mediaType.startsWith("multipart/")
+                || mediaType.startsWith("image/")
+                || mediaType.startsWith("audio/")
+                || mediaType.startsWith("video/")
+                || "text/event-stream".equals(mediaType)
+                || isDownloadOrExportContentType(mediaType);
     }
 
     private static boolean isLikelyText(byte[] bytes) {

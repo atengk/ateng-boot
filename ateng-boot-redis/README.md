@@ -21,11 +21,11 @@
 | **轻量可靠延时队列** | `RedisDelayedQueue`<br>`RedisDelayedQueueUtil`<br>`@DelayedQueueListener`<br>`DelayedQueueFailureHandler` | `offer`、`poll`、`size` / `delayedSize`、`getDeadLetterSize`、`pollDeadLetter`、`peekDeadLetters`、`replayDeadLetter` / `replayDeadLetters`、`clearDeadLetterQueue`、`init`；`DelayedQueueFailureHandler.onFailed(deadLetterMessage, cause)`；`delay-queue.enabled`、`delay-queue.retry-times`、`delay-queue.retry-delay`、`delay-queue.dead-letter-enabled`、`delay-queue.dead-letter-suffix`、`delay-queue.max-replay-attempts` | 订单超时关单、失败退避重试、DLQ 死信检视重放与 SPI 告警 | `RedisDelayedQueueTest`<br>`DelayedQueueBootstrapTest`<br>`RedisDelayQueueController` |
 | **Stream 流消息引擎** | `RedisStreamTemplate`<br>`RedisStreamUtil`<br>`@RedisStreamListener`<br>`StreamFailureHandler` | `send`、`createGroup` / `destroyGroup`、`acknowledge`、`read`、`pendingSummary` / `pending`、`claim` / `claimPendingMessages`、`size` / `trim`、`peekDeadLetters`、`replayDeadLetter` / `replayDeadLetters`、`clearDeadLetters`、`init`；`StreamFailureHandler.onFailure` / `onFailed(deadLetterMessage, cause)`；`stream.enabled`、`stream.retry-times`、`stream.poll-timeout`、`stream.batch-size`、`stream.dlq-suffix`、`stream.max-replay-attempts`、`stream.claim-idle-time`、`stream.claim-batch-size`、`stream.instance-id` | 订单领域事件异步解耦、PEL 孤儿消息 `XCLAIM` 自愈、跨节点四维上下文透传 | `RedisStreamTemplateTest`<br>`RedisStreamUtilTest`<br>`StreamBootstrapTest`<br>`RedisStreamController` |
 | **分布式防重幂等** | `@RedisIdempotent`<br>`RedisIdempotentAspect`<br>`RedisIdempotentTemplate`<br>`RedisIdempotentUtil` | `@RedisIdempotent(key, prefix, expire, deleteOnFailure, message)`；`execute`、`tryAcquire`、`setSuccess`、`setFailed`、`delete`、`getStatus`、`isSuccess` / `isTrying` / `isFailed`、`getBucket`、`formatKey`、`init`；`idempotent.enabled`、`idempotent.prefix`、`idempotent.default-expire`、`idempotent.delete-on-failure` | 支付异步回调防重、异常删除凭据重试、退款核销幂等 | `RedisIdempotentTemplateTest`<br>`RedisIdempotentAspectTest`<br>`RedisIdempotentUtilTest`<br>`RedisIdempotentController` |
-| **流控与在途信号量** | `RedisSemaphoreTemplate`<br>`RedisSemaphoreUtil`<br>`RedisRateLimiterClient`<br>`RedisAtomicUtil` | `RedisSemaphoreTemplate` / `Util`: `execute`、`tryAcquire`、`release`、`trySetPermits`、`addPermits`、`resetPermits`、`availablePermits`、`delete`、`init`；`RedisRateLimiterClient`: `tryAcquire`、`acquire`、`getAvailablePermits`、`reset`、`delete`、`getRateLimiter`；`semaphore.enabled`、`semaphore.prefix` | 下游通道在途并发隔离、动态扩缩容、令牌桶网关流控、短信滑动窗口防刷 | `RedisSemaphoreTemplateTest`<br>`RedisRateLimiterClientTest`<br>`RedisTrafficController` |
+| **流控与在途信号量** | `RedisSemaphoreTemplate`<br>`RedisSemaphoreUtil`<br>`RedisRateLimiterClient`<br>`RedisAtomicUtil` | `RedisSemaphoreTemplate` / `Util`: `execute`、`tryAcquire`、`release`、`trySetPermits`、`addPermits`、`resetPermits`、`availablePermits`、`delete`、`init`；`RedisRateLimiterClient`: `tryAcquire`、`acquire`、`getAvailablePermits`、`reset`、`delete`、`getRateLimiter`（限流操作后自动异步续期空闲 TTL）；`semaphore.enabled`、`semaphore.prefix`、`ratelimit.idle-ttl`、`ratelimit.min-idle-ttl` | 下游通道在途并发隔离、动态扩缩容、令牌桶网关流控、短信滑动窗口防刷 | `RedisSemaphoreTemplateTest`<br>`RedisRateLimiterClientTest`<br>`RedisTrafficController` |
 | **Pub/Sub 主题广播** | `RedisMessagePublisher`<br>`@ChannelTopicListener` | `publish`、`subscribe`、`subscribeChannel`、`unsubscribe`、`getListenerContainer`；`@ChannelTopicListener(value / topics / topic / patterns, concurrency)`；`pub-sub.enabled` | 全站维护公告广播、通配模式配置刷新、动态订阅注销 | `RedisMessagePublisherTest`<br>`ChannelTopicBootstrapTest`<br>`RedisPubSubController` |
 | **单级 / 防卫 / 两级缓存** | `RedisCacheManager`<br>`RedisCacheTemplate`<br>`TwoLevelCacheManager`<br>`TwoLevelCache` | `RedisCacheTemplate`: `getOrLoad`、`batchGetOrLoad`、`put` / `evict` / `batchEvict` / `hasKey`、`buildKey` / `buildLockKey` / `calculateTtl`；`TwoLevelCache`: `put(k, v, ttl)`、`evictLocal`、`clearLocal`、`get(k, type)`；`cache.enabled`、`cache.default-ttl`、`cache.cache-null-values`、`cache.null-ttl`、`cache.jitter-enabled`、`cache.max-jitter`、`cache.expires`、`cache.lock-wait-time`；`two-level.enabled`、`two-level.topic`、`two-level.l1.*`、`two-level.l2.*` | 字典独立 TTL 缓存、DCL + 空哨兵防穿透/击穿/雪崩、L1+L2 纳秒命中与广播失效 | `JitterTtlFunctionTest`<br>`RedisCacheTemplateTest`<br>`TwoLevelCacheManagerTest`<br>`TwoLevelCacheTest`<br>`L1MemoryCacheFactoryTest`<br>`RedisCacheController` |
 | **分布式布隆过滤器** | `RedisBloomFilter`<br>`RedisBloomUtil`<br>`BloomFilterBootstrap` | `tryInit`、`add` / `addAll`、`contains` / `containsAll`、`count`、`getExpectedInsertions`、`getFalseProbability`、`getUsageRate`、`isOverCapacity`、`delete`、`buildKey`、`init`；`bloom-filters.<name>.expected-insertions`、`bloom-filters.<name>.false-probability` | 黑名单海量元素毫秒级拦截、启动声明式预热、80% 容量水位预警 | `RedisBloomFilterTest`<br>`RedisCacheController` |
-| **双核装配与 Redisson 扩展** | `AtengRedisAutoConfiguration`<br>`RedisProperties` | `enabled`、`key-prefix`、`redisson.config`、`redisson.threads`、`redisson.netty-threads`、`redisson.ping-connection-interval`、`redisson.connection-pool-size`、`redisson.connection-minimum-idle-size`、`redisson.retry-attempts`、`redisson.retry-interval`、`redisson.lock-watchdog-timeout` | NAT 心跳保活、外部 `redisson.yaml` 接管、`@ConditionalOnMissingBean` 定制 | `AtengRedisAutoConfigurationTest`<br>`RedisPropertiesTest`<br>`SampleRedisIntegrationTest` |
+| **双核装配、Lettuce 保活与 Redisson 扩展** | `AtengRedisAutoConfiguration`<br>`RedisProperties` | `enabled`、`key-prefix`、`lettuce.keep-alive-enabled`、`lettuce.keep-alive-idle`、`lettuce.keep-alive-interval`、`lettuce.keep-alive-count`、`lettuce.ping-before-activate-connection`、`lettuce.validate-connection`、`lettuce.share-native-connection`、`lettuce.pool.*`、`redisson.config`、`redisson.threads`、`redisson.netty-threads`、`redisson.ping-connection-interval`、`redisson.connection-pool-size`、`redisson.connection-minimum-idle-size`、`redisson.retry-attempts`、`redisson.retry-interval`、`redisson.lock-watchdog-timeout` | 跨网 TCP KeepAlive、可选 `commons-pool2` 空闲校验、NAT 心跳保活、外部 `redisson.yaml` 接管、`@ConditionalOnMissingBean` 定制 | `AtengRedisAutoConfigurationTest`<br>`RedisPropertiesTest`<br>`SampleRedisIntegrationTest` |
 
 ---
 
@@ -177,6 +177,7 @@ public StockDeductResultVO deductStock(StockDeductRequest request) {
 ### 2.4 全局工程不变量与客户端接管
 
 - **Redisson 客户端接管与 NAT 保活**：业务未自建 `RedissonClient` Bean 时自动按 `spring.data.redis.*` 装配并默认开启 **30 秒 TCP 心跳保活**（`pingConnectionInterval`）防御云原生 NAT 网关静默断连；锁看门狗默认 `30s`（优先级：`ateng.boot.redis.lock.watchdog-timeout` > `ateng.boot.redis.redisson.lock-watchdog-timeout`）；支持配置 `redisson.config` 外部 YAML 接管。
+- **Lettuce 跨网 TCP KeepAlive 与可选池化空闲校验**：通过命名 Bean `atengLettuceClientConfigurationBuilderCustomizer`（标注 `@ConditionalOnMissingBean`）对 Spring Boot 原生 `ClientOptions` 增量 `mutate()`，默认开启 TCP `KeepAliveOptions`（`idle=30s` / `interval=10s` / `count=3`）并保留 `connectTimeout`、`SslOptions` 与集群拓扑刷新配置；`pingBeforeActivateConnection` 默认保持 Lettuce 原生 `true` 默认值（可通过 `ateng.boot.redis.lettuce.ping-before-activate-connection` 显式覆盖）；`commons-pool2` 以 `<optional>true</optional>` 隔离，仅当项目启用连接池时通过 `atengLettucePoolingClientConfigurationBuilderCustomizer` 装配温和的 `testWhileIdle`（`minEvictableIdleTime=60s`、`timeBetweenEvictionRuns=30s` 兜底）；`validateConnection` 与 `shareNativeConnection` 默认保持 `null`（不强改 Spring 原生默认，仅显式配置时通过静态 `BeanPostProcessor` 注入）。
 - **空安全与并发规约**：查询类集合返回值遇空统一保底空集合，严禁返回 `null`；核心临界区同步统一采用 `ReentrantLock` 替代 `synchronized`，杜绝 JDK 21+ 虚拟线程 Carrier Pinning。
 
 ---
@@ -734,6 +735,11 @@ ateng:
       semaphore:
         enabled: true
         prefix: "semaphore:"
+      ratelimit:
+        # 显式固定空闲过期 TTL（默认 null 表示自适应 max(window * 2, min-idle-ttl)；设为 0s 关闭过期）
+        idle-ttl:
+        # 自适应空闲过期最小保底时长（默认 60s；设为 0s 时退化为纯 window * 2）
+        min-idle-ttl: 60s
 ```
 
 ### 8.2 1:1 真实 Sample 核心代码
@@ -774,7 +780,7 @@ boolean allowed = redisAtomicUtil.slidingWindowCheck(
 ### 8.3 核心机制与边界防御
 
 - **并发槽位必释放**：`RedisSemaphoreTemplate.execute` 无论目标闭包正常完成还是抛出异常，都在 `finally` 块准确归还等量 `permits`；支持直接通过 `resetPermits` / `addPermits` 热调下游服务并发配额。
-- **令牌桶动态重设**：`RedisRateLimiterClient.reset(key, rate, rateInterval)` 支持线上热修改速率窗口参数而不依赖应用重启，且全方法通过 `RedisProperties.buildKey` 纳入全局前缀体系。
+- **令牌桶动态重设与空闲 TTL 自动回收**：`RedisRateLimiterClient.reset(key, rate, rateInterval)` 支持线上热修改速率窗口参数而不依赖应用重启，全方法通过 `RedisProperties.buildKey` 纳入全局前缀体系；同时在 `tryAcquire`、`acquire` 与 `reset(key, rate, interval)` 执行之后按 `max(window * 2, min-idle-ttl)`（默认保底 `60s`，支持 `idle-ttl` 覆盖或设为 `0s` 禁用）异步调用 `expireAsync` 刷新 `RRateLimiter` 键族过期时间，避免海量业务键长期滞留 `ttl = -1`，且对 `RFuture` 判空并将续期失败隔离为非致命日志。
 - **无临界毛刺的毫秒滑动窗口**：`RedisAtomicUtil.slidingWindowCheck` 依托 Redis ZSet 时间戳分数清理历史窗口、统计并写入当次唯一成员，彻底规避固定整点窗口的双倍突发穿透漏洞。
 
 ### 8.4 预期控制台呈现
@@ -1027,7 +1033,7 @@ INFO  [           main] [59e804f19e581bac7d0d32b4ac249bb4] i.g.a.b.s.r.s.CacheSc
 | **JDK 21+ 虚拟线程 Pinning** | 两级缓存分段条带锁及消费容器临界区全部使用 `ReentrantLock`，杜绝 `synchronized` 在 I/O 场景引发载体线程固定（Carrier Pinning） |
 | **阻塞主线程风险** | 禁用高危 `KEYS *`，`RedisUtil` 与 `DefaultTwoLevelCache.clear()` 统一采用游标 `SCAN`（默认分片批次大小 100）安全清理 |
 | **L1 本地堆内存 OOM** | 引入 Caffeine 时按 `max-sizes` / `default-max-size`（默认 10,000 条）执行 W-TinyLFU 淘汰；未引入 Caffeine 时 `L1MemoryCacheFactory` 平滑退化为内置有界 `ConcurrentLruMemoryCache` |
-| **云原生 NAT 空闲断连** | `RedissonClient` 默认以 `pingConnectionInterval = 30s` 发送心跳 `PING`，并配合 `retryAttempts = 3`、`retryInterval = 1500ms` 抵御瞬时网络抖动 |
+| **云原生 NAT 空闲断连** | `RedissonClient` 默认以 `pingConnectionInterval = 30s` 发送心跳 `PING`，并配合 `retryAttempts = 3`、`retryInterval = 1500ms` 抵御瞬时网络抖动；`Lettuce` 端默认开启 TCP `KeepAliveOptions`（`idle=30s` / `interval=10s` / `count=3`），引入 `commons-pool2` 启用连接池时同步默认开启 `testWhileIdle` 后台空闲校验驱逐死链 |
 | **死信雪崩与毒丸循环** | 延时队列与 Stream 重放均强制校验 `max-replay-attempts`（默认 3 次），超限毒丸拒绝重回业务通道 |
 | **因果异常链与驱动解耦** | 底层 Redisson / Redis 数据访问异常在各门面边界统一转译为 `BusinessException`（幂等拦截抛出 `IdempotentException`），完整保留原始 `cause` 异常链 |
 
@@ -1135,6 +1141,29 @@ ateng:
         retry-attempts: 3
         retry-interval: 1500ms
         lock-watchdog-timeout: 30s
+
+      # 11. 分布式令牌桶限流空闲过期配置
+      ratelimit:
+        idle-ttl:
+        min-idle-ttl: 60s
+
+      # 12. Lettuce 客户端保活与连接池空闲校验配置
+      lettuce:
+        keep-alive-enabled: true
+        keep-alive-idle: 30s
+        keep-alive-interval: 10s
+        keep-alive-count: 3
+        # 默认 null 保留 Lettuce 原生 true；显式配置 false/true 时覆写
+        ping-before-activate-connection:
+        # 默认 null 保留 Spring 原生 false/true；显式配置时生效
+        validate-connection:
+        share-native-connection:
+        pool:
+          test-while-idle: true
+          test-on-borrow: false
+          min-evictable-idle-time: 60s
+          # 仅当原生 spring.data.redis.lettuce.pool.time-between-eviction-runs 未配置时作为兜底生效
+          time-between-eviction-runs: 30s
 ```
 
 ---

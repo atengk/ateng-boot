@@ -75,6 +75,7 @@
 | **@WebLog 默认敏感基线脱敏** | `WebObservabilityAndAuditController` | `POST /sample/web/observability/weblog/default-mask` | `curl -X POST "http://localhost:8080/sample/web/observability/weblog/default-mask" -H "Content-Type: application/json" -d "{\"account\":\"sec_admin\",\"password\":\"YOUR_PASSWORD\",\"token\":\"YOUR_TOKEN\",\"authorization\":\"Bearer YOUR_JWT_TOKEN\"}"` |
 | **慢报表查询耗时告警模拟** | `WebObservabilityAndAuditController` | `GET /sample/web/observability/slow-query` | `curl "http://localhost:8080/sample/web/observability/slow-query?delayMs=60"` |
 | **慢请求白名单免告警放行** | `WebObservabilityAndAuditController` | `GET /sample/web/observability/slow-excluded` | `curl "http://localhost:8080/sample/web/observability/slow-excluded?delayMs=60"` |
+| **Excel 导出下载流慢请求放行（校验失败回落 JSON 告警）** | `WebObservabilityAndAuditController` | `GET /sample/web/observability/slow-export-excel` | `curl -i "http://localhost:8080/sample/web/observability/slow-export-excel?delayMs=70"` & `curl "http://localhost:8080/sample/web/observability/slow-export-excel?delayMs=70&invalid=true"` |
 
 ### 3.3 接口防刷限流与防重幂等治理 (`WebTrafficGovernanceController`)
 

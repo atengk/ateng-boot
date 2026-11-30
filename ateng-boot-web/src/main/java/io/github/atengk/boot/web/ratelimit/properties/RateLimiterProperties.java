@@ -37,6 +37,19 @@ public class RateLimiterProperties {
     private boolean includeHeaders = true;
 
     /**
+     * 分布式限流键（Redisson）显式固定空闲过期时长；
+     * 默认 null 表示启用自适应策略 {@code max(window * 2, minIdleTtl)}；
+     * 设为 {@code 0s}（{@link Duration#ZERO}）或负值表示关闭自动过期（保持 {@code ttl = -1}）
+     */
+    private Duration idleTtl;
+
+    /**
+     * 自适应空闲过期策略下的最小保底 TTL（默认 60s，防止极短窗口下令牌桶元数据频繁重建抖动；
+     * 设为 {@code 0s} 时退化为纯 {@code window * 2}）
+     */
+    private Duration minIdleTtl = Duration.ofSeconds(60);
+
+    /**
      * 单机内存存储配置
      */
     @NestedConfigurationProperty

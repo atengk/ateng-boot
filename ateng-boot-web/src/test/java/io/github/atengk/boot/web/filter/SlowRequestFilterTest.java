@@ -274,6 +274,92 @@ class SlowRequestFilterTest {
         assertThat(appender.list.get(0).getFormattedMessage()).contains("uri=[/api/error]");
     }
 
+    @Test
+    @DisplayName("扩展放行附件下载头（Content-Disposition: attachment）与 Excel/CSV/PDF/ZIP 等导出流响应")
+    void shouldSkipAttachmentAndExportStreamResponses() throws ServletException, IOException {
+        SlowRequestFilter filter = new SlowRequestFilter(Duration.ofMillis(20));
+
+        // 1. Content-Disposition: attachment（含大小写变体）
+        MockHttpServletRequest reqAttachment = new MockHttpServletRequest("GET", "/api/export/report");
+        MockHttpServletResponse resAttachment = new MockHttpServletResponse();
+        resAttachment.setHeader("Content-Disposition", "Attachment; filename=\"report.xlsx\"");
+        filter.doFilter(reqAttachment, resAttachment, (req, res) -> sleep(40));
+        assertThat(appender.list).isEmpty();
+
+        // 2. Excel (.xlsx / .xls)、CSV、PDF、ZIP、TAR/GZIP 响应类型（含 ;charset=UTF-8 参数）
+        List<String> exportMimeTypes = List.of(
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                "application/vnd.ms-excel;charset=UTF-8",
+                "text/csv;charset=UTF-8",
+                "application/pdf",
+                "application/zip",
+                "application/x-tar",
+                "application/gzip"
+        );
+        for (String mimeType : exportMimeTypes) {
+            MockHttpServletRequest req = new MockHttpServletRequest("GET", "/api/export/file");
+            MockHttpServletResponse res = new MockHttpServletResponse();
+            res.setContentType(mimeType);
+            filter.doFilter(req, res, (r, s) -> sleep(40));
+            assertThat(appender.list).isEmpty();
+        }
+    }
+
+    @Test
+    @DisplayName("校验失败回落 JSON 错误响应时即使客户端携带 Accept: application/octet-stream 仍正常告警，且 inline 文件名含 attachment 不误跳过")
+    void shouldNotSkipJsonErrorOrInlineResponseEvenWithAcceptOrFilenameHint() throws ServletException, IOException {
+        SlowRequestFilter filter = new SlowRequestFilter(Duration.ofMillis(20));
+
+        // 1. 请求声明 Accept: application/octet-stream，但服务端参数校验失败返回 application/json
+        MockHttpServletRequest req1 = new MockHttpServletRequest("GET", "/api/export/excel");
+        req1.addHeader("Accept", "application/octet-stream");
+        MockHttpServletResponse res1 = new MockHttpServletResponse();
+        res1.setStatus(400);
+        res1.setContentType("application/json;charset=UTF-8");
+        filter.doFilter(req1, res1, (r, s) -> sleep(40));
+        assertThat(appender.list).hasSize(1);
+        assertThat(appender.list.get(0).getFormattedMessage()).contains("uri=[/api/export/excel]");
+
+        // 2. Content-Disposition 为 inline 但文件名巧合包含 attachment 且响应类型为 JSON
+        appender.list.clear();
+        MockHttpServletRequest req2 = new MockHttpServletRequest("GET", "/api/preview/meta");
+        MockHttpServletResponse res2 = new MockHttpServletResponse();
+        res2.setHeader("Content-Disposition", "inline; filename=\"my_attachment.json\"");
+        res2.setContentType("application/json");
+        filter.doFilter(req2, res2, (r, s) -> sleep(40));
+        assertThat(appender.list).hasSize(1);
+    }
+
+    @Test
+    @DisplayName("支持 skipDownloadResponses=false 恢复下载接口慢请求监控，以及 skipContentTypes 自定义扩展")
+    void shouldHonorSkipDownloadResponsesFlagAndCustomSkipContentTypes() throws ServletException, IOException {
+        // 1. skipDownloadResponses=false 时，Excel 与 attachment 下载均纳入慢请求告警
+        WebProperties.SlowRequestProperties monitorAllProps = new WebProperties.SlowRequestProperties();
+        monitorAllProps.setThreshold(Duration.ofMillis(20));
+        monitorAllProps.setSkipDownloadResponses(false);
+        SlowRequestFilter monitorAllFilter = new SlowRequestFilter(monitorAllProps);
+
+        MockHttpServletRequest req1 = new MockHttpServletRequest("GET", "/api/export/excel");
+        MockHttpServletResponse res1 = new MockHttpServletResponse();
+        res1.setContentType("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet");
+        res1.setHeader("Content-Disposition", "attachment; filename=\"orders.xlsx\"");
+        monitorAllFilter.doFilter(req1, res1, (r, s) -> sleep(40));
+        assertThat(appender.list).hasSize(1);
+
+        // 2. skipContentTypes 支持扩展自定义 MIME（含通配前缀与 charset 剥离）
+        appender.list.clear();
+        WebProperties.SlowRequestProperties customMimeProps = new WebProperties.SlowRequestProperties();
+        customMimeProps.setThreshold(Duration.ofMillis(20));
+        customMimeProps.setSkipContentTypes(List.of("application/vnd.custom-export*"));
+        SlowRequestFilter customMimeFilter = new SlowRequestFilter(customMimeProps);
+
+        MockHttpServletRequest req2 = new MockHttpServletRequest("GET", "/api/export/custom");
+        MockHttpServletResponse res2 = new MockHttpServletResponse();
+        res2.setContentType("application/vnd.custom-export-v2;charset=UTF-8");
+        customMimeFilter.doFilter(req2, res2, (r, s) -> sleep(40));
+        assertThat(appender.list).isEmpty();
+    }
+
     private void sleep(long millis) {
         try {
             Thread.sleep(millis);

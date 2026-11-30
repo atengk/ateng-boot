@@ -89,6 +89,13 @@ public interface RateLimiterStore {
 - 超限拦截时切面抛出受控 `BusinessException(CommonResultCode.TOO_MANY_REQUESTS)`，由 `GlobalExceptionHandler` 转译为规范的 `Result<Void>`；
 - 切面在抛出异常前通过 `ServletUtil.getResponse()` 写入标准响应头 `Retry-After: <seconds>`，既满足前后端统一业务错误码契约（[ADR-0004](./0004-http-200-with-business-code-and-exception-masking.md)），又兼容标准 HTTP 客户端重试协议。
 
+### 5. Redisson 限流键族空闲过期 TTL 治理演进 (#1194)
+- **背景与权衡**：Tier 2（`RedisRateLimiterStore`）与 Tier 3（`InMemoryRateLimiterStore`）均按 `window * 2` 自动淘汰空闲桶，但 Tier 1（`RedissonRateLimiterStore`）仅调用 `trySetRate` 与 `tryAcquire`，在 `LimitType.IP`/`USER` 高基数场景下会导致 Redisson 键族（`{key}`、`:value`、`:permits`）长期滞留 `ttl = -1`。
+- **决策**：
+  - 在 `tryAcquire` 之后（确保相关底层键已创建）调用 `RRateLimiter.expireAsync(Duration)` 刷新滑动空闲 TTL；
+  - 默认策略采用 `max(window * 2, minIdleTtl)`（`minIdleTtl` 默认 `60s`，设为 `0s` 可退化为纯 `window * 2`），既保障长窗口随动回收又防止 1s 短窗口高频重建元数据；通过 `ateng.boot.web.ratelimit.idle-ttl` 支持显式覆写（正值至少保护 `window`，设为 `0s` 或负值关闭）；
+  - 对 `expireAsync` 返回的 `RFuture` 判空并将续期失败降噪为非致命日志，绝不逆转已完成的限流判定或干扰 `failOpen` 语义。
+
 ---
 
 ## 后果与权衡 (Consequences & Trade-offs)

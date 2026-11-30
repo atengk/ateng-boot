@@ -1,9 +1,12 @@
 package io.github.atengk.boot.redis.ratelimit;
 
+import org.redisson.api.RFuture;
 import org.redisson.api.RRateLimiter;
 import org.redisson.api.RateIntervalUnit;
 import org.redisson.api.RateType;
 import org.redisson.api.RedissonClient;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.util.Assert;
 
 import java.time.Duration;
@@ -12,12 +15,16 @@ import java.util.concurrent.TimeUnit;
 
 /**
  * 业务级分布式并发限流客户端
- * 基于 Redisson 原生令牌桶算法（RRateLimiter）实现，支持在定时任务、异步批处理与 RPC 外部调用中提供高平滑度限流保障
+ * 基于 Redisson 原生令牌桶算法（RRateLimiter）实现，支持在定时任务、异步批处理与 RPC 外部调用中提供高平滑度限流保障，
+ * 并在限流操作后自动异步刷新键族空闲过期时间（Idle TTL）
  *
  * @author Ateng
  * @since 2026-10-16
  */
 public class RedisRateLimiterClient {
+
+    private static final Logger log = LoggerFactory.getLogger(RedisRateLimiterClient.class);
+    private static final Duration DEFAULT_MIN_IDLE_TTL = Duration.ofSeconds(60);
 
     private final RedissonClient redissonClient;
     private final io.github.atengk.boot.redis.properties.RedisProperties redisProperties;
@@ -65,8 +72,11 @@ public class RedisRateLimiterClient {
      */
     public boolean tryAcquire(String key, long rate, Duration rateInterval, long permits) {
         Assert.notNull(rateInterval, "rateInterval must not be null");
-        RRateLimiter rateLimiter = getRateLimiter(key, rate, rateInterval, RateType.OVERALL);
-        return rateLimiter.tryAcquire(permits);
+        String resolvedKey = resolveKey(key);
+        RRateLimiter rateLimiter = initRateLimiter(resolvedKey, rate, rateInterval, RateType.OVERALL);
+        boolean acquired = rateLimiter.tryAcquire(permits);
+        refreshIdleTtl(rateLimiter, resolvedKey, rateInterval);
+        return acquired;
     }
 
     /**
@@ -82,8 +92,11 @@ public class RedisRateLimiterClient {
     public boolean tryAcquire(String key, long rate, Duration rateInterval, long permits, Duration timeout) {
         Assert.notNull(rateInterval, "rateInterval must not be null");
         Assert.notNull(timeout, "timeout must not be null");
-        RRateLimiter rateLimiter = getRateLimiter(key, rate, rateInterval, RateType.OVERALL);
-        return rateLimiter.tryAcquire(permits, timeout);
+        String resolvedKey = resolveKey(key);
+        RRateLimiter rateLimiter = initRateLimiter(resolvedKey, rate, rateInterval, RateType.OVERALL);
+        boolean acquired = rateLimiter.tryAcquire(permits, timeout);
+        refreshIdleTtl(rateLimiter, resolvedKey, rateInterval);
+        return acquired;
     }
 
     /**
@@ -141,8 +154,10 @@ public class RedisRateLimiterClient {
      */
     public void acquire(String key, long rate, Duration rateInterval, long permits) {
         Assert.notNull(rateInterval, "rateInterval must not be null");
-        RRateLimiter rateLimiter = getRateLimiter(key, rate, rateInterval, RateType.OVERALL);
+        String resolvedKey = resolveKey(key);
+        RRateLimiter rateLimiter = initRateLimiter(resolvedKey, rate, rateInterval, RateType.OVERALL);
         rateLimiter.acquire(permits);
+        refreshIdleTtl(rateLimiter, resolvedKey, rateInterval);
     }
 
     /**
@@ -211,7 +226,12 @@ public class RedisRateLimiterClient {
 
         delete(key);
         String resolvedKey = resolveKey(key);
-        return redissonClient.getRateLimiter(resolvedKey).trySetRate(RateType.OVERALL, rate, rateInterval);
+        RRateLimiter rateLimiter = redissonClient.getRateLimiter(resolvedKey);
+        boolean updated = rateLimiter.trySetRate(RateType.OVERALL, rate, rateInterval);
+        if (updated) {
+            refreshIdleTtl(rateLimiter, resolvedKey, rateInterval);
+        }
+        return updated;
     }
 
     /**
@@ -225,15 +245,8 @@ public class RedisRateLimiterClient {
      */
     public RRateLimiter getRateLimiter(String key, long rate, Duration rateInterval, RateType rateType) {
         Assert.hasText(key, "key must not be blank");
-        Assert.isTrue(rate > 0, "rate must be greater than 0");
-        Assert.notNull(rateInterval, "rateInterval must not be null");
-        Assert.isTrue(!rateInterval.isZero() && !rateInterval.isNegative(), "rateInterval must be positive");
-        Assert.notNull(rateType, "rateType must not be null");
-
         String resolvedKey = resolveKey(key);
-        RRateLimiter rateLimiter = redissonClient.getRateLimiter(resolvedKey);
-        rateLimiter.trySetRate(rateType, rate, rateInterval);
-        return rateLimiter;
+        return initRateLimiter(resolvedKey, rate, rateInterval, rateType);
     }
 
     /**
@@ -244,5 +257,60 @@ public class RedisRateLimiterClient {
                                        RateIntervalUnit intervalUnit, RateType rateType) {
         Assert.notNull(intervalUnit, "intervalUnit must not be null");
         return getRateLimiter(key, rate, Duration.ofMillis(intervalUnit.toMillis(rateInterval)), rateType);
+    }
+
+    private RRateLimiter initRateLimiter(String resolvedKey, long rate, Duration rateInterval, RateType rateType) {
+        Assert.isTrue(rate > 0, "rate must be greater than 0");
+        Assert.notNull(rateInterval, "rateInterval must not be null");
+        Assert.isTrue(!rateInterval.isZero() && !rateInterval.isNegative(), "rateInterval must be positive");
+        Assert.notNull(rateType, "rateType must not be null");
+
+        RRateLimiter rateLimiter = redissonClient.getRateLimiter(resolvedKey);
+        rateLimiter.trySetRate(rateType, rate, rateInterval);
+        return rateLimiter;
+    }
+
+    private void refreshIdleTtl(RRateLimiter rateLimiter, String resolvedKey, Duration window) {
+        Duration idleTtl = resolveIdleTtl(window);
+        if (idleTtl == null || idleTtl.isZero() || idleTtl.isNegative()) {
+            return;
+        }
+        try {
+            RFuture<Boolean> future = rateLimiter.expireAsync(idleTtl);
+            if (future != null) {
+                future.whenComplete((res, ex) -> {
+                    if (ex != null) {
+                        log.debug("Async idle TTL refresh failed for rate limiter key [{}]: {}",
+                                resolvedKey, ex.getMessage(), ex);
+                    }
+                });
+            }
+        } catch (Exception ex) {
+            log.warn("Failed to schedule idle TTL refresh for rate limiter key [{}]: {}",
+                    resolvedKey, ex.getMessage());
+        }
+    }
+
+    private Duration resolveIdleTtl(Duration window) {
+        io.github.atengk.boot.redis.properties.RedisProperties.RateLimitProperties rateLimitProps =
+                redisProperties != null ? redisProperties.getRatelimit() : null;
+        Duration configuredIdleTtl = rateLimitProps != null ? rateLimitProps.getIdleTtl() : null;
+        if (configuredIdleTtl != null) {
+            if (configuredIdleTtl.isZero() || configuredIdleTtl.isNegative()) {
+                return null;
+            }
+            return (window != null && window.compareTo(configuredIdleTtl) > 0) ? window : configuredIdleTtl;
+        }
+        Duration configuredMinIdleTtl = rateLimitProps != null ? rateLimitProps.getMinIdleTtl() : DEFAULT_MIN_IDLE_TTL;
+        Duration effectiveMin = configuredMinIdleTtl != null ? configuredMinIdleTtl : DEFAULT_MIN_IDLE_TTL;
+        Duration floor = (effectiveMin.isZero() || effectiveMin.isNegative()) ? Duration.ZERO : effectiveMin;
+        if (window == null || window.isZero() || window.isNegative()) {
+            return floor.isZero() ? null : floor;
+        }
+        Duration doubled = window.toMillis() > Long.MAX_VALUE / 2
+                ? Duration.ofMillis(Long.MAX_VALUE)
+                : window.multipliedBy(2);
+        Duration resolved = doubled.compareTo(floor) >= 0 ? doubled : floor;
+        return resolved.isZero() ? null : resolved;
     }
 }

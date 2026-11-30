@@ -7,7 +7,7 @@
 ### 双核底座与数据原语
 
 **DualCoreClient**:
-在共享同一套 Spring Boot 官方 `spring.data.redis.*` 数据源配置的前提下，同时装配 `RedisTemplate`（负责通用 K-V、Pipeline、Stream、Pub/Sub 与缓存）与 `RedissonClient`（负责分布式锁、信号量、令牌桶、布隆过滤与延时队列）的双核驱动协同架构。
+在共享同一套 Spring Boot 官方 `spring.data.redis.*` 数据源配置的前提下，同时装配 `RedisTemplate`（负责通用 K-V、Pipeline、Stream、Pub/Sub 与缓存，辅以 Lettuce TCP KeepAlive 与可选连接池空闲校验治理）与 `RedissonClient`（负责分布式锁、信号量、令牌桶、布隆过滤与延时队列）的双核驱动协同架构。
 _Avoid_: HybridClient, MultiClient, RedisRedissonBridge
 
 **RedisSerializerFactory**:
@@ -69,8 +69,16 @@ _Avoid_: SemaphoreExecutor, ConcurrencyLimiter, PermitManager
 _Avoid_: SemaphoreHelper, PermitUtil
 
 **RedisRateLimiterClient**:
-基于 Redisson 令牌桶（`RRateLimiter`）封装的业务级分布式平滑限流客户端，支持全局受管键前缀隔离、动态速率重置与阻塞/非阻塞令牌申请。
+基于 Redisson 令牌桶（`RRateLimiter`）封装的业务级分布式平滑限流客户端，支持全局受管键前缀隔离、动态速率重置、阻塞/非阻塞令牌申请及键族空闲过期 TTL 自动刷新。
 _Avoid_: RedisLimiter, RateLimitService, TokenBucketClient
+
+**LettuceProperties**:
+定义于 `RedisProperties.LettuceProperties`（前缀 `ateng.boot.redis.lettuce`）的 Lettuce 客户端连接保活与池化校验强类型配置属性组，统管 TCP KeepAlive（`keepAliveEnabled` / `keepAliveIdle` / `keepAliveInterval` / `keepAliveCount`）、激活前探测（`pingBeforeActivateConnection`）、连接工厂校验选项（`validateConnection` / `shareNativeConnection`）与 `commons-pool2` 空闲校验策略（`pool.*`）。
+_Avoid_: LettuceConfig, LettucePoolProperties
+
+**RateLimitProperties**:
+定义于 `RedisProperties.RateLimitProperties`（前缀 `ateng.boot.redis.ratelimit`）的限流键空闲过期配置属性组，统管固定覆写过期时长（`idleTtl`）与自适应保底空闲时长（`minIdleTtl`）。
+_Avoid_: RedisRateLimiterConfig, RateLimitTtlProperties
 
 ### 多级缓存与布隆防卫
 

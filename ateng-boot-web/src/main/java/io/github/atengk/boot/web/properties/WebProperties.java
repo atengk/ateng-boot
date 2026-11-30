@@ -490,6 +490,16 @@ public class WebProperties {
          * 慢请求监控排除路径白名单（Ant 风格匹配，如 /actuator/**）
          */
         private List<String> excludeUrls = new ArrayList<>();
+
+        /**
+         * 是否跳过文件下载与导出流响应的慢请求告警（含 Content-Disposition: attachment 与二进制/Excel/CSV/PDF 等导出 MIME，默认 true）
+         */
+        private boolean skipDownloadResponses = true;
+
+        /**
+         * 额外自定义需要跳过慢请求告警的响应 Content-Type 列表（支持精确 MIME、前缀或通配符 * 匹配，忽略大小写与字符集参数）
+         */
+        private List<String> skipContentTypes = new ArrayList<>();
     }
 
     /**

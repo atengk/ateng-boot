@@ -1174,6 +1174,10 @@ class SampleRedisIntegrationTest {
                 .andExpect(jsonPath("$.code").value(200))
                 .andExpect(jsonPath("$.data.allowed").value(true));
 
+        // 校验限流键族已自动挂载空闲过期 TTL（!local 仿真桩及真实 Redis 均不为 -1 永不过期）
+        RRateLimiter rateLimiter = redissonClient.getRateLimiter("api:gateway:order");
+        assertThat(rateLimiter.remainTimeToLive()).isGreaterThan(0L);
+
         TokenBucketResetRequest tbReset = TokenBucketResetRequest.builder()
                 .apiKey("api:gateway:order")
                 .build();

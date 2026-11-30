@@ -125,8 +125,12 @@ _Avoid_: AuditStore, LogStorage, OperateLogDao, AuditStorageProvider, OperateLog
 _Avoid_: GracefulShutdownManager, PreStopHandler, DrainService
 
 **SlowRequestFilter**:
-长耗时慢请求性能主动告警过滤器，出口统计耗时、智能放行 WebSocket/SSE/下载长连接并输出单行全链路 WARN 告警。
+长耗时慢请求性能主动告警过滤器，出口统计耗时、智能放行 WebSocket/SSE/异步长连接及附件下载/Excel/CSV 等导出响应（同时防止 JSON 错误回落响应被请求头 `Accept` 遮蔽），并输出单行全链路 WARN 告警。
 _Avoid_: SlowFilter, LatencyFilter, RequestTimeoutFilter
+
+**SlowRequestProperties**:
+定义于 `WebProperties.SlowRequestProperties`（前缀 `ateng.boot.web.slow-request`）的慢请求监控强类型配置属性组，统管开关（`enabled`）、慢请求判定阈值（`threshold`）、白名单路径（`excludeUrls`）、下载响应跳过开关（`skipDownloadResponses`）与扩展跳过媒体类型列表（`skipContentTypes`）。
+_Avoid_: SlowRequestConfig, SlowFilterProperties
 
 **PayloadLoggingFilter**:
 HTTP 请求与响应双向安全采样日志过滤器，内建 MIME 过滤、强类型截断、凭据正则脱敏与单行聚合输出。
@@ -261,7 +265,7 @@ _Avoid_: LocalRateLimiterStore, MemoryRateLimiterStore
 _Avoid_: DistributedRedisRateLimiter, RedisLimitStore
 
 **RedissonRateLimiterStore**:
-基于 RedissonClient RRateLimiter 原生分布式令牌桶的限流存储实现（Tier 1 最高优先级）。
+基于 RedissonClient RRateLimiter 原生分布式令牌桶的限流存储实现（Tier 1 最高优先级），在令牌判定后异步刷新键族空闲过期时间（Idle TTL），防止动态 IP/用户键长期滞留。
 _Avoid_: RedissonLimitStore, DistributedRedissonStore
 
 **AtengRateLimiterAutoConfiguration**:

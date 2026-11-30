@@ -11,7 +11,9 @@ import io.github.atengk.boot.web.annotation.WebLog;
 import io.github.atengk.boot.web.audit.OperateLogUrlStrategy;
 import io.github.atengk.boot.web.filter.CachedBodyHttpServletRequest;
 import io.github.atengk.boot.web.trace.TraceUtil;
+import io.github.atengk.boot.web.util.ServletUtil;
 import jakarta.servlet.http.HttpServletRequest;
+import jakarta.servlet.http.HttpServletResponse;
 import jakarta.validation.Valid;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.web.bind.annotation.DeleteMapping;
@@ -24,7 +26,9 @@ import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 
 import java.io.IOException;
+import java.io.OutputStream;
 import java.lang.reflect.Method;
+import java.nio.charset.StandardCharsets;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
@@ -342,5 +346,36 @@ public class WebObservabilityAndAuditController {
     public Result<String> slowExcludedDemo(@RequestParam(defaultValue = "60") long delayMs) throws InterruptedException {
         Thread.sleep(delayMs);
         return Result.success("excluded-ok");
+    }
+
+    /**
+     * 慢请求与载荷日志对 Excel 导出下载流的智能放行演示端点
+     * 模拟大数据量 Excel 导出耗时超过阈值；若校验失败（invalid=true）则回落为 JSON 错误响应并照常纳入慢请求告警
+     *
+     * @param delayMs 模拟导出耗时毫秒数
+     * @param invalid 是否模拟校验失败回落 JSON 错误响应
+     * @param response HTTP 响应
+     * @throws InterruptedException 挂起中断
+     * @throws IOException          流写出异常
+     */
+    @GetMapping("/slow-export-excel")
+    public void slowExportExcelDemo(@RequestParam(defaultValue = "60") long delayMs,
+                                    @RequestParam(defaultValue = "false") boolean invalid,
+                                    HttpServletResponse response) throws InterruptedException, IOException {
+        Thread.sleep(delayMs);
+        if (invalid) {
+            throw new BusinessException(CommonResultCode.BAD_REQUEST.getCode(), "导出筛选日期范围无效");
+        }
+        ServletUtil.setDownloadHeader(
+                response,
+                "financial-summary-2026.xlsx",
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        );
+        byte[] mockXlsxBytes = "PK\u0003\u0004mock-xlsx-stream".getBytes(StandardCharsets.UTF_8);
+        response.setContentLength(mockXlsxBytes.length);
+        try (OutputStream out = response.getOutputStream()) {
+            out.write(mockXlsxBytes);
+            out.flush();
+        }
     }
 }
