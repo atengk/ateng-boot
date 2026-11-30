@@ -415,6 +415,7 @@ public class DynamicDatasourceFlywayTargetResolver implements FlywayTargetResolv
         if (locations != null) {
             merged.setLocations(locations);
         }
+        merged.setVendor(firstNonBlank(override != null ? override.getVendor() : null, base.getVendor()));
         merged.setTable(firstNonBlank(override != null ? override.getTable() : null, base.getTable()));
         merged.setSchemas(firstNonEmptyOrCopy(
                 override != null ? override.getSchemas() : null, base.getSchemas()));
