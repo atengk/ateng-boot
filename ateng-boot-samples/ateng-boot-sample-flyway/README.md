@@ -70,4 +70,6 @@
 mvn test -pl ateng-boot-flyway,ateng-boot-samples/ateng-boot-sample-flyway -am -T 1C -nsu -B
 ```
 
+- 上述回归同时覆盖 `ateng-boot-flyway` 底座单测（含 `FlywayVendorResolutionTest` 的 `{vendor}` 方言目录迁移、H2 `MODE=` 兼容推导与 `BasicDataSource` 代理穿透，以及 `TenantMultiTenancyLifecycleTest` 的物理租户 `vendor` 继承/覆写）与 `ateng-boot-sample-flyway` 端到端控制器及安全守卫集成测试。
+
 > 详细原理机制、全景 API 速查矩阵、生产防线与完整 YAML 配置附录，请参阅核心 Starter 文档：[ateng-boot-flyway README](../../ateng-boot-flyway/README.md)。
