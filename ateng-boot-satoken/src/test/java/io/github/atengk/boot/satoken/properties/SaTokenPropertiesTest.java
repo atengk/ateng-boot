@@ -336,19 +336,29 @@ class SaTokenPropertiesTest {
     }
 
     @Test
-    @DisplayName("验证 online-session.max-scan-limit 默认值 2000 及自定义绑定桥接至 LoginHelper")
+    @DisplayName("验证 online-session.max-scan-limit 与 default-sort-by-login-time-desc 默认值及自定义绑定桥接至 LoginHelper")
     void testOnlineSessionPropertiesBindingAndBridging() {
         SaTokenProperties defaults = new SaTokenProperties();
         assertThat(defaults.getOnlineSession().getMaxScanLimit()).isEqualTo(2000);
+        assertThat(defaults.getOnlineSession().isDefaultSortByLoginTimeDesc()).isTrue();
 
         contextRunner
-                .withPropertyValues("ateng.boot.satoken.online-session.max-scan-limit=5000")
+                .withPropertyValues(
+                        "ateng.boot.satoken.online-session.max-scan-limit=5000",
+                        "ateng.boot.satoken.online-session.default-sort-by-login-time-desc=false"
+                )
                 .run(context -> {
                     assertThat(context).hasNotFailed();
                     SaTokenProperties props = context.getBean(SaTokenProperties.class);
                     assertThat(props.getOnlineSession().getMaxScanLimit()).isEqualTo(5000);
+                    assertThat(props.getOnlineSession().isDefaultSortByLoginTimeDesc()).isFalse();
                     assertThat(io.github.atengk.boot.satoken.util.LoginHelper.getOnlineSessionMaxScanLimit()).isEqualTo(5000);
+                    assertThat(io.github.atengk.boot.satoken.util.LoginHelper.isOnlineSessionDefaultSortByLoginTimeDesc()).isFalse();
                 });
+
+        LoginHelper.resetOnlineSessionConfig();
+        assertThat(LoginHelper.getOnlineSessionMaxScanLimit()).isEqualTo(2000);
+        assertThat(LoginHelper.isOnlineSessionDefaultSortByLoginTimeDesc()).isTrue();
     }
 
     @Test

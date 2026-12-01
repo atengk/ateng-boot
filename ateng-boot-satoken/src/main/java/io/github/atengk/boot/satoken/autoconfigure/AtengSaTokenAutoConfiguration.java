@@ -236,6 +236,8 @@ public class AtengSaTokenAutoConfiguration implements SmartInitializingSingleton
         LoginHelper.setSuperAdminPermissions(properties.getSuperAdminPermissions());
         if (properties.getOnlineSession() != null) {
             LoginHelper.setOnlineSessionMaxScanLimit(properties.getOnlineSession().getMaxScanLimit());
+            LoginHelper.setOnlineSessionDefaultSortByLoginTimeDesc(
+                    properties.getOnlineSession().isDefaultSortByLoginTimeDesc());
         } else {
             LoginHelper.resetOnlineSessionConfig();
         }

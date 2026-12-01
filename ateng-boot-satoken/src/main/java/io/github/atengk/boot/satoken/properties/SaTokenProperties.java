@@ -465,5 +465,12 @@ public class SaTokenProperties {
          * 条件检索在线会话的单次最大安全扫描采样上限（默认: 2000，防御海量 Token 场景慢查询与 DoS）
          */
         private int maxScanLimit = 2000;
+
+        /**
+         * 在线会话分页查询是否默认按登录时间（loginTime）倒序排列（默认: true）。
+         * 开启后无过滤分页亦受 {@code max-scan-limit} 保护并优先展示最新登录会话；
+         * 超大基数集群可设为 {@code false} 回退至“仅组装当前页”的快速分页路径。
+         */
+        private boolean defaultSortByLoginTimeDesc = true;
     }
 }

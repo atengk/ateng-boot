@@ -158,6 +158,10 @@ flowchart TD
 - **在线会话条件分页与租户防越权强退 (#1166)**：
   - 新增 `OnlineUserQuery`（支持 `tenantId` 精确筛选、`keyword` 综合匹配、`userId`/`userAccount`/`userName`/`loginDevice` 细化、结合 Core `CidrMatcher` 支持精确与网段匹配的 `loginIp` 过滤及 `maxScanLimit` 覆盖）与 `SaTokenProperties.OnlineSessionProperties`（`online-session.max-scan-limit`，默认 `2000`，替代硬编码 `500` 截断）；
   - 新增 `getOnlineUserByToken`、`getTokenTenantId`、`isTokenBelongsToTenant` 与带租户归属守护的 `kickoutByTokenForTenant` / `logoutByTokenValueForTenant`：校验令牌归属与 `expectedTenantId` 不一致（含会话缺租户属性）时 Fail-Fast 抛出 `BusinessException(403)` 阻断越权踢人，令牌已过期则幂等返回 `false`。
+- **在线会话确定性倒序排序与可选置顶增强 (#1196)**：
+  - **默认倒序与扫描上限权衡**：因底层 `SaTokenDao.searchData` 经 Redis `SCAN` 与 `HashSet` 返回无序结果，在 `OnlineSessionProperties` 新增 `default-sort-by-login-time-desc`（默认 `true`），所有未显式关闭排序的分页入口均在 `min(query.maxScanLimit, onlineSessionMaxScanLimit)` 采样上限内构建会话并按 `loginTime DESC (nullsLast)` → `tokenValue ASC (nullsLast)` 全序排列；超大基数集群可通过 YAML 关闭默认排序或单次 `OnlineUserQuery.sortByLoginTimeDesc(false)` 回退“仅组装当前页”快速分页路径；
+  - **修正缺失时间语义**：`buildOnlineUser` 依次从 `SaTerminalInfo.getCreateTime()`、`userSession.getCreateTime()` 与 `tokenSession.getCreateTime()` 提取有效正数时间戳，移除原先在 `loginTime == null` 时伪造 `System.currentTimeMillis()` 的兜底逻辑，使未知登录时间的异常会话真实保持 `null` 并在倒序排序中稳定置后；
+  - **`prioritizeTokenValue` 过滤隔离与窗口外 `O(1)` 兜底**：`OnlineUserQuery` 新增 `sortByLoginTimeDesc`（`Boolean`，`null` 跟随全局默认）与 `prioritizeTokenValue`（`String`，不计入 `hasNoFilterCriteria()`），并保留原 9 参构造器保证向后兼容；置顶操作在分页切片前完成，严格受全部过滤条件（含 `tenantId`）与会话有效性约束防止跨租户泄漏；若合法目标未落入前 `scanLimit` 扫描窗口，执行一次 `O(1)` `getLoginIdByToken` 直查并复核过滤条件后置于首位，同时裁剪尾部维持总结果不超过 `scanLimit`。
 
 ---
 

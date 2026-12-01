@@ -27,7 +27,7 @@
 | **权限 SPI** | 角色权限业务加载扩展 | `UserRolePermissionLoader`<br>`DefaultUserRolePermissionLoader` | - | `loadRolesByUserId(userId[, loginType[, tenantId]])` / `loadPermissionsByRole(roleCode[, loginType[, tenantId]])` / `loadDirectPermissionsByUserId(userId[, loginType[, tenantId]])`（默认实现兼容复合 `{tenantId}_{userId}` 会话回退） | `CachedStpInterfaceTest` / `DefaultUserRolePermissionLoaderTest` / `TenantScopedRolePermissionCacheTest` / `PermissionCacheController` |
 | **集群同步** | Pub/Sub 即时广播作废 | `SaTokenClusterBroadcaster`<br>`SaTokenClusterSyncListener`<br>`SaTokenClusterMessage` | `cluster-sync.enabled`<br>`cluster-sync.channel` | `broadcast(eventType, [loginType, [tenantId,]] targetKey[, extra])` / `getInstanceId()` / `processRemoteMessage(msg)`（支持角色/用户刷新与生命周期事件透传 `tenantId` 异地精准驱逐，携带 `instanceId` 自消费防卫丢弃） | `SaTokenClusterSyncTest` / `TenantScopedRolePermissionCacheTest` / `InternalClusterController` |
 | **防暴力破解** | 账号(含多租户) + IP 双轨熔断 | `LoginFailureLockService` | `login-defense.enabled`<br>`login-defense.max-retry-count`<br>`login-defense.lock-time`<br>`login-defense.window-time`<br>`login-defense.ip-max-retry-count`<br>`login-defense.ip-lock-time`<br>`login-defense.ip-window-time`<br>`login-defense.ip-white-list` | `checkLocked([tenantId, loginType,] account[, clientIp])` / `isLocked([tenantId, loginType,] account[, clientIp])` / `recordFailure([tenantId, loginType,] account[, clientIp])` / `clearFailure([tenantId, loginType,] account)` / `clearAllFailure([tenantId, loginType,] account, clientIp)` / `getFailureCount([tenantId, loginType,] account)` / `getRemainRetryCount([tenantId, loginType,] account)` / `getDisableTime([tenantId, loginType,] account)` / `getLockTime([tenantId, loginType,] account)` / `buildScopedAccountKey` + IP 限流与嗅探家族方法 | `LoginFailureLockServiceTest` / `LoginFailureLockServiceScopedTest` / `LoginDefenseController` |
-| **在线会话** | 增量游标与跨租户防越权治理 | `LoginHelper`<br>`OnlineUser`<br>`OnlineUserQuery` | `online-session.max-scan-limit` | `getOnlineUserCount([loginType])` / `searchOnlineUsers(...)` / `searchOnlineUserPage([loginType,] keyword, page, size)` / `searchOnlineUserPage(page, size, OnlineUserQuery)` / `searchOnlineUserPage(loginType, OnlineUserQuery, page, size)` / `getOnlineUserByToken([loginType,] token)` / `getTokenTenantId([loginType,] token)` / `isTokenBelongsToTenant([loginType,] token, tenantId)` / `kickoutByTokenForTenant` / `logoutByTokenValueForTenant`（CIDR IP 匹配、可配置扫描上限默认 `2000`） | `LoginHelperOnlineUserTest` / `SaTokenPropertiesTest` / `OnlineSessionController` / `SampleSaTokenTenantIsolationIntegrationTest` |
+| **在线会话** | 增量游标、确定性倒序置顶与跨租户防越权治理 | `LoginHelper`<br>`OnlineUser`<br>`OnlineUserQuery` | `online-session.max-scan-limit`<br>`online-session.default-sort-by-login-time-desc` | `getOnlineUserCount([loginType])` / `searchOnlineUsers(...)` / `searchOnlineUserPage([loginType,] keyword, page, size)` / `searchOnlineUserPage(page, size, OnlineUserQuery)` / `searchOnlineUserPage(loginType, OnlineUserQuery, page, size)` / `getOnlineSessionMaxScanLimit` / `setOnlineSessionMaxScanLimit` / `isOnlineSessionDefaultSortByLoginTimeDesc` / `setOnlineSessionDefaultSortByLoginTimeDesc` / `resetOnlineSessionConfig` / `getOnlineUserByToken([loginType,] token)` / `getTokenTenantId([loginType,] token)` / `isTokenBelongsToTenant([loginType,] token, tenantId)` / `kickoutByTokenForTenant` / `logoutByTokenValueForTenant`（支持 `OnlineUserQuery.sortByLoginTimeDesc`、`prioritizeTokenValue` 置顶、CIDR IP 匹配与可配置扫描上限默认 `2000`） | `LoginHelperOnlineUserTest` / `SaTokenPropertiesTest` / `OnlineSessionController` / `SampleSaTokenTenantIsolationIntegrationTest` |
 | **身份模拟** | 双维模拟与原始人追踪 | `LoginHelper`<br>`SaTokenCurrentUserProvider` | - | `switchTo([loginType,] String / Long targetUserId)` / `endSwitch([loginType])` / `runAs(String / Long targetUserId, Supplier<T> / Runnable)` / `isRunAs([loginType])` / `getRealUserId([loginType])` / `getOriginalUserId([loginType])` | `LoginHelperTest` / `ImpersonateAuditController` |
 | **上下文 SPI** | Core / 持久层审计贯通 | `SaTokenCurrentUserProvider`<br>`SaTokenCurrentTenantProvider` | - | 实现 Core `CurrentUserProvider` 与 `CurrentTenantProvider` SPI，自动贯通 MyBatis-Plus 审计字段填充与行级租户隔离 | `SampleSaTokenIntegrationTest` / `AuthSessionController` |
 | **内部零信任** | Same-Token 防伪全闭环 | `@CheckSameToken`<br>`SameTokenGlobalFilter`<br>`SameTokenCheckSupport`<br>`SameTokenClientHttpRequestInterceptor` | `same-token.enabled`<br>`same-token.header-name`<br>`same-token.token-value`<br>`same-token.auto-inject-client`<br>`same-token.global-check`<br>`same-token.excludes` | 无参标记注解 `@CheckSameToken`（切面校验）；开启 `same-token.global-check=true` 时注册高优先级 Servlet 全局过滤器统一校验入站请求（自动放行 `excludes` 并防御 `..` 路径穿越，兼容 `SA-SAME-TOKEN`/`Same-Token`/`SAME_TOKEN`，拒访返回 HTTP 200 + `Result(403)`）；自动注入 `RestClientCustomizer` / `RestTemplateCustomizer` | `SaCheckSameTokenAspectTest` / `SameTokenGlobalFilterTest` / `SameTokenClientHttpRequestInterceptorTest` / `InternalClusterController` / `SampleSaTokenGlobalSameTokenIntegrationTest` |
@@ -1111,7 +1111,8 @@ ateng:
         timeout: 24h              # 会话基础有效期
         is-concurrent: true       # 允许同一账号多终端并行在线
       online-session:
-        max-scan-limit: 2000      # 条件分页检索单次最大安全扫描上限 (默认: 2000，替代旧硬编码 500)
+        max-scan-limit: 2000                  # 条件/排序分页检索单次最大安全扫描上限 (默认: 2000)
+        default-sort-by-login-time-desc: true # 默认按登录时间倒序排列（设 false 回退无过滤快速分页路径）
 ```
 
 ### 8.2 1:1 实战代码（源自 `OnlineSessionController.java`）
@@ -1133,7 +1134,7 @@ public class OnlineSessionController {
     }
 
     /**
-     * 多维条件分页检索在线会话（支持 tenantId 精确筛选、keyword、CIDR IP 网段与单次扫描上限覆盖）
+     * 多维条件分页检索在线会话（支持 tenantId 精确筛选、keyword、CIDR IP 网段、默认登录时间倒序与可选置顶）
      */
     @GetMapping("/page")
     public Result<PageResult<OnlineUser>> searchOnlineUserPage(
@@ -1146,20 +1147,24 @@ public class OnlineSessionController {
             @RequestParam(value = "loginDevice", required = false) String loginDevice,
             @RequestParam(value = "loginIp", required = false) String loginIp,
             @RequestParam(value = "maxScanLimit", required = false) Integer maxScanLimit,
+            @RequestParam(value = "sortByLoginTimeDesc", required = false) Boolean sortByLoginTimeDesc,
+            @RequestParam(value = "prioritizeTokenValue", required = false) String prioritizeTokenValue,
             @RequestParam(value = "page", defaultValue = "1") int page,
             @RequestParam(value = "size", defaultValue = "10") int size) {
         OnlineUserQuery query = OnlineUserQuery.builder()
-                .loginType(loginType).tenantId(tenantId).keyword(keyword)
-                .userId(userId).userAccount(userAccount).userName(userName)
-                .loginDevice(loginDevice).loginIp(loginIp).maxScanLimit(maxScanLimit)
+                .loginType(loginType)
+                .tenantId(tenantId)
+                .keyword(keyword)
+                .userId(userId)
+                .userAccount(userAccount)
+                .userName(userName)
+                .loginDevice(loginDevice)
+                .loginIp(loginIp)
+                .maxScanLimit(maxScanLimit)
+                .sortByLoginTimeDesc(sortByLoginTimeDesc)
+                .prioritizeTokenValue(prioritizeTokenValue)
                 .build();
-        if (!query.hasNoFilterCriteria()) {
-            return Result.success(LoginHelper.searchOnlineUserPage(loginType, query, page, size));
-        }
-        if (loginType != null && !loginType.isBlank()) {
-            return Result.success(LoginHelper.searchOnlineUserPage(loginType, keyword, page, size));
-        }
-        return Result.success(LoginHelper.searchOnlineUserPage(keyword, page, size));
+        return Result.success(LoginHelper.searchOnlineUserPage(loginType, query, page, size));
     }
 
     @GetMapping("/token-info")
@@ -1258,6 +1263,12 @@ public class OnlineSessionController {
   "success": false
 }
 ```
+
+### 8.4 核心机制与生产边界说明
+
+1. **确定性默认倒序与次级平局键**：分页结果默认按 `loginTime` 降序排列，保证最近登录会话优先出现在第 1 页；同毫秒会话以 `tokenValue` 自然升序确定性打破平局；若会话缺失创建时间，`loginTime` 保持 `null`（不伪造当前时间）并稳定置后。
+2. **置顶防越权与窗口外兜底**：传入 `prioritizeTokenValue` 时会在分页切片前将其置顶至第 1 页首位（翻页不重复且 `total` 准确），同时严格校验有效性与全部过滤条件（如 `tenantId` 隔离），跨租户或不符合条件时静默忽略；当目标 Token 恰好落于 `max-scan-limit` 窗口之外时，框架自动执行一次 `O(1)` 直查校验并纳入置顶，裁剪尾部维持上限约束。
+3. **超大基数快速回退开关**：所有排序与过滤分支均受 `min(query.maxScanLimit, online-session.max-scan-limit)`（默认 `2000`）防 DoS 采样上限保护；若在线会话基数极大，可全局配置 `default-sort-by-login-time-desc: false` 或单次传入 `sortByLoginTimeDesc=false` 回退至无过滤“仅组装当前页”快速路径。
 
 ---
 
@@ -2009,7 +2020,8 @@ public class DatabaseUserRolePermissionLoader implements UserRolePermissionLoade
 | `tenant.allow-anonymous-header` | `boolean` | `false` | 匿名请求未登录时是否允许按 `tenant.header-name` 绑定租户上下文 |
 | `tenant.allow-super-admin-switch` | `boolean` | `false` | 是否允许平台超管经由 `TenantHeaderSwitchValidator` 在请求头显式切换租户 |
 | `tenant.platform-tenant-ids` | `List<String>` | `[]` | 有权执行跨租户切换的平台级租户白名单（留空时仅要求超管身份） |
-| `online-session.max-scan-limit` | `int` | `2000` | 条件分页检索在线会话单次最大安全扫描采样上限（替代旧硬编码 `500`） |
+| `online-session.max-scan-limit` | `int` | `2000` | 条件/排序分页检索在线会话单次最大安全扫描采样上限（替代旧硬编码 `500`） |
+| `online-session.default-sort-by-login-time-desc` | `boolean` | `true` | 在线会话分页查询是否默认按登录时间（`loginTime`）倒序排列（设 `false` 回退快速分页路径） |
 | `openapi.enabled` | `boolean` | `true` | OpenAPI / Knife4j 鉴权注入开关 |
 | `openapi.token-name` | `String` | `null` | Swagger Header 名称（默认回退 Sa-Token 配置） |
 
@@ -2110,6 +2122,7 @@ ateng:
         platform-tenant-ids: []
       online-session:
         max-scan-limit: 2000
+        default-sort-by-login-time-desc: true
       openapi:
         enabled: true
         token-name: satoken

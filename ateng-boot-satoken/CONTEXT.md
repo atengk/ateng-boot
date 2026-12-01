@@ -25,7 +25,7 @@ _Avoid_: TenantSwitchFilter, TenantValidator
 _Avoid_: DataScopeSync, MyBatisPlusBridge
 
 **LoginHelper**:
-基于 Sa-Token 强类型扩展的高级登录与上下文门面工具类，提供开箱即用的登录会话构建（自动嗅探并固化终端 `loginIp`）、多账号体系解耦（多 `loginType` 重载路由与 `registerStpLogic` 显式注册）、多终端会话隔离、强类型会话载荷读写（`LoginUser`）、Token 与会话有效期续签（`renewTimeout` / `renewTimeoutByToken`）、二级安全认证治理（`openSafe`/`checkSafe`/`closeSafe`）、可配置超管角色/权限判定（`isSuperAdmin` 支持 `super-admin-roles`/`super-admin-permissions`）、数据所有权校验断言（`checkSelf`/`checkBelongsToTenant`）、身份模拟（`switchTo`/`runAs`）、条件分页在线会话治理（`searchOnlineUserPage` + `OnlineUserQuery`、`getOnlineUserByToken`、`isTokenBelongsToTenant`、`kickoutByTokenForTenant`/`logoutByTokenValueForTenant`）与上下文清理。内置对多租户复合主键模式（`{tenantId}_{userId}`）的双向对称解析与剥离（公开 `ParsedLoginId` / `parseCompositeLoginId`，结合会话 `LoginUser.tenantId` 精确前缀消除 `_` 歧义），确保 `getUserId()` 始终返回纯净的业务主键。彻底杜绝将未类型化的裸 Map 或易失性散落数据写入底层 Session。
+基于 Sa-Token 强类型扩展的高级登录与上下文门面工具类，提供开箱即用的登录会话构建（自动嗅探并固化终端 `loginIp`）、多账号体系解耦（多 `loginType` 重载路由与 `registerStpLogic` 显式注册）、多终端会话隔离、强类型会话载荷读写（`LoginUser`）、Token 与会话有效期续签（`renewTimeout` / `renewTimeoutByToken`）、二级安全认证治理（`openSafe`/`checkSafe`/`closeSafe`）、可配置超管角色/权限判定（`isSuperAdmin` 支持 `super-admin-roles`/`super-admin-permissions`）、数据所有权校验断言（`checkSelf`/`checkBelongsToTenant`）、身份模拟（`switchTo`/`runAs`）、条件分页在线会话治理（`searchOnlineUserPage` + `OnlineUserQuery` 默认按 `loginTime` 倒序与可选 `prioritizeTokenValue` 置顶、`getOnlineUserByToken`、`isTokenBelongsToTenant`、`kickoutByTokenForTenant`/`logoutByTokenValueForTenant`）与上下文清理。内置对多租户复合主键模式（`{tenantId}_{userId}`）的双向对称解析与剥离（公开 `ParsedLoginId` / `parseCompositeLoginId`，结合会话 `LoginUser.tenantId` 精确前缀消除 `_` 歧义），确保 `getUserId()` 始终返回纯净的业务主键。彻底杜绝将未类型化的裸 Map 或易失性散落数据写入底层 Session。
 _Avoid_: AuthHelper, SessionManager, SecurityUtils, TokenHelper
 
 **ParsedLoginId**:
@@ -77,15 +77,15 @@ _Avoid_: DynamicWhitelist, WhitelistService, WhitelistProvider, PathFilterSPI
 _Avoid_: PathPermissionChecker, UrlAuthService, DynamicRbacSPI
 
 **OnlineUser**:
-企业级在线会话聚合模型，封装在线用户 `userId`、`userAccount`、`userName`、`tenantId`、`loginType`、`tokenValue`、`loginDevice`、`loginIp`、`loginTime` 及当前 Token 剩余有效时间（`tokenTimeout`），专供管理后台在线用户列表监控与强退治理。
+企业级在线会话聚合模型，封装在线用户 `userId`、`userAccount`、`userName`、`tenantId`、`loginType`、`tokenValue`、`loginDevice`、`loginIp`、`loginTime`（依次从终端/用户/令牌会话提取，缺失时保持 `null` 以便排序置后）及当前 Token 剩余有效时间（`tokenTimeout`），专供管理后台在线用户列表监控与强退治理。
 _Avoid_: OnlineSessionVO, ActiveUser, SessionDetail
 
 **OnlineUserQuery**:
-强类型在线会话条件分页检索条件模型，封装可选 `tenantId` 精确过滤、综合关键词（匹配 `userId`/`userAccount`/`userName`/`tokenValue`）、单列细化条件（`userId`/`userAccount`/`userName`/`loginDevice`）、`loginIp` 精确及复用 Core `CidrMatcher` 的网段匹配，以及单次扫描上限覆盖（`maxScanLimit`）。
+强类型在线会话条件分页检索条件模型，封装可选 `tenantId` 精确过滤、综合关键词（匹配 `userId`/`userAccount`/`userName`/`tokenValue`）、单列细化条件（`userId`/`userAccount`/`userName`/`loginDevice`）、`loginIp` 精确及复用 Core `CidrMatcher` 的网段匹配、单次扫描上限覆盖（`maxScanLimit`），以及展示控制参数 `sortByLoginTimeDesc`（默认随全局配置倒序）与 `prioritizeTokenValue`（置顶首位，不计入 `hasNoFilterCriteria()` 且严格受过滤条件约束）。
 _Avoid_: OnlineSessionQuery, SessionFilterDTO, ActiveUserCriteria
 
 **OnlineSessionProperties**:
-定义于 `SaTokenProperties.OnlineSessionProperties`（前缀 `ateng.boot.satoken.online-session`）的在线会话检索治理配置属性组，统管条件分页检索的最大扫描令牌上限（`maxScanLimit`，默认 `2000`），替代早期硬编码 500 截断限制。
+定义于 `SaTokenProperties.OnlineSessionProperties`（前缀 `ateng.boot.satoken.online-session`）的在线会话检索治理配置属性组，统管条件分页检索的最大扫描令牌上限（`maxScanLimit`，默认 `2000`）与默认按登录时间倒序开关（`defaultSortByLoginTimeDesc`，默认 `true`），替代早期硬编码 500 截断限制。
 _Avoid_: SessionScanProperties, OnlineQueryConfig
 
 **Multi-Account Isolation (loginType)**:
