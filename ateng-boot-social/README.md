@@ -57,7 +57,7 @@
 <dependency>
     <groupId>io.github.atengk</groupId>
     <artifactId>ateng-boot-social</artifactId>
-    <version>1.2.0</version>
+    <version>1.2.1</version>
 </dependency>
 ```
 

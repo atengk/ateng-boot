@@ -16,7 +16,7 @@
         <dependency>
             <groupId>io.github.atengk</groupId>
             <artifactId>ateng-boot-bom</artifactId>
-            <version>1.2.0</version>
+            <version>1.2.1</version>
             <type>pom</type>
             <scope>import</scope>
         </dependency>
@@ -46,7 +46,7 @@
 
 ```kotlin
 dependencies {
-    implementation(platform("io.github.atengk:ateng-boot-bom:1.2.0"))
+    implementation(platform("io.github.atengk:ateng-boot-bom:1.2.1"))
     implementation("io.github.atengk:ateng-boot-web")
     implementation("io.github.atengk:ateng-boot-redis")
 }
@@ -56,7 +56,7 @@ dependencies {
 
 ```groovy
 dependencies {
-    implementation platform('io.github.atengk:ateng-boot-bom:1.2.0')
+    implementation platform('io.github.atengk:ateng-boot-bom:1.2.1')
     implementation 'io.github.atengk:ateng-boot-web'
     implementation 'io.github.atengk:ateng-boot-redis'
 }
@@ -175,7 +175,7 @@ dependencies {
         <dependency>
             <groupId>io.github.atengk</groupId>
             <artifactId>ateng-boot-bom</artifactId>
-            <version>1.2.0</version>
+            <version>1.2.1</version>
             <type>pom</type>
             <scope>import</scope>
         </dependency>

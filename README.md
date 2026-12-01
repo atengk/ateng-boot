@@ -79,7 +79,7 @@ flowchart TB
     <dependency>
         <groupId>io.github.atengk</groupId>
         <artifactId>ateng-boot-all</artifactId>
-        <version>1.2.0</version>
+        <version>1.2.1</version>
     </dependency>
 
     <!-- 按需追加数据库驱动（以 MySQL 为例） -->
@@ -101,7 +101,7 @@ flowchart TB
         <dependency>
             <groupId>io.github.atengk</groupId>
             <artifactId>ateng-boot-bom</artifactId>
-            <version>1.2.0</version>
+            <version>1.2.1</version>
             <type>pom</type>
             <scope>import</scope>
         </dependency>
