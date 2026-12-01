@@ -402,4 +402,33 @@ class AtengFlywayAutoConfigurationTest {
                     }
                 });
     }
+
+    @Test
+    @DisplayName("开启 resolve-h2-compatibility-mode 后应按 H2 MODE 路由至对应 {vendor} 迁移目录")
+    void shouldRouteToPostgreSqlVendorDirectoryWhenH2CompatibilityModeEnabled() {
+        String dbName = "flyway_pg_vendor_" + UUID.randomUUID().toString().replace("-", "");
+        new ApplicationContextRunner()
+                .withConfiguration(AutoConfigurations.of(
+                        DataSourceAutoConfiguration.class,
+                        AtengFlywayAutoConfiguration.class,
+                        FlywayAutoConfiguration.class
+                ))
+                .withPropertyValues(
+                        "spring.datasource.url=jdbc:h2:mem:" + dbName + ";DB_CLOSE_DELAY=-1;MODE=PostgreSQL",
+                        "spring.datasource.username=sa",
+                        "spring.datasource.password=",
+                        "spring.datasource.driver-class-name=org.h2.Driver",
+                        "spring.flyway.locations=classpath:db/vendor/{vendor}",
+                        "ateng.boot.flyway.vendor.resolve-h2-compatibility-mode=true"
+                )
+                .run(context -> {
+                    assertThat(context).hasNotFailed();
+                    JdbcTemplate jdbcTemplate = new JdbcTemplate(context.getBean(DataSource.class));
+                    String roleName = jdbcTemplate.queryForObject(
+                            "SELECT role_name FROM vendor_pg_audit WHERE id = 1",
+                            String.class
+                    );
+                    assertThat(roleName).isEqualTo("pg_vendor_ready");
+                });
+    }
 }

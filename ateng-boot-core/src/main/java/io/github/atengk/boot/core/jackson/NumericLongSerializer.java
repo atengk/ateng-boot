@@ -1,21 +1,26 @@
 package io.github.atengk.boot.core.jackson;
 
 import com.fasterxml.jackson.core.JsonGenerator;
+import com.fasterxml.jackson.core.JsonParser;
+import com.fasterxml.jackson.databind.JavaType;
+import com.fasterxml.jackson.databind.JsonMappingException;
 import com.fasterxml.jackson.databind.SerializerProvider;
+import com.fasterxml.jackson.databind.jsonFormatVisitors.JsonFormatVisitorWrapper;
 import com.fasterxml.jackson.databind.ser.std.NumberSerializer;
-import com.fasterxml.jackson.databind.ser.std.StdSerializer;
+import com.fasterxml.jackson.databind.ser.std.StdScalarSerializer;
 
 import java.io.IOException;
 import java.math.BigInteger;
 
 /**
  * 数值保真长整型 Jackson 序列化器
- * 始终将 Long、long 及 BigInteger 等数值按 JSON number 原样输出，用于覆盖全局 longToString 策略
+ * 始终将 Long、long 及 BigInteger 等数值按 JSON number 原样输出，用于覆盖全局 longToString 策略；
+ * 继承 {@link StdScalarSerializer} 以兼容 Jackson DefaultTyping 多态类型序列化（{@code serializeWithType}）
  *
  * @author Ateng
  * @since 2026-11-22
  */
-public class NumericLongSerializer extends StdSerializer<Number> {
+public class NumericLongSerializer extends StdScalarSerializer<Number> {
 
     private static final long serialVersionUID = 1L;
 
@@ -46,5 +51,22 @@ public class NumericLongSerializer extends StdSerializer<Number> {
             return;
         }
         NumberSerializer.instance.serialize(value, gen, serializers);
+    }
+
+    @Override
+    public void acceptJsonFormatVisitor(JsonFormatVisitorWrapper visitor, JavaType typeHint) throws JsonMappingException {
+        Class<?> rawClass = typeHint != null ? typeHint.getRawClass() : null;
+        if (BigInteger.class.equals(rawClass)) {
+            visitIntFormat(visitor, typeHint, JsonParser.NumberType.BIG_INTEGER);
+            return;
+        }
+        if (Long.class.equals(rawClass) || long.class.equals(rawClass)
+                || Integer.class.equals(rawClass) || int.class.equals(rawClass)
+                || Short.class.equals(rawClass) || short.class.equals(rawClass)
+                || Byte.class.equals(rawClass) || byte.class.equals(rawClass)) {
+            visitIntFormat(visitor, typeHint, JsonParser.NumberType.LONG);
+            return;
+        }
+        NumberSerializer.instance.acceptJsonFormatVisitor(visitor, typeHint);
     }
 }

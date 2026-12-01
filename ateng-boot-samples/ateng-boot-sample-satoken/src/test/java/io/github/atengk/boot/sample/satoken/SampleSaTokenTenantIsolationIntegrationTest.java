@@ -430,6 +430,123 @@ class SampleSaTokenTenantIsolationIntegrationTest {
                 .andExpect(jsonPath("$.data").value(true));
     }
 
+    @Test
+    @DisplayName("5. 在线会话 HTTP 分页按登录时间倒序稳定翻页、可选置顶及跨租户隔离防越权")
+    void shouldSortByLoginTimeDescAndPrioritizeOwnTokenViaHttp() throws Exception {
+        String oldToken = null;
+        String midToken = null;
+        String newToken = null;
+        String otherTenantToken = null;
+        try {
+            oldToken = loginAdminForOnlineSort("sort-a1", "sort_old", "tenant-sort-a", 1000L);
+            midToken = loginAdminForOnlineSort("sort-a2", "sort_mid", "tenant-sort-a", 2000L);
+            newToken = loginAdminForOnlineSort("sort-a3", "sort_new", "tenant-sort-a", 3000L);
+            otherTenantToken = loginAdminForOnlineSort("sort-b1", "sort_other", "tenant-sort-b", 9999L);
+
+            // 1. 默认按 loginTime 倒序跨页返回：page=1 -> [newToken, midToken], page=2 -> [oldToken]
+            mockMvc.perform(get("/sample/satoken/online/page")
+                            .param("loginType", "admin")
+                            .param("tenantId", "tenant-sort-a")
+                            .param("page", "1")
+                            .param("size", "2"))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.code").value(200))
+                    .andExpect(jsonPath("$.data.total").value(3))
+                    .andExpect(jsonPath("$.data.records[0].tokenValue").value(newToken))
+                    .andExpect(jsonPath("$.data.records[1].tokenValue").value(midToken));
+
+            mockMvc.perform(get("/sample/satoken/online/page")
+                            .param("loginType", "admin")
+                            .param("tenantId", "tenant-sort-a")
+                            .param("page", "2")
+                            .param("size", "2"))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.code").value(200))
+                    .andExpect(jsonPath("$.data.records.length()").value(1))
+                    .andExpect(jsonPath("$.data.records[0].tokenValue").value(oldToken));
+
+            // 2. prioritizeTokenValue 将最早会话置顶至 page=1 下标 0，且 page=2 不重复
+            mockMvc.perform(get("/sample/satoken/online/page")
+                            .param("loginType", "admin")
+                            .param("tenantId", "tenant-sort-a")
+                            .param("prioritizeTokenValue", oldToken)
+                            .param("page", "1")
+                            .param("size", "2"))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.code").value(200))
+                    .andExpect(jsonPath("$.data.total").value(3))
+                    .andExpect(jsonPath("$.data.records[0].tokenValue").value(oldToken))
+                    .andExpect(jsonPath("$.data.records[1].tokenValue").value(newToken));
+
+            mockMvc.perform(get("/sample/satoken/online/page")
+                            .param("loginType", "admin")
+                            .param("tenantId", "tenant-sort-a")
+                            .param("prioritizeTokenValue", oldToken)
+                            .param("page", "2")
+                            .param("size", "2"))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.code").value(200))
+                    .andExpect(jsonPath("$.data.records.length()").value(1))
+                    .andExpect(jsonPath("$.data.records[0].tokenValue").value(midToken));
+
+            // 3. 跨租户传入 tenant-b 的 token 作为 prioritizeTokenValue 查询 tenant-sort-a 时严禁越权泄漏
+            mockMvc.perform(get("/sample/satoken/online/page")
+                            .param("loginType", "admin")
+                            .param("tenantId", "tenant-sort-a")
+                            .param("prioritizeTokenValue", otherTenantToken)
+                            .param("page", "1")
+                            .param("size", "10"))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.code").value(200))
+                    .andExpect(jsonPath("$.data.total").value(3))
+                    .andExpect(jsonPath("$.data.records[0].tokenValue").value(newToken))
+                    .andExpect(jsonPath("$.data.records[1].tokenValue").value(midToken))
+                    .andExpect(jsonPath("$.data.records[2].tokenValue").value(oldToken));
+
+            // 4. 显式传 sortByLoginTimeDesc=false 走无过滤快速路径可正常分页返回
+            mockMvc.perform(get("/sample/satoken/online/page")
+                            .param("loginType", "admin")
+                            .param("sortByLoginTimeDesc", "false")
+                            .param("prioritizeTokenValue", oldToken)
+                            .param("page", "1")
+                            .param("size", "2"))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.code").value(200))
+                    .andExpect(jsonPath("$.data.total").value(4))
+                    .andExpect(jsonPath("$.data.records[0].tokenValue").value(oldToken));
+        } finally {
+            for (String tk : List.of(
+                    oldToken != null ? oldToken : "",
+                    midToken != null ? midToken : "",
+                    newToken != null ? newToken : "",
+                    otherTenantToken != null ? otherTenantToken : "")) {
+                if (!tk.isEmpty()) {
+                    LoginHelper.logoutByTokenValue("admin", tk);
+                }
+            }
+        }
+    }
+
+    private String loginAdminForOnlineSort(String userId, String username, String tenantId, long createTime) throws Exception {
+        String token = extractToken(mockMvc.perform(post("/sample/satoken/multi-account/admin/login")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"userId\":\"" + userId + "\",\"username\":\"" + username + "\",\"tenantId\":\"" + tenantId + "\"}"))
+                .andExpect(status().isOk())
+                .andReturn());
+        cn.dev33.satoken.stp.StpLogic adminLogic = LoginHelper.getStpLogic("admin");
+        Object loginId = adminLogic.getLoginIdByToken(token);
+        cn.dev33.satoken.session.SaSession session = loginId != null ? adminLogic.getSessionByLoginId(loginId, false) : null;
+        if (session != null) {
+            session.setCreateTime(createTime);
+            cn.dev33.satoken.session.SaTerminalInfo term = session.getTerminal(token);
+            if (term != null) {
+                term.setCreateTime(createTime);
+            }
+            session.update();
+        }
+        return token;
+    }
+
     private String extractToken(MvcResult result) throws Exception {
         JsonNode root = objectMapper.readTree(result.getResponse().getContentAsString());
         return root.path("data").asText();

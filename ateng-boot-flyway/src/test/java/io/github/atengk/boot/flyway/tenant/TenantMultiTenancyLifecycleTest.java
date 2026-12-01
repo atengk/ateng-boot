@@ -1005,4 +1005,127 @@ class TenantMultiTenancyLifecycleTest {
                     assertThat(healthIndicator.health().getStatus()).isEqualTo(Status.UP);
                 });
     }
+
+    @Test
+    @DisplayName("L3：mergeMigrationConfig 应合并 tenant.vendor 与单租户 vendor 覆写并在双空时回退 JDBC 自动探测（含动态挂载）")
+    void shouldMergeTenantAndPerTargetVendorOverridesAndFallbackToJdbcDetection(@TempDir Path tempDir) throws Exception {
+        Path vendorRoot = tempDir.resolve("tenant-vendor");
+        Map<String, String> vendorTables = Map.of(
+                "postgresql", "tenant_vendor_pg",
+                "dm", "tenant_vendor_dm",
+                "mysql", "tenant_vendor_mysql",
+                "h2", "tenant_vendor_h2"
+        );
+        for (Map.Entry<String, String> entry : vendorTables.entrySet()) {
+            Path vendorDir = vendorRoot.resolve(entry.getKey());
+            Files.createDirectories(vendorDir);
+            String tableName = entry.getValue();
+            Files.writeString(vendorDir.resolve("V1__" + entry.getKey() + "_tenant.sql"),
+                    "CREATE TABLE " + tableName + " (id BIGINT PRIMARY KEY, ds_tag VARCHAR(64) NOT NULL);"
+                            + "INSERT INTO " + tableName + " (id, ds_tag) VALUES (1, '${ateng_ds_key}');",
+                    StandardCharsets.UTF_8);
+        }
+
+        String locationPattern = "filesystem:" + vendorRoot.toAbsolutePath().toString().replace('\\', '/') + "/{vendor}";
+
+        // 1. 验证 tenant.vendor 生效且优先于全局 vendor.override，单租户 vendor 优先于 tenant.vendor，单租户空白回退继承 tenant.vendor，且动态挂载生效
+        HikariDataSource masterDs = newH2Pool("master_tv");
+        HikariDataSource t1001Ds = newH2Pool("tenant_1001_tv");
+        HikariDataSource t1002Ds = newH2Pool("tenant_1002_tv");
+        HikariDataSource t1003Ds = newH2Pool("tenant_1003_tv");
+        Map<String, DataSource> dsMap = new LinkedHashMap<>();
+        dsMap.put("master", masterDs);
+        dsMap.put("tenant_1001", t1001Ds);
+        dsMap.put("tenant_1002", t1002Ds);
+        dsMap.put("tenant_1003", t1003Ds);
+        AtengDynamicRoutingDataSource routingDs = buildRoutingDataSource(dsMap);
+
+        DatasourceProperties dsProps = new DatasourceProperties();
+        dsProps.getMultiTenancy().setEnabled(true);
+        dsProps.getReadWriteSplit().setEnabled(true);
+        TenantDataSourceProvider tenantProvider = new DefaultTenantDataSourceProvider(dsProps);
+        DefaultDataSourceCreator creator = new DefaultDataSourceCreator();
+        creator.setCreators(List.of(new HikariDataSourceCreator(new HikariCpConfig())));
+        DynamicDatasourceTemplate dsTemplate = new DynamicDatasourceTemplate(
+                routingDs, dsProps, tenantProvider, new DynamicDatasourceGuard(dsProps), creator);
+
+        new ApplicationContextRunner()
+                .withConfiguration(AutoConfigurations.of(
+                        AtengFlywayAutoConfiguration.class,
+                        FlywayAutoConfiguration.class
+                ))
+                .withBean(DataSource.class, () -> routingDs)
+                .withBean(DatasourceProperties.class, () -> dsProps)
+                .withBean(TenantDataSourceProvider.class, () -> tenantProvider)
+                .withBean(DynamicDatasourceTemplate.class, () -> dsTemplate)
+                .withPropertyValues(
+                        "spring.flyway.locations=classpath:db/multi/master",
+                        "ateng.boot.flyway.vendor.override=mysql",
+                        "ateng.boot.flyway.tenant.enabled=true",
+                        "ateng.boot.flyway.tenant.locations=" + locationPattern,
+                        "ateng.boot.flyway.tenant.vendor=postgresql",
+                        "ateng.boot.flyway.datasources.tenant_1002.vendor=dm",
+                        "ateng.boot.flyway.datasources.tenant_1003.vendor=   ",
+                        "ateng.boot.flyway.datasources.tenant_1005.vendor=dm"
+                )
+                .run(context -> {
+                    assertThat(context).hasNotFailed();
+
+                    // tenant_1001 仅配 tenant.vendor=postgresql，覆盖全局 vendor.override=mysql 与 H2 JDBC URL
+                    assertThat(tableExists(t1001Ds, "tenant_vendor_pg")).isTrue();
+                    assertThat(tableExists(t1001Ds, "tenant_vendor_mysql")).isFalse();
+                    assertThat(new JdbcTemplate(t1001Ds).queryForObject(
+                            "SELECT ds_tag FROM tenant_vendor_pg WHERE id = 1", String.class))
+                            .isEqualTo("tenant_1001");
+
+                    // tenant_1002 配置单租户 vendor=dm，覆盖 tenant.vendor=postgresql
+                    assertThat(tableExists(t1002Ds, "tenant_vendor_dm")).isTrue();
+                    assertThat(tableExists(t1002Ds, "tenant_vendor_pg")).isFalse();
+                    assertThat(new JdbcTemplate(t1002Ds).queryForObject(
+                            "SELECT ds_tag FROM tenant_vendor_dm WHERE id = 1", String.class))
+                            .isEqualTo("tenant_1002");
+
+                    // tenant_1003 单租户 vendor 为空白，应继承 tenant.vendor=postgresql
+                    assertThat(tableExists(t1003Ds, "tenant_vendor_pg")).isTrue();
+                    assertThat(tableExists(t1003Ds, "tenant_vendor_mysql")).isFalse();
+
+                    // 运行期动态挂载 tenant_1004（继承 tenant.vendor=postgresql）与 tenant_1005（单租户覆写 vendor=dm）
+                    DynamicDatasourceTemplate dynamicTemplate = context.getBean(DynamicDatasourceTemplate.class);
+                    HikariDataSource t1004Ds = newH2Pool("tenant_1004_tv");
+                    HikariDataSource t1005Ds = newH2Pool("tenant_1005_tv");
+                    dynamicTemplate.addDataSource("tenant_1004", t1004Ds, false);
+                    dynamicTemplate.addDataSource("tenant_1005", t1005Ds, false);
+
+                    assertThat(tableExists(t1004Ds, "tenant_vendor_pg")).isTrue();
+                    assertThat(tableExists(t1005Ds, "tenant_vendor_dm")).isTrue();
+                });
+
+        // 2. 两者均为空白/未配置时，应保持回退 JDBC URL 自动探测（默认 resolve-h2-compatibility-mode=false 识别为 h2）
+        HikariDataSource fallbackMasterDs = newH2Pool("master_tv_fb");
+        HikariDataSource t2001Ds = newH2Pool("tenant_2001_tv_fb");
+        Map<String, DataSource> fallbackMap = new LinkedHashMap<>();
+        fallbackMap.put("master", fallbackMasterDs);
+        fallbackMap.put("tenant_2001", t2001Ds);
+        AtengDynamicRoutingDataSource fallbackRoutingDs = buildRoutingDataSource(fallbackMap);
+
+        new ApplicationContextRunner()
+                .withConfiguration(AutoConfigurations.of(
+                        AtengFlywayAutoConfiguration.class,
+                        FlywayAutoConfiguration.class
+                ))
+                .withBean(DataSource.class, () -> fallbackRoutingDs)
+                .withPropertyValues(
+                        "spring.flyway.locations=classpath:db/multi/master",
+                        "ateng.boot.flyway.tenant.enabled=true",
+                        "ateng.boot.flyway.tenant.locations=" + locationPattern,
+                        "ateng.boot.flyway.tenant.vendor=   ",
+                        "ateng.boot.flyway.datasources.tenant_2001.vendor="
+                )
+                .run(context -> {
+                    assertThat(context).hasNotFailed();
+                    assertThat(tableExists(t2001Ds, "tenant_vendor_h2")).isTrue();
+                    assertThat(tableExists(t2001Ds, "tenant_vendor_pg")).isFalse();
+                    assertThat(tableExists(t2001Ds, "tenant_vendor_mysql")).isFalse();
+                });
+    }
 }

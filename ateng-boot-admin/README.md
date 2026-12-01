@@ -382,7 +382,7 @@ if (scheduler != null) {
 
 ### 3.2 防抖告警、发版静默、持续重提醒与雪崩聚合状态机
 
-- **机制说明**：`AtengAdminNotificationNotifier` 内置完整 `LifecycleState`（`CREATED`/`RUNNING`/`STOPPED`）+ `ReentrantLock` 状态机（释放锁后再推送网络 I/O），按序流转：1) 准入过滤（`included-services`/`excluded-services`/`notify-statuses`）；2) 发版静默（`deregistration-silence-duration=60s`）与动态维护静默屏蔽；3) 毫秒防抖（`debounce-duration=30s`）滤除瞬时抖动；4) 持续故障周期重提醒（默认开启后每隔 `15m` 最多提醒 `3` 次）；5) 微窗口雪崩折叠聚合（`window=10s`、`threshold=5`）。
+- **机制说明**：`AtengAdminNotificationNotifier` 以 `ConcurrentHashMap` 覆写父类非同步状态缓存以消除多线程状态更新竞态（并在 `stop()` 与 `purgeInstanceState()` 阶段对称清理实例状态），内置完整 `LifecycleState`（`CREATED`/`RUNNING`/`STOPPED`）+ `ReentrantLock` 状态机（释放锁后再推送网络 I/O），按序流转：1) 准入过滤（`included-services`/`excluded-services`/`notify-statuses`）；2) 发版静默（`deregistration-silence-duration=60s`）与动态维护静默屏蔽；3) 毫秒防抖（`debounce-duration=30s`）滤除瞬时抖动；4) 持续故障周期重提醒（默认开启后每隔 `15m` 最多提醒 `3` 次）；5) 微窗口雪崩折叠聚合（`window=10s`、`threshold=5`）。
 - **配置示例**：
 
 ```yaml

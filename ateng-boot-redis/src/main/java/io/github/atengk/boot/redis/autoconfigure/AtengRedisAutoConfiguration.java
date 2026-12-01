@@ -33,6 +33,9 @@ import io.github.atengk.boot.redis.stream.bootstrap.StreamBootstrap;
 import io.github.atengk.boot.redis.stream.spi.LoggingStreamFailureHandler;
 import io.github.atengk.boot.redis.stream.spi.StreamFailureHandler;
 import io.github.atengk.boot.redis.util.RedisUtil;
+import io.lettuce.core.ClientOptions;
+import io.lettuce.core.SocketOptions;
+import org.apache.commons.pool2.impl.GenericObjectPoolConfig;
 import org.redisson.Redisson;
 import org.redisson.api.RedissonClient;
 import org.redisson.codec.JsonJacksonCodec;
@@ -42,9 +45,11 @@ import org.redisson.config.ClusterServersConfig;
 import org.redisson.config.Config;
 import org.redisson.config.SentinelServersConfig;
 import org.redisson.config.SingleServerConfig;
+import org.springframework.beans.BeansException;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.SmartInitializingSingleton;
 import org.springframework.beans.factory.annotation.Qualifier;
+import org.springframework.beans.factory.config.BeanPostProcessor;
 import org.springframework.boot.autoconfigure.AutoConfiguration;
 import org.springframework.boot.autoconfigure.AutoConfigureAfter;
 import org.springframework.boot.autoconfigure.AutoConfigureBefore;
@@ -52,9 +57,11 @@ import org.springframework.boot.autoconfigure.cache.CacheAutoConfiguration;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnClass;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
+import org.springframework.boot.autoconfigure.data.redis.LettuceClientConfigurationBuilderCustomizer;
 import org.springframework.boot.autoconfigure.data.redis.RedisAutoConfiguration;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
 import org.springframework.context.annotation.Lazy;
 import org.springframework.context.annotation.Primary;
 import org.springframework.core.io.Resource;
@@ -62,6 +69,9 @@ import org.springframework.core.io.ResourceLoader;
 import org.springframework.data.redis.cache.RedisCacheConfiguration;
 import org.springframework.data.redis.cache.RedisCacheManager;
 import org.springframework.data.redis.connection.RedisConnectionFactory;
+import org.springframework.data.redis.connection.lettuce.LettuceClientConfiguration;
+import org.springframework.data.redis.connection.lettuce.LettuceConnectionFactory;
+import org.springframework.data.redis.connection.lettuce.LettucePoolingClientConfiguration;
 import org.springframework.data.redis.core.RedisOperations;
 import org.springframework.data.redis.core.RedisTemplate;
 import org.springframework.data.redis.listener.RedisMessageListenerContainer;
@@ -728,5 +738,152 @@ public class AtengRedisAutoConfiguration {
             return address;
         }
         return defaultPrefix + address;
+    }
+
+    /**
+     * Lettuce 客户端 Socket 保活与激活探测增量定制配置
+     */
+    @Configuration(proxyBeanMethods = false)
+    @ConditionalOnClass({LettuceClientConfiguration.class, LettuceClientConfigurationBuilderCustomizer.class, ClientOptions.class})
+    static class LettuceClientOptionsCustomization {
+
+        @Bean
+        @ConditionalOnMissingBean(name = "atengLettuceClientConfigurationBuilderCustomizer")
+        public LettuceClientConfigurationBuilderCustomizer atengLettuceClientConfigurationBuilderCustomizer(
+                RedisProperties atengProperties) {
+            return builder -> customizeLettuceClientOptions(builder, atengProperties);
+        }
+
+        private static void customizeLettuceClientOptions(
+                LettuceClientConfiguration.LettuceClientConfigurationBuilder builder,
+                RedisProperties atengProperties) {
+            if (builder == null || atengProperties == null || atengProperties.getLettuce() == null) {
+                return;
+            }
+            RedisProperties.LettuceProperties lp = atengProperties.getLettuce();
+            boolean enableKeepAlive = lp.isKeepAliveEnabled();
+            Boolean pingBeforeActivate = lp.getPingBeforeActivateConnection();
+            if (!enableKeepAlive && pingBeforeActivate == null) {
+                return;
+            }
+
+            ClientOptions existingOptions = builder.build().getClientOptions().orElseGet(ClientOptions::create);
+            ClientOptions.Builder optionsBuilder = existingOptions.mutate();
+            if (pingBeforeActivate != null) {
+                optionsBuilder.pingBeforeActivateConnection(pingBeforeActivate);
+            }
+            if (enableKeepAlive) {
+                Duration idle = lp.getKeepAliveIdle() != null ? lp.getKeepAliveIdle() : Duration.ofSeconds(30);
+                Duration interval = lp.getKeepAliveInterval() != null ? lp.getKeepAliveInterval() : Duration.ofSeconds(10);
+                int count = lp.getKeepAliveCount();
+                Assert.isTrue(!idle.isZero() && !idle.isNegative(), "ateng.boot.redis.lettuce.keep-alive-idle 必须大于 0ms");
+                Assert.isTrue(!interval.isZero() && !interval.isNegative(), "ateng.boot.redis.lettuce.keep-alive-interval 必须大于 0ms");
+                Assert.isTrue(count > 0, "ateng.boot.redis.lettuce.keep-alive-count 必须大于 0");
+
+                SocketOptions existingSocket = existingOptions.getSocketOptions() != null
+                        ? existingOptions.getSocketOptions()
+                        : SocketOptions.create();
+                SocketOptions.KeepAliveOptions keepAliveOptions = SocketOptions.KeepAliveOptions.builder()
+                        .enable(true)
+                        .idle(idle)
+                        .interval(interval)
+                        .count(count)
+                        .build();
+                SocketOptions updatedSocket = existingSocket.mutate()
+                        .keepAlive(keepAliveOptions)
+                        .build();
+                optionsBuilder.socketOptions(updatedSocket);
+            }
+            builder.clientOptions(optionsBuilder.build());
+        }
+    }
+
+    /**
+     * Lettuce 连接池空闲校验与驱逐增强配置（严格隔离于可选依赖 commons-pool2）
+     */
+    @Configuration(proxyBeanMethods = false)
+    @ConditionalOnClass({
+            LettucePoolingClientConfiguration.class,
+            LettuceClientConfigurationBuilderCustomizer.class,
+            GenericObjectPoolConfig.class
+    })
+    static class LettucePoolingConfiguration {
+
+        @Bean
+        @ConditionalOnMissingBean(name = "atengLettucePoolingClientConfigurationBuilderCustomizer")
+        public LettuceClientConfigurationBuilderCustomizer atengLettucePoolingClientConfigurationBuilderCustomizer(
+                RedisProperties atengProperties,
+                ObjectProvider<org.springframework.boot.autoconfigure.data.redis.RedisProperties> springRedisPropertiesProvider) {
+            return builder -> customizeLettucePoolConfig(
+                    builder, atengProperties, springRedisPropertiesProvider.getIfAvailable());
+        }
+
+        private static void customizeLettucePoolConfig(
+                LettuceClientConfiguration.LettuceClientConfigurationBuilder builder,
+                RedisProperties atengProperties,
+                org.springframework.boot.autoconfigure.data.redis.RedisProperties springRedisProperties) {
+            if (!(builder instanceof LettucePoolingClientConfiguration.LettucePoolingClientConfigurationBuilder poolingBuilder)) {
+                return;
+            }
+            if (atengProperties == null || atengProperties.getLettuce() == null || atengProperties.getLettuce().getPool() == null) {
+                return;
+            }
+            RedisProperties.LettuceProperties.PoolProperties poolProps = atengProperties.getLettuce().getPool();
+            LettucePoolingClientConfiguration snapshot = poolingBuilder.build();
+            GenericObjectPoolConfig<?> poolConfig = snapshot.getPoolConfig();
+            if (poolConfig == null) {
+                poolConfig = new GenericObjectPoolConfig<>();
+            }
+            poolConfig.setTestWhileIdle(poolProps.isTestWhileIdle());
+            poolConfig.setTestOnBorrow(poolProps.isTestOnBorrow());
+            if (poolProps.getMinEvictableIdleTime() != null && !poolProps.getMinEvictableIdleTime().isNegative()) {
+                poolConfig.setMinEvictableIdleTime(poolProps.getMinEvictableIdleTime());
+            }
+            Duration springEviction = (springRedisProperties != null
+                    && springRedisProperties.getLettuce() != null
+                    && springRedisProperties.getLettuce().getPool() != null)
+                    ? springRedisProperties.getLettuce().getPool().getTimeBetweenEvictionRuns()
+                    : null;
+            boolean springEvictionConfigured = springEviction != null && !springEviction.isZero() && !springEviction.isNegative();
+            if (!springEvictionConfigured
+                    && poolProps.getTimeBetweenEvictionRuns() != null
+                    && !poolProps.getTimeBetweenEvictionRuns().isZero()
+                    && !poolProps.getTimeBetweenEvictionRuns().isNegative()) {
+                poolConfig.setTimeBetweenEvictionRuns(poolProps.getTimeBetweenEvictionRuns());
+            }
+            poolingBuilder.poolConfig(poolConfig);
+        }
+    }
+
+    /**
+     * LettuceConnectionFactory 可选连接校验与共享连接控制（静态 BeanPostProcessor 避免早期装配告警）
+     */
+    @Configuration(proxyBeanMethods = false)
+    @ConditionalOnClass(LettuceConnectionFactory.class)
+    static class LettuceConnectionFactoryCustomization {
+
+        @Bean
+        @ConditionalOnMissingBean(name = "atengLettuceConnectionFactoryPostProcessor")
+        public static BeanPostProcessor atengLettuceConnectionFactoryPostProcessor(
+                ObjectProvider<RedisProperties> atengPropertiesProvider) {
+            return new BeanPostProcessor() {
+                @Override
+                public Object postProcessBeforeInitialization(Object bean, String beanName) throws BeansException {
+                    if (bean instanceof LettuceConnectionFactory factory) {
+                        RedisProperties props = atengPropertiesProvider.getIfAvailable();
+                        RedisProperties.LettuceProperties lp = props != null ? props.getLettuce() : null;
+                        if (lp != null) {
+                            if (lp.getValidateConnection() != null) {
+                                factory.setValidateConnection(lp.getValidateConnection());
+                            }
+                            if (lp.getShareNativeConnection() != null) {
+                                factory.setShareNativeConnection(lp.getShareNativeConnection());
+                            }
+                        }
+                    }
+                    return bean;
+                }
+            };
+        }
     }
 }

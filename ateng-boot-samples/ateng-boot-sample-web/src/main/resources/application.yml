@@ -50,6 +50,9 @@ ateng:
           - "/sample/web/observability/slow-excluded"
       operate-log:
         enabled: true
+        url-strategy: RAW_URI
+        template-urls:
+          - "/sample/web/observability/audit/tickets/**"
       body-cache:
         max-body-size: 2MB
       enum:
@@ -58,6 +61,7 @@ ateng:
         naming-strategy: "lower-camel-case"
         scan-packages:
           - "io.github.atengk.boot.sample.web.enums"
+          - "io.github.atengk.boot.core.audit"
       captcha:
         enabled: true
         key-prefix: "captcha:"
@@ -67,3 +71,12 @@ ateng:
         length: 4
         expire: 2m
         ignore-case: true
+      # API 传输层混合加解密（非 local 模式由 SampleCryptoKeyConfiguration 运行期动态生成临时内存密钥，local 模式从 application-local.yml 加载）
+      crypto:
+        enabled: true
+        algorithm: RSA_AES_GCM
+        app-id: "test-app"
+        active-key-id: "v1"
+        max-body-size: 2MB
+        bind-aad: false
+        use-http-status: false

@@ -54,8 +54,8 @@ public class AtengRateLimiterAutoConfiguration {
     static class RedissonRateLimiterConfiguration {
 
         @Bean
-        public RateLimiterStore redissonRateLimiterStore(RedissonClient redissonClient) {
-            return new RedissonRateLimiterStore(redissonClient);
+        public RateLimiterStore redissonRateLimiterStore(RedissonClient redissonClient, RateLimiterProperties properties) {
+            return new RedissonRateLimiterStore(redissonClient, properties);
         }
     }
 

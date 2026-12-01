@@ -75,9 +75,42 @@ public class OnlineUserQuery implements Serializable {
     private Integer maxScanLimit;
 
     /**
-     * 判断当前查询对象是否未设置任何实质性过滤条件
+     * 是否按登录时间（loginTime）倒序排列（可选；为空时跟随全局默认配置，默认 true）
+     */
+    private Boolean sortByLoginTimeDesc;
+
+    /**
+     * 需要置顶展示在第一页首位的目标 Token 凭据值（可选；仍严格受全部过滤条件与会话有效性约束）
+     */
+    private String prioritizeTokenValue;
+
+    /**
+     * 保留既有 9 参构造器以维持源码与二进制向后兼容
      *
-     * @return true 表示无任何条件筛选，可走快速分页路径
+     * @param loginType    可选账号体系类型标识
+     * @param tenantId     所属多租户标识
+     * @param keyword      综合模糊关键字
+     * @param userId       用户唯一标识
+     * @param userAccount  登录账号
+     * @param userName     用户姓名或昵称
+     * @param loginDevice  登录终端设备标识
+     * @param loginIp      登录客户端 IP 或 CIDR 网段条件
+     * @param maxScanLimit 本次查询单次安全扫描上限覆盖值
+     */
+    public OnlineUserQuery(String loginType, String tenantId, String keyword, String userId,
+                           String userAccount, String userName, String loginDevice, String loginIp,
+                           Integer maxScanLimit) {
+        this(loginType, tenantId, keyword, userId, userAccount, userName, loginDevice, loginIp,
+                maxScanLimit, null, null);
+    }
+
+    /**
+     * 判断当前查询对象是否未设置任何实质性过滤条件
+     * <p>
+     * 仅判定业务过滤条件（不包含 {@code maxScanLimit}、{@code sortByLoginTimeDesc} 与 {@code prioritizeTokenValue}）。
+     * </p>
+     *
+     * @return true 表示无任何条件筛选，可结合排序开关走快速分页路径
      */
     public boolean hasNoFilterCriteria() {
         return isBlank(tenantId)

@@ -208,6 +208,21 @@ public class SaTokenProperties {
          */
         private boolean autoInjectClient = true;
 
+        /**
+         * 是否开启全局 HTTP 请求级 Same-Token 零信任入站校验（默认 false 保持向后兼容）。
+         * 开启后将在 Servlet 最前沿自动挂载 {@code SameTokenGlobalFilter}，无需在业务 Controller 逐一添加 {@code @CheckSameToken}。
+         */
+        private boolean globalCheck = false;
+
+        /**
+         * 开启全局 HTTP Same-Token 校验时默认跳过拦截的 AntPath 白名单路径列表
+         */
+        private List<String> excludes = new ArrayList<>(Arrays.asList(
+                "/actuator/**",
+                "/error",
+                "/favicon.ico"
+        ));
+
         public boolean isAutoInjectClient() {
             return autoInjectClient;
         }
@@ -450,5 +465,12 @@ public class SaTokenProperties {
          * 条件检索在线会话的单次最大安全扫描采样上限（默认: 2000，防御海量 Token 场景慢查询与 DoS）
          */
         private int maxScanLimit = 2000;
+
+        /**
+         * 在线会话分页查询是否默认按登录时间（loginTime）倒序排列（默认: true）。
+         * 开启后无过滤分页亦受 {@code max-scan-limit} 保护并优先展示最新登录会话；
+         * 超大基数集群可设为 {@code false} 回退至“仅组装当前页”的快速分页路径。
+         */
+        private boolean defaultSortByLoginTimeDesc = true;
     }
 }

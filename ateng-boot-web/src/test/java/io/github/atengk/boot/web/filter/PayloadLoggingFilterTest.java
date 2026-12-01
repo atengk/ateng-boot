@@ -120,6 +120,15 @@ class PayloadLoggingFilterTest {
         assertThat(PayloadLoggingFilter.isBinaryOrMultipart("image/jpeg")).isTrue();
         assertThat(PayloadLoggingFilter.isBinaryOrMultipart("application/pdf")).isTrue();
         assertThat(PayloadLoggingFilter.isBinaryOrMultipart("text/event-stream")).isTrue();
+        assertThat(PayloadLoggingFilter.isBinaryOrMultipart("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")).isTrue();
+        assertThat(PayloadLoggingFilter.isBinaryOrMultipart("application/vnd.ms-excel;charset=UTF-8")).isTrue();
+        assertThat(PayloadLoggingFilter.isBinaryOrMultipart("application/vnd.openxmlformats-officedocument.wordprocessingml.document")).isTrue();
+        assertThat(PayloadLoggingFilter.isBinaryOrMultipart("application/msword")).isTrue();
+        assertThat(PayloadLoggingFilter.isBinaryOrMultipart("text/csv;charset=UTF-8")).isTrue();
+        assertThat(PayloadLoggingFilter.isBinaryOrMultipart("application/csv")).isTrue();
+        assertThat(PayloadLoggingFilter.isBinaryOrMultipart("application/x-tar")).isTrue();
+        assertThat(PayloadLoggingFilter.isBinaryOrMultipart("application/x-zip-compressed")).isTrue();
+        assertThat(PayloadLoggingFilter.isBinaryOrMultipart("application/json")).isFalse();
     }
 
     @Test

@@ -8,6 +8,8 @@ import cn.dev33.satoken.context.model.SaResponse;
 import cn.dev33.satoken.context.model.SaStorage;
 import cn.dev33.satoken.context.model.SaTokenContextModelBox;
 import cn.dev33.satoken.dao.SaTokenDao;
+import cn.dev33.satoken.session.SaSession;
+import cn.dev33.satoken.session.SaTerminalInfo;
 import cn.dev33.satoken.stp.StpLogic;
 import cn.dev33.satoken.stp.StpUtil;
 import cn.dev33.satoken.stp.parameter.SaLoginParameter;
@@ -22,6 +24,9 @@ import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
 import java.lang.reflect.Field;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
@@ -135,6 +140,7 @@ class LoginHelperOnlineUserTest {
 
     @AfterEach
     void tearDown() {
+        LoginHelper.resetOnlineSessionConfig();
         clearAllSessions();
         SaManager.setSaTokenContext(originalContext);
         storageMap.clear();
@@ -570,5 +576,295 @@ class LoginHelperOnlineUserTest {
         assertThat(LoginHelper.getOnlineUserByToken(tokenB)).isNull();
         assertThat(LoginHelper.logoutByTokenValueForTenant(tokenB, "tenant-b")).isFalse();
         assertThat(LoginHelper.logoutByTokenValueForTenant("non-existent-token", "tenant-b")).isFalse();
+    }
+
+    @Test
+    @DisplayName("10. 极端分页参数防溢出与防回绕边界测试（#1180）")
+    void testPaginationOffsetOverflowAndLongWraparound() {
+        LoginHelper.login(LoginUser.builder()
+                .userId("9001").tenantId("tenant-overflow").userAccount("overflow_1").userName("溢出测试1").build());
+        LoginHelper.login(LoginUser.builder()
+                .userId("9002").tenantId("tenant-overflow").userAccount("overflow_2").userName("溢出测试2").build());
+
+        // 1. 无条件过滤分支：int 乘法溢出 (21474838 - 1) * 100 -> -2147483596
+        PageResult<OnlineUser> intOverflowNoFilter = LoginHelper.searchOnlineUserPage(21474838, 100);
+        assertThat(intOverflowNoFilter.getRecords()).isEmpty();
+        assertThat(intOverflowNoFilter.getTotal()).isEqualTo(2L);
+        assertThat(intOverflowNoFilter.getCurrent()).isEqualTo(21474838L);
+        assertThat(intOverflowNoFilter.getSize()).isEqualTo(100L);
+        assertThat(intOverflowNoFilter.getPages()).isEqualTo(1L);
+
+        // 2. 条件过滤分支（OnlineUserQuery）：int 乘法溢出不抛 IndexOutOfBoundsException
+        OnlineUserQuery query = OnlineUserQuery.builder().tenantId("tenant-overflow").build();
+        PageResult<OnlineUser> intOverflowQuery = LoginHelper.searchOnlineUserPage(21474838, 100, query);
+        assertThat(intOverflowQuery.getRecords()).isEmpty();
+        assertThat(intOverflowQuery.getTotal()).isEqualTo(2L);
+        assertThat(intOverflowQuery.getCurrent()).isEqualTo(21474838L);
+        assertThat(intOverflowQuery.getSize()).isEqualTo(100L);
+        assertThat(intOverflowQuery.getPages()).isEqualTo(1L);
+
+        // 3. Integer.MAX_VALUE 极端组合
+        PageResult<OnlineUser> maxIntPage = LoginHelper.searchOnlineUserPage(Integer.MAX_VALUE, Integer.MAX_VALUE);
+        assertThat(maxIntPage.getRecords()).isEmpty();
+        assertThat(maxIntPage.getTotal()).isEqualTo(2L);
+        assertThat(maxIntPage.getCurrent()).isEqualTo((long) Integer.MAX_VALUE);
+        assertThat(maxIntPage.getSize()).isEqualTo(100L);
+        assertThat(maxIntPage.getPages()).isEqualTo(1L);
+
+        PageResult<OnlineUser> maxIntQuery = LoginHelper.searchOnlineUserPage(Integer.MAX_VALUE, Integer.MAX_VALUE, query);
+        assertThat(maxIntQuery.getRecords()).isEmpty();
+        assertThat(maxIntQuery.getTotal()).isEqualTo(2L);
+        assertThat(maxIntQuery.getPages()).isEqualTo(1L);
+
+        // 4. getOnlineUsers(long, long, keyword) 防止 (int) 强转回绕为第 1 页或负数
+        PageResult<OnlineUser> wrapToOne = LoginHelper.getOnlineUsers(4294967297L, 10L, null);
+        assertThat(wrapToOne.getRecords()).isEmpty();
+        assertThat(wrapToOne.getTotal()).isEqualTo(2L);
+        assertThat(wrapToOne.getCurrent()).isEqualTo(4294967297L);
+        assertThat(wrapToOne.getSize()).isEqualTo(10L);
+        assertThat(wrapToOne.getPages()).isEqualTo(1L);
+
+        PageResult<OnlineUser> wrapNegative = LoginHelper.getOnlineUsers("login", (long) Integer.MAX_VALUE + 1L, 10L, "overflow");
+        assertThat(wrapNegative.getRecords()).isEmpty();
+        assertThat(wrapNegative.getTotal()).isEqualTo(2L);
+        assertThat(wrapNegative.getCurrent()).isEqualTo((long) Integer.MAX_VALUE + 1L);
+        assertThat(wrapNegative.getPages()).isEqualTo(1L);
+
+        PageResult<OnlineUser> maxLong = LoginHelper.getOnlineUsers(Long.MAX_VALUE, Long.MAX_VALUE, null);
+        assertThat(maxLong.getRecords()).isEmpty();
+        assertThat(maxLong.getTotal()).isEqualTo(2L);
+        assertThat(maxLong.getCurrent()).isEqualTo(Long.MAX_VALUE);
+        assertThat(maxLong.getSize()).isEqualTo(100L);
+        assertThat(maxLong.getPages()).isEqualTo(1L);
+    }
+
+    @Test
+    @DisplayName("11. 多会话跨页按 loginTime 倒序确定性分页（覆盖无过滤与条件过滤入口）")
+    void testDefaultSortByLoginTimeDescAcrossPages() {
+        String token1 = loginWithExplicitTimes("sort-u1", "tenant-sort", "acct_1", "用户1", 1000L);
+        String token2 = loginWithExplicitTimes("sort-u2", "tenant-sort", "acct_2", "用户2", 5000L);
+        String token3 = loginWithExplicitTimes("sort-u3", "tenant-sort", "acct_3", "用户3", 3000L);
+        String token4 = loginWithExplicitTimes("sort-u4", "tenant-sort", "acct_4", "用户4", 2000L);
+        String token5 = loginWithExplicitTimes("sort-u5", "tenant-sort", "acct_5", "用户5", 4000L);
+
+        // 1. 无过滤默认分页：严格按 5000 -> 4000 -> 3000 -> 2000 -> 1000 跨页
+        PageResult<OnlineUser> page1 = LoginHelper.searchOnlineUserPage(1, 2);
+        assertThat(page1.getTotal()).isEqualTo(5L);
+        assertThat(page1.getRecords()).extracting(OnlineUser::getTokenValue)
+                .containsExactly(token2, token5);
+
+        PageResult<OnlineUser> page2 = LoginHelper.searchOnlineUserPage(2, 2);
+        assertThat(page2.getRecords()).extracting(OnlineUser::getTokenValue)
+                .containsExactly(token3, token4);
+
+        PageResult<OnlineUser> page3 = LoginHelper.searchOnlineUserPage(3, 2);
+        assertThat(page3.getRecords()).extracting(OnlineUser::getTokenValue)
+                .containsExactly(token1);
+
+        // 2. searchOnlineUsers 与 getOnlineUsers 同样遵循 loginTime 倒序
+        assertThat(LoginHelper.searchOnlineUsers(1, 3)).extracting(OnlineUser::getTokenValue)
+                .containsExactly(token2, token5, token3);
+        assertThat(LoginHelper.getOnlineUsers(1L, 3L, null).getRecords()).extracting(OnlineUser::getTokenValue)
+                .containsExactly(token2, token5, token3);
+
+        // 3. 条件过滤 OnlineUserQuery 跨页倒序一致
+        OnlineUserQuery tenantQuery = OnlineUserQuery.builder().tenantId("tenant-sort").build();
+        PageResult<OnlineUser> filteredPage1 = LoginHelper.searchOnlineUserPage(1, 2, tenantQuery);
+        assertThat(filteredPage1.getTotal()).isEqualTo(5L);
+        assertThat(filteredPage1.getRecords()).extracting(OnlineUser::getTokenValue)
+                .containsExactly(token2, token5);
+    }
+
+    @Test
+    @DisplayName("12. 同毫秒 tokenValue 升序确定性排序、loginTime 为 null 置后与 tokenSession 回退")
+    void testSameMillisTieBreakerNullLastAndTokenSessionFallback() {
+        String tieA = loginWithExplicitTimes("tie-u1", "tenant-tie", "tie_1", "同毫秒1", 9000L);
+        String tieB = loginWithExplicitTimes("tie-u2", "tenant-tie", "tie_2", "同毫秒2", 9000L);
+        List<String> expectedTieOrder = new ArrayList<>(Arrays.asList(tieA, tieB));
+        expectedTieOrder.sort(Comparator.naturalOrder());
+
+        // 构造 tokenSession.getCreateTime() 回退链路
+        LoginHelper.login(LoginUser.builder()
+                .userId("fallback-ts").tenantId("tenant-tie").userAccount("ts_user").userName("回退会话").build());
+        String tokenSessionFallback = StpUtil.getTokenValue();
+        clearUserAndTerminalCreateTime(tokenSessionFallback);
+        SaSession tokenSession = StpUtil.getTokenSessionByToken(tokenSessionFallback);
+        tokenSession.setCreateTime(6000L);
+        tokenSession.update();
+
+        // 构造无任何 createTime 的缺失时间会话（不得伪造为 System.currentTimeMillis()）
+        LoginHelper.login(LoginUser.builder()
+                .userId("null-time").tenantId("tenant-tie").userAccount("null_user").userName("缺失时间").build());
+        String nullTimeToken = StpUtil.getTokenValue();
+        clearUserAndTerminalCreateTime(nullTimeToken);
+
+        PageResult<OnlineUser> result = LoginHelper.searchOnlineUserPage(1, 10,
+                OnlineUserQuery.builder().tenantId("tenant-tie").build());
+        assertThat(result.getTotal()).isEqualTo(4L);
+        assertThat(result.getRecords()).extracting(OnlineUser::getTokenValue)
+                .containsExactly(expectedTieOrder.get(0), expectedTieOrder.get(1), tokenSessionFallback, nullTimeToken);
+        assertThat(result.getRecords().get(2).getLoginTime()).isEqualTo(6000L);
+        assertThat(result.getRecords().get(3).getLoginTime()).isNull();
+    }
+
+    @Test
+    @DisplayName("13. prioritizeTokenValue 置顶首页首位、翻页不重复、过滤隔离防越权及快速路径兼容")
+    void testPrioritizeTokenValueAndFilterIsolation() {
+        String oldestToken = loginWithExplicitTimes("pin-u1", "tenant-pin-a", "pin_old", "最早会话", 1000L);
+        String middleToken = loginWithExplicitTimes("pin-u2", "tenant-pin-a", "pin_mid", "中间会话", 2000L);
+        String newestToken = loginWithExplicitTimes("pin-u3", "tenant-pin-a", "pin_new", "最新会话", 3000L);
+        String otherTenantToken = loginWithExplicitTimes("pin-u4", "tenant-pin-b", "pin_other", "他租户会话", 9999L);
+
+        // 1. 将最早会话置顶至 page=1 首位，page=2 不重复且 total=3
+        OnlineUserQuery pinQuery = OnlineUserQuery.builder()
+                .tenantId("tenant-pin-a")
+                .prioritizeTokenValue("  " + oldestToken + "  ")
+                .build();
+        PageResult<OnlineUser> page1 = LoginHelper.searchOnlineUserPage(1, 2, pinQuery);
+        assertThat(page1.getTotal()).isEqualTo(3L);
+        assertThat(page1.getRecords()).extracting(OnlineUser::getTokenValue)
+                .containsExactly(oldestToken, newestToken);
+
+        PageResult<OnlineUser> page2 = LoginHelper.searchOnlineUserPage(2, 2, pinQuery);
+        assertThat(page2.getRecords()).extracting(OnlineUser::getTokenValue)
+                .containsExactly(middleToken);
+
+        // 2. 跨租户或不匹配关键字 / 不存在 token 绝不越权置顶
+        PageResult<OnlineUser> crossTenantPinned = LoginHelper.searchOnlineUserPage(1, 10,
+                OnlineUserQuery.builder().tenantId("tenant-pin-a").prioritizeTokenValue(otherTenantToken).build());
+        assertThat(crossTenantPinned.getTotal()).isEqualTo(3L);
+        assertThat(crossTenantPinned.getRecords()).extracting(OnlineUser::getTokenValue)
+                .doesNotContain(otherTenantToken)
+                .containsExactly(newestToken, middleToken, oldestToken);
+
+        PageResult<OnlineUser> invalidTokenPinned = LoginHelper.searchOnlineUserPage(1, 10,
+                OnlineUserQuery.builder().tenantId("tenant-pin-a").prioritizeTokenValue("non-existent-token").build());
+        assertThat(invalidTokenPinned.getTotal()).isEqualTo(3L);
+        assertThat(invalidTokenPinned.getRecords()).extracting(OnlineUser::getTokenValue)
+                .containsExactly(newestToken, middleToken, oldestToken);
+
+        // 3. 显式关闭倒序排序（快速路径）时，prioritizeTokenValue 依然将目标置顶第 1 页首位且翻页不重复
+        OnlineUserQuery fastPathPin = OnlineUserQuery.builder()
+                .sortByLoginTimeDesc(false)
+                .prioritizeTokenValue(oldestToken)
+                .build();
+        PageResult<OnlineUser> fastPage1 = LoginHelper.searchOnlineUserPage(1, 2, fastPathPin);
+        PageResult<OnlineUser> fastPage2 = LoginHelper.searchOnlineUserPage(2, 2, fastPathPin);
+        assertThat(fastPage1.getTotal()).isEqualTo(4L);
+        assertThat(fastPage1.getRecords().get(0).getTokenValue()).isEqualTo(oldestToken);
+        List<String> allFastTokens = new ArrayList<>();
+        fastPage1.getRecords().forEach(u -> allFastTokens.add(u.getTokenValue()));
+        fastPage2.getRecords().forEach(u -> allFastTokens.add(u.getTokenValue()));
+        assertThat(allFastTokens).containsExactlyInAnyOrder(oldestToken, middleToken, newestToken, otherTenantToken);
+    }
+
+    @Test
+    @DisplayName("14. maxScanLimit 守卫、窗口外 O(1) 置顶直查兜底、全局排序开关与 9 参构造兼容")
+    void testMaxScanLimitWindowFallbackGlobalSwitchAndCompatibility() {
+        List<String> mainTokens = new ArrayList<>();
+        for (int i = 1; i <= 10; i++) {
+            mainTokens.add(loginWithExplicitTimes("cap-main-" + i, "tenant-cap-main", "acct_" + i, "主租户" + i, 1000L * i));
+        }
+        String otherToken = loginWithExplicitTimes("cap-other", "tenant-cap-other", "acct_other", "其他租户", 99999L);
+
+        // 确定扫描窗口前 5 条之外的真实 token，保证覆盖“窗口外 O(1) 直查兜底”分支
+        List<String> rawOrder = StpUtil.getStpLogic().searchTokenValue("", 0, -1, true);
+        String prefix = StpUtil.getStpLogic().splicingKeyTokenValue("");
+        List<String> scanOrderedTokens = new ArrayList<>();
+        for (String raw : rawOrder) {
+            scanOrderedTokens.add(raw.startsWith(prefix) ? raw.substring(prefix.length()) : raw);
+        }
+        String outsideMainToken = scanOrderedTokens.stream()
+                .skip(5)
+                .filter(mainTokens::contains)
+                .findFirst()
+                .orElseThrow();
+        assertThat(scanOrderedTokens.subList(0, 5)).doesNotContain(outsideMainToken);
+
+        // 1. 无过滤默认排序受 maxScanLimit=5 守卫保护
+        PageResult<OnlineUser> cappedNoFilter = LoginHelper.searchOnlineUserPage(1, 20,
+                OnlineUserQuery.builder().maxScanLimit(5).build());
+        assertThat(cappedNoFilter.getTotal()).isLessThanOrEqualTo(5L);
+
+        // 2. 窗口外合法同租户 token 通过 O(1) 直查置顶到首位，且总条数不超限、不重复
+        PageResult<OnlineUser> fallbackPinned = LoginHelper.searchOnlineUserPage(1, 20,
+                OnlineUserQuery.builder()
+                        .tenantId("tenant-cap-main")
+                        .maxScanLimit(5)
+                        .prioritizeTokenValue(outsideMainToken)
+                        .build());
+        assertThat(fallbackPinned.getTotal()).isLessThanOrEqualTo(5L);
+        assertThat(fallbackPinned.getRecords()).isNotEmpty();
+        assertThat(fallbackPinned.getRecords().get(0).getTokenValue()).isEqualTo(outsideMainToken);
+        assertThat(fallbackPinned.getRecords().stream().map(OnlineUser::getTokenValue).distinct().count())
+                .isEqualTo(fallbackPinned.getRecords().size());
+
+        // 3. 即使 otherToken 在扫描窗口外，传入不匹配的 tenantId 过滤时绝不允许 O(1) 兜底绕过
+        PageResult<OnlineUser> fallbackGuarded = LoginHelper.searchOnlineUserPage(1, 20,
+                OnlineUserQuery.builder()
+                        .tenantId("tenant-cap-main")
+                        .maxScanLimit(5)
+                        .prioritizeTokenValue(otherToken)
+                        .build());
+        assertThat(fallbackGuarded.getRecords()).extracting(OnlineUser::getTokenValue)
+                .doesNotContain(otherToken);
+
+        // 4. 全局开关关闭默认倒序后走快速路径（总数完整），单次查询仍可显式开启排序
+        LoginHelper.setOnlineSessionDefaultSortByLoginTimeDesc(false);
+        assertThat(LoginHelper.isOnlineSessionDefaultSortByLoginTimeDesc()).isFalse();
+        LoginHelper.setOnlineSessionMaxScanLimit(5);
+        PageResult<OnlineUser> globalFastPath = LoginHelper.searchOnlineUserPage(1, 20);
+        assertThat(globalFastPath.getTotal()).isEqualTo(11L);
+
+        PageResult<OnlineUser> perQuerySortOverride = LoginHelper.searchOnlineUserPage(1, 20,
+                OnlineUserQuery.builder().sortByLoginTimeDesc(true).build());
+        assertThat(perQuerySortOverride.getTotal()).isEqualTo(5L);
+
+        // 5. 验证原 9 参构造器向后兼容及 hasNoFilterCriteria() 不被排序/置顶字段污染
+        OnlineUserQuery legacyCtor = new OnlineUserQuery(
+                "login", null, null, null, null, null, null, null, 50);
+        assertThat(legacyCtor.getMaxScanLimit()).isEqualTo(50);
+        assertThat(legacyCtor.getSortByLoginTimeDesc()).isNull();
+        assertThat(legacyCtor.getPrioritizeTokenValue()).isNull();
+        assertThat(legacyCtor.hasNoFilterCriteria()).isTrue();
+
+        OnlineUserQuery sortAndPinOnly = OnlineUserQuery.builder()
+                .sortByLoginTimeDesc(true)
+                .prioritizeTokenValue(outsideMainToken)
+                .build();
+        assertThat(sortAndPinOnly.hasNoFilterCriteria()).isTrue();
+    }
+
+    private String loginWithExplicitTimes(String userId, String tenantId, String account, String name, long createTime) {
+        LoginHelper.login(LoginUser.builder()
+                .userId(userId)
+                .tenantId(tenantId)
+                .userAccount(account)
+                .userName(name)
+                .build());
+        String token = StpUtil.getTokenValue();
+        Object loginId = StpUtil.getLoginIdByToken(token);
+        SaSession userSession = loginId != null ? StpUtil.getSessionByLoginId(loginId, false) : null;
+        if (userSession != null) {
+            userSession.setCreateTime(createTime);
+            SaTerminalInfo term = userSession.getTerminal(token);
+            if (term != null) {
+                term.setCreateTime(createTime);
+            }
+            userSession.update();
+        }
+        return token;
+    }
+
+    private void clearUserAndTerminalCreateTime(String token) {
+        Object loginId = StpUtil.getLoginIdByToken(token);
+        SaSession userSession = loginId != null ? StpUtil.getSessionByLoginId(loginId, false) : null;
+        if (userSession != null) {
+            userSession.setCreateTime(0L);
+            for (SaTerminalInfo term : userSession.terminalListCopy()) {
+                term.setCreateTime(0L);
+            }
+            userSession.update();
+        }
     }
 }

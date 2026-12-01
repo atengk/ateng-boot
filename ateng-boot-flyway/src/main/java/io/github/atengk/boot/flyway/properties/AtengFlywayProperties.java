@@ -73,6 +73,12 @@ public class AtengFlywayProperties {
     private PlaceholderProperties placeholder = new PlaceholderProperties();
 
     /**
+     * 迁移路径 {@code {vendor}} 方言解析增强配置（显式覆写、H2 兼容模式推导与方言别名映射）
+     */
+    @NestedConfigurationProperty
+    private VendorProperties vendor = new VendorProperties();
+
+    /**
      * 多数据源路由过滤治理配置
      */
     @NestedConfigurationProperty
@@ -269,6 +275,28 @@ public class AtengFlywayProperties {
     }
 
     /**
+     * 迁移路径 {@code {vendor}} 方言解析增强配置
+     */
+    @Data
+    public static class VendorProperties {
+
+        /**
+         * 全局显式方言覆写值（非空白时最高优先级替代自动探测，低于数据源目标级 vendor 覆写）
+         */
+        private String override;
+
+        /**
+         * 是否根据 H2 JDBC URL 中的 MODE=... 参数自动推导目标兼容方言（默认 false 保持向后兼容）
+         */
+        private boolean resolveH2CompatibilityMode = false;
+
+        /**
+         * 方言别名映射（大小写不敏感键匹配，例如 mariadb -> mysql、kingbase -> postgresql、dm -> oracle）
+         */
+        private Map<String, String> aliases = new LinkedHashMap<>();
+    }
+
+    /**
      * 多数据源目标路由排除与主从屏蔽配置
      */
     @Data
@@ -305,6 +333,11 @@ public class AtengFlywayProperties {
          * 独立脚本扫描路径列表（未配置时按目标标识隔离为 classpath:db/migration/{dsKey}）
          */
         private List<String> locations;
+
+        /**
+         * 独立方言标识覆写（非空白时替代全局 vendor.override 与自动探测）
+         */
+        private String vendor;
 
         /**
          * 独立迁移历史记录表名（为空时继承 spring.flyway.table）

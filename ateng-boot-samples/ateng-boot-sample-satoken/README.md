@@ -36,6 +36,7 @@
 | **透明剥离读取用户ID** | `AuthSessionController` | `GET /sample/satoken/auth/user-id` | `curl "http://localhost:8080/sample/satoken/auth/user-id" -H "satoken: <TOKEN>"` |
 | **获取当前租户上下文** | `AuthSessionController` | `GET /sample/satoken/auth/current-tenant` | `curl "http://localhost:8080/sample/satoken/auth/current-tenant" -H "satoken: <TOKEN>"` |
 | **校验登录态** | `AuthSessionController` | `GET /sample/satoken/auth/check-login` | `curl "http://localhost:8080/sample/satoken/auth/check-login" -H "satoken: <TOKEN>"` |
+| **查询令牌生效超时策略快照** | `AuthSessionController` | `GET /sample/satoken/auth/token-policy` | `curl "http://localhost:8080/sample/satoken/auth/token-policy" -H "satoken: <TOKEN>"` |
 | **主动续期会话 Token** | `AuthSessionController` | `POST /sample/satoken/auth/renew-timeout` | `curl -X POST "http://localhost:8080/sample/satoken/auth/renew-timeout?timeoutSeconds=3600&loginType=login" -H "satoken: <TOKEN>"` |
 | **签发短效临时业务令牌** | `AuthSessionController` | `POST /sample/satoken/auth/temp-token/issue` | `curl -X POST "http://localhost:8080/sample/satoken/auth/temp-token/issue" -H "satoken: <TOKEN>" -H "Content-Type: application/json" -d '{"bizScene":"FILE_DOWNLOAD","resourceId":"doc-2026","resourceName":"季度审计报告.pdf","timeoutSeconds":300}'` |
 | **匿名核验临时业务令牌** | `AuthSessionController` | `GET /sample/satoken/auth/temp-token/verify` | `curl "http://localhost:8080/sample/satoken/auth/temp-token/verify?token=<TEMP_TOKEN>"` |
@@ -69,7 +70,7 @@
 | **管理员紧急解锁账号** | `LoginDefenseController` | `POST /sample/satoken/defense/unlock-account` | `curl -X POST "http://localhost:8080/sample/satoken/defense/unlock-account?account=audit_operator_01&tenantId=tenant-a&loginType=admin"` |
 | **管理员解除客户端IP熔断** | `LoginDefenseController` | `POST /sample/satoken/defense/unlock-ip` | `curl -X POST "http://localhost:8080/sample/satoken/defense/unlock-ip?clientIp=198.51.100.66"` |
 | **在线会话总数统计(含loginType)** | `OnlineSessionController` | `GET /sample/satoken/online/count` | `curl "http://localhost:8080/sample/satoken/online/count?loginType=login"` |
-| **条件游标分页检索在线会话(租户/CIDR IP)** | `OnlineSessionController` | `GET /sample/satoken/online/page` | `curl "http://localhost:8080/sample/satoken/online/page?loginType=admin&tenantId=tenant-a&loginIp=10.10.5.0/24&page=1&size=10"` |
+| **条件游标分页检索在线会话(租户/CIDR/倒序置顶)** | `OnlineSessionController` | `GET /sample/satoken/online/page` | `curl "http://localhost:8080/sample/satoken/online/page?loginType=admin&tenantId=tenant-a&loginIp=10.10.5.0/24&prioritizeTokenValue=<TOKEN>&sortByLoginTimeDesc=true&page=1&size=10"` |
 | **按Token查询在线会话及归属租户** | `OnlineSessionController` | `GET /sample/satoken/online/token-info` | `curl "http://localhost:8080/sample/satoken/online/token-info?tokenValue=<TOKEN>&loginType=admin"` |
 | **跨租户防越权强退指定Token** | `OnlineSessionController` | `POST /sample/satoken/online/kickout-token-for-tenant` | `curl -X POST "http://localhost:8080/sample/satoken/online/kickout-token-for-tenant?tokenValue=<TOKEN>&expectedTenantId=tenant-a&loginType=admin"` |
 | **跨租户防越权注销指定Token** | `OnlineSessionController` | `POST /sample/satoken/online/logout-token-for-tenant` | `curl -X POST "http://localhost:8080/sample/satoken/online/logout-token-for-tenant?tokenValue=<TOKEN>&expectedTenantId=tenant-a&loginType=admin"` |

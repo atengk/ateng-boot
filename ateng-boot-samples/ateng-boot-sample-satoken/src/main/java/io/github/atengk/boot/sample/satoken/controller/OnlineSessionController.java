@@ -48,19 +48,21 @@ public class OnlineSessionController {
     }
 
     /**
-     * 分页检索在线用户列表（支持多租户精确隔离、CIDR IP/设备条件检索与增量游标 SCAN 分页切片）
+     * 分页检索在线用户列表（支持多租户精确隔离、CIDR IP/设备条件检索、默认登录时间倒序与可选置顶）
      *
-     * @param loginType    账号体系类型标识（可选，默认主体系）
-     * @param tenantId     归属租户标识（可选，精确过滤）
-     * @param keyword      模糊匹配关键字（账号、用户名、用户 ID、Token）
-     * @param userId       用户唯一标识（精确过滤）
-     * @param userAccount  登录账号（模糊过滤）
-     * @param userName     用户姓名（模糊过滤）
-     * @param loginDevice  终端设备类型（如 PC / APP）
-     * @param loginIp      登录客户端 IP 或 CIDR 网段（如 10.10.5.0/24）
-     * @param maxScanLimit 单次条件检索最大扫描上限覆盖值（可选）
-     * @param page         当前页码
-     * @param size         每页记录数
+     * @param loginType            账号体系类型标识（可选，默认主体系）
+     * @param tenantId             归属租户标识（可选，精确过滤）
+     * @param keyword              模糊匹配关键字（账号、用户名、用户 ID、Token）
+     * @param userId               用户唯一标识（精确过滤）
+     * @param userAccount          登录账号（模糊过滤）
+     * @param userName             用户姓名（模糊过滤）
+     * @param loginDevice          终端设备类型（如 PC / APP）
+     * @param loginIp              登录客户端 IP 或 CIDR 网段（如 10.10.5.0/24）
+     * @param maxScanLimit         单次条件检索最大扫描上限覆盖值（可选）
+     * @param sortByLoginTimeDesc  是否按登录时间倒序排列（可选，为空时跟随全局默认配置）
+     * @param prioritizeTokenValue 需要置顶展示在第一页首位的 Token 凭据（可选，仍严格受过滤条件约束）
+     * @param page                 当前页码
+     * @param size                 每页记录数
      * @return 分页结果
      */
     @GetMapping("/page")
@@ -74,6 +76,8 @@ public class OnlineSessionController {
             @RequestParam(value = "loginDevice", required = false) String loginDevice,
             @RequestParam(value = "loginIp", required = false) String loginIp,
             @RequestParam(value = "maxScanLimit", required = false) Integer maxScanLimit,
+            @RequestParam(value = "sortByLoginTimeDesc", required = false) Boolean sortByLoginTimeDesc,
+            @RequestParam(value = "prioritizeTokenValue", required = false) String prioritizeTokenValue,
             @RequestParam(value = "page", defaultValue = "1") int page,
             @RequestParam(value = "size", defaultValue = "10") int size) {
         OnlineUserQuery query = OnlineUserQuery.builder()
@@ -86,14 +90,10 @@ public class OnlineSessionController {
                 .loginDevice(loginDevice)
                 .loginIp(loginIp)
                 .maxScanLimit(maxScanLimit)
+                .sortByLoginTimeDesc(sortByLoginTimeDesc)
+                .prioritizeTokenValue(prioritizeTokenValue)
                 .build();
-        if (!query.hasNoFilterCriteria()) {
-            return Result.success(LoginHelper.searchOnlineUserPage(loginType, query, page, size));
-        }
-        if (loginType != null && !loginType.isBlank()) {
-            return Result.success(LoginHelper.searchOnlineUserPage(loginType, keyword, page, size));
-        }
-        return Result.success(LoginHelper.searchOnlineUserPage(keyword, page, size));
+        return Result.success(LoginHelper.searchOnlineUserPage(loginType, query, page, size));
     }
 
     /**

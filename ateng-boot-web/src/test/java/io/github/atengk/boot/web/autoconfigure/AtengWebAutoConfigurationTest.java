@@ -125,6 +125,23 @@ class AtengWebAutoConfigurationTest {
     }
 
     @Test
+    @DisplayName("支持绑定 ateng.boot.web.slow-request.skip-download-responses 与 skip-content-types 属性至 SlowRequestFilter")
+    void shouldBindSlowRequestDownloadProperties() {
+        contextRunner.withPropertyValues(
+                        "ateng.boot.web.slow-request.skip-download-responses=false",
+                        "ateng.boot.web.slow-request.skip-content-types[0]=application/vnd.custom-export"
+                )
+                .run(context -> {
+                    org.springframework.boot.web.servlet.FilterRegistrationBean<?> registration =
+                            context.getBean("slowRequestFilterRegistration", org.springframework.boot.web.servlet.FilterRegistrationBean.class);
+                    io.github.atengk.boot.web.filter.SlowRequestFilter filter =
+                            (io.github.atengk.boot.web.filter.SlowRequestFilter) registration.getFilter();
+                    assertThat(filter.isSkipDownloadResponses()).isFalse();
+                    assertThat(filter.getSkipContentTypes()).containsExactly("application/vnd.custom-export");
+                });
+    }
+
+    @Test
     @DisplayName("默认配置下不装配 PayloadLoggingFilter 注册器")
     void shouldNotAutoConfigurePayloadLoggingFilterByDefault() {
         contextRunner.run(context -> {

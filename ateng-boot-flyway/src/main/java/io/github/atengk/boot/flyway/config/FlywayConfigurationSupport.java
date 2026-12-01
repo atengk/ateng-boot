@@ -17,15 +17,19 @@ import org.springframework.boot.autoconfigure.flyway.FlywayConfigurationCustomiz
 import org.springframework.boot.autoconfigure.flyway.FlywayProperties;
 import org.springframework.boot.jdbc.DatabaseDriver;
 import org.springframework.core.io.ResourceLoader;
+import org.springframework.jdbc.datasource.AbstractDriverBasedDataSource;
 import org.springframework.jdbc.support.JdbcUtils;
 import org.springframework.util.CollectionUtils;
+import org.springframework.util.ReflectionUtils;
 import org.springframework.util.StringUtils;
 
 import javax.sql.DataSource;
+import java.lang.reflect.Method;
 import java.nio.charset.Charset;
 import java.sql.DatabaseMetaData;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.regex.Matcher;
@@ -46,6 +50,7 @@ public final class FlywayConfigurationSupport {
 
     private static final Logger log = LoggerFactory.getLogger(FlywayConfigurationSupport.class);
     private static final String VENDOR_PLACEHOLDER = "{vendor}";
+    private static final Pattern H2_MODE_PATTERN = Pattern.compile("(?i)(?:^|[;&?])MODE=([a-zA-Z0-9_-]+)");
     private static final Pattern URI_USER_INFO_PATTERN = Pattern.compile("(://[^:/@\\s]*:)([^@/\\s]+)(@)");
     private static final Pattern KEY_VALUE_SECRET_PATTERN = Pattern.compile("(?i)\\b(password|pwd|secret|token|accessKey|secretKey)\\s*=\\s*([^;&\\s,)']+)");
     private static final Pattern JDBC_QUERY_USER_PATTERN = Pattern.compile("(?i)([?&;]\\s*(?:user|username)\\s*=\\s*)([^;&\\s,)']+)");
@@ -132,7 +137,7 @@ public final class FlywayConfigurationSupport {
             );
         }
 
-        applyProperties(configuration, flywayProperties, dsToUse, safetyGuard);
+        applyProperties(configuration, target, flywayProperties, atengProperties, dsToUse, safetyGuard);
         applyTargetOverridesAndPlaceholders(configuration, target, dsToUse, flywayProperties, atengProperties);
 
         if (!CollectionUtils.isEmpty(javaMigrations)) {
@@ -166,10 +171,12 @@ public final class FlywayConfigurationSupport {
                                                             AtengFlywayProperties atengProps) {
         AtengFlywayProperties.DataSourceMigrationProperties override = target.getMigrationConfig();
         String fallbackUrl = resolveFallbackUrl(target, globalProps);
+        AtengFlywayProperties.VendorProperties vendorProperties = atengProps != null ? atengProps.getVendor() : null;
+        String targetVendor = override != null ? override.getVendor() : null;
 
         List<String> targetLocations = resolveTargetSpecificLocations(target, override, atengProps);
         if (!CollectionUtils.isEmpty(targetLocations)) {
-            List<String> resolved = resolveLocations(targetLocations, dataSource, fallbackUrl);
+            List<String> resolved = resolveLocations(targetLocations, dataSource, fallbackUrl, vendorProperties, targetVendor);
             if (!CollectionUtils.isEmpty(resolved)) {
                 configuration.locations(resolved.toArray(new String[0]));
             }
@@ -293,14 +300,23 @@ public final class FlywayConfigurationSupport {
     }
 
     private static void applyProperties(FluentConfiguration configuration,
+                                        MigrationTarget target,
                                         FlywayProperties properties,
+                                        AtengFlywayProperties atengProperties,
                                         DataSource dataSource,
                                         ProductionSafetyGuard safetyGuard) {
         if (properties == null) {
             return;
         }
         configuration.failOnMissingLocations(properties.isFailOnMissingLocations());
-        List<String> resolvedLocations = resolveLocations(properties.getLocations(), dataSource, properties.getUrl());
+        String fallbackUrl = resolveFallbackUrl(target, properties);
+        AtengFlywayProperties.VendorProperties vendorProperties =
+                atengProperties != null ? atengProperties.getVendor() : null;
+        String targetVendor = target != null && target.getMigrationConfig() != null
+                ? target.getMigrationConfig().getVendor()
+                : null;
+        List<String> resolvedLocations = resolveLocations(
+                properties.getLocations(), dataSource, fallbackUrl, vendorProperties, targetVendor);
         if (!CollectionUtils.isEmpty(resolvedLocations)) {
             configuration.locations(resolvedLocations.toArray(new String[0]));
         }
@@ -438,6 +454,24 @@ public final class FlywayConfigurationSupport {
      * @return 解析后的路径列表
      */
     public static List<String> resolveLocations(List<String> locations, DataSource dataSource, String fallbackUrl) {
+        return resolveLocations(locations, dataSource, fallbackUrl, null, null);
+    }
+
+    /**
+     * 解析路径中的 {@code {vendor}} 占位符（支持目标/全局显式覆写、H2 兼容模式推导、国产库识别与方言别名映射）
+     *
+     * @param locations            原始路径列表
+     * @param dataSource           目标数据源（可为 null）
+     * @param fallbackUrl          备选 JDBC URL（可为 null）
+     * @param vendorProperties     方言解析增强配置（可为 null）
+     * @param targetVendorOverride 数据源目标级显式方言覆写（可为 null）
+     * @return 解析后的路径列表
+     */
+    public static List<String> resolveLocations(List<String> locations,
+                                                DataSource dataSource,
+                                                String fallbackUrl,
+                                                AtengFlywayProperties.VendorProperties vendorProperties,
+                                                String targetVendorOverride) {
         if (CollectionUtils.isEmpty(locations)) {
             return locations;
         }
@@ -445,11 +479,10 @@ public final class FlywayConfigurationSupport {
         if (!hasVendor) {
             return locations;
         }
-        DatabaseDriver driver = resolveDatabaseDriver(dataSource, fallbackUrl);
-        if (driver == DatabaseDriver.UNKNOWN) {
+        String vendorId = resolveVendorId(dataSource, fallbackUrl, vendorProperties, targetVendorOverride);
+        if (!StringUtils.hasText(vendorId)) {
             return locations;
         }
-        String vendorId = driver.getId();
         return locations.stream()
                 .filter(Objects::nonNull)
                 .map(loc -> loc.replace(VENDOR_PLACEHOLDER, vendorId))
@@ -475,22 +508,150 @@ public final class FlywayConfigurationSupport {
                 .replaceAll("$1" + quotedMask);
     }
 
-    private static DatabaseDriver resolveDatabaseDriver(DataSource dataSource, String fallbackUrl) {
+    private static String resolveVendorId(DataSource dataSource,
+                                          String fallbackUrl,
+                                          AtengFlywayProperties.VendorProperties vendorProperties,
+                                          String targetVendorOverride) {
+        if (StringUtils.hasText(targetVendorOverride)) {
+            return targetVendorOverride.trim().toLowerCase(Locale.ROOT);
+        }
+        if (vendorProperties != null && StringUtils.hasText(vendorProperties.getOverride())) {
+            return vendorProperties.getOverride().trim().toLowerCase(Locale.ROOT);
+        }
+        String jdbcUrl = extractJdbcUrl(dataSource, fallbackUrl);
+        String rawVendor = detectRawVendor(jdbcUrl, vendorProperties);
+        if (!StringUtils.hasText(rawVendor)) {
+            log.warn("迁移路径包含 {vendor} 占位符但未能识别数据库方言（可配置 ateng.boot.flyway.vendor.override 或 aliases）: url={}",
+                    sanitizeSensitiveText(jdbcUrl));
+            return null;
+        }
+        return applyVendorAlias(rawVendor, vendorProperties);
+    }
+
+    private static String extractJdbcUrl(DataSource dataSource, String fallbackUrl) {
         if (dataSource != null) {
+            String configuredUrl = extractConfiguredJdbcUrl(dataSource);
+            if (StringUtils.hasText(configuredUrl)) {
+                return configuredUrl;
+            }
             try {
                 String url = JdbcUtils.extractDatabaseMetaData(dataSource, DatabaseMetaData::getURL);
-                DatabaseDriver driver = DatabaseDriver.fromJdbcUrl(url);
-                if (driver != DatabaseDriver.UNKNOWN) {
-                    return driver;
+                if (StringUtils.hasText(url)) {
+                    // H2 DatabaseMetaData#getURL 会剥离 ;MODE=... 参数，若备选 URL 保留了 H2 MODE 参数则优先采用
+                    if (StringUtils.hasText(fallbackUrl)
+                            && url.toLowerCase(Locale.ROOT).startsWith("jdbc:h2:")
+                            && !H2_MODE_PATTERN.matcher(url).find()
+                            && H2_MODE_PATTERN.matcher(fallbackUrl).find()) {
+                        return fallbackUrl;
+                    }
+                    return url;
                 }
             } catch (Exception e) {
-                log.warn("通过 DataSource 探测数据库方言失败，将尝试回退排查备选 JDBC URL: {}",
+                log.warn("通过 DataSource 提取 JDBC URL 失败，将回退排查备选 JDBC URL: {}",
                         sanitizeSensitiveText(e.getMessage()));
             }
         }
-        if (StringUtils.hasText(fallbackUrl)) {
-            return DatabaseDriver.fromJdbcUrl(fallbackUrl);
+        return StringUtils.hasText(fallbackUrl) ? fallbackUrl : null;
+    }
+
+    private static String extractConfiguredJdbcUrl(DataSource dataSource) {
+        DataSource unwrapped = TargetRoutingSupport.unwrapBasicProxy(dataSource);
+        if (unwrapped == null) {
+            return null;
         }
-        return DatabaseDriver.UNKNOWN;
+        if (unwrapped instanceof AbstractDriverBasedDataSource driverBased) {
+            String url = driverBased.getUrl();
+            if (StringUtils.hasText(url)) {
+                return url.trim();
+            }
+        }
+        for (String methodName : List.of("getJdbcUrl", "getUrl")) {
+            Method method = ReflectionUtils.findMethod(unwrapped.getClass(), methodName);
+            if (method != null && method.getParameterCount() == 0 && String.class.equals(method.getReturnType())) {
+                try {
+                    ReflectionUtils.makeAccessible(method);
+                    Object result = ReflectionUtils.invokeMethod(method, unwrapped);
+                    if (result instanceof String url && StringUtils.hasText(url)) {
+                        return url.trim();
+                    }
+                } catch (Exception ignored) {
+                    // 部分连接池包装类在未初始化时可能拒绝读取，继续回退至 DatabaseMetaData
+                }
+            }
+        }
+        return null;
+    }
+
+    private static String detectRawVendor(String jdbcUrl, AtengFlywayProperties.VendorProperties vendorProperties) {
+        if (!StringUtils.hasText(jdbcUrl)) {
+            return null;
+        }
+        DatabaseDriver driver = DatabaseDriver.fromJdbcUrl(jdbcUrl);
+        if (driver == DatabaseDriver.H2) {
+            if (vendorProperties != null && vendorProperties.isResolveH2CompatibilityMode()) {
+                return resolveH2CompatibleVendor(jdbcUrl);
+            }
+            return driver.getId();
+        }
+        if (driver != DatabaseDriver.UNKNOWN) {
+            return driver.getId();
+        }
+        return detectCustomVendorFromJdbcUrl(jdbcUrl);
+    }
+
+    private static String resolveH2CompatibleVendor(String jdbcUrl) {
+        Matcher matcher = H2_MODE_PATTERN.matcher(jdbcUrl);
+        if (!matcher.find()) {
+            return DatabaseDriver.H2.getId();
+        }
+        String mode = matcher.group(1).trim().toLowerCase(Locale.ROOT);
+        return switch (mode) {
+            case "mysql" -> "mysql";
+            case "postgresql", "postgres" -> "postgresql";
+            case "mariadb" -> "mariadb";
+            case "oracle" -> "oracle";
+            case "mssqlserver", "sqlserver" -> "sqlserver";
+            case "db2" -> "db2";
+            case "derby" -> "derby";
+            default -> DatabaseDriver.H2.getId();
+        };
+    }
+
+    private static String detectCustomVendorFromJdbcUrl(String jdbcUrl) {
+        String lower = jdbcUrl.trim().toLowerCase(Locale.ROOT);
+        if (lower.startsWith("jdbc:dm:")) {
+            return "dm";
+        }
+        if (lower.startsWith("jdbc:kingbase8:") || lower.startsWith("jdbc:kingbase:")) {
+            return "kingbase";
+        }
+        if (lower.startsWith("jdbc:opengauss:")) {
+            return "opengauss";
+        }
+        if (lower.startsWith("jdbc:oceanbase:")) {
+            return "oceanbase";
+        }
+        if (lower.startsWith("jdbc:highgo:")) {
+            return "highgo";
+        }
+        if (lower.startsWith("jdbc:oscar:")) {
+            return "oscar";
+        }
+        return null;
+    }
+
+    private static String applyVendorAlias(String rawVendor, AtengFlywayProperties.VendorProperties vendorProperties) {
+        String normalized = rawVendor.trim().toLowerCase(Locale.ROOT);
+        if (vendorProperties == null || CollectionUtils.isEmpty(vendorProperties.getAliases())) {
+            return normalized;
+        }
+        for (Map.Entry<String, String> entry : vendorProperties.getAliases().entrySet()) {
+            if (StringUtils.hasText(entry.getKey())
+                    && entry.getKey().trim().equalsIgnoreCase(normalized)
+                    && StringUtils.hasText(entry.getValue())) {
+                return entry.getValue().trim().toLowerCase(Locale.ROOT);
+            }
+        }
+        return normalized;
     }
 }

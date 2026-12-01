@@ -9,7 +9,7 @@
 _Avoid_: LogFilter, TraceInterceptor, MDCFilter
 
 **GlobalExceptionHandler**:
-捕获控制器抛出的各类已知业务异常与未知系统异常，将其安全转译为统一 Result 结构并对内部敏感错误做生产脱敏的切面处理器。
+捕获 MVC 请求解析、路由分发与控制器执行全过程抛出的已知业务异常、协议与传输异常及未知系统异常，将其统一转译为标准 Result 结构并对内部错误做生产脱敏的全局切面处理器。
 _Avoid_: ExceptionAdvice, ErrorHandler, WebExceptionHandler
 
 **JacksonCustomizer**:
@@ -105,15 +105,15 @@ _Avoid_: Request Timeout, Slow Query, Latency Monitor
 _Avoid_: BodyCacheFilter, ReReadFilter, RequestWrapperFilter
 
 **OperateLog**:
-声明式企业级操作审计注解，声明于 Controller 方法上，定义模块、操作类型、业务描述与敏感参数排除（自动叠加 `ateng.boot.web.operate-log.default-exclude-params` 全局 11 项默认脱敏基线，支持嵌套对象与集合忽略大小写递归掩码）。
+声明式企业级操作审计注解，声明于 Controller 类或方法上，定义模块、操作类型、业务描述、敏感参数排除（自动叠加 `ateng.boot.web.operate-log.default-exclude-params` 全局 11 项默认脱敏基线）及请求 URL 采集策略（`urlStrategy`，默认 `OperateLogUrlStrategy.DEFAULT` 继承全局配置）。
 _Avoid_: OperationLog, SysLog, UserLog, ActionLog
 
 **OperateLogAspect**:
-基于 AOP 环绕拦截的结构化操作审计切面，在异步派发前于请求线程同步采集四维全链路上下文与净化限长后的 `User-Agent` / 解析结果（委托 Core `UserAgentUtil`，受 `OperateLogProperties` 开关与最大长度约束），并在出参联动视图脱敏（守卫 ADR-0012 内存真明文）。
+基于 AOP 环绕拦截的结构化操作审计切面，在异步派发前于请求线程同步采集四维全链路上下文、按四阶优先级（方法注解 > 类级注解 > 全局 `templateUrls` > 全局 `urlStrategy`）并经 `OperateLogUrlCustomizer` 解析后的请求 URL，以及净化限长后的 `User-Agent` / 解析结果，并在出参联动视图脱敏（守卫 ADR-0012 内存真明文）。
 _Avoid_: SysLogAspect, AuditAspect, ActionAspect
 
 **OperateLogProperties**:
-定义于 `WebProperties.OperateLogProperties`（前缀 `ateng.boot.web.operate-log`）的操作审计强类型配置属性组，统管总开关（`enabled`）、11 项默认脱敏基线（`defaultExcludeParams`）及同步客户端 UA 采集与解析防御参数（`collectUserAgent`、`parseUserAgent`、`userAgentMaxLength`）。
+定义于 `WebProperties.OperateLogProperties`（前缀 `ateng.boot.web.operate-log`）的操作审计强类型配置属性组，统管总开关（`enabled`）、11 项默认脱敏基线（`defaultExcludeParams`）、URL 采集策略与 Ant 路径模板规则（`urlStrategy`、`templateUrls`）及同步客户端 UA 采集与解析防御参数（`collectUserAgent`、`parseUserAgent`、`userAgentMaxLength`）。
 _Avoid_: AuditProperties, LogAspectProperties, OperateLogConfig
 
 **OperateLogStorageProvider**:
@@ -125,8 +125,12 @@ _Avoid_: AuditStore, LogStorage, OperateLogDao, AuditStorageProvider, OperateLog
 _Avoid_: GracefulShutdownManager, PreStopHandler, DrainService
 
 **SlowRequestFilter**:
-长耗时慢请求性能主动告警过滤器，出口统计耗时、智能放行 WebSocket/SSE/下载长连接并输出单行全链路 WARN 告警。
+长耗时慢请求性能主动告警过滤器，出口统计耗时、智能放行 WebSocket/SSE/异步长连接及附件下载/Excel/CSV 等导出响应（同时防止 JSON 错误回落响应被请求头 `Accept` 遮蔽），并输出单行全链路 WARN 告警。
 _Avoid_: SlowFilter, LatencyFilter, RequestTimeoutFilter
+
+**SlowRequestProperties**:
+定义于 `WebProperties.SlowRequestProperties`（前缀 `ateng.boot.web.slow-request`）的慢请求监控强类型配置属性组，统管开关（`enabled`）、慢请求判定阈值（`threshold`）、白名单路径（`excludeUrls`）、下载响应跳过开关（`skipDownloadResponses`）与扩展跳过媒体类型列表（`skipContentTypes`）。
+_Avoid_: SlowRequestConfig, SlowFilterProperties
 
 **PayloadLoggingFilter**:
 HTTP 请求与响应双向安全采样日志过滤器，内建 MIME 过滤、强类型截断、凭据正则脱敏与单行聚合输出。
@@ -261,7 +265,7 @@ _Avoid_: LocalRateLimiterStore, MemoryRateLimiterStore
 _Avoid_: DistributedRedisRateLimiter, RedisLimitStore
 
 **RedissonRateLimiterStore**:
-基于 RedissonClient RRateLimiter 原生分布式令牌桶的限流存储实现（Tier 1 最高优先级）。
+基于 RedissonClient RRateLimiter 原生分布式令牌桶的限流存储实现（Tier 1 最高优先级），在令牌判定后异步刷新键族空闲过期时间（Idle TTL），防止动态 IP/用户键长期滞留。
 _Avoid_: RedissonLimitStore, DistributedRedissonStore
 
 **AtengRateLimiterAutoConfiguration**:
@@ -305,7 +309,7 @@ Jackson 字符串反序列化器，在 JSON 请求体反序列化为对象属性
 _Avoid_: JsonXssCleaner, XssDeserializer, StringCleanDeserializer
 
 **ApiSignAspect**:
-基于 AOP 环绕拦截的 API 数据签名防篡改切面，解析 @ApiSign 契约，调用 ApiSigner 实施双向或单向验签与加签控制。
+基于 AOP 环绕拦截的 API 数据签名防篡改切面，解析 @ApiSign 契约，调用 ApiSigner 实施双向或单向验签与加签控制；并与 `ApiCryptoFilter` 协同支持 `Encrypt-then-Sign`（入站由过滤器前置对原始密文验签并标记防重复，出站挂起待响应加密完成后对最终密文计算签名）。
 _Avoid_: SignAspect, SignatureAspect, DataSignAspect
 
 **DocDetectionHelper**:
@@ -313,7 +317,7 @@ OpenAPI/Swagger 接口文档暴露探测辅助工具，用于应用启动就绪�
 _Avoid_: SwaggerHelper, DocUtil, OpenApiDetector
 
 **ContentCachingCondition**:
-通用请求体可重读过滤器装配条件评估器，当开启 API 加签验签（`ateng.boot.web.sign.enabled=true`）或开启 Payload 采样日志（`ateng.boot.web.payload-log.enabled=true`）时按需激活 `ContentCachingFilter`，关闭时保持零包装开销。
+通用请求体可重读过滤器装配条件评估器，当开启 API 加签验签（`ateng.boot.web.sign.enabled=true`）、开启 API 传输层加解密（`ateng.boot.web.crypto.enabled=true`）或开启 Payload 采样日志（`ateng.boot.web.payload-log.enabled=true`）时按需激活 `ContentCachingFilter`，关闭时保持零包装开销。
 _Avoid_: BodyCacheCondition, CachingSwitchCondition
 
 **DrainResult**:
@@ -335,6 +339,18 @@ _Avoid_: ConsoleAuditStore, Slf4jOperateLogDao, FallbackAuditStorage
 **OperateLogEvent**:
 跨模块复用自 `io.github.atengk.boot.core.audit.OperateLogEvent` 的 Spring 应用事件载体，由 `OperateLogAspect` 在同步调用或 `@Async` 受管异步投递阶段协同发布，供进程内多个监听器按事件机制订阅消费 `OperateLogModel`。
 _Avoid_: AuditLogEvent, OperationRecordEvent, WebOperateEvent
+
+**OperateLogUrlStrategy**:
+操作审计请求 URL 采集策略枚举，定义注解继承占位（`DEFAULT`）、原始请求路径（`RAW_URI`，全局默认）与 Spring MVC 路由模板（`BEST_MATCHING_PATTERN`，缺失时安全回退 `RAW_URI`）。
+_Avoid_: UrlCollectMode, AuditUrlType, RequestUrlMode
+
+**OperateLogUrlContext**:
+传递给 `OperateLogUrlCustomizer` 的不可变 URL 定制上下文契约，承载请求对象、目标方法、`@OperateLog` 注解、生效策略、原始 URI、匹配路由模板及策略初步解析结果。
+_Avoid_: UrlSanitizeContext, AuditUrlPayload
+
+**OperateLogUrlCustomizer**:
+操作审计请求 URL 轻量后置定制 `@FunctionalInterface` SPI，支持多个 Bean 按 `@Order` 顺次链式执行，允许宿主按 `OperateLogUrlContext` 对审计 `requestUrl` 实施自定义路径参数掩码或规整；执行异常或返回 `null` 时按 Fail-Safe 原则记录告警并回退既定解析值。
+_Avoid_: OperateLogUrlSanitizer, UrlMasker, AuditUrlResolver
 
 **AuditParamSanitizer**:
 `@OperateLog` 与 `@WebLog` 切面共享的包内安全脱敏原语，负责合并全局 `default-exclude-params`（11 项默认敏感词基线）与注解级 `excludeParams`，并对嵌套实体、Map、Collection 与数组执行忽略大小写递归掩码及环引用防护（`[CIRCULAR_REF]` / `[EXCLUDED]`）。
@@ -395,6 +411,58 @@ _Avoid_: VerifyCodeProperties, ImageCaptchaConfig
 **AtengCaptchaAutoConfiguration**:
 图形验证码三级自适应自动装配类，按序探测并装配 `CaptchaStore`（Redisson → Redis → InMemory）、`CaptchaRenderer`（SVG / PNG）及编程式门面 `CaptchaTemplate`。
 _Avoid_: CaptchaConfig, CaptchaAutoConfig
+
+**ApiDecrypt**:
+声明式 API 传输层入站请求体解密注解，可标注于 Controller 类或方法（方法级优先，支持 `enabled=false` 局部豁免、`required=false` 灰度明文兼容与注解级 `algorithm` 覆盖）。
+_Avoid_: @DecryptBody, @RequestDecrypt, @DecryptApi
+
+**ApiEncrypt**:
+声明式 API 传输层出站响应体加密注解，可标注于 Controller 类或方法（方法级优先，支持 `enabled=false` 局部豁免、`encryptError` 错误密文化开关、注解级 `algorithm` 覆盖及 `keyMode` 响应密钥模式覆盖，默认 `CryptoResponseKeyMode.DEFAULT`）。
+_Avoid_: @EncryptBody, @ResponseEncrypt, @EncryptApi
+
+**CryptoAlgorithm**:
+API 传输层混合加密套件枚举，包含 `DEFAULT`（继承全局配置）、`RSA_AES_GCM`（RSA-OAEP-SHA256 + AES-256-GCM）与 `SM2_SM4_GCM`（国密 SM2 + SM4-GCM）。
+_Avoid_: EncryptAlgorithm, CipherSuite, TransportCipherType
+
+**CryptoResponseKeyMode**:
+API 传输层出站响应加密密钥来源模式枚举，包含 `DEFAULT`（注解继承全局配置）、`CLIENT_PUBLIC_KEY`（默认，基于客户端公钥封装全新会话密钥）与 `REQUEST_SESSION_KEY`（纯 Web SPA 无静态私钥场景，复用本次请求 `X-Encrypt-Key` 解封的一次性对称会话密钥配合全新随机 IV 加密响应，支持无体 `GET` 密钥握手）。
+_Avoid_: EncryptMode, SpaCryptoMode, KeyStrategy, ResponseEncryptMode
+
+**ApiCryptoFilter**:
+基于 `HandlerMethod` 按需生效的 API 传输层加解密过滤器（`ORDER = HIGHEST_PRECEDENCE + 90`），位于 `PayloadLoggingFilter` 与 `XssFilter` 之后以防日志明文泄露，严守 ADR-0002 不使用 `ResponseBodyAdvice` 并与 `ApiSignAspect` 协同实现物理级 `Encrypt-then-Sign`，在 `REQUEST_SESSION_KEY` 模式下支持无体请求前置解封 Fail-Fast 与局部变量作用域内存抹零。
+_Avoid_: ApiEncryptFilter, CryptoAdvice, BodyCryptoFilter
+
+**ApiCipher**:
+API 传输层混合加密算法引擎 SPI 契约，定义会话密钥封装、AEAD 载荷加解密、算法匹配标识及向后兼容的 `default` 会话密钥解封与复用加解密原语契约。
+_Avoid_: CryptoEngine, TransportCipher, PayloadEncryptor
+
+**RsaAesGcmApiCipher**:
+基于纯 JDK 原生 `RSA/ECB/OAEPWithSHA-256AndMGF1Padding` 与 `AES/GCM/NoPadding`（256-bit 会话密钥、12 字节 IV、128-bit Tag）的混合加解密默认引擎实现。
+_Avoid_: RsaAesCipher, DefaultApiCipher
+
+**Sm2Sm4GcmApiCipher**:
+基于纯 JDK 原生国密 `SM2`（`C1C3C2` 封装且解密兼容 ASN.1 DER）与 Core `CryptoUtil` `SM4-GCM`（128-bit 会话密钥、12 字节 IV、128-bit GHASH Tag）的信创国密混合加解密引擎实现，零 Bouncy Castle 依赖。
+_Avoid_: Sm2Sm4Cipher, GmApiCipher
+
+**ApiCryptoKeyProvider**:
+面向多应用（`appId`）与多密钥版本（`keyId`）平滑轮换的加解密非对称密钥检索 SPI 接口，提供服务端私钥读取、客户端公钥读取及出站活跃版本决策契约。
+_Avoid_: CryptoKeyManager, ApiKeyProvider, EncryptKeyStore
+
+**DefaultApiCryptoKeyProvider**:
+基于 `WebProperties.CryptoProperties` 全局基础公私钥及 `keys.<keyId>.*` 多版本字典加载密钥的开箱即用默认提供者实现。
+_Avoid_: SimpleCryptoKeyProvider, PropertiesKeyProvider
+
+**ApiCryptoContext**:
+API 传输层加解密单次调用不可变上下文载体，封装方向、算法、`appId`、`keyId`、可选服务端/客户端密钥及 AAD 附加认证数据绑定标记。
+_Avoid_: CryptoParams, EncryptContext
+
+**ApiEncryptedPayload**:
+HTTP 传输层统一密文信封 JSON 模型（`{"cipherText":"<Base64>"}`），与请求/响应头加密元数据协同构成标准传输契约。
+_Avoid_: CipherEnvelope, EncryptedBody, CryptoWrapper
+
+**AtengApiCryptoAutoConfiguration**:
+API 传输层混合加解密自动装配类（`ateng.boot.web.crypto.enabled=true` 时生效），条件装配 `ApiCryptoKeyProvider`、`ApiCipher` 双套件实现、`ApiCryptoFilter` 与动态 `ApiSign` 协同钩子。
+_Avoid_: ApiCryptoConfig, CryptoAutoConfig
 
 ---
 

@@ -29,6 +29,8 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.Comparator;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -3171,9 +3173,26 @@ public final class LoginHelper {
     public static final int DEFAULT_ONLINE_SESSION_MAX_SCAN_LIMIT = 2000;
 
     /**
+     * 在线会话分页查询默认是否按登录时间（loginTime）倒序排列（默认 true）
+     */
+    public static final boolean DEFAULT_ONLINE_SESSION_SORT_BY_LOGIN_TIME_DESC = true;
+
+    /**
+     * 在线会话按登录时间倒序排序比较器（loginTime 为 null 置后，同毫秒内按 tokenValue 升序确定性兜底）
+     */
+    private static final Comparator<OnlineUser> ONLINE_USER_LOGIN_TIME_DESC_COMPARATOR =
+            Comparator.comparing(OnlineUser::getLoginTime, Comparator.nullsLast(Comparator.reverseOrder()))
+                    .thenComparing(OnlineUser::getTokenValue, Comparator.nullsLast(Comparator.naturalOrder()));
+
+    /**
      * 当前全局生效的在线会话条件检索单次安全扫描上限
      */
     private static volatile int onlineSessionMaxScanLimit = DEFAULT_ONLINE_SESSION_MAX_SCAN_LIMIT;
+
+    /**
+     * 当前全局生效的在线会话默认登录时间倒序开关
+     */
+    private static volatile boolean onlineSessionDefaultSortByLoginTimeDesc = DEFAULT_ONLINE_SESSION_SORT_BY_LOGIN_TIME_DESC;
 
     /**
      * 获取当前全局生效的在线会话条件检索最大安全扫描上限
@@ -3194,10 +3213,29 @@ public final class LoginHelper {
     }
 
     /**
-     * 重置在线会话监控扫描上限配置为框架默认值
+     * 获取当前全局生效的在线会话分页是否默认按登录时间倒序排列
+     *
+     * @return true 表示默认按 loginTime 倒序排列
+     */
+    public static boolean isOnlineSessionDefaultSortByLoginTimeDesc() {
+        return onlineSessionDefaultSortByLoginTimeDesc;
+    }
+
+    /**
+     * 设置全局在线会话分页是否默认按登录时间倒序排列
+     *
+     * @param sortByLoginTimeDesc 是否默认按 loginTime 倒序排列
+     */
+    public static void setOnlineSessionDefaultSortByLoginTimeDesc(boolean sortByLoginTimeDesc) {
+        onlineSessionDefaultSortByLoginTimeDesc = sortByLoginTimeDesc;
+    }
+
+    /**
+     * 重置在线会话监控扫描上限与排序配置为框架默认值
      */
     public static void resetOnlineSessionConfig() {
         onlineSessionMaxScanLimit = DEFAULT_ONLINE_SESSION_MAX_SCAN_LIMIT;
+        onlineSessionDefaultSortByLoginTimeDesc = DEFAULT_ONLINE_SESSION_SORT_BY_LOGIN_TIME_DESC;
     }
 
     /**
@@ -3292,53 +3330,7 @@ public final class LoginHelper {
      * @return 强类型 PageResult 对象
      */
     public static PageResult<OnlineUser> searchOnlineUserPage(String loginType, OnlineUserQuery query, int page, int size) {
-        if (page <= 0 || size <= 0) {
-            return PageResult.empty(Math.max(page, 1), Math.max(size, 10));
-        }
-        int actualSize = Math.min(size, 100);
-        int start = (page - 1) * actualSize;
-
-        String effectiveLoginType = (loginType != null && !loginType.isBlank())
-                ? loginType.trim()
-                : (query != null && query.getLoginType() != null && !query.getLoginType().isBlank()
-                ? query.getLoginType().trim()
-                : StpUtil.TYPE);
-        StpLogic logic = getStpLogic(effectiveLoginType);
-
-        if (query == null || query.hasNoFilterCriteria()) {
-            // 常规无过滤分页：先获取有效总数，仅对当前页做重型 Session 组装
-            List<String> rawTokens = logic.searchTokenValue("", 0, -1, true);
-            List<String> validTokens = filterValidTokens(logic, rawTokens);
-            int total = validTokens.size();
-            List<OnlineUser> records;
-            if (start >= total) {
-                records = Collections.emptyList();
-            } else {
-                int end = Math.min(start + actualSize, total);
-                records = new ArrayList<>(end - start);
-                for (int i = start; i < end; i++) {
-                    String tokenValue = validTokens.get(i);
-                    Object loginId = logic.getLoginIdByToken(tokenValue);
-                    OnlineUser user = buildOnlineUser(logic, loginId, tokenValue);
-                    if (user != null) {
-                        records.add(user);
-                    }
-                }
-            }
-            return PageResult.of(records, total, page, actualSize);
-        }
-
-        // 条件过滤检索：受全局/单次 maxScanLimit 安全采样上限约束
-        List<OnlineUser> matchedList = collectOnlineUsers(logic, query);
-        int total = matchedList.size();
-        List<OnlineUser> records;
-        if (start >= total) {
-            records = Collections.emptyList();
-        } else {
-            int end = Math.min(start + actualSize, total);
-            records = new ArrayList<>(matchedList.subList(start, end));
-        }
-        return PageResult.of(records, total, page, actualSize);
+        return searchOnlineUserPageInternal(loginType, query, page, size);
     }
 
     /**
@@ -3351,7 +3343,10 @@ public final class LoginHelper {
      * @see #searchOnlineUserPage(String, int, int)
      */
     public static PageResult<OnlineUser> getOnlineUsers(long page, long size, String keyword) {
-        return searchOnlineUserPage(keyword, (int) page, (int) size);
+        OnlineUserQuery query = (keyword != null && !keyword.isBlank())
+                ? OnlineUserQuery.builder().keyword(keyword).build()
+                : null;
+        return searchOnlineUserPageInternal(StpUtil.TYPE, query, page, size);
     }
 
     /**
@@ -3365,7 +3360,95 @@ public final class LoginHelper {
      * @see #searchOnlineUserPage(String, String, int, int)
      */
     public static PageResult<OnlineUser> getOnlineUsers(String loginType, long page, long size, String keyword) {
-        return searchOnlineUserPage(loginType, keyword, (int) page, (int) size);
+        OnlineUserQuery query = (keyword != null && !keyword.isBlank())
+                ? OnlineUserQuery.builder().keyword(keyword).build()
+                : null;
+        return searchOnlineUserPageInternal(loginType, query, page, size);
+    }
+
+    private static PageResult<OnlineUser> searchOnlineUserPageInternal(String loginType,
+                                                                       OnlineUserQuery query,
+                                                                       long page,
+                                                                       long size) {
+        if (page <= 0L || size <= 0L) {
+            return PageResult.empty(Math.max(page, 1L), Math.max(size, 10L));
+        }
+        int actualSize = (int) Math.min(size, 100L);
+        long pageIndex = page - 1L;
+        // 先判防 long 乘法溢出，杜绝超大页码乘法回绕成负数导致 subList/get 越界异常
+        boolean offsetOverflow = pageIndex > Long.MAX_VALUE / actualSize;
+        long startOffset = offsetOverflow ? Long.MAX_VALUE : pageIndex * actualSize;
+
+        String effectiveLoginType = (loginType != null && !loginType.isBlank())
+                ? loginType.trim()
+                : (query != null && query.getLoginType() != null && !query.getLoginType().isBlank()
+                ? query.getLoginType().trim()
+                : StpUtil.TYPE);
+        StpLogic logic = getStpLogic(effectiveLoginType);
+
+        boolean hasFilters = query != null && !query.hasNoFilterCriteria();
+        boolean sortByLoginTimeDesc = (query != null && query.getSortByLoginTimeDesc() != null)
+                ? query.getSortByLoginTimeDesc()
+                : onlineSessionDefaultSortByLoginTimeDesc;
+        String prioritizeToken = (query != null && query.getPrioritizeTokenValue() != null
+                && !query.getPrioritizeTokenValue().isBlank())
+                ? query.getPrioritizeTokenValue().trim()
+                : null;
+
+        if (!hasFilters && !sortByLoginTimeDesc) {
+            // 无过滤且显式关闭默认排序时的快速分页路径：先获取有效总数，仅对当前页做重型 Session 组装
+            List<String> rawTokens = logic.searchTokenValue("", 0, -1, true);
+            List<String> validTokens = filterValidTokens(logic, rawTokens);
+            if (prioritizeToken != null) {
+                validTokens = prioritizeValidToken(logic, validTokens, prioritizeToken);
+            }
+            int total = validTokens.size();
+            List<OnlineUser> records;
+            if (startOffset < 0L || startOffset >= total) {
+                records = Collections.emptyList();
+            } else {
+                int start = (int) startOffset;
+                int end = (int) Math.min(startOffset + actualSize, total);
+                records = new ArrayList<>(end - start);
+                for (int i = start; i < end; i++) {
+                    String tokenValue = validTokens.get(i);
+                    Object loginId = logic.getLoginIdByToken(tokenValue);
+                    OnlineUser user = buildOnlineUser(logic, loginId, tokenValue);
+                    if (user != null) {
+                        records.add(user);
+                    }
+                }
+            }
+            return PageResult.of(records, total, page, actualSize);
+        }
+
+        // 条件过滤或默认按登录时间倒序排序：受全局/单次 maxScanLimit 安全采样上限约束
+        List<OnlineUser> matchedList = collectOnlineUsers(logic, query, hasFilters, sortByLoginTimeDesc, prioritizeToken);
+        int total = matchedList.size();
+        List<OnlineUser> records;
+        if (startOffset < 0L || startOffset >= total) {
+            records = Collections.emptyList();
+        } else {
+            int start = (int) startOffset;
+            int end = (int) Math.min(startOffset + actualSize, total);
+            records = new ArrayList<>(matchedList.subList(start, end));
+        }
+        return PageResult.of(records, total, page, actualSize);
+    }
+
+    private static List<String> prioritizeValidToken(StpLogic logic, List<String> validTokens, String prioritizeToken) {
+        List<String> mutable = new ArrayList<>(validTokens);
+        int idx = mutable.indexOf(prioritizeToken);
+        if (idx > 0) {
+            mutable.remove(idx);
+            mutable.add(0, prioritizeToken);
+        } else if (idx < 0) {
+            Object loginId = logic.getLoginIdByToken(prioritizeToken);
+            if (isValidOnlineLoginId(loginId) && buildOnlineUser(logic, loginId, prioritizeToken) != null) {
+                mutable.add(0, prioritizeToken);
+            }
+        }
+        return mutable;
     }
 
     private static List<String> filterValidTokens(StpLogic logic, List<String> rawTokens) {
@@ -3384,39 +3467,97 @@ public final class LoginHelper {
         return validTokens;
     }
 
-    private static List<OnlineUser> collectOnlineUsers(StpLogic logic, OnlineUserQuery query) {
+    private static List<OnlineUser> collectOnlineUsers(StpLogic logic,
+                                                         OnlineUserQuery query,
+                                                         boolean hasFilters,
+                                                         boolean sortByLoginTimeDesc,
+                                                         String prioritizeToken) {
         List<String> rawTokens = logic.searchTokenValue("", 0, -1, true);
-        if (rawTokens == null || rawTokens.isEmpty()) {
-            return Collections.emptyList();
-        }
-
-        int scanLimit = (query.getMaxScanLimit() != null && query.getMaxScanLimit() > 0)
+        int scanLimit = (query != null && query.getMaxScanLimit() != null && query.getMaxScanLimit() > 0)
                 ? Math.min(query.getMaxScanLimit(), onlineSessionMaxScanLimit)
                 : onlineSessionMaxScanLimit;
 
         String tokenPrefix = logic.splicingKeyTokenValue("");
         List<OnlineUser> matchedList = new ArrayList<>();
+        Set<String> seenTokens = new HashSet<>();
         int scannedCount = 0;
 
-        for (String rawKey : rawTokens) {
-            if (++scannedCount > scanLimit) {
-                log.warn("【在线用户监控】条件检索已达到最大安全扫描采样上限 {}，终止后续扫描: tenantId={}, keyword={}",
-                        scanLimit, query.getTenantId(), query.getKeyword());
-                break;
-            }
+        if (rawTokens != null && !rawTokens.isEmpty()) {
+            for (String rawKey : rawTokens) {
+                String tokenValue = extractPureTokenValue(rawKey, tokenPrefix);
+                if (tokenValue.isBlank() || seenTokens.contains(tokenValue)) {
+                    continue;
+                }
+                if (++scannedCount > scanLimit) {
+                    log.warn("【在线用户监控】会话检索已达到最大安全扫描采样上限 {}，终止后续扫描: tenantId={}, keyword={}",
+                            scanLimit,
+                            query != null ? query.getTenantId() : null,
+                            query != null ? query.getKeyword() : null);
+                    break;
+                }
+                seenTokens.add(tokenValue);
 
-            String tokenValue = extractPureTokenValue(rawKey, tokenPrefix);
-            Object loginId = logic.getLoginIdByToken(tokenValue);
-            if (!isValidOnlineLoginId(loginId)) {
-                continue;
-            }
-
-            OnlineUser onlineUser = buildOnlineUser(logic, loginId, tokenValue);
-            if (onlineUser != null && matchesOnlineUserQuery(onlineUser, query)) {
-                matchedList.add(onlineUser);
+                OnlineUser onlineUser = resolveMatchedOnlineUser(logic, tokenValue, query, hasFilters);
+                if (onlineUser != null) {
+                    matchedList.add(onlineUser);
+                }
             }
         }
+
+        // 未落入扫描窗口的置顶目标执行 O(1) 直查兜底（仍严格执行有效性及全部过滤条件校验）
+        if (prioritizeToken != null && !seenTokens.contains(prioritizeToken)) {
+            OnlineUser prioritizedUser = resolveMatchedOnlineUser(logic, prioritizeToken, query, hasFilters);
+            if (prioritizedUser != null) {
+                matchedList.add(prioritizedUser);
+            }
+        }
+
+        applySortingAndPrioritization(matchedList, sortByLoginTimeDesc, prioritizeToken, scanLimit);
         return matchedList;
+    }
+
+    private static OnlineUser resolveMatchedOnlineUser(StpLogic logic,
+                                                       String tokenValue,
+                                                       OnlineUserQuery query,
+                                                       boolean hasFilters) {
+        Object loginId = logic.getLoginIdByToken(tokenValue);
+        if (!isValidOnlineLoginId(loginId)) {
+            return null;
+        }
+        OnlineUser onlineUser = buildOnlineUser(logic, loginId, tokenValue);
+        if (onlineUser == null) {
+            return null;
+        }
+        if (hasFilters && !matchesOnlineUserQuery(onlineUser, query)) {
+            return null;
+        }
+        return onlineUser;
+    }
+
+    private static void applySortingAndPrioritization(List<OnlineUser> matchedList,
+                                                      boolean sortByLoginTimeDesc,
+                                                      String prioritizeToken,
+                                                      int scanLimit) {
+        if (matchedList.isEmpty()) {
+            return;
+        }
+        if (sortByLoginTimeDesc) {
+            matchedList.sort(ONLINE_USER_LOGIN_TIME_DESC_COMPARATOR);
+        }
+        if (prioritizeToken != null) {
+            for (int i = 0; i < matchedList.size(); i++) {
+                if (Objects.equals(prioritizeToken, matchedList.get(i).getTokenValue())) {
+                    if (i > 0) {
+                        OnlineUser target = matchedList.remove(i);
+                        matchedList.add(0, target);
+                    }
+                    break;
+                }
+            }
+        }
+        if (matchedList.size() > scanLimit) {
+            matchedList.subList(scanLimit, matchedList.size()).clear();
+        }
     }
 
     private static boolean matchesOnlineUserQuery(OnlineUser user, OnlineUserQuery query) {
@@ -3489,6 +3630,7 @@ public final class LoginHelper {
         Long loginTime = null;
 
         SaSession userSession = logic.getSessionByLoginId(loginId, false);
+        SaSession tokenSession = null;
         LoginUser loginUser = null;
         if (userSession != null) {
             loginUser = extractLoginUserFromSession(userSession, LoginUser.class, loginType);
@@ -3512,7 +3654,7 @@ public final class LoginHelper {
         }
 
         if (loginUser == null) {
-            SaSession tokenSession = logic.getTokenSessionByToken(tokenValue, false);
+            tokenSession = logic.getTokenSessionByToken(tokenValue, false);
             if (tokenSession != null) {
                 loginUser = extractLoginUserFromSession(tokenSession, LoginUser.class, loginType);
                 if (tokenSession.get("loginIp") != null) {
@@ -3521,6 +3663,15 @@ public final class LoginHelper {
                 if (tokenSession.get("loginDevice") != null) {
                     loginDevice = String.valueOf(tokenSession.get("loginDevice"));
                 }
+            }
+        }
+
+        if (loginTime == null) {
+            if (tokenSession == null) {
+                tokenSession = logic.getTokenSessionByToken(tokenValue, false);
+            }
+            if (tokenSession != null && tokenSession.getCreateTime() > 0) {
+                loginTime = tokenSession.getCreateTime();
             }
         }
 
@@ -3540,10 +3691,6 @@ public final class LoginHelper {
             tenantId = parsed.tenantId();
             userAccount = userId;
             userName = userId;
-        }
-
-        if (loginTime == null) {
-            loginTime = System.currentTimeMillis();
         }
 
         return OnlineUser.builder()

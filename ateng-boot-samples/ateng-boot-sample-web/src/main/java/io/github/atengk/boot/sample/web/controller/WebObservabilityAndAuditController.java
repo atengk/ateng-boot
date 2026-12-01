@@ -8,11 +8,15 @@ import io.github.atengk.boot.sample.web.dto.AuditUserDTO;
 import io.github.atengk.boot.sample.web.vo.UserRegisterVO;
 import io.github.atengk.boot.web.annotation.OperateLog;
 import io.github.atengk.boot.web.annotation.WebLog;
+import io.github.atengk.boot.web.audit.OperateLogUrlStrategy;
 import io.github.atengk.boot.web.filter.CachedBodyHttpServletRequest;
 import io.github.atengk.boot.web.trace.TraceUtil;
+import io.github.atengk.boot.web.util.ServletUtil;
 import jakarta.servlet.http.HttpServletRequest;
+import jakarta.servlet.http.HttpServletResponse;
 import jakarta.validation.Valid;
 import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.web.bind.annotation.DeleteMapping;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
@@ -22,7 +26,9 @@ import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 
 import java.io.IOException;
+import java.io.OutputStream;
 import java.lang.reflect.Method;
+import java.nio.charset.StandardCharsets;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
@@ -236,6 +242,67 @@ public class WebObservabilityAndAuditController {
     }
 
     /**
+     * 强退在线会话操作审计（注解声明 BEST_MATCHING_PATTERN，采集路由模板并同步排除路径句柄参数）
+     *
+     * @param sessionHandle 在线会话句柄
+     * @return 强退结果摘要
+     */
+    @DeleteMapping("/audit/sessions/{sessionHandle}")
+    @OperateLog(
+            module = "在线会话",
+            type = OperateTypeEnum.DELETE,
+            description = "强退在线会话",
+            excludeParams = {"sessionHandle"},
+            urlStrategy = OperateLogUrlStrategy.BEST_MATCHING_PATTERN
+    )
+    public Result<Map<String, Object>> revokeOnlineSession(@PathVariable String sessionHandle) {
+        Map<String, Object> data = new LinkedHashMap<>();
+        data.put("revoked", true);
+        data.put("handleLength", sessionHandle != null ? sessionHandle.length() : 0);
+        return Result.success(data);
+    }
+
+    /**
+     * 作废临时凭证工单操作审计（由全局 ateng.boot.web.operate-log.template-urls 规则命中自动采集路由模板）
+     *
+     * @param ticketNo 一次性凭证编号
+     * @return 作废结果摘要
+     */
+    @DeleteMapping("/audit/tickets/{ticketNo}")
+    @OperateLog(
+            module = "凭证工单",
+            type = OperateTypeEnum.DELETE,
+            description = "作废临时凭据",
+            excludeParams = {"ticketNo"}
+    )
+    public Result<Map<String, Object>> voidSecurityTicket(@PathVariable String ticketNo) {
+        Map<String, Object> data = new LinkedHashMap<>();
+        data.put("voided", true);
+        data.put("ticketLength", ticketNo != null ? ticketNo.length() : 0);
+        return Result.success(data);
+    }
+
+    /**
+     * 吊销个人访问令牌操作审计（由 SampleOperateLogUrlCustomizer SPI 对路径尾段句柄局部保留首尾掩码）
+     *
+     * @param tokenId 个人访问令牌标识
+     * @return 吊销结果摘要
+     */
+    @DeleteMapping("/audit/tokens/{tokenId}")
+    @OperateLog(
+            module = "个人令牌",
+            type = OperateTypeEnum.DELETE,
+            description = "吊销访问令牌",
+            excludeParams = {"tokenId"}
+    )
+    public Result<Map<String, Object>> revokePersonalToken(@PathVariable String tokenId) {
+        Map<String, Object> data = new LinkedHashMap<>();
+        data.put("revoked", true);
+        data.put("tokenLength", tokenId != null ? tokenId.length() : 0);
+        return Result.success(data);
+    }
+
+    /**
      * 无显式 excludeParams 的 @WebLog 默认敏感参数基线脱敏演示端点
      *
      * @param payload 请求载荷（可包含 password/secret/token/authorization 等默认敏感字段）
@@ -279,5 +346,36 @@ public class WebObservabilityAndAuditController {
     public Result<String> slowExcludedDemo(@RequestParam(defaultValue = "60") long delayMs) throws InterruptedException {
         Thread.sleep(delayMs);
         return Result.success("excluded-ok");
+    }
+
+    /**
+     * 慢请求与载荷日志对 Excel 导出下载流的智能放行演示端点
+     * 模拟大数据量 Excel 导出耗时超过阈值；若校验失败（invalid=true）则回落为 JSON 错误响应并照常纳入慢请求告警
+     *
+     * @param delayMs 模拟导出耗时毫秒数
+     * @param invalid 是否模拟校验失败回落 JSON 错误响应
+     * @param response HTTP 响应
+     * @throws InterruptedException 挂起中断
+     * @throws IOException          流写出异常
+     */
+    @GetMapping("/slow-export-excel")
+    public void slowExportExcelDemo(@RequestParam(defaultValue = "60") long delayMs,
+                                    @RequestParam(defaultValue = "false") boolean invalid,
+                                    HttpServletResponse response) throws InterruptedException, IOException {
+        Thread.sleep(delayMs);
+        if (invalid) {
+            throw new BusinessException(CommonResultCode.BAD_REQUEST.getCode(), "导出筛选日期范围无效");
+        }
+        ServletUtil.setDownloadHeader(
+                response,
+                "financial-summary-2026.xlsx",
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        );
+        byte[] mockXlsxBytes = "PK\u0003\u0004mock-xlsx-stream".getBytes(StandardCharsets.UTF_8);
+        response.setContentLength(mockXlsxBytes.length);
+        try (OutputStream out = response.getOutputStream()) {
+            out.write(mockXlsxBytes);
+            out.flush();
+        }
     }
 }

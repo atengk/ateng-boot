@@ -8,6 +8,7 @@ import de.codecentric.boot.admin.client.registration.DefaultApplicationRegistrat
 import de.codecentric.boot.admin.client.registration.RegistrationClient;
 import de.codecentric.boot.admin.server.domain.entities.Instance;
 import de.codecentric.boot.admin.server.domain.entities.InstanceRepository;
+import io.github.atengk.boot.admin.eventstore.AtengInMemoryEventStore;
 import io.github.atengk.boot.admin.notifier.AtengAdminNotificationNotifier;
 import io.github.atengk.boot.admin.properties.AtengAdminServerProperties;
 import io.github.atengk.boot.admin.silence.AdminSilenceManager;
@@ -49,7 +50,7 @@ import static org.assertj.core.api.Assertions.assertThat;
         webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT,
         properties = {
                 "spring.boot.admin.client.enabled=true",
-                "spring.boot.admin.client.url=http://127.0.0.1:8080/admin",
+                "spring.boot.admin.client.url=http://127.0.0.1:1/admin",
                 "spring.boot.admin.client.auto-registration=false",
                 "management.endpoints.web.exposure.include=health,info,env,metrics,heapdump",
                 "management.endpoint.health.show-details=always",
@@ -81,6 +82,9 @@ class AdminRealClientEndToEndTest {
 
     @Autowired
     private InstanceRepository instanceRepository;
+
+    @Autowired(required = false)
+    private AtengInMemoryEventStore eventStore;
 
     @Autowired
     private AtengAdminNotificationNotifier notifier;
@@ -115,7 +119,7 @@ class AdminRealClientEndToEndTest {
                 silenceManager.revokeSilence(rule.getId());
             }
         }
-        SampleAdminTestSupport.resetSandboxState(instanceRepository, notifier, properties, recordingTemplate);
+        SampleAdminTestSupport.resetSandboxState(instanceRepository, eventStore, notifier, properties, recordingTemplate);
     }
 
     @Test

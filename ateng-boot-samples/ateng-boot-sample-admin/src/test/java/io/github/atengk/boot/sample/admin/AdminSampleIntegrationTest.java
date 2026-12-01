@@ -11,6 +11,7 @@ import de.codecentric.boot.admin.server.domain.events.InstanceStatusChangedEvent
 import de.codecentric.boot.admin.server.domain.values.InstanceId;
 import de.codecentric.boot.admin.server.domain.values.Registration;
 import de.codecentric.boot.admin.server.domain.values.StatusInfo;
+import io.github.atengk.boot.admin.eventstore.AtengInMemoryEventStore;
 import io.github.atengk.boot.admin.notifier.AtengAdminNotificationNotifier;
 import io.github.atengk.boot.admin.properties.AtengAdminServerProperties;
 import io.github.atengk.boot.admin.provider.AtengActuatorHttpHeadersProvider;
@@ -21,7 +22,10 @@ import io.github.atengk.boot.admin.silence.SilenceRule;
 import io.github.atengk.boot.sample.admin.config.RecordingNotificationTemplate;
 import io.github.atengk.boot.sample.admin.dto.RecordedAlertCardVO;
 import jakarta.servlet.http.Cookie;
+import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.slf4j.Logger;
@@ -74,6 +78,7 @@ class AdminSampleIntegrationTest {
 
     private static final Logger log = LoggerFactory.getLogger(AdminSampleIntegrationTest.class);
     private static final String CLIENT_SECRET = "CLUSTER_SECRET_DEMO_2026";
+    private static SampleAdminTestSupport.LocalHealthStub healthyProbeStub;
 
     @Autowired
     private Environment environment;
@@ -86,6 +91,9 @@ class AdminSampleIntegrationTest {
 
     @Autowired
     private InstanceRepository instanceRepository;
+
+    @Autowired(required = false)
+    private AtengInMemoryEventStore eventStore;
 
     @Autowired
     private AtengActuatorHttpHeadersProvider httpHeadersProvider;
@@ -102,10 +110,29 @@ class AdminSampleIntegrationTest {
     @Autowired(required = false)
     private RecordingNotificationTemplate recordingNotificationTemplate;
 
+    @BeforeAll
+    static void startProbeStub() {
+        healthyProbeStub = SampleAdminTestSupport.startHealthyHealthStub();
+    }
+
+    @AfterAll
+    static void stopProbeStub() {
+        if (healthyProbeStub != null) {
+            healthyProbeStub.close();
+            healthyProbeStub = null;
+        }
+    }
+
+    @BeforeEach
+    void setUp() {
+        tearDown();
+    }
+
     @AfterEach
     void tearDown() {
         SampleAdminTestSupport.resetSandboxState(
                 instanceRepository,
+                eventStore,
                 notificationNotifier,
                 properties,
                 recordingNotificationTemplate
@@ -200,7 +227,7 @@ class AdminSampleIntegrationTest {
 
         // 4. 超过默认 1MB 上限的畸形注册请求响应 413 Payload Too Large
         String largePad = "x".repeat(1024 * 1024 + 128);
-        String oversizedPayload = "{\"name\":\"oversized-svc\",\"serviceUrl\":\"http://127.0.0.1:8080/\",\"metadata\":{\"pad\":\""
+        String oversizedPayload = "{\"name\":\"oversized-svc\",\"serviceUrl\":\"" + healthyProbeStub.baseUrl() + "\",\"metadata\":{\"pad\":\""
                 + largePad + "\"}}";
         mockMvc.perform(post("/admin/instances")
                         .contentType(MediaType.APPLICATION_JSON)
@@ -215,14 +242,14 @@ class AdminSampleIntegrationTest {
         String registrationPayload = """
                 {
                     "name": "order-core-service",
-                    "serviceUrl": "http://127.0.0.1:8080/",
-                    "managementUrl": "http://127.0.0.1:8080/actuator",
-                    "healthUrl": "http://127.0.0.1:8080/actuator/health",
+                    "serviceUrl": "%s",
+                    "managementUrl": "%s",
+                    "healthUrl": "%s",
                     "metadata": {
                         "actuator-token": "DEMO_ACTUATOR_TOKEN_999"
                     }
                 }
-                """;
+                """.formatted(healthyProbeStub.baseUrl(), healthyProbeStub.managementUrl(), healthyProbeStub.healthUrl());
 
         MvcResult asyncResult = mockMvc.perform(post("/admin/instances")
                         .contentType(MediaType.APPLICATION_JSON)
@@ -270,7 +297,11 @@ class AdminSampleIntegrationTest {
     void shouldHandleGracefulDeregistrationAndDebounceStateCycle() {
         InstanceId testInstanceId = InstanceId.of("logistics-dispatch-01");
         Instance testInstance = Instance.create(testInstanceId)
-                .register(Registration.create("logistics-dispatch-service", "http://127.0.0.1:8080/actuator/health").build());
+                .register(Registration.create("logistics-dispatch-service", healthyProbeStub.healthUrl())
+                        .serviceUrl(healthyProbeStub.baseUrl())
+                        .managementUrl(healthyProbeStub.managementUrl())
+                        .build())
+                .withStatusInfo(StatusInfo.ofUp());
         instanceRepository.save(testInstance).block();
 
         // 1. 触发注销事件 -> 验证记录入静默缓存
@@ -286,14 +317,18 @@ class AdminSampleIntegrationTest {
         // 3. 正常状态下实例变为 DOWN -> 纳入 30 秒防抖队列
         InstanceId faultInstanceId = InstanceId.of("inventory-stock-01");
         Instance faultInstance = Instance.create(faultInstanceId)
-                .register(Registration.create("inventory-stock-service", "http://127.0.0.1:8080/actuator/health").build());
+                .register(Registration.create("inventory-stock-service", healthyProbeStub.healthUrl())
+                        .serviceUrl(healthyProbeStub.baseUrl())
+                        .managementUrl(healthyProbeStub.managementUrl())
+                        .build())
+                .withStatusInfo(StatusInfo.ofUp());
         instanceRepository.save(faultInstance).block();
-        InstanceStatusChangedEvent downEvent = new InstanceStatusChangedEvent(faultInstanceId, 1L, StatusInfo.ofDown());
+        InstanceStatusChangedEvent downEvent = new InstanceStatusChangedEvent(faultInstanceId, 2L, StatusInfo.ofDown());
         notificationNotifier.notify(downEvent).block();
         assertThat(notificationNotifier.getPendingTasks()).containsKey(faultInstanceId);
 
         // 4. 实例在防抖期内自愈 UP -> 取消防抖任务，不发通知
-        InstanceStatusChangedEvent upEvent = new InstanceStatusChangedEvent(faultInstanceId, 2L, StatusInfo.ofUp());
+        InstanceStatusChangedEvent upEvent = new InstanceStatusChangedEvent(faultInstanceId, 3L, StatusInfo.ofUp());
         notificationNotifier.notify(upEvent).block();
         assertThat(notificationNotifier.getPendingTasks()).doesNotContainKey(faultInstanceId);
         assertThat(notificationNotifier.getAlertedInstances()).doesNotContain(faultInstanceId);
@@ -344,11 +379,11 @@ class AdminSampleIntegrationTest {
         String validPayload = """
                 {
                     "name": "payment-readonly-probe",
-                    "serviceUrl": "http://127.0.0.1:8080/",
-                    "managementUrl": "http://127.0.0.1:8080/actuator",
-                    "healthUrl": "http://127.0.0.1:8080/actuator/health"
+                    "serviceUrl": "%s",
+                    "managementUrl": "%s",
+                    "healthUrl": "%s"
                 }
-                """;
+                """.formatted(healthyProbeStub.baseUrl(), healthyProbeStub.managementUrl(), healthyProbeStub.healthUrl());
         mockMvc.perform(post("/admin/instances")
                         .contentType(MediaType.APPLICATION_JSON)
                         .header(AdminSsrfGuardFilter.CLIENT_SECRET_HEADER, CLIENT_SECRET)
@@ -362,11 +397,11 @@ class AdminSampleIntegrationTest {
         String forbiddenPayload = """
                 {
                     "name": "forbidden-order-svc",
-                    "serviceUrl": "http://127.0.0.1:8080/",
-                    "managementUrl": "http://127.0.0.1:8080/actuator",
-                    "healthUrl": "http://127.0.0.1:8080/actuator/health"
+                    "serviceUrl": "%s",
+                    "managementUrl": "%s",
+                    "healthUrl": "%s"
                 }
-                """;
+                """.formatted(healthyProbeStub.baseUrl(), healthyProbeStub.managementUrl(), healthyProbeStub.healthUrl());
         mockMvc.perform(post("/admin/instances")
                         .contentType(MediaType.APPLICATION_JSON)
                         .header(AdminSsrfGuardFilter.CLIENT_SECRET_HEADER, CLIENT_SECRET)
@@ -378,11 +413,11 @@ class AdminSampleIntegrationTest {
         String compliantPayload = """
                 {
                     "name": "compliant-inventory-svc",
-                    "serviceUrl": "http://127.0.0.1:8080/",
-                    "managementUrl": "http://127.0.0.1:8080/actuator",
-                    "healthUrl": "http://127.0.0.1:8080/actuator/health"
+                    "serviceUrl": "%s",
+                    "managementUrl": "%s",
+                    "healthUrl": "%s"
                 }
-                """;
+                """.formatted(healthyProbeStub.baseUrl(), healthyProbeStub.managementUrl(), healthyProbeStub.healthUrl());
         mockMvc.perform(post("/admin/instances")
                         .contentType(MediaType.APPLICATION_JSON)
                         .header(AdminSsrfGuardFilter.CLIENT_SECRET_HEADER, CLIENT_SECRET)
@@ -396,15 +431,15 @@ class AdminSampleIntegrationTest {
         String basicPayload = """
                 {
                     "name": "payment-gateway-service",
-                    "serviceUrl": "http://127.0.0.1:8080/",
-                    "managementUrl": "http://127.0.0.1:8080/actuator",
-                    "healthUrl": "http://127.0.0.1:8080/actuator/health",
+                    "serviceUrl": "%s",
+                    "managementUrl": "%s",
+                    "healthUrl": "%s",
                     "metadata": {
                         "user.name": "ops-admin",
                         "user.password": "ops-pass-999"
                     }
                 }
-                """;
+                """.formatted(healthyProbeStub.baseUrl(), healthyProbeStub.managementUrl(), healthyProbeStub.healthUrl());
         MvcResult basicAsync = mockMvc.perform(post("/admin/instances")
                         .contentType(MediaType.APPLICATION_JSON)
                         .header(AdminSsrfGuardFilter.CLIENT_SECRET_HEADER, CLIENT_SECRET)
@@ -427,14 +462,14 @@ class AdminSampleIntegrationTest {
         String bearerPayload = """
                 {
                     "name": "trade-settlement-service",
-                    "serviceUrl": "http://127.0.0.1:8080/",
-                    "managementUrl": "http://127.0.0.1:8080/actuator",
-                    "healthUrl": "http://127.0.0.1:8080/actuator/health",
+                    "serviceUrl": "%s",
+                    "managementUrl": "%s",
+                    "healthUrl": "%s",
                     "metadata": {
                         "bearer-token": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.sample-token-content"
                     }
                 }
-                """;
+                """.formatted(healthyProbeStub.baseUrl(), healthyProbeStub.managementUrl(), healthyProbeStub.healthUrl());
         MvcResult bearerAsync = mockMvc.perform(post("/admin/instances")
                         .contentType(MediaType.APPLICATION_JSON)
                         .header(AdminSsrfGuardFilter.CLIENT_SECRET_HEADER, CLIENT_SECRET)
@@ -461,14 +496,19 @@ class AdminSampleIntegrationTest {
         assertThat(zombieCleanupScheduler).isNotNull();
         assertThat(zombieCleanupScheduler.isRunning()).isTrue();
 
+        int closedPort = SampleAdminTestSupport.allocateUnusedLoopbackPort();
         String payload = """
                 {
                     "name": "zombie-settlement-service",
-                    "serviceUrl": "http://127.0.0.1:8080/",
-                    "managementUrl": "http://127.0.0.1:8080/actuator",
-                    "healthUrl": "http://127.0.0.1:8080/actuator/health"
+                    "serviceUrl": "%s",
+                    "managementUrl": "%s",
+                    "healthUrl": "%s"
                 }
-                """;
+                """.formatted(
+                SampleAdminTestSupport.localBaseUrl(closedPort),
+                SampleAdminTestSupport.localManagementUrl(closedPort),
+                SampleAdminTestSupport.localHealthUrl(closedPort)
+        );
         MvcResult asyncResult = mockMvc.perform(post("/admin/instances")
                         .contentType(MediaType.APPLICATION_JSON)
                         .header(AdminSsrfGuardFilter.CLIENT_SECRET_HEADER, CLIENT_SECRET)
@@ -504,7 +544,11 @@ class AdminSampleIntegrationTest {
         // 1. 默认配置 silent-* 命中 excluded-services 黑名单静默跳过
         InstanceId silentId = InstanceId.of("silent-inst-01");
         Instance silentInstance = Instance.create(silentId)
-                .register(Registration.create("silent-canary-svc", "http://127.0.0.1:8080/actuator/health").build());
+                .register(Registration.create("silent-canary-svc", healthyProbeStub.healthUrl())
+                        .serviceUrl(healthyProbeStub.baseUrl())
+                        .managementUrl(healthyProbeStub.managementUrl())
+                        .build())
+                .withStatusInfo(StatusInfo.ofUp());
         instanceRepository.save(silentInstance).block();
 
         notificationNotifier.notify(new InstanceStatusChangedEvent(silentId, 1L, StatusInfo.ofDown())).block();
@@ -516,7 +560,11 @@ class AdminSampleIntegrationTest {
 
         InstanceId otherId = InstanceId.of("edge-inst-01");
         Instance otherInstance = Instance.create(otherId)
-                .register(Registration.create("edge-gateway-svc", "http://127.0.0.1:8080/actuator/health").build());
+                .register(Registration.create("edge-gateway-svc", healthyProbeStub.healthUrl())
+                        .serviceUrl(healthyProbeStub.baseUrl())
+                        .managementUrl(healthyProbeStub.managementUrl())
+                        .build())
+                .withStatusInfo(StatusInfo.ofUp());
         instanceRepository.save(otherInstance).block();
 
         notificationNotifier.notify(new InstanceStatusChangedEvent(otherId, 1L, StatusInfo.ofDown())).block();
@@ -527,7 +575,11 @@ class AdminSampleIntegrationTest {
 
         InstanceId coreOfflineId = InstanceId.of("core-offline-01");
         Instance coreOfflineInstance = Instance.create(coreOfflineId)
-                .register(Registration.create("core-payment-svc", "http://127.0.0.1:8080/actuator/health").build());
+                .register(Registration.create("core-payment-svc", healthyProbeStub.healthUrl())
+                        .serviceUrl(healthyProbeStub.baseUrl())
+                        .managementUrl(healthyProbeStub.managementUrl())
+                        .build())
+                .withStatusInfo(StatusInfo.ofUp());
         instanceRepository.save(coreOfflineInstance).block();
 
         notificationNotifier.notify(new InstanceStatusChangedEvent(coreOfflineId, 1L, StatusInfo.ofOffline())).block();
@@ -543,23 +595,28 @@ class AdminSampleIntegrationTest {
         InstanceId coreAlertId = InstanceId.of("core-alert-01");
         Registration enrichedReg = Registration.builder()
                 .name("core-order-svc")
-                .serviceUrl("http://127.0.0.1:8080/")
-                .healthUrl("http://127.0.0.1:8080/actuator/health")
-                .managementUrl("http://127.0.0.1:8080/actuator")
+                .serviceUrl(healthyProbeStub.baseUrl())
+                .healthUrl(healthyProbeStub.healthUrl())
+                .managementUrl(healthyProbeStub.managementUrl())
                 .metadata("version", "v2.5.0")
                 .metadata("zone", "zone-east-1")
                 .metadata("user.password", "TOP_SECRET_PASSWORD")
                 .metadata("bearer-token", "RAW_ACCESS_TOKEN")
                 .build();
-        instanceRepository.save(Instance.create(coreAlertId).register(enrichedReg)).block();
+        instanceRepository.save(Instance.create(coreAlertId)
+                .register(enrichedReg)
+                .withStatusInfo(StatusInfo.ofUp()))
+                .block();
 
         Map<String, Object> probeDetails = Map.of(
                 "diskSpace", Map.of("status", "DOWN", "error", "Free disk space is below threshold"),
                 "redis", Map.of("status", "DOWN", "error", "Redis connection refused")
         );
-        notificationNotifier.notify(new InstanceStatusChangedEvent(coreAlertId, 1L, StatusInfo.valueOf("DOWN", probeDetails))).block();
+        long baselineCount = recordingNotificationTemplate.getTotalRecordedCount();
+        notificationNotifier.notify(new InstanceStatusChangedEvent(coreAlertId, 2L, StatusInfo.valueOf("DOWN", probeDetails))).block();
 
-        List<RecordedAlertCardVO> cards = waitForRecordedCards(recordingNotificationTemplate);
+        assertThat(recordingNotificationTemplate.awaitRecordedCountAfter(baselineCount, Duration.ofSeconds(5))).isTrue();
+        List<RecordedAlertCardVO> cards = recordingNotificationTemplate.getRecordedCards();
         assertThat(cards).hasSize(1);
 
         RecordedAlertCardVO sentCard = cards.get(0);
@@ -692,8 +749,9 @@ class AdminSampleIntegrationTest {
         // 5. 服务发现来源 instanceRegistry 注册经由 AdminAdmissionInstanceFilter：免 HTTP 密钥直接准入安全节点，阻断高危地址
         de.codecentric.boot.admin.server.services.InstanceRegistry registry =
                 applicationContext.getBean(de.codecentric.boot.admin.server.services.InstanceRegistry.class);
-        InstanceId discOkId = registry.register(Registration.create("discovery-safe-svc", "http://127.0.0.1:8080/actuator/health")
-                .serviceUrl("http://127.0.0.1:8080/")
+        InstanceId discOkId = registry.register(Registration.create("discovery-safe-svc", healthyProbeStub.healthUrl())
+                .serviceUrl(healthyProbeStub.baseUrl())
+                .managementUrl(healthyProbeStub.managementUrl())
                 .source("discovery")
                 .build()).block();
         assertThat(discOkId).isNotNull();
@@ -727,12 +785,14 @@ class AdminSampleIntegrationTest {
         try {
             InstanceId instId = InstanceId.of("slice3-inst-01");
             Instance inst = Instance.create(instId)
-                    .register(Registration.create("slice3-order-svc", "http://127.0.0.1:8080/actuator/health")
-                            .serviceUrl("http://127.0.0.1:8080/")
-                            .build());
+                    .register(Registration.create("slice3-order-svc", healthyProbeStub.healthUrl())
+                            .serviceUrl(healthyProbeStub.baseUrl())
+                            .managementUrl(healthyProbeStub.managementUrl())
+                            .build())
+                    .withStatusInfo(StatusInfo.ofUp());
             instanceRepository.save(inst).block();
 
-            notificationNotifier.notify(new InstanceStatusChangedEvent(instId, 1L, StatusInfo.ofDown())).block();
+            notificationNotifier.notify(new InstanceStatusChangedEvent(instId, 2L, StatusInfo.ofDown())).block();
             assertThat(notificationNotifier.getPendingTasks()).doesNotContainKey(instId);
 
             // 撤销维护静默并切换 50ms 毫秒级防抖，验证故障卡片投递
@@ -740,7 +800,7 @@ class AdminSampleIntegrationTest {
             if (recordingNotificationTemplate != null) {
                 properties.setDebounceDuration(Duration.ofMillis(50));
                 long baseline = recordingNotificationTemplate.getTotalRecordedCount();
-                notificationNotifier.notify(new InstanceStatusChangedEvent(instId, 2L, StatusInfo.ofDown())).block();
+                notificationNotifier.notify(new InstanceStatusChangedEvent(instId, 3L, StatusInfo.ofDown())).block();
                 assertThat(recordingNotificationTemplate.awaitRecordedCountAfter(baseline, Duration.ofSeconds(3))).isTrue();
             }
 
@@ -761,17 +821,6 @@ class AdminSampleIntegrationTest {
         } finally {
             silenceManager.revokeSilence(rule.getId());
         }
-    }
-
-    private List<RecordedAlertCardVO> waitForRecordedCards(RecordingNotificationTemplate recorder) throws InterruptedException {
-        for (int i = 0; i < 40; i++) {
-            List<RecordedAlertCardVO> cards = recorder.getRecordedCards();
-            if (!cards.isEmpty()) {
-                return cards;
-            }
-            Thread.sleep(50);
-        }
-        return recorder.getRecordedCards();
     }
 
     private boolean isLocalMode() {

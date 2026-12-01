@@ -641,4 +641,66 @@ class AtengAdminNotificationNotifierTest {
         assertThat(dispatched.getSingleActionUrl())
                 .isEqualTo("https://ops.corp.internal/admin/#/instances/order-svc-001/details");
     }
+
+    @Test
+    @DisplayName("场景 17：多线程并发调用 notify、purgeInstanceState 与 stop 时 lastStatuses 线程安全且无状态泄露")
+    void shouldSafelyHandleConcurrentNotifyAndResetLastStatuses() {
+        properties.setDebounceDuration(Duration.ofSeconds(30));
+        InstanceRepository liveRepository = new de.codecentric.boot.admin.server.domain.entities.EventsourcingInstanceRepository(
+                new io.github.atengk.boot.admin.eventstore.AtengInMemoryEventStore()
+        );
+        ThreadPoolTaskScheduler externalScheduler = new ThreadPoolTaskScheduler();
+        externalScheduler.setPoolSize(2);
+        externalScheduler.setThreadNamePrefix("test-concurrent-notify-");
+        externalScheduler.setDaemon(true);
+        externalScheduler.initialize();
+        AtengAdminNotificationNotifier concurrentNotifier = new AtengAdminNotificationNotifier(
+                liveRepository, notificationTemplateProvider, properties, externalScheduler);
+        concurrentNotifier.start();
+        try {
+            int workerCount = 16;
+            CountDownLatch startGate = new CountDownLatch(1);
+            List<CompletableFuture<Void>> futures = new java.util.ArrayList<>();
+
+            for (int i = 0; i < workerCount; i++) {
+                int index = i;
+                InstanceId id = InstanceId.of("concurrent-inst-" + index);
+                Instance instance = Instance.create(id)
+                        .register(Registration.create("concurrent-svc-" + index, "http://127.0.0.1:1/actuator/health").build());
+                liveRepository.save(instance).block();
+
+                futures.add(CompletableFuture.runAsync(() -> {
+                    awaitQuietly(startGate);
+                    // 先经历 UNKNOWN -> UP（默认忽略），再经历 UP -> DOWN 与 DOWN -> UP，模拟 epoll 与测试线程并发冲击
+                    concurrentNotifier.notify(new InstanceStatusChangedEvent(id, 1L, StatusInfo.ofUp())).block();
+                    concurrentNotifier.notify(new InstanceStatusChangedEvent(id, 2L, StatusInfo.ofDown())).block();
+                    concurrentNotifier.notify(new InstanceStatusChangedEvent(id, 3L, StatusInfo.ofUp())).block();
+                }));
+            }
+
+            startGate.countDown();
+            CompletableFuture.allOf(futures.toArray(new CompletableFuture[0])).join();
+
+            assertThat(concurrentNotifier.getLastStatuses()).hasSize(workerCount);
+            assertThat(concurrentNotifier.getPendingTasks()).isEmpty();
+
+            InstanceId purgedId = InstanceId.of("concurrent-inst-0");
+            concurrentNotifier.purgeInstanceState(purgedId);
+            assertThat(concurrentNotifier.getLastStatuses()).doesNotContainKey(purgedId);
+
+            InstanceId freshId = InstanceId.of("concurrent-inst-1");
+            Instance freshInstance = liveRepository.find(freshId).block();
+            assertThat(concurrentNotifier.shouldNotify(new InstanceStatusChangedEvent(freshId, 4L, StatusInfo.ofUp()), freshInstance)).isTrue();
+
+            // stop 后再 start 必须清空历史状态，重新经历 UNKNOWN -> UP 仍应被 ignoreChanges 正确忽略
+            concurrentNotifier.stop();
+            assertThat(concurrentNotifier.getLastStatuses()).isEmpty();
+            concurrentNotifier.start();
+
+            assertThat(concurrentNotifier.shouldNotify(new InstanceStatusChangedEvent(freshId, 4L, StatusInfo.ofUp()), freshInstance)).isFalse();
+        } finally {
+            concurrentNotifier.stop();
+            externalScheduler.destroy();
+        }
+    }
 }
