@@ -21,17 +21,26 @@ import io.swagger.v3.oas.models.servers.Server;
 import org.springdoc.core.models.GroupedOpenApi;
 import org.springdoc.webmvc.api.MultipleOpenApiWebMvcResource;
 import org.springdoc.webmvc.api.OpenApiWebMvcResource;
+import org.springframework.beans.factory.ListableBeanFactory;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.boot.autoconfigure.AutoConfiguration;
+import org.springframework.boot.autoconfigure.AutoConfigureBefore;
+import org.springframework.boot.autoconfigure.condition.ConditionOutcome;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnBean;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnClass;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnWebApplication;
+import org.springframework.boot.autoconfigure.condition.SpringBootCondition;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
+import org.springframework.boot.context.properties.bind.Binder;
 import org.springframework.boot.web.servlet.FilterRegistrationBean;
 import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.ConditionContext;
+import org.springframework.context.annotation.Conditional;
 import org.springframework.context.annotation.Import;
+import org.springframework.core.env.Environment;
+import org.springframework.core.type.AnnotatedTypeMetadata;
 import org.springframework.util.StringUtils;
 import org.springframework.web.servlet.config.annotation.ViewControllerRegistry;
 import org.springframework.web.servlet.config.annotation.WebMvcConfigurer;
@@ -46,10 +55,11 @@ import java.util.List;
  * @since 2026-10-22
  */
 @AutoConfiguration
+@AutoConfigureBefore(name = "io.github.atengk.boot.satoken.autoconfigure.AtengSaTokenAutoConfiguration")
 @ConditionalOnWebApplication(type = ConditionalOnWebApplication.Type.SERVLET)
 @ConditionalOnClass(OpenAPI.class)
 @EnableConfigurationProperties(OpenApiProperties.class)
-@Import(DynamicGroupedOpenApiRegistrar.class)
+@Import({DynamicGroupedOpenApiRegistrar.class, OpenApiSaTokenWhitelistConfiguration.class})
 public class OpenApiAutoConfiguration {
 
     /**
@@ -146,8 +156,10 @@ public class OpenApiAutoConfiguration {
      */
     @Bean
     @ConditionalOnMissingBean(name = "openApiGuardFilterRegistration")
-    public FilterRegistrationBean<OpenApiGuardFilter> openApiGuardFilterRegistration(OpenApiProperties properties) {
-        OpenApiGuardFilter filter = new OpenApiGuardFilter(properties);
+    public FilterRegistrationBean<OpenApiGuardFilter> openApiGuardFilterRegistration(
+            OpenApiProperties properties,
+            ListableBeanFactory beanFactory) {
+        OpenApiGuardFilter filter = new OpenApiGuardFilter(properties, beanFactory);
         FilterRegistrationBean<OpenApiGuardFilter> registration = new FilterRegistrationBean<>(filter);
         registration.setName("openApiGuardFilter");
         registration.setOrder(OpenApiGuardFilter.ORDER);
@@ -183,16 +195,51 @@ public class OpenApiAutoConfiguration {
 
     /**
      * 注册 Sa-Token 锁头鉴权定制器 (OpenApiCustomizer)
-     * <p>仅当引入 Sa-Token 依赖且 OpenAPI 启用时激活</p>
+     * <p>仅当引入 Sa-Token 依赖、OpenAPI 启用且未显式关闭 Sa-Token 锁头配置时激活</p>
      *
+     * @param properties  OpenAPI 配置属性
+     * @param environment Spring 运行环境
+     * @param beanFactory Spring Bean 工厂
      * @return Sa-Token 锁头鉴权定制器 Bean
      */
     @Bean
     @ConditionalOnMissingBean
     @ConditionalOnClass(name = "cn.dev33.satoken.SaManager")
     @ConditionalOnProperty(prefix = "ateng.boot.openapi", name = "enabled", havingValue = "true", matchIfMissing = true)
-    public SaTokenSecurityCustomizer saTokenSecurityCustomizer() {
-        return new SaTokenSecurityCustomizer();
+    @Conditional(OnSaTokenOpenApiSecurityEnabledCondition.class)
+    public SaTokenSecurityCustomizer saTokenSecurityCustomizer(
+            OpenApiProperties properties,
+            Environment environment,
+            ListableBeanFactory beanFactory) {
+        return new SaTokenSecurityCustomizer(properties, environment, beanFactory);
+    }
+
+    /**
+     * 判定 Sa-Token 锁头是否开启（显式 ateng.boot.openapi.satoken.enabled > 兼容 ateng.boot.satoken.openapi.enabled > 默认 true）
+     */
+    static final class OnSaTokenOpenApiSecurityEnabledCondition extends SpringBootCondition {
+
+        private static final String OPENAPI_SATOKEN_ENABLED_KEY = "ateng.boot.openapi.satoken.enabled";
+        private static final String LEGACY_SATOKEN_OPENAPI_ENABLED_KEY = "ateng.boot.satoken.openapi.enabled";
+
+        @Override
+        public ConditionOutcome getMatchOutcome(ConditionContext context, AnnotatedTypeMetadata metadata) {
+            Environment environment = context.getEnvironment();
+            Binder binder = Binder.get(environment);
+            Boolean explicit = binder.bind(OPENAPI_SATOKEN_ENABLED_KEY, Boolean.class).orElse(null);
+            if (explicit != null) {
+                return explicit
+                        ? ConditionOutcome.match(OPENAPI_SATOKEN_ENABLED_KEY + "=true")
+                        : ConditionOutcome.noMatch(OPENAPI_SATOKEN_ENABLED_KEY + "=false");
+            }
+            Boolean legacy = binder.bind(LEGACY_SATOKEN_OPENAPI_ENABLED_KEY, Boolean.class).orElse(null);
+            if (legacy != null) {
+                return legacy
+                        ? ConditionOutcome.match(LEGACY_SATOKEN_OPENAPI_ENABLED_KEY + "=true")
+                        : ConditionOutcome.noMatch(LEGACY_SATOKEN_OPENAPI_ENABLED_KEY + "=false");
+            }
+            return ConditionOutcome.match("default Sa-Token OpenAPI security customizer enabled");
+        }
     }
 
     /**

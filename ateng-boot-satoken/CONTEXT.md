@@ -125,7 +125,7 @@ Sa-Token 全生命周期底层监听器与 Spring 原生 `ApplicationEvent` 总�
 _Avoid_: SecurityEventListener, SaEventListener, EventBridge
 
 **SaTokenOpenApiCustomizer**:
-基于 `@ConditionalOnClass(GlobalOpenApiCustomizer.class)` 条件装配的 OpenAPI / Knife4j 鉴权定制器，自动在 Swagger / Knife4j 文档中挂载 `satoken` APIKey 鉴权方案与全局 `SecurityRequirement`，一键激活文档右上角 Authorize 锁形鉴权弹窗。
+基于 `@ConditionalOnClass(GlobalOpenApiCustomizer.class)` 与 `@ConditionalOnMissingClass("io.github.atengk.boot.openapi.autoconfigure.OpenApiAutoConfiguration")` 条件装配的独立模式 OpenAPI / Knife4j 鉴权定制器；当与 `ateng-boot-openapi` 共存时自动退让不装配以避免双锁头冲突，仅在独立使用原生 SpringDoc 场景下幂等挂载 APIKey 鉴权方案与全局 `SecurityRequirement`。
 _Avoid_: SwaggerSecurityCustomizer, Knife4jAuthInjector, OpenApiDocCustomizer
 
 **@CheckSameToken**:

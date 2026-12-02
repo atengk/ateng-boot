@@ -10,9 +10,9 @@
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | **装配生命周期** | 核心契约自动装配 | `OpenApiAutoConfiguration` | `enabled`（默认 `true`）<br>`title`, `description`, `version`, `terms-of-service`, `contact.*`, `license.*`, `servers.*` | `customOpenAPI(OpenApiProperties)`: 构建基础 OpenAPI 3.0 `Info` 与多环境 `Server` 契约 | [OpenApiAutoConfigurationTest](./src/test/java/io/github/atengk/boot/openapi/autoconfigure/OpenApiAutoConfigurationTest.java) |
 | **快捷路由** | /docs 友好路由重定向 | `OpenApiAutoConfiguration` | `redirect-docs`（默认 `true`） | `openApiWebMvcConfigurer`: 注册 `/docs` 与 `/doc` 302 重定向至 `/swagger-ui/index.html` | [OpenApiSampleEndToEndTest](../ateng-boot-samples/ateng-boot-sample-openapi/src/test/java/io/github/atengk/boot/sample/openapi/OpenApiSampleEndToEndTest.java) |
-| **安全防御** | 生产环境物理切断 (404) | `OpenApiGuardFilter` | `enabled=false` | `isOpenApiPath(String)`、`doFilterInternal(...)`: 拦截 `/swagger-ui/**`、`/docs`、`/doc`、`/v3/api-docs/**` 与 `/docs/export/**` 并响应 HTTP 404 | [OpenApiGuardIntegrationTest](../ateng-boot-samples/ateng-boot-sample-openapi/src/test/java/io/github/atengk/boot/sample/openapi/OpenApiGuardIntegrationTest.java) |
+| **安全防御** | 生产环境物理切断 (404) 与双关防呆 | `OpenApiGuardFilter`<br>`OpenApiEnvironmentPostProcessor` | `enabled=false` | `OpenApiEnvironmentPostProcessor` 在配置加载后以 `addFirst` 强制注入 `springdoc.api-docs.enabled=false` 与 `springdoc.swagger-ui.enabled=false` 覆写显式开启；`OpenApiGuardFilter` 前置拦截 `/swagger-ui/**`、`/docs`、`/doc`、`/v3/api-docs/**` 与 `/docs/export/**` 并响应 HTTP 404 | [OpenApiEnvironmentPostProcessorTest](./src/test/java/io/github/atengk/boot/openapi/env/OpenApiEnvironmentPostProcessorTest.java)<br>[OpenApiGuardIntegrationTest](../ateng-boot-samples/ateng-boot-sample-openapi/src/test/java/io/github/atengk/boot/sample/openapi/OpenApiGuardIntegrationTest.java) |
 | **安全防御** | HTTP Basic 访问守卫 | `OpenApiGuardFilter`<br>`GuardMode.BASIC` | `guard.mode=BASIC`<br>`guard.basic.username`<br>`guard.basic.password` | `handleBasicAuth`: 响应 HTTP 401 `WWW-Authenticate: Basic`，`MessageDigest.isEqual` 恒定时间防时序攻击 | [OpenApiGuardFilterTest](./src/test/java/io/github/atengk/boot/openapi/guard/OpenApiGuardFilterTest.java) |
-| **安全防御** | Sa-Token 会话与角色/权限分级守卫 | `OpenApiGuardFilter`<br>`GuardMode.SATOKEN` | `guard.mode=SATOKEN`<br>`guard.satoken.roles`<br>`guard.satoken.permissions` | `handleSaTokenAuth`: 未登录 401；配置角色/权限时按 **OR 语义**判定（不匹配返回 403），并做瞬态上下文绑定与 `finally` 清理 | [OpenApiGuardFilterTest](./src/test/java/io/github/atengk/boot/openapi/guard/OpenApiGuardFilterTest.java)<br>[OpenApiGuardIntegrationTest](../ateng-boot-samples/ateng-boot-sample-openapi/src/test/java/io/github/atengk/boot/sample/openapi/OpenApiGuardIntegrationTest.java) |
+| **安全防御** | Sa-Token 多账号体系会话与角色/权限分级守卫 | `OpenApiGuardFilter`<br>`OpenApiSaTokenSupport`<br>`GuardMode.SATOKEN` | `guard.mode=SATOKEN`<br>`guard.satoken.login-type`<br>`guard.satoken.roles`<br>`guard.satoken.permissions` | `OpenApiSaTokenSupport.authenticate(...)`、`OpenApiSaTokenSupport.resolveTokenName(...)`、`handleSaTokenAuth`: 按 `guard.satoken.login-type` > `satoken.login-type` > `"login"` 确定唯一 `StpLogic` 真源执行认证（未注册或未登录 Fail-Closed 返回 401）；配置角色/权限时按 **OR 语义**判定（不匹配返回 403），并做瞬态上下文绑定与 `finally` 清理 | [OpenApiGuardFilterTest](./src/test/java/io/github/atengk/boot/openapi/guard/OpenApiGuardFilterTest.java)<br>[OpenApiGuardIntegrationTest](../ateng-boot-samples/ateng-boot-sample-openapi/src/test/java/io/github/atengk/boot/sample/openapi/OpenApiGuardIntegrationTest.java) |
 | **安全防御** | 静态令牌 (TOKEN) 守卫 | `OpenApiGuardFilter`<br>`GuardMode.TOKEN` | `guard.mode=TOKEN`<br>`guard.token.secret`<br>`guard.token.header-name`<br>`guard.token.allow-query-param`<br>`guard.token.query-param-name` | `handleTokenAuth`: 比对 `X-Doc-Token` 或可选 Query 参数 `?doc-token=...`，恒定时间防时序攻击 | [OpenApiGuardFilterTest](./src/test/java/io/github/atengk/boot/openapi/guard/OpenApiGuardFilterTest.java) |
 | **安全防御** | CIDR 白名单与授信反代防伪造 | `OpenApiGuardFilter`<br>`io.github.atengk.boot.core.util.CidrMatcher`<br>`GuardMode.IP_WHITELIST` | `guard.mode=IP_WHITELIST`<br>`guard.ip-whitelist.enabled`<br>`guard.ip-whitelist.cidrs`<br>`guard.ip-whitelist.trusted-header`<br>`guard.ip-whitelist.trusted-proxies` | `extractClientIp(HttpServletRequest)`、复用 Core `CidrMatcher.matches(String ip)`（支持 IPv4/IPv6 CIDR 与端口剥离）；配置 `trusted-proxies` 后仅授信反代连接才采信转发头 | [OpenApiGuardFilterTest](./src/test/java/io/github/atengk/boot/openapi/guard/OpenApiGuardFilterTest.java) |
 | **安全防御** | 静态资源白名单放行 | `OpenApiGuardFilter` | `guard.mode` | `isStaticResource(String)`: 放行 `.css`、`.js`、`/webjars/`、图标等纯静态资源，避免 UI 样式死锁 | [OpenApiGuardFilterTest](./src/test/java/io/github/atengk/boot/openapi/guard/OpenApiGuardFilterTest.java) |
@@ -22,7 +22,8 @@
 | **标头透传** | 全局与自定义请求头双向注入 | `GlobalHeaderCustomizer` | `headers.trace-id`（默认 `true`）<br>`headers.tenant-id`（默认 `true`）<br>`headers.custom[]`（`name`, `description`, `required`, `default-value`, `example`） | `customize(Operation, HandlerMethod)`、`addHeaderIfNotPresent(...)`: 自动注入 `X-Trace-Id`、`X-Tenant-Id`（`string`）与自定义头，`example` 优先并回退 `defaultValue` | [GlobalHeaderCustomizerTest](./src/test/java/io/github/atengk/boot/openapi/customizer/GlobalHeaderCustomizerTest.java) |
 | **标头豁免** | 声明式精细化请求头豁免 | `@IgnoreGlobalHeaders` | 注解 `value()` 属性 | 标注于类或方法，支持无参全量豁免或精准排除指定 Header（不区分大小写） | [GlobalHeaderCustomizerTest](./src/test/java/io/github/atengk/boot/openapi/customizer/GlobalHeaderCustomizerTest.java) |
 | **治理内省** | 跨模块治理契约零耦合内省 | `OperationGovernanceCustomizer` | `operation-governance-notes`（默认 `true`） | `customize(Operation, HandlerMethod)`: `@SaIgnore` 摘除锁头（方法级鉴权注解优先）、渲染 8 类 Sa-Token/Web 治理注解 Markdown 契约，`@ApiSign(verifyRequest=true)` 防重注入 4 大验签头 | [OperationGovernanceCustomizerTest](./src/test/java/io/github/atengk/boot/openapi/customizer/OperationGovernanceCustomizerTest.java)<br>[OpenApiSampleEndToEndTest](../ateng-boot-samples/ateng-boot-sample-openapi/src/test/java/io/github/atengk/boot/sample/openapi/OpenApiSampleEndToEndTest.java) |
-| **鉴权挂载** | 配置化多安全方案与 Sa-Token 锁头 | `SecuritySchemesCustomizer`<br>`SaTokenSecurityCustomizer` | `security-schemes[]`（`key`, `name`, `type`, `scheme`, `bearer-format`, `in`, `description`, `global`） | `customise(OpenAPI)`: 注册 HTTP Bearer/Basic/ApiKey 方案；检测到 Sa-Token 时自动注册 APIKey 方案 | [SecuritySchemesCustomizerTest](./src/test/java/io/github/atengk/boot/openapi/customizer/SecuritySchemesCustomizerTest.java)<br>[SaTokenSecurityCustomizerTest](./src/test/java/io/github/atengk/boot/openapi/customizer/SaTokenSecurityCustomizerTest.java) |
+| **鉴权挂载** | 配置化多安全方案与 Sa-Token 多账号锁头 | `SecuritySchemesCustomizer`<br>`SaTokenSecurityCustomizer`<br>`OpenApiSaTokenSupport` | `security-schemes[]`（`key`, `name`, `type`, `scheme`, `bearer-format`, `in`, `description`, `global`）<br>`satoken.enabled`（默认 `true`）<br>`satoken.login-type`<br>`satoken.token-name` | `customise(OpenAPI)`: 注册 HTTP Bearer/Basic/ApiKey 方案；按 `satoken.login-type`（默认 `"login"`）五阶解析 `StpLogic` 与请求头 `tokenName` 并幂等注入唯一 Sa-Token APIKey 锁头；与 `ateng-boot-satoken` 共存时独占锁头消除双锁头冲突 | [SecuritySchemesCustomizerTest](./src/test/java/io/github/atengk/boot/openapi/customizer/SecuritySchemesCustomizerTest.java)<br>[SaTokenSecurityCustomizerTest](./src/test/java/io/github/atengk/boot/openapi/customizer/SaTokenSecurityCustomizerTest.java) |
+| **鉴权挂载** | Sa-Token 文档入口最小权限动态白名单 | `OpenApiSaTokenWhitelistProvider`<br>`OpenApiSaTokenWhitelistConfiguration` | `satoken.auto-whitelist`（默认 `true`）<br>`redirect-docs`<br>`export.enabled` | `getWhitelist()`: 实现 `SaTokenWhitelistProvider` SPI，仅在总开关与 `auto-whitelist` 均为开启时按实际启用能力向 `AtengSaTokenInterceptor` 放行基础、跳转或导出路径，并拦截 `/`、`*`、`?`、`;`、空白及 `..` 危险自定义路径 | [OpenApiSaTokenWhitelistProviderTest](./src/test/java/io/github/atengk/boot/openapi/satoken/OpenApiSaTokenWhitelistProviderTest.java) |
 | **状态码与响应** | 全景状态码字典与 SPI 扩展 | `ResultCodeDictionaryCustomizer`<br>`ResultCodeProvider` | `show-result-codes`（默认 `true`）<br>SPI Bean `getTitle()`, `getResultCodes()`, `resolveScenario(IResultCode)`, `getOrder()` | `customise(OpenAPI)`、`buildResultCodeTable()`: 注入 Core `CommonResultCode` 与业务扩展状态码 Markdown 表格 | [ResultCodeDictionaryCustomizerTest](./src/test/java/io/github/atengk/boot/openapi/customizer/ResultCodeDictionaryCustomizerTest.java)<br>[ResultCodeProviderTest](./src/test/java/io/github/atengk/boot/openapi/customizer/ResultCodeProviderTest.java) |
 | **状态码与响应** | 标准 HTTP 响应语义补全 | `StandardApiResponseCustomizer` | `standard-responses`（默认 `true`） | `customize(Operation, HandlerMethod)`: 防覆盖补全 `200`/`400`/`401`/`500` 响应说明 | [StandardApiResponseCustomizerTest](./src/test/java/io/github/atengk/boot/openapi/customizer/StandardApiResponseCustomizerTest.java) |
 | **业务分组** | 多业务分组动态注册与对称排除 | `DynamicGroupedOpenApiRegistrar` | `groups[]`（`group`, `display-name`, `paths-to-match`, `paths-to-exclude`, `packages-to-scan`, `packages-to-exclude`） | `registerBeanDefinitions(...)`、`buildGroupedOpenApi(...)`: 注册多 `GroupedOpenApi`，未配置分组时兜底 `default` | [DynamicGroupedOpenApiRegistrarTest](./src/test/java/io/github/atengk/boot/openapi/group/DynamicGroupedOpenApiRegistrarTest.java)<br>[OpenApiSampleEndToEndTest](../ateng-boot-samples/ateng-boot-sample-openapi/src/test/java/io/github/atengk/boot/sample/openapi/OpenApiSampleEndToEndTest.java) |
@@ -137,10 +138,10 @@ flowchart TD
         REQ_EXPORT["GET /docs/export/{group}.json, .yaml"]
     end
 
-    subgraph SecurityFirewall["第一道防线：OpenApiGuardFilter (HIGHEST_PRECEDENCE + 15)"]
+    subgraph SecurityFirewall["第一道防线：OpenApiEnvironmentPostProcessor & OpenApiGuardFilter (HIGHEST_PRECEDENCE + 15)"]
         direction TB
-        CHECK_ENABLED{"ateng.boot.openapi.enabled ?"}
-        CUTOFF_404["HTTP 404 Not Found<br/>(生产物理切断，零元数据暴露)"]
+        ENV_PP["OpenApiEnvironmentPostProcessor<br/>(enabled=false 时 addFirst 强制双关 SpringDoc)"] --> CHECK_ENABLED{"ateng.boot.openapi.enabled ?"}
+        CUTOFF_404["HTTP 404 Not Found<br/>(生产物理切断 + SpringDoc 零装配)"]
         CHECK_STATIC{"isStaticResource ?"}
         STATIC_PASS["静态资源放行<br/>(css / js / webjars / ico)"]
         CHECK_IP{"IP 白名单启用 ?"}
@@ -148,7 +149,7 @@ flowchart TD
         IP_REJECT["HTTP 403 Forbidden"]
         CHECK_MODE{"guard.mode 分流"}
         MODE_BASIC["BASIC: HTTP 401 Basic 质询"]
-        MODE_SATOKEN["SATOKEN: 瞬态绑定 SaTokenContext<br/>未登录 401 / 角色权限 OR 校验失败 403"]
+        MODE_SATOKEN["SATOKEN: OpenApiSaTokenSupport 唯一 StpLogic 校验<br/>未注册或未登录 401 / 角色权限 OR 校验失败 403"]
         MODE_TOKEN["TOKEN: X-Doc-Token / Query 恒定时间比对"]
     end
 
@@ -157,7 +158,7 @@ flowchart TD
         CONV_MODEL["OpenApiModelConverter<br/>IBaseEnum/@InEnum + ValidList + 18 项 @FieldSensitive"]
         CUSTOM_HEADER["GlobalHeaderCustomizer & @IgnoreGlobalHeaders<br/>X-Trace-Id / X-Tenant-Id / custom(example)"]
         CUSTOM_GOV["OperationGovernanceCustomizer<br/>@SaIgnore 免锁头 + 8 类治理契约 + @ApiSign 验签头"]
-        CUSTOM_SEC["SecuritySchemesCustomizer & SaTokenSecurityCustomizer"]
+        CUSTOM_SEC["SecuritySchemesCustomizer & SaTokenSecurityCustomizer<br/>(多 loginType / tokenName 唯一锁头)"]
         CUSTOM_DICT["ResultCodeDictionaryCustomizer + ResultCodeProvider SPI"]
         CUSTOM_RESP["StandardApiResponseCustomizer (200/400/401/500)"]
         DYNAMIC_GROUP["DynamicGroupedOpenApiRegistrar<br/>paths/packages 匹配与对称排除"]
@@ -190,7 +191,7 @@ flowchart TD
 ### 核心设计不变量
 
 1. **契约真实保真不变量 (Zero-Entity-Leakage & Semantic Truth)**：Controller 边界严格使用 Request DTO 与 Response VO（分页统一 `PageQuery` / `PageResult<VO>`），严禁泄露持久层 Entity；枚举与 `@InEnum` 映射为真实强类型 Schema，`ValidList<E>` 保真为原生 JSON 数组，内存保持明文、`@FieldSensitive` 仅在文档标注出界脱敏预期。
-2. **生产纵深安全不变量 (Zero-Data-Leakage & Fail-Closed)**：生产关闭开关 `enabled=false` 时前置响应 HTTP `404`；Basic/Token 采用 `MessageDigest.isEqual` 恒定时间比对；配置 `trusted-proxies` 后，非授信 TCP 来源携带的转发头一律忽略；`SATOKEN` 角色/权限检验失败严格返回 HTTP `403` 且在 `finally` 中确定性清理瞬态上下文。
+2. **生产纵深安全不变量 (Zero-Data-Leakage & Fail-Closed)**：生产关闭开关 `enabled=false` 时由 `OpenApiEnvironmentPostProcessor` 通过 `addFirst` 强力双关原生 SpringDoc 端点配置，同时 `OpenApiGuardFilter` 前置响应 HTTP `404`；Basic/Token 采用 `MessageDigest.isEqual` 恒定时间比对；配置 `trusted-proxies` 后，非授信 TCP 来源携带的转发头一律忽略；`SATOKEN` 守卫经 `OpenApiSaTokenSupport` 对齐唯一目标 `StpLogic` 真源（未注册 Fail-Closed 返回 HTTP `401`，角色/权限不满足返回 HTTP `403`）且在 `finally` 中确定性清理瞬态上下文。
 3. **跨模块零强耦合内省不变量 (Decoupled Reflection Introspection)**：`OperationGovernanceCustomizer` 通过类名与注解属性缓存反射内省 Sa-Token 与 `ateng-boot-web` 治理注解，无需为 `ateng-boot-openapi` 引入额外重型传递依赖。
 4. **生命周期对称闭环不变量 (Symmetric Lifecycle)**：`OpenApiModelConverter` 与 `OpenApiExportHelper` 均实现 `DisposableBean`，容器销毁时精确注销全局静态注册表与静态实例引用，多上下文集成测试零残留。
 
@@ -591,9 +592,9 @@ public class AdminInternalController {
 
 ## 6. 五模生产安全守卫与 CIDR 前置防火墙
 
-### 6.1 生产环境 404 物理切断防元数据泄漏
+### 6.1 生产环境 404 物理切断与 SpringDoc 双关防呆
 
-当生产环境严禁对外暴露任何接口契约或文档界面时，使用总开关实施彻底物理切断；下游业务控制器（如 `OpenApiGovernanceController`）通过延迟依赖保持优雅降级：
+当生产环境严禁对外暴露任何接口契约或文档界面时，使用总开关实施彻底物理切断与 SpringDoc 强力双关；下游业务控制器（如 `OpenApiGovernanceController`）通过延迟依赖保持优雅降级：
 
 #### 1. 专属配置片段
 
@@ -602,6 +603,8 @@ ateng:
   boot:
     openapi:
       enabled: false
+# 即使公共配置残留 springdoc.api-docs.enabled=true 或 springdoc.swagger-ui.enabled=true，
+# OpenApiEnvironmentPostProcessor 也会通过 addFirst 属性源将其强制覆盖为 false
 ```
 
 #### 2. 实战 Java 示例代码
@@ -620,7 +623,13 @@ private OpenApiExportHelper requireExportHelper() {
     return helper;
 }
 
-// 2. 物理切断行为验证：Swagger UI、元数据与导出端点全部响应 404，内部字典仍可工作
+// 2. 双关防呆校验：即使配置显式开启 springdoc.*，enabled=false 仍强制双关且不装配原生端点资源
+assertThat(environment.getProperty("springdoc.api-docs.enabled", Boolean.class)).isFalse();
+assertThat(environment.getProperty("springdoc.swagger-ui.enabled", Boolean.class)).isFalse();
+assertThat(applicationContext.getBeanProvider(OpenApiWebMvcResource.class).getIfAvailable()).isNull();
+assertThat(applicationContext.getBeanProvider(MultipleOpenApiWebMvcResource.class).getIfAvailable()).isNull();
+
+// 3. 物理切断行为验证：Swagger UI、元数据与导出端点全部响应 404，内部字典仍可工作
 mockMvc.perform(get("/swagger-ui/index.html")).andExpect(status().isNotFound());
 mockMvc.perform(get("/v3/api-docs")).andExpect(status().isNotFound());
 mockMvc.perform(get("/docs")).andExpect(status().isNotFound());
@@ -631,13 +640,14 @@ mockMvc.perform(get("/sample/openapi/governance/preview").param("group", "admin"
 
 #### 3. 核心机制与预期契约输出
 
-- **物理卸载与前沿阻断**：所有 AST 定制器、导出门面及控制器在 `enabled=false` 时均不注册，且 `OpenApiGuardFilter`（优先级 `Ordered.HIGHEST_PRECEDENCE + 15`）前置拦截 `/swagger-ui/**`、`/docs`、`/doc`、`/v3/api-docs/**` 与 `/docs/export/**` 并直接响应 HTTP `404 Not Found`。
+- **环境变量防呆双关 (`OpenApiEnvironmentPostProcessor`)**：以 `Ordered.LOWEST_PRECEDENCE - 10` 在配置文件加载完毕后运行；当 `ateng.boot.openapi.enabled=false` 时，向 `ConfigurableEnvironment` 最前端（`addFirst`，源名称 `atengOpenApiDisableOverride`）强制压入 `springdoc.api-docs.enabled=false` 与 `springdoc.swagger-ui.enabled=false`，防止 `application.yml` 中显式残留 `true` 导致原生 `/v3/api-docs` 或 `/swagger-ui` 裸奔暴露；当重新启用或开启条件满足时自动移除该覆盖属性源；
+- **物理卸载与前沿阻断**：所有 AST 定制器、导出门面、动态白名单及控制器在 `enabled=false` 时均不注册，且 `OpenApiGuardFilter`（优先级 `Ordered.HIGHEST_PRECEDENCE + 15`）前置拦截 `/swagger-ui/**`、`/docs`、`/doc`、`/v3/api-docs/**` 与 `/docs/export/**` 并直接响应 HTTP `404 Not Found`。
 
 ---
 
-### 6.2 五大生产认证模式与 Sa-Token 角色/权限分级守卫
+### 6.2 五大生产认证模式、多账号 `loginType` 锁头与 Sa-Token 分级守卫
 
-通过 `ateng.boot.openapi.guard.mode` 切换访问安全守卫等级，并在 `SATOKEN` 模式下支持按角色或权限细粒度放行：
+通过 `ateng.boot.openapi.guard.mode` 切换访问安全守卫等级，通过 `ateng.boot.openapi.satoken.*` 统筹 Swagger 锁头账号体系、自定义 `tokenName` 与最小权限动态白名单，并支持将**展示业务锁头**与**文档访问守卫**配置为彼此正交的 `loginType`：
 
 #### 1. 专属配置片段
 
@@ -645,6 +655,11 @@ mockMvc.perform(get("/sample/openapi/governance/preview").param("group", "admin"
 ateng:
   boot:
     openapi:
+      satoken:
+        enabled: true               # 是否挂载 OpenAPI Sa-Token 鉴权锁头（优先于历史 ateng.boot.satoken.openapi.enabled）
+        login-type: admin           # 文档锁头归属账号体系标识（未配置时严格回退 "login"）
+        token-name: X-Admin-Token   # 显式指定锁头请求头名称（未配置时按目标 StpLogic.getTokenName() 动态解析）
+        auto-whitelist: true        # 是否向 Sa-Token 路由拦截器自动放行 OpenAPI 最小必要文档入口
       guard:
         mode: SATOKEN # 可选：NONE, BASIC, SATOKEN, TOKEN, IP_WHITELIST
         basic:
@@ -656,6 +671,7 @@ ateng:
           allow-query-param: true
           query-param-name: "doc-token"
         satoken:
+          login-type: admin         # 可选独立指定守卫账号体系（未配置时继承 openapi.satoken.login-type，再回退 "login"）
           roles:
             - "doc-admin"
           permissions:
@@ -664,37 +680,62 @@ ateng:
 
 #### 2. 实战 Java 示例代码
 
-以下 Sa-Token 权限模型接入与分级守卫校验摘自 [OpenApiGuardIntegrationTest.java](../ateng-boot-samples/ateng-boot-sample-openapi/src/test/java/io/github/atengk/boot/sample/openapi/OpenApiGuardIntegrationTest.java)：
+以下多 `loginType` 体系注册、自定义 `tokenName` 锁头对齐及正交守卫校验摘自 [OpenApiGuardIntegrationTest.java](../ateng-boot-samples/ateng-boot-sample-openapi/src/test/java/io/github/atengk/boot/sample/openapi/OpenApiGuardIntegrationTest.java)：
 
 ```java
-// 1. 业务侧注册 StpInterface，为登录主体分配角色与权限码
+// 1. 多账号体系推荐注册方式：通过 SaManager.putStpLogic（或 LoginHelper.registerStpLogic）注册附加体系，
+//    严禁在 Spring 容器中声明多个 @Bean StpLogic（会导致 SaBeanInject 覆盖全局 StpUtil 或触发 NoUniqueBeanDefinitionException）
+StpLogic adminStpLogic = new StpLogic("admin");
+adminStpLogic.setConfig(new SaTokenConfig().setTokenName("X-Admin-Token"));
+SaManager.putStpLogic(adminStpLogic);
+
+StpLogic memberStpLogic = new StpLogic("member");
+memberStpLogic.setConfig(new SaTokenConfig().setTokenName("X-Member-Token"));
+SaManager.putStpLogic(memberStpLogic);
+
+// 2. 业务侧注册 StpInterface，按 (loginId, loginType) 为不同账号体系分配角色与权限码
 @Bean
 public StpInterface stpInterface() {
     return new StpInterface() {
         @Override
         public List<String> getPermissionList(Object loginId, String loginType) {
-            return "perm-user".equals(String.valueOf(loginId))
-                    ? List.of("openapi:view")
-                    : Collections.emptyList();
+            return Collections.emptyList();
         }
 
         @Override
         public List<String> getRoleList(Object loginId, String loginType) {
-            return "role-user".equals(String.valueOf(loginId))
-                    ? List.of("doc-admin")
-                    : Collections.emptyList();
+            if ("admin".equals(loginType) && "doc-admin-user".equals(String.valueOf(loginId))) {
+                return List.of("doc-admin");
+            }
+            return Collections.emptyList();
         }
     };
 }
 
-// 2. 分级拦截校验：未登录 -> 401；普通已登录用户 -> 403；命中任一角色或权限 -> 放行
-mockMvc.perform(get("/docs")).andExpect(status().isUnauthorized());
-mockMvc.perform(get("/docs/export/json").header(StpUtil.getTokenName(), plainToken))
+// 3. 场景 A：仅锁定 admin 体系（tokenName=X-Admin-Token），默认 StpUtil 凭证无法穿透，无角色 403，持角色放行并生成唯一锁头
+mockMvc.perform(get("/docs").header(StpUtil.getTokenName(), defaultToken))
+        .andExpect(status().isUnauthorized());
+mockMvc.perform(get("/docs").header("X-Admin-Token", plainAdminToken))
         .andExpect(status().isForbidden());
-mockMvc.perform(get("/docs").header(StpUtil.getTokenName(), roleToken))
+mockMvc.perform(get("/docs").header("X-Admin-Token", docAdminToken))
         .andExpect(status().isFound());
-mockMvc.perform(get("/docs/export/json").header(StpUtil.getTokenName(), permToken))
-        .andExpect(status().isOk());
+
+mockMvc.perform(get("/v3/api-docs").header("X-Admin-Token", docAdminToken).accept(MediaType.APPLICATION_JSON))
+        .andExpect(status().isOk())
+        .andExpect(jsonPath("$.components.securitySchemes['X-Admin-Token'].type").value("apiKey"))
+        .andExpect(jsonPath("$.components.securitySchemes['X-Admin-Token'].name").value("X-Admin-Token"))
+        .andExpect(jsonPath("$.components.securitySchemes.satoken").doesNotExist())
+        .andExpect(jsonPath("$.security[?(@['X-Admin-Token'])]", hasSize(1)))
+        .andExpect(jsonPath("$.security[?(@.satoken)]", hasSize(0)));
+
+// 4. 场景 B：文档展示锁头为 member 体系（X-Member-Token），守卫独立为 admin 体系正交隔离
+mockMvc.perform(get("/v3/api-docs").header("X-Member-Token", memberToken))
+        .andExpect(status().isUnauthorized());
+mockMvc.perform(get("/v3/api-docs").header("X-Admin-Token", adminToken).accept(MediaType.APPLICATION_JSON))
+        .andExpect(status().isOk())
+        .andExpect(jsonPath("$.components.securitySchemes['X-Member-Token'].type").value("apiKey"))
+        .andExpect(jsonPath("$.components.securitySchemes['X-Admin-Token']").doesNotExist())
+        .andExpect(jsonPath("$.security[?(@['X-Member-Token'])]", hasSize(1)));
 ```
 
 #### 3. 核心机制与预期响应行为
@@ -702,7 +743,13 @@ mockMvc.perform(get("/docs/export/json").header(StpUtil.getTokenName(), permToke
 - **`NONE`**：免密放行，适用本地开发与内网受控沙箱；
 - **`BASIC`**：缺失或凭据不匹配时返回 HTTP `401` 与 `WWW-Authenticate: Basic realm="OpenAPI Document Guard"`，校验采用 `MessageDigest.isEqual` 恒定时间防时序攻击；
 - **`TOKEN`**：按配置比对请求头（默认 `X-Doc-Token`）或可选 Query 参数（默认 `doc-token`），不匹配返回 HTTP `401`；
-- **`SATOKEN`**：因 `OpenApiGuardFilter`（`HIGHEST_PRECEDENCE + 15`）早于 Sa-Token 上下文过滤器（`-104`）执行，内部自动按需绑定瞬态 Servlet 上下文并在 `finally` 中安全释放，支持真实 Servlet 过滤链：`!StpUtil.isLogin()` 返回 HTTP `401 Unauthorized`；若 `roles` 或 `permissions` 非空，按 **OR 语义**判定（命中任一角色 `StpUtil.hasRole` 或任一权限 `StpUtil.hasPermission` 即放行），均未命中返回 HTTP `403 Forbidden`（含 `/docs` 与 `/docs/export/json`）；两者均为空或仅空白串时维持既有“已登录即放行”行为。
+- **`SATOKEN` 与五阶 `StpLogic` 单一真源**：因 `OpenApiGuardFilter`（`HIGHEST_PRECEDENCE + 15`）早于 Sa-Token 上下文过滤器执行，内部通过 `OpenApiSaTokenSupport` 绑定瞬态 Servlet 上下文并在 `finally` 中安全释放，按 Spring `StpLogic` Bean -> 默认 `"login"` (`StpUtil`) -> `SaManager.getStpLogic(type, false)` -> `LoginHelper.getStpLogic(type)` -> `WARN` 日志 + Fail-Closed 五阶顺序定位目标体系唯一 `StpLogic` 真源（绝不手工拆解请求头绕过 `StpLogic`）；目标体系未注册或 `!stpLogic.isLogin()` 返回 HTTP `401 Unauthorized`；若 `roles` 或 `permissions` 非空，按 **OR 语义**判定（命中任一角色 `hasRole` 或任一权限 `hasPermission` 即放行），均未命中返回 HTTP `403 Forbidden`（覆盖 `/docs` 与 `/docs/export/json`）；
+- **权威回退优先级**：
+  - 锁头开关：`ateng.boot.openapi.satoken.enabled` > 历史 `ateng.boot.satoken.openapi.enabled` > 默认 `true`；
+  - 锁头体系：`ateng.boot.openapi.satoken.login-type` > `"login"`（严格不绑定 `primary-login-type`）；
+  - 守卫体系：`ateng.boot.openapi.guard.satoken.login-type` > `ateng.boot.openapi.satoken.login-type` > `"login"`；
+  - 锁头请求头：`ateng.boot.openapi.satoken.token-name` > （仅未设 `login-type` 时）`ateng.boot.satoken.openapi.token-name` > `resolvedStpLogic.getTokenName()` > `SaManager.getConfig().getTokenName()` > `"satoken"`；
+- **消除双锁头与最小权限动态白名单**：与 `ateng-boot-satoken` 共存时，`AtengSaTokenAutoConfiguration.OpenApiConfiguration` 通过 `@ConditionalOnMissingClass("io.github.atengk.boot.openapi.autoconfigure.OpenApiAutoConfiguration")` 自动退让，由 `SaTokenSecurityCustomizer` 独占并幂等防重挂载唯一锁头；同时 `OpenApiSaTokenWhitelistProvider` 按 `auto-whitelist`、`redirect-docs`、`export.enabled` 及合法自定义 `springdoc` 路径（屏蔽 `/`、`/*`、`/**`、`..`）自动向 `AtengSaTokenInterceptor` 放行文档入口。
 
 ---
 
@@ -977,7 +1024,7 @@ Content-Type: application/json
 
 ### 9.1 `@ConditionalOnMissingBean` 扩展接管
 
-所有核心 Bean（`customOpenAPI`、`openApiWebMvcConfigurer`、`openApiGuardFilterRegistration`、`globalHeaderCustomizer`、`operationGovernanceCustomizer`、`saTokenSecurityCustomizer`、`resultCodeDictionaryCustomizer`、`standardApiResponseCustomizer`、`securitySchemesCustomizer`、`openApiModelConverter`、`openApiExportHelper`、`openApiExportController`）均标配 `@ConditionalOnMissingBean`，支持业务按同类型或同名 Bean 无缝覆盖接管。
+所有核心 Bean（`customOpenAPI`、`openApiWebMvcConfigurer`、`openApiGuardFilterRegistration`、`globalHeaderCustomizer`、`operationGovernanceCustomizer`、`saTokenSecurityCustomizer`、`openApiSaTokenWhitelistProvider`、`resultCodeDictionaryCustomizer`、`standardApiResponseCustomizer`、`securitySchemesCustomizer`、`openApiModelConverter`、`openApiExportHelper`、`openApiExportController`）均标配 `@ConditionalOnMissingBean`，支持业务按同类型或同名 Bean 无缝覆盖接管（其中 `openApiSaTokenWhitelistProvider` 显式按同名 Bean 覆盖，以免误抑制其他业务模块的 `SaTokenWhitelistProvider` SPI）。
 
 ### 9.2 多安全方案配置化与 `ResultCodeProvider` SPI
 
@@ -994,12 +1041,12 @@ ateng:
           global: true
 ```
 
-同时检测到 Sa-Token 类路径时，`SaTokenSecurityCustomizer` 自动注入 APIKey 方案，与配置化方案可叠加协同激活 Swagger UI Authorize 锁头弹窗；业务模块另可通过实现 `ResultCodeProvider` Bean（完整示例见第 7.1 节 [SampleResultCodeProvider.java](../ateng-boot-samples/ateng-boot-sample-openapi/src/main/java/io/github/atengk/boot/sample/openapi/provider/SampleResultCodeProvider.java)）按 `getOrder()` 排序扩展全局状态码全景字典。
+同时检测到 Sa-Token 类路径时，`SaTokenSecurityCustomizer` 按目标 `loginType`（默认 `"login"`）与自定义 `tokenName` 幂等注入唯一 APIKey 锁头方案（同时使 `ateng-boot-satoken` 侧 `SaTokenOpenApiCustomizer` 自动退让消除双锁头），并可与配置化 `security-schemes` 叠加激活 Swagger UI Authorize 锁头弹窗；业务模块另可通过实现 `ResultCodeProvider` Bean（完整示例见第 7.1 节 [SampleResultCodeProvider.java](../ateng-boot-samples/ateng-boot-sample-openapi/src/main/java/io/github/atengk/boot/sample/openapi/provider/SampleResultCodeProvider.java)）按 `getOrder()` 排序扩展全局状态码全景字典。
 
 ### 9.3 非功能边界清单
 
 1. **JDK 21+ 虚拟线程友好**：过滤器与 AST 定制器全链路无 `synchronized` 阻塞 I/O 或静态 DNS 解析（`CidrMatcher` 仅做纯数值 IP 解析），零 Carrier Thread Pinning 风险；
-2. **可选依赖类加载隔离**：`sa-token-spring-boot3-starter` 为 `<optional>true</optional>`；`OperationGovernanceCustomizer` 通过类存在性缓存反射解析，`OpenApiGuardFilter` 仅在 `SATOKEN` 模式下延迟引用 Sa-Token Servlet 类，未引入 Sa-Token 的工程零 `NoClassDefFoundError`；
+2. **可选依赖类加载隔离**：`sa-token-spring-boot3-starter` 与 `ateng-boot-satoken` 均为 `<optional>true</optional>`；`OperationGovernanceCustomizer` 通过类存在性缓存反射解析，`OpenApiSaTokenSupport` 将 `cn.dev33.satoken.*` 与 `LoginHelper` 引用严格隔离在内部延迟静态桥接类（`SaTokenBridge` / `AtengSaTokenBridge`）中，`OpenApiSaTokenWhitelistConfiguration` 通过独立 `@Configuration` 类与 `@ConditionalOnClass` 隔离 `SaTokenWhitelistProvider`，未引入 Sa-Token 的工程零 `NoClassDefFoundError`；
 3. **无状态与内存安全**：所有定制器、`CidrMatcher` 规则集合（`List.copyOf`）与 `OpenApiGuardFilter` 均为只读不可变或请求级隔离无状态实例。
 
 ---
@@ -1072,6 +1119,7 @@ ateng:
           allow-query-param: true
           query-param-name: "doc-token"
         satoken:
+          login-type: ""                            # 守卫独立账号体系标识（空时继承 satoken.login-type，再回退 "login"）
           roles: []                                 # 允许访问的角色列表（与 permissions 为 OR 语义）
           permissions: []                           # 允许访问的权限码列表（均空时仅校验已登录）
         ip-whitelist:
@@ -1080,7 +1128,14 @@ ateng:
           trusted-proxies: []                       # 授信反代 CIDR 列表（非空时先校验物理连接地址）
           cidrs: []                                 # 允许访问的 IPv4/IPv6 或 CIDR 网段列表
 
-      # 5. 通用 SecurityScheme 安全方案列表
+      # 5. Sa-Token 锁头与最小权限动态白名单协同
+      satoken:
+        enabled: true                               # 是否挂载 Sa-Token APIKey 锁头（优先于历史 ateng.boot.satoken.openapi.enabled）
+        login-type: ""                              # 文档锁头目标账号体系标识（空时严格回退 "login"）
+        token-name: ""                              # 显式指定锁头请求头名称（空时按目标 StpLogic/配置动态解析）
+        auto-whitelist: true                        # 是否按实际开启入口自动向 Sa-Token 拦截器注册文档放行白名单
+
+      # 6. 通用 SecurityScheme 安全方案列表
       security-schemes:
         - key: ""                                   # 唯一标识键（空时默认回退 name）
           name: "bearerAuth"
@@ -1091,7 +1146,7 @@ ateng:
           description: "通用 JWT 认证方案"
           global: true                              # 是否全局强制挂载锁头
 
-      # 6. 离线契约导出端点开关
+      # 7. 离线契约导出端点开关
       export:
         enabled: false                              # 是否激活 /docs/export/** 下载端点（默认 false）
 ```

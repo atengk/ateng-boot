@@ -109,6 +109,12 @@ public class OpenApiProperties {
     @NestedConfigurationProperty
     private Export export = new Export();
 
+    /**
+     * Sa-Token 安全锁头与动态白名单协同配置
+     */
+    @NestedConfigurationProperty
+    private SaToken satoken = new SaToken();
+
     public boolean isEnabled() {
         return enabled;
     }
@@ -243,6 +249,14 @@ public class OpenApiProperties {
 
     public void setExport(Export export) {
         this.export = export != null ? export : new Export();
+    }
+
+    public SaToken getSatoken() {
+        return satoken != null ? satoken : new SaToken();
+    }
+
+    public void setSatoken(SaToken satoken) {
+        this.satoken = satoken != null ? satoken : new SaToken();
     }
 
     /**
@@ -483,6 +497,11 @@ public class OpenApiProperties {
      */
     public static class SaTokenGuard {
         /**
+         * 单独覆写 OpenApiGuardFilter 在 SATOKEN 模式下的账号体系标识（未配置时默认继承 ateng.boot.openapi.satoken.login-type，最终回退 "login"）
+         */
+        private String loginType;
+
+        /**
          * 允许访问 OpenAPI 文档的 Sa-Token 角色标识列表（OR 语义：满足任一角色或权限即可放行；均为空时仅校验已登录）
          */
         private List<String> roles = new ArrayList<>();
@@ -491,6 +510,14 @@ public class OpenApiProperties {
          * 允许访问 OpenAPI 文档的 Sa-Token 权限码列表（OR 语义：满足任一角色或权限即可放行；均为空时仅校验已登录）
          */
         private List<String> permissions = new ArrayList<>();
+
+        public String getLoginType() {
+            return loginType;
+        }
+
+        public void setLoginType(String loginType) {
+            this.loginType = loginType;
+        }
 
         public List<String> getRoles() {
             return roles != null ? roles : Collections.emptyList();
@@ -964,6 +991,64 @@ public class OpenApiProperties {
 
         public void setEnabled(boolean enabled) {
             this.enabled = enabled;
+        }
+    }
+
+    /**
+     * OpenAPI Sa-Token 安全锁头与动态白名单协同配置属性
+     */
+    public static class SaToken {
+
+        /**
+         * 是否启用 Swagger UI Sa-Token 安全锁头注入（默认 true；未显式设置时兼容回退 ateng.boot.satoken.openapi.enabled）
+         */
+        private boolean enabled = true;
+
+        /**
+         * 关联的 Sa-Token 多账号体系登录类型标识（如 admin、member；未配置时回退默认 "login"）
+         */
+        private String loginType;
+
+        /**
+         * 显式指定 Swagger UI 锁头使用的请求头名称（优先级高于目标 StpLogic 与全局配置推导）
+         */
+        private String tokenName;
+
+        /**
+         * 启用 OpenAPI 时是否自动注册动态白名单放行文档入口（默认 true；openapi.enabled=false 时严格不装配）
+         */
+        private boolean autoWhitelist = true;
+
+        public boolean isEnabled() {
+            return enabled;
+        }
+
+        public void setEnabled(boolean enabled) {
+            this.enabled = enabled;
+        }
+
+        public String getLoginType() {
+            return loginType;
+        }
+
+        public void setLoginType(String loginType) {
+            this.loginType = loginType;
+        }
+
+        public String getTokenName() {
+            return tokenName;
+        }
+
+        public void setTokenName(String tokenName) {
+            this.tokenName = tokenName;
+        }
+
+        public boolean isAutoWhitelist() {
+            return autoWhitelist;
+        }
+
+        public void setAutoWhitelist(boolean autoWhitelist) {
+            this.autoWhitelist = autoWhitelist;
         }
     }
 }

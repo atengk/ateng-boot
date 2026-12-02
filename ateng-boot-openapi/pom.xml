@@ -36,6 +36,13 @@
             <optional>true</optional>
         </dependency>
 
+        <!-- 可选依赖：ateng-boot-satoken（用于多账号 LoginHelper 懒加载桥接与动态白名单 SPI 协同） -->
+        <dependency>
+            <groupId>io.github.atengk</groupId>
+            <artifactId>ateng-boot-satoken</artifactId>
+            <optional>true</optional>
+        </dependency>
+
         <!-- 配置元数据处理器 -->
         <dependency>
             <groupId>org.springframework.boot</groupId>

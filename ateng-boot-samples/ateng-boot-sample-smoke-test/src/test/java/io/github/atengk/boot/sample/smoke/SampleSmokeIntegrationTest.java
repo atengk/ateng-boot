@@ -10,9 +10,12 @@ import io.github.atengk.boot.core.context.UserContextHolder;
 import io.github.atengk.boot.core.model.Result;
 import io.github.atengk.boot.encrypt.template.EncryptTemplate;
 import io.github.atengk.boot.http.template.HttpTemplate;
+import io.github.atengk.boot.openapi.customizer.SaTokenSecurityCustomizer;
 import io.github.atengk.boot.openapi.properties.OpenApiProperties;
+import io.github.atengk.boot.openapi.satoken.OpenApiSaTokenWhitelistProvider;
 import io.github.atengk.boot.realtime.template.RealtimeTemplate;
 import io.github.atengk.boot.redis.util.RedisUtil;
+import io.github.atengk.boot.satoken.openapi.SaTokenOpenApiCustomizer;
 import io.github.atengk.boot.sample.smoke.entity.SmokeRecordEntity;
 import io.github.atengk.boot.sample.smoke.mapper.SmokeRecordMapper;
 import io.github.atengk.boot.sample.smoke.model.SmokeBatchItemRequest;
@@ -35,6 +38,7 @@ import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
 import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.context.ApplicationContext;
 import org.springframework.core.env.Environment;
 import org.springframework.http.MediaType;
 import org.springframework.test.web.servlet.MockMvc;
@@ -45,6 +49,7 @@ import java.math.BigDecimal;
 import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.hamcrest.Matchers.hasSize;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.asyncDispatch;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
@@ -100,6 +105,9 @@ class SampleSmokeIntegrationTest {
 
     @Autowired
     private ObjectProvider<RedisUtil> redisUtilProvider;
+
+    @Autowired
+    private ApplicationContext applicationContext;
 
     @BeforeEach
     @AfterEach
@@ -270,15 +278,26 @@ class SampleSmokeIntegrationTest {
     }
 
     @Test
-    @DisplayName("冒烟门禁 4：ateng-boot-openapi 文档放行与 Redis 双模探针校验")
+    @DisplayName("冒烟门禁 4：ateng-boot-openapi 文档放行、双锁头退让与 Redis 双模探针校验")
     void testOpenApiDocsAndRedisDualModeProbe() throws Exception {
-        // 1. 验证 OpenAPI 3.0 Schema 输出正常且被 Sa-Token 白名单放行
+        // 1. 验证共存时唯一由 SaTokenSecurityCustomizer 接管锁头且注册 OpenApiSaTokenWhitelistProvider
+        assertThat(applicationContext.getBeanProvider(SaTokenSecurityCustomizer.class).getIfAvailable()).isNotNull();
+        assertThat(applicationContext.getBeanProvider(SaTokenOpenApiCustomizer.class).getIfAvailable()).isNull();
+        assertThat(applicationContext.getBeanProvider(OpenApiSaTokenWhitelistProvider.class).getIfAvailable()).isNotNull();
+
+        mockMvc.perform(get("/docs"))
+                .andExpect(status().isFound())
+                .andExpect(header().string("Location", "/swagger-ui/index.html"));
+
+        // 2. 验证 OpenAPI 3.0 Schema 输出正常、被 Sa-Token 白名单放行且 satoken 锁头唯一无重复
         mockMvc.perform(get("/v3/api-docs"))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.info.title").value("ateng-boot 全家桶装配冒烟与集成示例"))
-                .andExpect(jsonPath("$.info.version").value("1.2.0"));
+                .andExpect(jsonPath("$.info.version").value("1.2.0"))
+                .andExpect(jsonPath("$.components.securitySchemes.satoken.type").value("apiKey"))
+                .andExpect(jsonPath("$.security[?(@.satoken)]", hasSize(1)));
 
-        // 2. 验证 Redis 双模探针（CI !local 下离线优雅降级；local Profile 下直连读写）
+        // 3. 验证 Redis 双模探针（CI !local 下离线优雅降级；local Profile 下直连读写）
         boolean localActive = List.of(environment.getActiveProfiles()).contains("local");
         if (localActive) {
             mockMvc.perform(get("/sample/smoke/security/redis-status"))
@@ -294,7 +313,7 @@ class SampleSmokeIntegrationTest {
                     .andExpect(jsonPath("$.data.mode").value("OFFLINE_DEGRADED"));
         }
 
-        // 3. 验证显式 Result 失败构建契约
+        // 4. 验证显式 Result 失败构建契约
         Result<Void> failResult = Result.fail("SMOKE_ERROR");
         assertThat(failResult.isSuccess()).isFalse();
     }

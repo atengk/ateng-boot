@@ -33,7 +33,7 @@
 | **内部零信任** | Same-Token 防伪全闭环 | `@CheckSameToken`<br>`SameTokenGlobalFilter`<br>`SameTokenCheckSupport`<br>`SameTokenClientHttpRequestInterceptor` | `same-token.enabled`<br>`same-token.header-name`<br>`same-token.token-value`<br>`same-token.auto-inject-client`<br>`same-token.global-check`<br>`same-token.excludes` | 无参标记注解 `@CheckSameToken`（切面校验）；开启 `same-token.global-check=true` 时注册高优先级 Servlet 全局过滤器统一校验入站请求（自动放行 `excludes` 并防御 `..` 路径穿越，兼容 `SA-SAME-TOKEN`/`Same-Token`/`SAME_TOKEN`，拒访返回 HTTP 200 + `Result(403)`）；自动注入 `RestClientCustomizer` / `RestTemplateCustomizer` | `SaCheckSameTokenAspectTest` / `SameTokenGlobalFilterTest` / `SameTokenClientHttpRequestInterceptorTest` / `InternalClusterController` / `SampleSaTokenGlobalSameTokenIntegrationTest` |
 | **安全事件** | Spring 原生事件总线桥接 | `SaTokenEventPublisher` | - | 桥接发布 8 类事件：`SaLoginEvent`、`SaLogoutEvent`、`SaKickoutEvent`、`SaReplacedEvent`、`SaDisableEvent`、`SaUntieDisableEvent`、`SaOpenSafeEvent`、`SaCloseSafeEvent` | `SaTokenEventPublisherTest` / `ImpersonateAuditController` |
 | **分布式 DAO** | 纯 JSON 会话持久层 | `SaTokenRedisDao` | `ateng.boot.redis.enabled` | `get` / `set` / `update` / `delete` / `getTimeout` / `updateTimeout` / `searchData`（`ScanOptions.count(1000)`，纯 JSON 无 `@class`、`SET KEEPTTL`；并继承 `SaTokenDao` 提供的 `getObject` / `setObject` / `updateObject` / `deleteObject` / `getObjectTimeout` / `updateObjectTimeout`） | `SaTokenRedisDaoTest` / `SampleSaTokenIntegrationTest` |
-| **OpenAPI** | Knife4j 全局鉴权弹窗 | `SaTokenOpenApiCustomizer` | `openapi.enabled`<br>`openapi.token-name` | 自动挂载 APIKey `SecurityScheme` 与全局 `SecurityRequirement` | `SaTokenOpenApiCustomizerTest` |
+| **OpenAPI** | Knife4j 全局鉴权弹窗 | `SaTokenOpenApiCustomizer` | `openapi.enabled`<br>`openapi.token-name` | 独立模式下幂等防重挂载 APIKey `SecurityScheme` 与全局 `SecurityRequirement`；与 `ateng-boot-openapi` 共存时通过 `@ConditionalOnMissingClass` 自动退让消除双锁头 | `SaTokenOpenApiCustomizerTest` |
 | **异常与防火墙** | 显式契约转译与防火墙 | `SaTokenExceptionHandler`<br>`SaFirewallStrategy` | - | 全量异常转译为 HTTP 200 + 401/403/400 `Result<Void>`；防火墙拦截返回 `Result.fail(400, ...)` | `SampleSaTokenIntegrationTest` |
 
 ---
@@ -60,7 +60,7 @@
 
 #### 模式二：独立直接引入（显式指定版本号）
 
-若工程未导入 `ateng-boot-bom`，需显式指定当前基线版本号 `<version>1.2.0</version>`：
+若工程未导入 `ateng-boot-bom`，需显式指定当前基线版本号 `<version>1.2.1</version>`：
 
 ```xml
 <dependency>
@@ -1835,7 +1835,7 @@ public class SampleSecurityEventListener {
 ## 12. OpenAPI / Knife4j 鉴权弹窗无侵入自动化
 
 ### 场景痛点
-前后端联调或通过 Swagger / Knife4j 文档调试受保护接口时，手工在每个请求单独填写真实请求头极其繁琐。当类路径引入 `springdoc-openapi-starter-webmvc-ui` 时，`SaTokenOpenApiCustomizer` 自动在 OpenAPI Schema 中注册全局 Header 鉴权定义。
+前后端联调或通过 Swagger / Knife4j 文档调试受保护接口时，手工在每个请求单独填写真实请求头极其繁琐。当仅引入 `springdoc-openapi-starter-webmvc-ui` 时，`SaTokenOpenApiCustomizer` 自动在 OpenAPI Schema 中幂等防重注册全局 Header 鉴权定义；当项目同时引入 `ateng-boot-openapi` 时，本配置类依托 `@ConditionalOnMissingClass` 自动退让，交由 `ateng-boot-openapi` 侧 `SaTokenSecurityCustomizer` 统一管控多 `loginType` / 自定义 `tokenName` 锁头，彻底避免双锁头重复弹窗。
 
 ### 12.1 专属 YAML 配置片段
 
@@ -1844,7 +1844,7 @@ ateng:
   boot:
     satoken:
       openapi:
-        enabled: true             # 是否自动注入 Knife4j / OpenAPI 全局鉴权弹窗 (默认: true)
+        enabled: true             # 仅独立使用 SpringDoc 时生效；引入 ateng-boot-openapi 时由后者 openapi.satoken.enabled 接管
         token-name: satoken       # 鉴权 Header 名称（未配置时自动回退 sa-token.token-name，兜底 satoken）
 ```
 
@@ -1856,6 +1856,7 @@ ateng:
 // 自动化装配条件（源自 AtengSaTokenAutoConfiguration.java）
 @Configuration(proxyBeanMethods = false)
 @ConditionalOnClass(GlobalOpenApiCustomizer.class)
+@ConditionalOnMissingClass("io.github.atengk.boot.openapi.autoconfigure.OpenApiAutoConfiguration")
 public static class OpenApiConfiguration {
 
     @Bean
@@ -2022,8 +2023,8 @@ public class DatabaseUserRolePermissionLoader implements UserRolePermissionLoade
 | `tenant.platform-tenant-ids` | `List<String>` | `[]` | 有权执行跨租户切换的平台级租户白名单（留空时仅要求超管身份） |
 | `online-session.max-scan-limit` | `int` | `2000` | 条件/排序分页检索在线会话单次最大安全扫描采样上限（替代旧硬编码 `500`） |
 | `online-session.default-sort-by-login-time-desc` | `boolean` | `true` | 在线会话分页查询是否默认按登录时间（`loginTime`）倒序排列（设 `false` 回退快速分页路径） |
-| `openapi.enabled` | `boolean` | `true` | OpenAPI / Knife4j 鉴权注入开关 |
-| `openapi.token-name` | `String` | `null` | Swagger Header 名称（默认回退 Sa-Token 配置） |
+| `openapi.enabled` | `boolean` | `true` | OpenAPI / Knife4j 鉴权注入开关（引入 `ateng-boot-openapi` 时自动退让由 `ateng.boot.openapi.satoken.enabled` 接管） |
+| `openapi.token-name` | `String` | `null` | Swagger Header 名称（默认回退 Sa-Token 配置；共存且未设 `openapi.satoken.login-type` 时作为过渡兼容回退） |
 
 <details>
 <summary>点击展开完整生产参考 application.yml 配置模板</summary>
@@ -2124,8 +2125,8 @@ ateng:
         max-scan-limit: 2000
         default-sort-by-login-time-desc: true
       openapi:
-        enabled: true
-        token-name: satoken
+        enabled: true             # 引入 ateng-boot-openapi 时自动退让由后者接管
+        token-name: satoken       # 独立使用 SpringDoc 时的默认锁头 Header 名称
 ```
 
 </details>

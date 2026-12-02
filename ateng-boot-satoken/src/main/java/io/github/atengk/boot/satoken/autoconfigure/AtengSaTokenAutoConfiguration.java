@@ -877,10 +877,11 @@ public class AtengSaTokenAutoConfiguration implements SmartInitializingSingleton
     }
 
     /**
-     * OpenAPI / Knife4j 鉴权组件嵌套配置（防 Missing Class 类加载异常）
+     * OpenAPI / Knife4j 鉴权组件嵌套配置（防 Missing Class 类加载异常；与 ateng-boot-openapi 共存时自动退让）
      */
     @Configuration(proxyBeanMethods = false)
     @ConditionalOnClass(GlobalOpenApiCustomizer.class)
+    @ConditionalOnMissingClass("io.github.atengk.boot.openapi.autoconfigure.OpenApiAutoConfiguration")
     public static class OpenApiConfiguration {
 
         /**

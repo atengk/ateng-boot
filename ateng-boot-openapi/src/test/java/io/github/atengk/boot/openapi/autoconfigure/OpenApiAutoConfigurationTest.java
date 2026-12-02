@@ -1,5 +1,7 @@
 package io.github.atengk.boot.openapi.autoconfigure;
 
+import io.github.atengk.boot.core.context.TenantContextHolder;
+import io.github.atengk.boot.core.context.UserContextHolder;
 import io.github.atengk.boot.openapi.converter.OpenApiModelConverter;
 import io.github.atengk.boot.openapi.customizer.GlobalHeaderCustomizer;
 import io.github.atengk.boot.openapi.customizer.OperationGovernanceCustomizer;
@@ -11,15 +13,27 @@ import io.github.atengk.boot.openapi.export.OpenApiExportController;
 import io.github.atengk.boot.openapi.export.OpenApiExportHelper;
 import io.github.atengk.boot.openapi.guard.OpenApiGuardFilter;
 import io.github.atengk.boot.openapi.properties.OpenApiProperties;
+import io.github.atengk.boot.openapi.satoken.OpenApiSaTokenWhitelistProvider;
+import io.github.atengk.boot.satoken.autoconfigure.AtengSaTokenAutoConfiguration;
+import io.github.atengk.boot.satoken.interceptor.AtengSaTokenInterceptor;
+import io.github.atengk.boot.satoken.openapi.SaTokenOpenApiCustomizer;
+import io.github.atengk.boot.satoken.processor.AnonymousUrlProcessor;
+import io.github.atengk.boot.satoken.properties.SaTokenProperties;
+import io.github.atengk.boot.satoken.spi.SaTokenWhitelistProvider;
+import io.github.atengk.boot.satoken.strategy.SaTokenAnnotationAutoRouteRegistrar;
 import io.swagger.v3.oas.models.OpenAPI;
 import io.swagger.v3.oas.models.info.Info;
 import jakarta.servlet.FilterChain;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.boot.autoconfigure.AutoConfigurations;
+import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.boot.test.context.FilteredClassLoader;
 import org.springframework.boot.test.context.runner.WebApplicationContextRunner;
 import org.springframework.boot.web.servlet.FilterRegistrationBean;
+import org.springframework.context.ApplicationContext;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.mock.web.MockHttpServletRequest;
@@ -43,6 +57,15 @@ class OpenApiAutoConfigurationTest {
 
     private final WebApplicationContextRunner contextRunner = new WebApplicationContextRunner()
             .withConfiguration(AutoConfigurations.of(OpenApiAutoConfiguration.class));
+
+    @AfterEach
+    void cleanUpStaticContext() {
+        UserContextHolder.clear();
+        UserContextHolder.setUserProvider(null);
+        TenantContextHolder.clear();
+        TenantContextHolder.setTenantProvider(null);
+        SaTokenAnnotationAutoRouteRegistrar.restoreDefaultsIfManaged();
+    }
 
     @Test
     @DisplayName("测试默认配置下 OpenAPI Bean 与重定向配置正常注入")
@@ -283,5 +306,100 @@ class OpenApiAutoConfigurationTest {
         } finally {
             Thread.currentThread().setContextClassLoader(originalCl);
         }
+    }
+
+    @Test
+    @DisplayName("测试与 AtengSaTokenAutoConfiguration.OpenApiConfiguration 共存：唯一装配 SaTokenSecurityCustomizer、消除双锁头并自动汇聚文档白名单")
+    void testCoexistenceWithAtengSaTokenEliminatesDuplicateLockAndAlignsWhitelist() {
+        WebApplicationContextRunner coexistRunner = new WebApplicationContextRunner()
+                .withUserConfiguration(CoexistenceSaTokenConfig.class)
+                .withConfiguration(AutoConfigurations.of(
+                        OpenApiAutoConfiguration.class,
+                        AtengSaTokenAutoConfiguration.OpenApiConfiguration.class
+                ));
+
+        // 1. 启用状态：唯一 SaTokenSecurityCustomizer，无 SaTokenOpenApiCustomizer，且动态白名单已汇聚入拦截器
+        coexistRunner.withPropertyValues("ateng.boot.satoken.interceptor.check-login=true")
+                .run(context -> {
+                    assertThat(context).hasSingleBean(SaTokenSecurityCustomizer.class);
+                    assertThat(context).doesNotHaveBean(SaTokenOpenApiCustomizer.class);
+                    assertThat(context).hasSingleBean(OpenApiSaTokenWhitelistProvider.class);
+
+                    AtengSaTokenInterceptor interceptor = context.getBean(AtengSaTokenInterceptor.class);
+                    assertThat(interceptor.isWhitelisted("/docs")).isTrue();
+                    assertThat(interceptor.isWhitelisted("/doc")).isTrue();
+                    assertThat(interceptor.isWhitelisted("/swagger-ui.html")).isTrue();
+                    assertThat(interceptor.isWhitelisted("/swagger-ui/index.html")).isTrue();
+                    assertThat(interceptor.isWhitelisted("/v3/api-docs/admin")).isTrue();
+                    assertThat(interceptor.isWhitelisted("/docs/export/json")).isFalse();
+                });
+
+        // 2. enabled=false 共存时：双模块 OpenAPI 锁头与白名单均不装配，拦截器不放行 /docs 与 /swagger-ui/**
+        coexistRunner.withPropertyValues(
+                        "ateng.boot.openapi.enabled=false",
+                        "ateng.boot.satoken.interceptor.check-login=true"
+                )
+                .run(context -> {
+                    assertThat(context).doesNotHaveBean(SaTokenSecurityCustomizer.class);
+                    assertThat(context).doesNotHaveBean(SaTokenOpenApiCustomizer.class);
+                    assertThat(context).doesNotHaveBean(OpenApiSaTokenWhitelistProvider.class);
+
+                    AtengSaTokenInterceptor interceptor = context.getBean(AtengSaTokenInterceptor.class);
+                    assertThat(interceptor.isWhitelisted("/docs")).isFalse();
+                    assertThat(interceptor.isWhitelisted("/swagger-ui/index.html")).isFalse();
+                });
+
+        // 3. auto-whitelist=false 关闭动态白名单
+        coexistRunner.withPropertyValues("ateng.boot.openapi.satoken.auto-whitelist=false")
+                .run(context -> assertThat(context).doesNotHaveBean(OpenApiSaTokenWhitelistProvider.class));
+    }
+
+    @Configuration(proxyBeanMethods = false)
+    @EnableConfigurationProperties(SaTokenProperties.class)
+    static class CoexistenceSaTokenConfig {
+
+        @Bean
+        public AtengSaTokenInterceptor atengSaTokenInterceptor(SaTokenProperties properties) {
+            return new AtengSaTokenInterceptor(properties);
+        }
+
+        @Bean
+        public AnonymousUrlProcessor anonymousUrlProcessor(
+                ApplicationContext applicationContext,
+                SaTokenProperties properties,
+                AtengSaTokenInterceptor interceptor,
+                ObjectProvider<SaTokenWhitelistProvider> whitelistProviders) {
+            return new AnonymousUrlProcessor(applicationContext, properties, interceptor, whitelistProviders);
+        }
+    }
+
+    @Test
+    @DisplayName("测试 satoken.enabled 与旧配置 ateng.boot.satoken.openapi.enabled 开关条件及覆盖优先级")
+    void testSaTokenSecurityCustomizerEnableConditions() {
+        contextRunner.withPropertyValues("ateng.boot.openapi.satoken.enabled=false")
+                .run(context -> assertThat(context).doesNotHaveBean(SaTokenSecurityCustomizer.class));
+
+        contextRunner.withPropertyValues("ateng.boot.satoken.openapi.enabled=false")
+                .run(context -> assertThat(context).doesNotHaveBean(SaTokenSecurityCustomizer.class));
+
+        contextRunner.withPropertyValues(
+                        "ateng.boot.satoken.openapi.enabled=false",
+                        "ateng.boot.openapi.satoken.enabled=true"
+                )
+                .run(context -> assertThat(context).hasSingleBean(SaTokenSecurityCustomizer.class));
+    }
+
+    @Test
+    @DisplayName("测试仅有纯 sa-token 而无 ateng-boot-satoken 类路径时平滑隔离装配")
+    void testWithoutAtengSaTokenClasspathIsolation() {
+        FilteredClassLoader withoutAtengSaToken = new FilteredClassLoader(
+                candidate -> candidate.startsWith("io.github.atengk.boot.satoken."));
+
+        contextRunner.withClassLoader(withoutAtengSaToken)
+                .run(context -> {
+                    assertThat(context).hasSingleBean(SaTokenSecurityCustomizer.class);
+                    assertThat(context).hasBean("openApiGuardFilterRegistration");
+                    assertThat(context).doesNotHaveBean("openApiSaTokenWhitelistProvider");
+                });
     }
 }
