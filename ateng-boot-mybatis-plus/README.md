@@ -79,7 +79,7 @@
 
 ## 1. 模块定位与 Maven 坐标
 
-`ateng-boot-mybatis-plus` 深度融合 MyBatis-Plus `3.5.17` 官方生态与 `ateng-boot-core` 原生底座，面向企业级 SaaS、高并发分布式系统与金融合规持久层提供零反射侵入、零实体泄露、全链路可观测的工业级 ORM 基础设施。
+`ateng-boot-mybatis-plus` 深度融合 MyBatis-Plus `3.5.19` 官方生态与 `ateng-boot-core` 原生底座，面向企业级 SaaS、高并发分布式系统与金融合规持久层提供零反射侵入、零实体泄露、全链路可观测的工业级 ORM 基础设施。
 
 ```xml
 <!-- 方式一：已引入 ateng-boot-bom 时由 BOM 统一纳管版本 -->

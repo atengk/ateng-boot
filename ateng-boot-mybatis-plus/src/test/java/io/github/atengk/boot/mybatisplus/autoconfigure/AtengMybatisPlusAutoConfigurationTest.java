@@ -662,5 +662,40 @@ class AtengMybatisPlusAutoConfigurationTest {
             io.github.atengk.boot.mybatisplus.util.BatchUtil.setDefaultBatchSize(originalBatchSize);
         }
     }
+
+    @Test
+    @DisplayName("MyBatis-Plus 启动 Banner 版本号解析非空且不输出 null")
+    void shouldPrintNonNullMybatisPlusVersionInStartupBanner() throws Exception {
+        String version = com.baomidou.mybatisplus.core.MybatisPlusVersion.getVersion();
+        assertThat(version)
+                .isNotNull()
+                .isNotBlank()
+                .isNotEqualTo("null");
+
+        javax.sql.DataSource mockDataSource = org.mockito.Mockito.mock(javax.sql.DataSource.class);
+        com.baomidou.mybatisplus.spring.MybatisSqlSessionFactoryBean factoryBean =
+                new com.baomidou.mybatisplus.spring.MybatisSqlSessionFactoryBean();
+        factoryBean.setDataSource(mockDataSource);
+        factoryBean.setGlobalConfig(com.baomidou.mybatisplus.core.toolkit.GlobalConfigUtils.defaults());
+
+        java.io.PrintStream originalOut = System.out;
+        org.apache.ibatis.session.SqlSessionFactory originalFactory =
+                com.baomidou.mybatisplus.extension.toolkit.SqlHelper.FACTORY;
+        java.io.ByteArrayOutputStream buffer = new java.io.ByteArrayOutputStream();
+        try (java.io.PrintStream capture = new java.io.PrintStream(buffer, true, java.nio.charset.StandardCharsets.UTF_8)) {
+            System.setOut(capture);
+            org.apache.ibatis.session.SqlSessionFactory factory = factoryBean.getObject();
+            assertThat(factory).isNotNull();
+        } finally {
+            System.setOut(originalOut);
+            com.baomidou.mybatisplus.extension.toolkit.SqlHelper.FACTORY = originalFactory;
+        }
+
+        String bannerOutput = buffer.toString(java.nio.charset.StandardCharsets.UTF_8);
+        assertThat(bannerOutput)
+                .contains(" _ _   |_")
+                .contains(version)
+                .doesNotContain("null");
+    }
 }
 

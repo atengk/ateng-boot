@@ -213,7 +213,7 @@ mvn help:effective-pom -B
 | **Java 编译与运行时** | **JDK 17 LTS**（兼容 **JDK 21+**） | 字节码目标 17；JDK 21+ 开启 `spring.threads.virtual.enabled=true` 即可启用虚拟线程 |
 | **Spring Boot / Framework** | `3.3.13` / `6.1.x` | 全面采用 Jakarta EE 10（`jakarta.*`），不兼容 Spring Boot 2.x / `javax.*` 老旧依赖 |
 | **Spring Cloud 生态兼容** | `2023.0.x` | 锁定 Spring Boot 3.3 LTS 基线，与 Spring Cloud 2023.0.x 及 Spring Cloud Alibaba 兼容 |
-| **持久化与 SQL 解析** | MyBatis-Plus `3.5.17` | 对齐 `mybatis-plus-jsqlparser:3.5.17`，切勿手动引入低版本 `com.github.jsqlparser` |
+| **持久化与 SQL 解析** | MyBatis-Plus `3.5.19` | 对齐 `mybatis-plus-jsqlparser:3.5.19`，切勿手动引入低版本 `com.github.jsqlparser` |
 | **鉴权与接口文档** | Sa-Token `1.46.0` / SpringDoc `2.6.0` | 原生适配 Spring Boot 3 与 Swagger UI 5.x |
 
 ### 4.2 基准导入 BOM 清单 (2 项)
@@ -272,8 +272,8 @@ mvn help:effective-pom -B
 
 | 归属 Starter | 第三方坐标 (`groupId:artifactId`) | 锁定版本 | 特殊处理 / 说明 |
 | :--- | :--- | :---: | :--- |
-| `mybatis-plus` | `com.baomidou:mybatis-plus-spring-boot3-starter` | `3.5.17` | 与 Core / Web / Datasource 基线强对齐 |
-| `mybatis-plus` | `com.baomidou:mybatis-plus-jsqlparser` | `3.5.17` | 支撑行级多租户、数据权限与逻辑删除 AST 改写 |
+| `mybatis-plus` | `com.baomidou:mybatis-plus-spring-boot3-starter` | `3.5.19` | 与 Core / Web / Datasource 基线强对齐 |
+| `mybatis-plus` | `com.baomidou:mybatis-plus-jsqlparser` | `3.5.19` | 支撑行级多租户、数据权限与逻辑删除 AST 改写 |
 | `redis` | `org.redisson:redisson` | `3.44.0` | 支撑分布式锁、布隆过滤器、延时队列与 Stream |
 | `excel` | `org.apache.fesod:fesod-sheet` | `2.1.0-incubating` | Apache Fesod 流式表格内核 |
 | `satoken` | `cn.dev33:sa-token-spring-boot3-starter` | `1.46.0` | Jakarta EE / Spring Boot 3 核心鉴权底座 |

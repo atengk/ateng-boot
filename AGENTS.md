@@ -4,7 +4,7 @@
 `ateng-boot` 是面向生产就绪的 Spring Boot 3 工业级基础设施与中间件 Starter 套件，坚持纯原生、零臃肿依赖与显式强类型契约设计。
 
 - **运行与编译**：JDK 17 LTS（字节码 17，兼容 JDK 21+ 虚拟线程运行时）
-- **核心基线**：Spring Boot `3.3.13`，MyBatis-Plus `3.5.17`（ADR-0006；全量索引见 [`docs/adr/README.md`](./docs/adr/README.md)）
+- **核心基线**：Spring Boot `3.3.13`，MyBatis-Plus `3.5.19`（ADR-0006；全量索引见 [`docs/adr/README.md`](./docs/adr/README.md)）
 - **命名坐标**：GroupId `io.github.atengk`，基础包名 `io.github.atengk.boot.*`，配置前缀 `ateng.boot.*`
 
 ---

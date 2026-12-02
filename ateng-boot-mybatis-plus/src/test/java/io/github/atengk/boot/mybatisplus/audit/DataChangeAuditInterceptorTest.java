@@ -652,7 +652,7 @@ class DataChangeAuditInterceptorTest {
     }
 
     @Test
-    @DisplayName("9. 批量逻辑删除识别：deleteBatchIds 自动识别为 ChangeType.DELETE 并为每个 ID 抓取前置快照")
+    @DisplayName("9. 批量逻辑删除识别：deleteByIds 自动识别为 ChangeType.DELETE 并为每个 ID 抓取前置快照")
     void shouldIdentifyLogicDeleteBatchIdsAsDeleteChangeTypeAndCaptureSnapshots() {
         List<DataChangeRecord> receivedRecords = new CopyOnWriteArrayList<>();
         DataChangeAuditProvider provider = receivedRecords::addAll;
@@ -667,7 +667,7 @@ class DataChangeAuditInterceptorTest {
 
         try (SqlSession session = sessionFactory.openSession(true)) {
             AuditLogicUserMapper mapper = session.getMapper(AuditLogicUserMapper.class);
-            int rows = mapper.deleteBatchIds(List.of(2L, 3L));
+            int rows = mapper.deleteByIds(List.of(2L, 3L));
             assertThat(rows).isEqualTo(2);
         }
 
