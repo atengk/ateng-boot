@@ -2,9 +2,12 @@ package io.github.atengk.boot.storage.driver;
 
 import io.github.atengk.boot.storage.exception.StorageException;
 import io.github.atengk.boot.storage.exception.StorageResultCode;
+import io.github.atengk.boot.storage.factory.StorageDriverFactory;
+import io.github.atengk.boot.storage.model.PresignedUploadRequest;
 import io.github.atengk.boot.storage.model.PresignedUrl;
 import io.github.atengk.boot.storage.model.StorageObject;
 import io.github.atengk.boot.storage.properties.S3StorageProperties;
+import io.github.atengk.boot.storage.properties.StorageSourceProperties;
 import io.github.atengk.boot.storage.util.S3ChunkTokenUtil;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
@@ -943,5 +946,201 @@ class S3DriverTest {
         assertEquals(40024, ex.getCode());
         assertEquals(StorageResultCode.STORAGE_OBJECT_ALREADY_EXISTS, ex.getResultCode());
         assertEquals(preconditionFailed, ex.getCause());
+    }
+
+    @Test
+    @DisplayName("配置 presignEndpoint 且同时存在 domain 时，三类预签名方法均跳过 applyDomain 并保留 SigV4 原生 Host 签名")
+    void testPresignEndpointSkipsApplyDomainEvenWithDomainConfigured() throws Exception {
+        S3StorageProperties props = new S3StorageProperties();
+        props.setEndpoint("http://rustfs:9000");
+        props.setPresignEndpoint("https://s3.example.com");
+        props.setDomain("https://cdn.example.com");
+        props.setBucket(TEST_BUCKET);
+        props.setAccessKey("test-ak");
+        props.setSecretKey("test-sk");
+        props.setRegion("us-east-1");
+        props.setPathStyle(true);
+
+        // 1. 使用真实 S3Presigner 端到端检验原生 URL 与 Host 签名不被 domain 破坏
+        try (S3Presigner realPresigner = S3Driver.createS3Presigner(props)) {
+            S3Driver realPresignDriver = new S3Driver(
+                    s3Client, realPresigner, TEST_BUCKET, props.getDomain(), TEST_SECRET_KEY,
+                    props.getEndpoint(), props.getPresignEndpoint(), true, false, null, null, null);
+
+            when(s3Client.createMultipartUpload(any(CreateMultipartUploadRequest.class)))
+                    .thenReturn(CreateMultipartUploadResponse.builder().uploadId("raw-u1").build());
+            String token = realPresignDriver.initiateChunkedUpload("contracts/2026/demo.pdf");
+
+            PresignedUrl getUrl = realPresignDriver.getPresignedUrl("contracts/2026/demo.pdf", Duration.ofMinutes(10));
+            PresignedUrl putUrl = realPresignDriver.getPresignedUploadUrl(PresignedUploadRequest.builder()
+                    .path("contracts/2026/demo.pdf")
+                    .duration(Duration.ofMinutes(10))
+                    .build());
+            PresignedUrl partUrl = realPresignDriver.getPresignedUploadPartUrl("contracts/2026/demo.pdf", token, 1, Duration.ofMinutes(10));
+
+            for (PresignedUrl presigned : List.of(getUrl, putUrl, partUrl)) {
+                assertTrue(presigned.getUrl().startsWith("https://s3.example.com/" + TEST_BUCKET + "/contracts/2026/demo.pdf"),
+                        "配置 presignEndpoint 时不得被替换为 cdn domain: " + presigned.getUrl());
+                assertFalse(presigned.getUrl().contains("cdn.example.com"), "不得被 applyDomain 篡改域名: " + presigned.getUrl());
+                assertTrue(presigned.getUrl().contains("X-Amz-Signature="));
+            }
+        }
+
+        // 2. 使用 Mockito S3Presigner 检验不会拼接 domain
+        S3Driver mockPresignDriver = new S3Driver(
+                s3Client, s3Presigner, TEST_BUCKET, "https://cdn.example.com", TEST_SECRET_KEY,
+                "http://rustfs:9000", "https://s3.example.com", true, false, null, null, null);
+        URL nativeGet = new URL("https://s3.example.com/" + TEST_BUCKET + "/a.txt?X-Amz-Signature=ok1");
+        URL nativePut = new URL("https://s3.example.com/" + TEST_BUCKET + "/a.txt?X-Amz-Signature=ok2");
+        URL nativePart = new URL("https://s3.example.com/" + TEST_BUCKET + "/a.txt?uploadId=u1&partNumber=1&X-Amz-Signature=ok3");
+        when(presignedGetObjectRequest.url()).thenReturn(nativeGet);
+        when(presignedGetObjectRequest.expiration()).thenReturn(Instant.now().plusSeconds(300));
+        when(s3Presigner.presignGetObject(any(GetObjectPresignRequest.class))).thenReturn(presignedGetObjectRequest);
+        when(presignedPutObjectRequest.url()).thenReturn(nativePut);
+        when(presignedPutObjectRequest.expiration()).thenReturn(Instant.now().plusSeconds(300));
+        when(s3Presigner.presignPutObject(any(PutObjectPresignRequest.class))).thenReturn(presignedPutObjectRequest);
+        when(presignedUploadPartRequest.url()).thenReturn(nativePart);
+        when(presignedUploadPartRequest.expiration()).thenReturn(Instant.now().plusSeconds(300));
+        when(s3Presigner.presignUploadPart(any(UploadPartPresignRequest.class))).thenReturn(presignedUploadPartRequest);
+
+        when(s3Client.createMultipartUpload(any(CreateMultipartUploadRequest.class)))
+                .thenReturn(CreateMultipartUploadResponse.builder().uploadId("u1").build());
+        String token = mockPresignDriver.initiateChunkedUpload("a.txt");
+
+        assertEquals(nativeGet.toString(), mockPresignDriver.getPresignedUrl("a.txt", Duration.ofMinutes(5)).getUrl());
+        assertEquals(nativePut.toString(), mockPresignDriver.getPresignedUploadUrl("a.txt", Duration.ofMinutes(5)).getUrl());
+        assertEquals(nativePart.toString(), mockPresignDriver.getPresignedUploadPartUrl("a.txt", token, 1, Duration.ofMinutes(5)).getUrl());
+    }
+
+    @Test
+    @DisplayName("配置 presignEndpoint 时，getUrl 永久公开直链严格保持 domain -> endpoint 正交不受影响，且 getDiagnostics 正确回显")
+    void testGetUrlRemainsOrthogonalAndDiagnosticsIncludesPresignEndpoint() {
+        S3Driver withDomainAndPresign = new S3Driver(
+                s3Client, s3Presigner, TEST_BUCKET, "https://cdn.example.com", TEST_SECRET_KEY,
+                "http://rustfs:9000", "https://s3.example.com", true, false, null, null, null);
+        assertEquals("https://cdn.example.com/public/logo.png", withDomainAndPresign.getUrl("public/logo.png"));
+        assertEquals("https://s3.example.com", withDomainAndPresign.getDiagnostics().get("presignEndpoint"));
+
+        S3Driver withoutDomainWithPresign = new S3Driver(
+                s3Client, s3Presigner, TEST_BUCKET, null, TEST_SECRET_KEY,
+                "http://rustfs:9000", "https://s3.example.com", true, false, null, null, null);
+        assertEquals("http://rustfs:9000/" + TEST_BUCKET + "/public/logo.png", withoutDomainWithPresign.getUrl("public/logo.png"));
+        assertEquals("https://s3.example.com", withoutDomainWithPresign.getDiagnostics().get("presignEndpoint"));
+
+        assertFalse(s3Driver.getDiagnostics().containsKey("presignEndpoint"));
+    }
+
+    @Test
+    @DisplayName("StorageDriverFactory.createDriver 正确透传 presignEndpoint 至 S3Driver 并跳脱 domain 替换")
+    void testStorageDriverFactoryPropagatesPresignEndpoint() {
+        S3StorageProperties s3Props = new S3StorageProperties();
+        s3Props.setEndpoint("http://rustfs:9000");
+        s3Props.setPresignEndpoint("https://upload.example.com");
+        s3Props.setDomain("https://cdn.example.com");
+        s3Props.setBucket("factory-bucket");
+        s3Props.setAccessKey("ak");
+        s3Props.setSecretKey("sk");
+        s3Props.setPathStyle(true);
+
+        StorageSourceProperties sourceProps = new StorageSourceProperties();
+        sourceProps.setType("s3");
+        sourceProps.setS3(s3Props);
+
+        StorageDriver driver = StorageDriverFactory.createDriver("s3", sourceProps);
+        try {
+            assertTrue(driver instanceof S3Driver);
+            S3Driver created = (S3Driver) driver;
+            assertEquals("https://upload.example.com", created.getPresignEndpoint());
+            assertEquals("https://upload.example.com", created.getDiagnostics().get("presignEndpoint"));
+            PresignedUrl presigned = created.getPresignedUploadUrl("contracts/test.pdf", Duration.ofMinutes(10));
+            assertTrue(presigned.getUrl().startsWith("https://upload.example.com/factory-bucket/contracts/test.pdf"));
+            assertFalse(presigned.getUrl().contains("cdn.example.com"));
+        } finally {
+            driver.close();
+        }
+    }
+
+    @Test
+    @DisplayName("S3 单文件预签名直传支持精确锁定 contentLength 且不在 PresignedUrl.headers 中回显")
+    void testS3PresignedUploadLocksExactContentLengthWithoutEchoingHeader() throws Exception {
+        URL rawUrl = new URL("https://s3.us-east-1.amazonaws.com/test-bucket/uploads/exact.bin?X-Amz-SignedHeaders=content-length%3Bhost");
+        when(presignedPutObjectRequest.url()).thenReturn(rawUrl);
+        when(presignedPutObjectRequest.expiration()).thenReturn(Instant.now().plus(Duration.ofMinutes(10)));
+        when(s3Presigner.presignPutObject(any(PutObjectPresignRequest.class))).thenReturn(presignedPutObjectRequest);
+
+        PresignedUploadRequest request = PresignedUploadRequest.builder()
+                .path("uploads/exact.bin")
+                .duration(Duration.ofMinutes(10))
+                .contentType("application/octet-stream")
+                .contentLength(2048L)
+                .maxSizeBytes(4096L)
+                .headers(Map.of("x-biz-id", "order-1200"))
+                .build();
+
+        PresignedUrl presigned = s3Driver.getPresignedUploadUrl(request);
+        assertNotNull(presigned);
+        assertEquals("PUT", presigned.getHttpMethod());
+        assertEquals("application/octet-stream", presigned.getHeaders().get("Content-Type"));
+        assertEquals("order-1200", presigned.getHeaders().get("x-biz-id"));
+        assertTrue(presigned.getHeaders().keySet().stream().noneMatch(k -> "Content-Length".equalsIgnoreCase(k.trim())),
+                "PresignedUrl.headers 严禁回显受限头 Content-Length");
+
+        ArgumentCaptor<PutObjectPresignRequest> captor = ArgumentCaptor.forClass(PutObjectPresignRequest.class);
+        verify(s3Presigner).presignPutObject(captor.capture());
+        assertEquals(2048L, captor.getValue().putObjectRequest().contentLength());
+
+        // 使用真实 S3Presigner 验证 SigV4 X-Amz-SignedHeaders 包含 content-length
+        S3StorageProperties props = new S3StorageProperties();
+        props.setEndpoint("http://rustfs:9000");
+        props.setPresignEndpoint("https://s3.example.com");
+        props.setBucket(TEST_BUCKET);
+        props.setAccessKey("test-ak");
+        props.setSecretKey("test-sk");
+        props.setRegion("us-east-1");
+        props.setPathStyle(true);
+        try (S3Presigner realPresigner = S3Driver.createS3Presigner(props)) {
+            S3Driver realDriver = new S3Driver(
+                    s3Client, realPresigner, TEST_BUCKET, null, TEST_SECRET_KEY,
+                    props.getEndpoint(), props.getPresignEndpoint(), true, false, null, null, null);
+            PresignedUrl realUrl = realDriver.getPresignedUploadUrl(PresignedUploadRequest.builder()
+                    .path("uploads/exact.bin")
+                    .contentType("application/octet-stream")
+                    .contentLength(2048L)
+                    .build());
+            assertTrue(realUrl.getUrl().contains("X-Amz-SignedHeaders="), realUrl.getUrl());
+            assertTrue(realUrl.getUrl().contains("content-length"), "真实 SigV4 签名头应包含 content-length: " + realUrl.getUrl());
+            assertTrue(realUrl.getHeaders().keySet().stream().noneMatch(k -> "Content-Length".equalsIgnoreCase(k.trim())));
+        }
+    }
+
+    @Test
+    @DisplayName("S3 单文件预签名直传对非法 contentLength、超出 maxSizeBytes 及冲突 Content-Length 请求头快速失败")
+    void testS3PresignedUploadContentLengthValidationFailFast() {
+        StorageException zeroEx = assertThrows(StorageException.class, () ->
+                s3Driver.getPresignedUploadUrl(PresignedUploadRequest.builder().path("a.txt").contentLength(0L).build()));
+        assertEquals(StorageResultCode.OPERATION_FAILED, zeroEx.getResultCode());
+
+        StorageException negEx = assertThrows(StorageException.class, () ->
+                s3Driver.getPresignedUploadUrl(PresignedUploadRequest.builder().path("a.txt").contentLength(-10L).build()));
+        assertEquals(StorageResultCode.OPERATION_FAILED, negEx.getResultCode());
+
+        StorageException exceedEx = assertThrows(StorageException.class, () ->
+                s3Driver.getPresignedUploadUrl(PresignedUploadRequest.builder()
+                        .path("a.txt")
+                        .maxSizeBytes(1024L)
+                        .contentLength(2048L)
+                        .build()));
+        assertEquals(StorageResultCode.STORAGE_SIZE_EXCEEDED, exceedEx.getResultCode());
+
+        for (String headerKey : List.of("Content-Length", "content-length", " Content-Length ")) {
+            StorageException headerEx = assertThrows(StorageException.class, () ->
+                    s3Driver.getPresignedUploadUrl(PresignedUploadRequest.builder()
+                            .path("a.txt")
+                            .headers(Map.of(headerKey, "128"))
+                            .build()));
+            assertEquals(StorageResultCode.OPERATION_FAILED, headerEx.getResultCode());
+        }
+
+        org.mockito.Mockito.verifyNoInteractions(s3Presigner);
     }
 }

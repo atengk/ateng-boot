@@ -29,7 +29,7 @@ _Avoid_: FileInfo, FileDto, BlobData
 _Avoid_: TempUrl, DownloadUrl, SignedLink
 
 **PresignedUploadRequest**:
-构建预签名直传写入外链的强类型请求模型，定义目标路径、有效时长、严格限制的 MIME 类型、最大允许字节数及必带报头。
+构建单文件预签名直传写入外链的强类型请求模型，定义目标路径、有效时长、严格限制的 MIME 类型、最大允许字节数（上限约束 `maxSizeBytes`）、精确锁定字节长度（等值约束 `contentLength`）及必带自定义报头。
 _Avoid_: UploadParam, DirectUploadDto, SignRequest
 
 **PresignedDownloadRequest**:
@@ -53,7 +53,7 @@ Local 存储内置的预签名防盗链只读安全下载端点，支持多存�
 _Avoid_: FileDownloadServlet, StaticFileServer
 
 **LocalStorageUploadController**:
-Local 存储内置的预签名直传写入安全端点，支持多存储源 `source` 动态路由，接收客户端 HTTP PUT 直传或分片直传数据并执行签名、配额与魔数校验；支持通过 `upload-endpoint-enabled` 独立关闭以便上层自建带自定义权限控制的上传 API，以及通过 `whitelist-presigned-upload`（默认 `false`）按需控制是否加入 Sa-Token 免登录白名单。
+Local 存储内置的预签名直传写入安全端点，支持多存储源 `source` 动态路由，接收客户端 HTTP PUT 直传或分片直传数据并执行签名、上限配额/精确字节长度与魔数校验；支持通过 `upload-endpoint-enabled` 独立关闭以便上层自建带自定义权限控制的上传 API，以及通过 `whitelist-presigned-upload`（默认 `false`）按需控制是否加入 Sa-Token 免登录白名单。
 _Avoid_: FileUploadServlet, LocalUploadReceiver
 
 **StorageGuard**:

@@ -96,12 +96,13 @@ public class StoragePresignedController {
     }
 
     /**
-     * 获取客户端 HTTP PUT 预签名安全直传写入外链（支持限定 MIME 类型与最大字节配额）
+     * 获取客户端 HTTP PUT 预签名安全直传写入外链（支持限定 MIME 类型、最大字节配额与精确字节长度锁定）
      *
      * @param path            目标对象相对路径
      * @param durationSeconds 外链有效时长（秒，默认 300 秒）
      * @param contentType     严格限定直传内容类型（可选）
      * @param maxBytes        允许上传最大字节大小（可选，-1 表示不限制）
+     * @param contentLength   精确锁定的单文件字节长度（可选，正值时锁定请求体精确大小）
      * @param source          目标存储源标识（可选，默认当前活动源）
      * @return 预签名直传凭据（前端可直接向该 URL 发起 HTTP PUT 请求）
      */
@@ -111,6 +112,7 @@ public class StoragePresignedController {
             @RequestParam(value = "durationSeconds", defaultValue = "300") @Min(value = 1, message = "有效期必须大于 0") long durationSeconds,
             @RequestParam(value = "contentType", required = false) String contentType,
             @RequestParam(value = "maxBytes", defaultValue = "-1") long maxBytes,
+            @RequestParam(value = "contentLength", required = false) Long contentLength,
             @RequestParam(value = "source", required = false) String source) {
         StorageOperations ops = getOperations(source);
         PresignedUploadRequest request = PresignedUploadRequest.builder()
@@ -118,6 +120,7 @@ public class StoragePresignedController {
                 .duration(Duration.ofSeconds(durationSeconds))
                 .contentType(contentType)
                 .maxSizeBytes(maxBytes)
+                .contentLength(contentLength)
                 .build();
         PresignedUrl presignedUrl = ops.getPresignedUploadUrl(request);
         return Result.success(presignedUrl);

@@ -21,6 +21,10 @@ import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.MvcResult;
 
 import java.io.ByteArrayInputStream;
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.Instant;
@@ -323,5 +327,71 @@ class SampleS3DualModeIntegrationTest {
         } finally {
             storageTemplate.delete(localSourcePath);
         }
+    }
+
+    @Test
+    @DisplayName("场景 9：单文件预签名直传精确 contentLength 锁定（双模通用 + local 真实 HTTP PUT 验真）")
+    void testPresignedUploadExactContentLength_ShouldSucceed() throws Exception {
+        String path = "test-s3/exact-presigned-" + System.currentTimeMillis() + ".txt";
+        createdPaths.add(path);
+
+        byte[] exactPayload = "Exact-S3-Presigned-Upload-2026".getBytes(StandardCharsets.UTF_8);
+
+        MvcResult mvcResult = mockMvc.perform(get("/sample/storage/presigned/upload-url")
+                        .param("path", path)
+                        .param("durationSeconds", "300")
+                        .param("contentType", "text/plain")
+                        .param("contentLength", String.valueOf(exactPayload.length))
+                        .param("source", "s3"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code").value(200))
+                .andExpect(jsonPath("$.data.httpMethod").value("PUT"))
+                .andExpect(jsonPath("$.data.url").isNotEmpty())
+                .andReturn();
+
+        var dataNode = objectMapper.readTree(mvcResult.getResponse().getContentAsString()).path("data");
+        String presignedUrl = dataNode.path("url").asText();
+        var headersNode = dataNode.path("headers");
+
+        assertThat(presignedUrl).isNotBlank();
+        assertThat(presignedUrl).contains("X-Amz-SignedHeaders=");
+        assertThat(presignedUrl.toLowerCase()).contains("content-length");
+        headersNode.fieldNames().forEachRemaining(name ->
+                assertThat(name.trim()).isNotEqualToIgnoringCase("Content-Length"));
+
+        boolean isLocal = Arrays.asList(environment.getActiveProfiles()).contains("local");
+        if (isLocal) {
+            HttpClient httpClient = HttpClient.newBuilder()
+                    .connectTimeout(Duration.ofSeconds(10))
+                    .build();
+
+            // 1. 偏大载荷直传应被对象存储直接拒绝 (4xx)
+            byte[] largerPayload = "Exact-S3-Presigned-Upload-2026-EXTRA".getBytes(StandardCharsets.UTF_8);
+            HttpResponse<String> largerResp = sendSignedPut(httpClient, presignedUrl, headersNode, largerPayload);
+            assertThat(largerResp.statusCode()).isBetween(400, 499);
+
+            // 2. 偏小载荷直传应被对象存储直接拒绝 (4xx)
+            byte[] shorterPayload = "Short".getBytes(StandardCharsets.UTF_8);
+            HttpResponse<String> shorterResp = sendSignedPut(httpClient, presignedUrl, headersNode, shorterPayload);
+            assertThat(shorterResp.statusCode()).isBetween(400, 499);
+
+            // 3. 精确等长载荷直传返回 200 且可回查对象字节大小一致
+            HttpResponse<String> exactResp = sendSignedPut(httpClient, presignedUrl, headersNode, exactPayload);
+            assertThat(exactResp.statusCode()).isBetween(200, 299);
+
+            StorageObject uploaded = scenarioService.getObjectDetails(path);
+            assertThat(uploaded.getSize()).isEqualTo((long) exactPayload.length);
+        }
+    }
+
+    private HttpResponse<String> sendSignedPut(
+            HttpClient httpClient, String presignedUrl, com.fasterxml.jackson.databind.JsonNode headersNode, byte[] payload)
+            throws Exception {
+        HttpRequest.Builder builder = HttpRequest.newBuilder(URI.create(presignedUrl))
+                .timeout(Duration.ofSeconds(10))
+                .PUT(HttpRequest.BodyPublishers.ofByteArray(payload));
+        headersNode.fields().forEachRemaining(entry ->
+                builder.header(entry.getKey(), entry.getValue().asText()));
+        return httpClient.send(builder.build(), HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
     }
 }

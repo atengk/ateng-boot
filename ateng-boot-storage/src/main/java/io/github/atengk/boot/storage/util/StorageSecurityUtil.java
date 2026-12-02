@@ -220,13 +220,66 @@ public final class StorageSecurityUtil {
      */
     public static String buildPresignedUploadSignaturePayload(String cleanPath, long expires,
                                                               String contentType, long maxBytes, String source) {
+        return buildPresignedUploadSignaturePayload(cleanPath, expires, contentType, maxBytes, source, null);
+    }
+
+    /**
+     * 构建预签名直传写入 HMAC 签名摘要数据源载荷（支持绑定命名存储源 source 与精确字节长度 contentLength）
+     * 当 {@code contentLength} 为 null 时不追加后缀，与既有 4/5 参签名格式保持 100% 兼容；
+     * 当 {@code contentLength} 非空时固定占位 {@code source} 槽位再追加 {@code :cl=<len>}，防拼接碰撞。
+     *
+     * @param cleanPath     规范化相对存储路径
+     * @param expires       Unix 秒级过期时间戳
+     * @param contentType   严格限定的内容类型（可选）
+     * @param maxBytes      允许上传的最大字节大小
+     * @param source        命名存储源标识（可选）
+     * @param contentLength 精确锁定的单文件字节长度（可选，null 表示不锁定）
+     * @return 待签名的载荷字符串
+     */
+    public static String buildPresignedUploadSignaturePayload(String cleanPath, long expires,
+                                                              String contentType, long maxBytes,
+                                                              String source, Long contentLength) {
         String ct = (contentType != null && !contentType.isBlank()) ? contentType.trim() : "";
+        String normalizedSource = (source != null && !source.isBlank()) ? source.trim() : "";
         StringBuilder sb = new StringBuilder();
         sb.append(cleanPath).append(":").append(expires).append(":").append(ct).append(":").append(maxBytes);
-        if (source != null && !source.isBlank()) {
-            sb.append(":").append(source.trim());
+        if (contentLength != null) {
+            sb.append(":").append(normalizedSource).append(":cl=").append(contentLength);
+        } else if (!normalizedSource.isEmpty()) {
+            sb.append(":").append(normalizedSource);
         }
         return sb.toString();
+    }
+
+    /**
+     * 校验预签名直传请求中的精确字节长度与自定义头约束（Fail-Fast 单入口防卫）
+     * 1. 若指定 {@code contentLength}，必须大于 0，且当同时设定 {@code maxSizeBytes > 0} 时不得超出上限；
+     * 2. 禁止在 {@code headers} 中手工传入任意大小写的 {@code Content-Length}，统一收口至强类型字段 {@code contentLength}。
+     *
+     * @param contentLength 精确锁定的单文件字节长度（可为 null）
+     * @param maxSizeBytes  允许的最大文件字节大小（&lt;= 0 表示不限制）
+     * @param headers       自定义必带 HTTP 请求头（可为 null）
+     */
+    public static void validatePresignedUploadConstraints(Long contentLength, long maxSizeBytes, Map<String, String> headers) {
+        if (contentLength != null) {
+            if (contentLength <= 0) {
+                throw new StorageException(StorageResultCode.OPERATION_FAILED,
+                        "预签名直传精确字节长度 contentLength 必须大于 0: " + contentLength);
+            }
+            if (maxSizeBytes > 0 && contentLength > maxSizeBytes) {
+                throw new StorageException(StorageResultCode.STORAGE_SIZE_EXCEEDED,
+                        "预签名直传精确字节长度超出最大允许限制: contentLength="
+                                + contentLength + ", maxSizeBytes=" + maxSizeBytes);
+            }
+        }
+        if (headers != null && !headers.isEmpty()) {
+            for (String key : headers.keySet()) {
+                if (key != null && "Content-Length".equalsIgnoreCase(key.trim())) {
+                    throw new StorageException(StorageResultCode.OPERATION_FAILED,
+                            "请通过 PresignedUploadRequest.contentLength 设置精确字节长度，禁止在 headers 中手工传入 Content-Length");
+                }
+            }
+        }
     }
 
     /**

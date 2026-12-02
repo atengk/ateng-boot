@@ -77,6 +77,7 @@ public class LocalStorageUploadController {
      * @param signature HMAC-SHA256 防篡改签名
      * @param expectedContentType 严格限定的内容类型（可选）
      * @param maxBytes 允许上传的最大字节大小（可选，<= 0 不限制）
+     * @param expectedContentLength 精确锁定的单文件字节长度（可选，非空时必须精确相等）
      * @param source 目标命名存储源（可选，多源模式下使用）
      * @param uploadId 分片上传会话标识（分片上传必填）
      * @param chunkIndex 分片正序编号（分片上传必填，1-based）
@@ -90,6 +91,7 @@ public class LocalStorageUploadController {
             @RequestParam("signature") String signature,
             @RequestParam(value = "contentType", required = false) String expectedContentType,
             @RequestParam(value = "maxBytes", required = false, defaultValue = "-1") long maxBytes,
+            @RequestParam(value = "contentLength", required = false) Long expectedContentLength,
             @RequestParam(value = "source", required = false) String source,
             @RequestParam(value = "uploadId", required = false) String uploadId,
             @RequestParam(value = "chunkIndex", required = false, defaultValue = "-1") int chunkIndex,
@@ -130,7 +132,7 @@ public class LocalStorageUploadController {
                 ? StorageSecurityUtil.buildPresignedUploadPartSignaturePayload(
                         cleanPath, expires, uploadId, chunkIndex, normalizedSource)
                 : StorageSecurityUtil.buildPresignedUploadSignaturePayload(
-                        cleanPath, expires, expectedContentType, maxBytes, normalizedSource);
+                        cleanPath, expires, expectedContentType, maxBytes, normalizedSource, expectedContentLength);
 
         if (secretKey == null || secretKey.isBlank() || !StorageSecurityUtil.verifyHmacSha256(signPayload, secretKey, signature)) {
             log.warn("预签名直传外链签名校验失败或已被篡改: path={}, expires={}, isChunked={}", cleanPath, expires, isChunked);
@@ -146,8 +148,26 @@ public class LocalStorageUploadController {
             }
         }
 
-        // 6. 校验最大允许体积（Content-Length 报头前置拦截）
+        // 6. 校验精确字节长度与最大允许体积（Content-Length 报头前置拦截）
         long contentLength = request.getContentLengthLong();
+        if (!isChunked && expectedContentLength != null) {
+            if (expectedContentLength <= 0) {
+                log.warn("预签名直传精确字节长度配置非法: path={}, expectedContentLength={}", cleanPath, expectedContentLength);
+                return ResponseEntity.status(HttpStatus.BAD_REQUEST).build();
+            }
+            if (contentLength >= 0) {
+                if (contentLength > expectedContentLength) {
+                    log.warn("预签名直传文件大小超出精确锁定长度 (Content-Length 拦截): size={}, expectedContentLength={}",
+                            contentLength, expectedContentLength);
+                    return ResponseEntity.status(HttpStatus.PAYLOAD_TOO_LARGE).build();
+                }
+                if (contentLength < expectedContentLength) {
+                    log.warn("预签名直传文件大小小于精确锁定长度 (Content-Length 拦截): size={}, expectedContentLength={}",
+                            contentLength, expectedContentLength);
+                    return ResponseEntity.status(HttpStatus.BAD_REQUEST).build();
+                }
+            }
+        }
         if (maxBytes > 0 && contentLength > maxBytes) {
             log.warn("预签名直传文件大小超出限制 (Content-Length 拦截): size={}, maxBytes={}", contentLength, maxBytes);
             return ResponseEntity.status(HttpStatus.PAYLOAD_TOO_LARGE).build();
@@ -170,18 +190,27 @@ public class LocalStorageUploadController {
                 return ResponseEntity.status(HttpStatus.UNSUPPORTED_MEDIA_TYPE).build();
             }
 
-            // 流式落盘与运行时体积熔断保护
-            InputStream in = guardResult.getGuardedStream();
-            if (maxBytes > 0) {
-                in = new BoundedCountingInputStream(in, maxBytes);
-            }
+            // 流式落盘与运行时体积熔断/精确长度校验
+            long effectiveLimit = resolveEffectiveMaxBytes(maxBytes, expectedContentLength);
+            BoundedCountingInputStream countingStream = effectiveLimit > 0
+                    ? new BoundedCountingInputStream(guardResult.getGuardedStream(), effectiveLimit)
+                    : null;
+            InputStream in = countingStream != null ? countingStream : guardResult.getGuardedStream();
 
             try {
                 localDriver.upload(cleanPath, in, guardResult.getDetectedMimeType(), contentLength);
+                if (expectedContentLength != null && countingStream != null
+                        && countingStream.getBytesRead() < expectedContentLength) {
+                    log.warn("预签名直传实际写入字节数小于精确锁定长度: path={}, actual={}, expected={}",
+                            cleanPath, countingStream.getBytesRead(), expectedContentLength);
+                    localDriver.delete(cleanPath);
+                    return ResponseEntity.status(HttpStatus.BAD_REQUEST).build();
+                }
                 return ResponseEntity.ok().build();
             } catch (StorageException e) {
                 if (isSizeExceeded(e)) {
-                    log.warn("预签名直传文件流超出最大体积限制: path={}, maxBytes={}", cleanPath, maxBytes);
+                    log.warn("预签名直传文件流超出体积限制: path={}, maxBytes={}, expectedContentLength={}",
+                            cleanPath, maxBytes, expectedContentLength);
                     localDriver.delete(cleanPath);
                     return ResponseEntity.status(HttpStatus.PAYLOAD_TOO_LARGE).build();
                 }
@@ -192,6 +221,19 @@ public class LocalStorageUploadController {
             log.error("预签名直传文件流写入异常: path={}", cleanPath, e);
             return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).build();
         }
+    }
+
+    /**
+     * 计算流式写入阶段生效的最大允许字节数（上限与精确锁定长度均存在时取较小值）
+     */
+    private long resolveEffectiveMaxBytes(long maxBytes, Long expectedContentLength) {
+        if (maxBytes > 0 && expectedContentLength != null) {
+            return Math.min(maxBytes, expectedContentLength);
+        }
+        if (expectedContentLength != null) {
+            return expectedContentLength;
+        }
+        return maxBytes > 0 ? maxBytes : -1L;
     }
 
     /**
@@ -228,6 +270,10 @@ public class LocalStorageUploadController {
         public BoundedCountingInputStream(InputStream in, long maxBytes) {
             this.in = in;
             this.maxBytes = maxBytes;
+        }
+
+        public long getBytesRead() {
+            return bytesRead;
         }
 
         @Override

@@ -719,6 +719,8 @@ public class LocalDriver implements StorageDriver {
             throw new StorageException(StorageResultCode.OPERATION_FAILED, "预签名直传请求参数不能为空");
         }
         String cleanPath = StorageSecurityUtil.normalizePath(request.getPath());
+        StorageSecurityUtil.validatePresignedUploadConstraints(
+                request.getContentLength(), request.getMaxSizeBytes(), request.getHeaders());
         Duration effectiveDuration = resolveEffectiveDuration(request.getDuration());
         Instant expiration = Instant.now().plus(effectiveDuration);
         long expires = expiration.getEpochSecond();
@@ -726,12 +728,13 @@ public class LocalDriver implements StorageDriver {
                 ? request.getContentType().trim()
                 : "";
         long maxBytes = request.getMaxSizeBytes() > 0 ? request.getMaxSizeBytes() : -1;
+        Long contentLength = request.getContentLength();
 
         String effectiveSource = resolveEffectiveSource(request.getSource());
 
         // 签名计算规则：由 StorageSecurityUtil 统一构造并与 LocalStorageUploadController 保持严格对称
         String signPayload = StorageSecurityUtil.buildPresignedUploadSignaturePayload(
-                cleanPath, expires, contentType, maxBytes, effectiveSource);
+                cleanPath, expires, contentType, maxBytes, effectiveSource, contentLength);
         String signature = StorageSecurityUtil.hmacSha256(signPayload, this.secretKey);
 
         StringBuilder urlBuilder = new StringBuilder();
@@ -744,6 +747,9 @@ public class LocalDriver implements StorageDriver {
         }
         if (maxBytes > 0) {
             urlBuilder.append("&maxBytes=").append(maxBytes);
+        }
+        if (contentLength != null) {
+            urlBuilder.append("&contentLength=").append(contentLength);
         }
         appendSourceQuery(urlBuilder, effectiveSource);
 

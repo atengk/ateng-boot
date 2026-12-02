@@ -8,6 +8,7 @@ ateng:
           type: s3
           s3:
             endpoint: YOUR_S3_ENDPOINT
+            # presign-endpoint: YOUR_S3_PRESIGN_ENDPOINT # 可选：容器/内外网分离场景下的独立公网预签名终结点
             bucket: YOUR_S3_BUCKET
             access-key: YOUR_S3_ACCESS_KEY
             secret-key: YOUR_S3_SECRET_KEY

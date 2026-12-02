@@ -1,6 +1,8 @@
 package io.github.atengk.boot.storage.controller;
 
 import io.github.atengk.boot.storage.driver.LocalDriver;
+import io.github.atengk.boot.storage.exception.StorageException;
+import io.github.atengk.boot.storage.exception.StorageResultCode;
 import io.github.atengk.boot.storage.factory.StorageDriverFactory;
 import io.github.atengk.boot.storage.guard.StorageGuard;
 import io.github.atengk.boot.storage.model.PresignedUploadRequest;
@@ -12,9 +14,10 @@ import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.springframework.beans.factory.ObjectProvider;
-import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
+import org.springframework.mock.web.MockHttpServletRequest;
 import org.springframework.test.web.servlet.MockMvc;
+import org.springframework.test.web.servlet.RequestBuilder;
 import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 import org.springframework.util.unit.DataSize;
 
@@ -23,11 +26,13 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
@@ -380,5 +385,151 @@ class LocalStorageUploadControllerTest {
 
         assertEquals(10 * 1024 * 1024L, request.getMaxSizeBytes());
         assertEquals(DataSize.ofMegabytes(10), request.getMaxPayloadSize());
+
+        PresignedUploadRequest legacy = new PresignedUploadRequest(
+                "docs/legacy.pdf", Duration.ofMinutes(5), "application/pdf", 1024L, "primary", Map.of());
+        assertEquals("docs/legacy.pdf", legacy.getPath());
+        assertEquals(1024L, legacy.getMaxSizeBytes());
+        assertEquals(null, legacy.getContentLength());
+    }
+
+    @Test
+    @DisplayName("LocalDriver 签发精确 contentLength 预签名直传：校验非法约束、URL 参数及禁止回显 Content-Length")
+    void testLocalDriverPresignedUploadWithExactContentLength() {
+        PresignedUrl presigned = driver.getPresignedUploadUrl(PresignedUploadRequest.builder()
+                .path("uploads/2026/exact.txt")
+                .duration(Duration.ofMinutes(15))
+                .contentType("text/plain")
+                .contentLength(16L)
+                .maxSizeBytes(64L)
+                .build());
+
+        assertTrue(presigned.getUrl().contains("&contentLength=16"));
+        assertTrue(presigned.getHeaders().keySet().stream().noneMatch(k -> "Content-Length".equalsIgnoreCase(k.trim())));
+
+        StorageException zeroEx = assertThrows(StorageException.class, () ->
+                driver.getPresignedUploadUrl(PresignedUploadRequest.builder().path("a.txt").contentLength(0L).build()));
+        assertEquals(StorageResultCode.OPERATION_FAILED, zeroEx.getResultCode());
+
+        StorageException exceedEx = assertThrows(StorageException.class, () ->
+                driver.getPresignedUploadUrl(PresignedUploadRequest.builder().path("a.txt").maxSizeBytes(10).contentLength(20L).build()));
+        assertEquals(StorageResultCode.STORAGE_SIZE_EXCEEDED, exceedEx.getResultCode());
+
+        StorageException headerEx = assertThrows(StorageException.class, () ->
+                driver.getPresignedUploadUrl(PresignedUploadRequest.builder()
+                        .path("a.txt")
+                        .headers(Map.of("content-length", "10"))
+                        .build()));
+        assertEquals(StorageResultCode.OPERATION_FAILED, headerEx.getResultCode());
+    }
+
+    @Test
+    @DisplayName("LocalStorageUploadController 精确 contentLength 锁定：等长 200、偏大 413、偏小 400 及篡改 403 并清理残留")
+    void testExactContentLengthUploadEnforcement() throws Exception {
+        byte[] exactPayload = "Exact-16-Byte!!".getBytes(StandardCharsets.UTF_8); // 15 bytes
+        String path = "uploads/2026/exact-contract.txt";
+
+        PresignedUrl presigned = driver.getPresignedUploadUrl(PresignedUploadRequest.builder()
+                .path(path)
+                .duration(Duration.ofMinutes(15))
+                .contentType("text/plain")
+                .contentLength((long) exactPayload.length)
+                .build());
+        URI uri = URI.create(presigned.getUrl());
+        String target = uri.getPath() + "?" + uri.getQuery();
+        Path savedFile = tempDir.resolve(path);
+
+        // 1. 偏大上传 -> 413 且无残留
+        mockMvc.perform(put(target)
+                        .contentType(MediaType.TEXT_PLAIN)
+                        .content("Exact-16-Byte!!-EXTRA".getBytes(StandardCharsets.UTF_8)))
+                .andExpect(status().isPayloadTooLarge());
+        assertFalse(Files.exists(savedFile));
+
+        // 2. 偏小上传 -> 400 且无残留
+        mockMvc.perform(put(target)
+                        .contentType(MediaType.TEXT_PLAIN)
+                        .content("Short".getBytes(StandardCharsets.UTF_8)))
+                .andExpect(status().isBadRequest());
+        assertFalse(Files.exists(savedFile));
+
+        // 3. 篡改或移除 contentLength 参数 -> 403 且无残留
+        mockMvc.perform(put(target.replace("contentLength=" + exactPayload.length, "contentLength=999"))
+                        .contentType(MediaType.TEXT_PLAIN)
+                        .content(exactPayload))
+                .andExpect(status().isForbidden());
+        mockMvc.perform(put(target.replace("&contentLength=" + exactPayload.length, ""))
+                        .contentType(MediaType.TEXT_PLAIN)
+                        .content(exactPayload))
+                .andExpect(status().isForbidden());
+        assertFalse(Files.exists(savedFile));
+
+        // 4. 精确等长上传 -> 200 且磁盘内容完全一致
+        mockMvc.perform(put(target)
+                        .contentType(MediaType.TEXT_PLAIN)
+                        .content(exactPayload))
+                .andExpect(status().isOk());
+        assertTrue(Files.exists(savedFile));
+        assertArrayEquals(exactPayload, Files.readAllBytes(savedFile));
+    }
+
+    @Test
+    @DisplayName("LocalStorageUploadController 分块流 (Content-Length=-1) 精确长度校验与多源支持")
+    void testExactContentLengthChunkedStreamAndMultiSource() throws Exception {
+        byte[] exactPayload = "ChunkedExactData".getBytes(StandardCharsets.UTF_8); // 16 bytes
+        String path = "uploads/2026/chunked-exact.txt";
+
+        PresignedUrl presigned = backupDriver.getPresignedUploadUrl(PresignedUploadRequest.builder()
+                .path(path)
+                .duration(Duration.ofMinutes(15))
+                .contentType("text/plain")
+                .contentLength((long) exactPayload.length)
+                .build());
+        URI uri = URI.create(presigned.getUrl());
+        Path savedFile = backupDir.resolve(path);
+
+        // 1. 分块流偏大 -> 运行时中断返回 413 并删除残留
+        mockMvc.perform(chunkedPut(uri, "ChunkedExactData-TooLong".getBytes(StandardCharsets.UTF_8)))
+                .andExpect(status().isPayloadTooLarge());
+        assertFalse(Files.exists(savedFile));
+
+        // 2. 分块流偏小 (EOF 短缺) -> 返回 400 并删除残留
+        mockMvc.perform(chunkedPut(uri, "TooShort".getBytes(StandardCharsets.UTF_8)))
+                .andExpect(status().isBadRequest());
+        assertFalse(Files.exists(savedFile));
+
+        // 3. 分块流精确等长 -> 返回 200 并写入 backup 存储源
+        mockMvc.perform(chunkedPut(uri, exactPayload))
+                .andExpect(status().isOk());
+        assertTrue(Files.exists(savedFile));
+        assertArrayEquals(exactPayload, Files.readAllBytes(savedFile));
+    }
+
+    private RequestBuilder chunkedPut(URI uri, byte[] payload) {
+        return servletContext -> {
+            MockHttpServletRequest request = new MockHttpServletRequest("PUT", uri.getPath()) {
+                @Override
+                public long getContentLengthLong() {
+                    return -1L;
+                }
+
+                @Override
+                public int getContentLength() {
+                    return -1;
+                }
+            };
+            request.setQueryString(uri.getRawQuery());
+            for (String pair : uri.getRawQuery().split("&")) {
+                int idx = pair.indexOf('=');
+                if (idx > 0) {
+                    request.addParameter(
+                            java.net.URLDecoder.decode(pair.substring(0, idx), StandardCharsets.UTF_8),
+                            java.net.URLDecoder.decode(pair.substring(idx + 1), StandardCharsets.UTF_8));
+                }
+            }
+            request.setContentType(MediaType.TEXT_PLAIN_VALUE);
+            request.setContent(payload);
+            return request;
+        };
     }
 }

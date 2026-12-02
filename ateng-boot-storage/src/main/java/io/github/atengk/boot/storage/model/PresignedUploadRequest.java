@@ -13,7 +13,7 @@ import java.util.Map;
 
 /**
  * 客户端预签名直传外链请求模型
- * 封装目标存储路径、授权时效、限定 MIME 类型、最大字节限制与必须附加的 HTTP 请求头
+ * 封装目标存储路径、授权时效、限定 MIME 类型、最大字节限制（上限）、精确字节长度锁定与必须附加的 HTTP 请求头
  *
  * @author Ateng
  * @since 2026-10-20
@@ -49,6 +49,13 @@ public class PresignedUploadRequest implements Serializable {
     private long maxSizeBytes = -1;
 
     /**
+     * 精确锁定的单文件字节长度（可选，null 表示不锁定精确大小）
+     * 与上限约束 {@link #maxSizeBytes} 正交：设置正值时，S3 驱动将其签入 SigV4 {@code Content-Length} 头校验，
+     * Local 驱动纳入 HMAC 签名并在直传写入端点强制要求实际字节数精确相等
+     */
+    private Long contentLength;
+
+    /**
      * 目标存储源名称（可选，多存储源场景下指定）
      */
     private String source;
@@ -58,6 +65,21 @@ public class PresignedUploadRequest implements Serializable {
      */
     @Builder.Default
     private Map<String, String> headers = Collections.emptyMap();
+
+    /**
+     * 兼容历史 6 参构造函数（不锁定精确字节长度）
+     *
+     * @param path         目标存储相对路径
+     * @param duration     预签名有效时长
+     * @param contentType  限定 MIME 内容类型
+     * @param maxSizeBytes 允许上传的最大字节数
+     * @param source       目标存储源名称
+     * @param headers      必须携带的 HTTP 请求头
+     */
+    public PresignedUploadRequest(String path, Duration duration, String contentType,
+                                  long maxSizeBytes, String source, Map<String, String> headers) {
+        this(path, duration, contentType, maxSizeBytes, null, source, headers);
+    }
 
     /**
      * 快捷设置最大上传文件体积（采用 Spring 强类型 DataSize）
