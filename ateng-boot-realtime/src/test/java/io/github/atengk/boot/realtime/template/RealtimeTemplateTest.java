@@ -622,4 +622,53 @@ class RealtimeTemplateTest {
         template.sendToAllAfterCommit(null);
         assertThat(TransactionSynchronizationManager.getSynchronizations()).isEmpty();
     }
+
+    @Test
+    @DisplayName("租户作用域踢人测试: kickoutUser(userId, tenantId, status) 仅切断目标租户会话并广播 tenantId")
+    void testTenantScopedKickoutUserLocalAndCluster() throws Exception {
+        RealtimeClusterBroadcaster mockBroadcaster = mock(RealtimeClusterBroadcaster.class);
+        when(mockBroadcaster.isClusterEnabled()).thenReturn(true);
+        when(mockBroadcaster.getNodeId()).thenReturn("node-kick-src");
+
+        RealtimeTemplate clusterTemplate = new RealtimeTemplate(
+                sessionManager, groupManager, properties, mockBroadcaster);
+
+        org.mockito.ArgumentCaptor<java.util.function.Consumer<RealtimeClusterPacket>> consumerCaptor =
+                org.mockito.ArgumentCaptor.forClass(java.util.function.Consumer.class);
+        verify(mockBroadcaster).addConsumer(consumerCaptor.capture());
+        java.util.function.Consumer<RealtimeClusterPacket> remoteConsumer = consumerCaptor.getValue();
+
+        WebSocketSession wsTenant100 = mock(WebSocketSession.class);
+        WebSocketSession wsTenant200 = mock(WebSocketSession.class);
+        when(wsTenant100.isOpen()).thenReturn(true);
+        when(wsTenant200.isOpen()).thenReturn(true);
+
+        SessionKey key100 = SessionKey.of("1001", "WEB", "tab-100");
+        SessionKey key200 = SessionKey.of("1001", "WEB", "tab-200");
+        sessionManager.registerSession(RealtimeSession.ofWebSocket(key100, wsTenant100, 100L, null));
+        sessionManager.registerSession(RealtimeSession.ofWebSocket(key200, wsTenant200, 200L, null));
+
+        // 1. 本地触发仅踢租户 100 的 user 1001
+        int kicked = clusterTemplate.kickoutUser("1001", 100L, RealtimeCloseStatus.USER_KICKED_OUT);
+        assertThat(kicked).isEqualTo(1);
+        assertThat(sessionManager.containsSession(key100)).isFalse();
+        assertThat(sessionManager.containsSession(key200)).isTrue();
+        verify(wsTenant100, times(1)).close(RealtimeCloseStatus.USER_KICKED_OUT);
+        verify(wsTenant200, never()).close(any());
+
+        org.mockito.ArgumentCaptor<RealtimeClusterPacket> packetCaptor =
+                org.mockito.ArgumentCaptor.forClass(RealtimeClusterPacket.class);
+        verify(mockBroadcaster, times(1)).broadcast(packetCaptor.capture());
+        assertThat(packetCaptor.getValue().getTargetKey()).isEqualTo("1001");
+        assertThat(packetCaptor.getValue().getTenantId()).isEqualTo(100L);
+
+        // 2. 远端节点收到仅针对租户 300 的 KICKOUT 包，不应误伤租户 200 的会话
+        remoteConsumer.accept(RealtimeClusterPacket.ofKickout("node-other", "1001", 300L, 4002, "other tenant"));
+        assertThat(sessionManager.containsSession(key200)).isTrue();
+
+        // 3. 远端节点收到针对租户 200 的 KICKOUT 包，精确切断租户 200 会话
+        remoteConsumer.accept(RealtimeClusterPacket.ofKickout("node-other", "1001", 200L, 4002, "tenant 200 logout"));
+        assertThat(sessionManager.containsSession(key200)).isFalse();
+        verify(wsTenant200, times(1)).close(any(org.springframework.web.socket.CloseStatus.class));
+    }
 }

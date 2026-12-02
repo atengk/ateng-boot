@@ -185,10 +185,29 @@ public class RealtimeClusterPacket implements Serializable {
      * 构建踢人下线信令广播包
      */
     public static RealtimeClusterPacket ofKickout(String sourceNodeId, Object userId, Integer closeStatusCode, String reason) {
+        return ofKickout(sourceNodeId, userId, null, closeStatusCode, reason);
+    }
+
+    /**
+     * 构建租户作用域踢人下线信令广播包
+     *
+     * @param sourceNodeId    源节点标识
+     * @param userId          目标用户标识
+     * @param tenantId        可选租户标识（为 null 时匹配该用户全部租户会话）
+     * @param closeStatusCode 关闭状态码
+     * @param reason          关闭原因说明
+     * @return 集群踢人信令包
+     */
+    public static RealtimeClusterPacket ofKickout(String sourceNodeId,
+                                                  Object userId,
+                                                  Long tenantId,
+                                                  Integer closeStatusCode,
+                                                  String reason) {
         return RealtimeClusterPacket.builder()
                 .sourceNodeId(sourceNodeId)
                 .broadcastType(ClusterBroadcastType.KICKOUT)
                 .targetKey(userId != null ? String.valueOf(userId) : null)
+                .tenantId(tenantId)
                 .closeStatusCode(closeStatusCode)
                 .reason(reason)
                 .build();

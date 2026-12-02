@@ -4,15 +4,11 @@ import io.github.atengk.boot.realtime.model.SessionKey;
 import io.github.atengk.boot.realtime.properties.RealtimeProperties;
 import io.github.atengk.boot.realtime.shutdown.RealtimeGracefulShutdownHandler;
 import io.github.atengk.boot.realtime.websocket.AtengWebSocketHandler;
-import jakarta.servlet.http.Cookie;
-import jakarta.servlet.http.HttpServletRequest;
-import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.server.ServerHttpRequest;
 import org.springframework.http.server.ServerHttpResponse;
-import org.springframework.http.server.ServletServerHttpRequest;
 import org.springframework.web.socket.WebSocketHandler;
 import org.springframework.web.socket.server.HandshakeInterceptor;
 
@@ -38,18 +34,29 @@ public class AtengHandshakeInterceptor implements HandshakeInterceptor {
     private final RealtimeProperties properties;
     private final ObjectProvider<RealtimeAuthHandshakeProvider> authProvider;
     private final ObjectProvider<RealtimeGracefulShutdownHandler> shutdownHandlerProvider;
+    private final ObjectProvider<RealtimeTokenExtractor> tokenExtractorProvider;
+    private final RealtimeTokenExtractor fallbackTokenExtractor;
 
     public AtengHandshakeInterceptor(RealtimeProperties properties,
                                      ObjectProvider<RealtimeAuthHandshakeProvider> authProvider) {
-        this(properties, authProvider, null);
+        this(properties, authProvider, null, null);
     }
 
     public AtengHandshakeInterceptor(RealtimeProperties properties,
                                      ObjectProvider<RealtimeAuthHandshakeProvider> authProvider,
                                      ObjectProvider<RealtimeGracefulShutdownHandler> shutdownHandlerProvider) {
+        this(properties, authProvider, shutdownHandlerProvider, null);
+    }
+
+    public AtengHandshakeInterceptor(RealtimeProperties properties,
+                                     ObjectProvider<RealtimeAuthHandshakeProvider> authProvider,
+                                     ObjectProvider<RealtimeGracefulShutdownHandler> shutdownHandlerProvider,
+                                     ObjectProvider<RealtimeTokenExtractor> tokenExtractorProvider) {
         this.properties = properties;
         this.authProvider = authProvider;
         this.shutdownHandlerProvider = shutdownHandlerProvider;
+        this.tokenExtractorProvider = tokenExtractorProvider;
+        this.fallbackTokenExtractor = new RealtimeTokenExtractor(properties);
     }
 
     @Override
@@ -167,70 +174,10 @@ public class AtengHandshakeInterceptor implements HandshakeInterceptor {
      * 按照 Query -> Header -> Cookie 优先级提取 Token
      */
     private String extractToken(ServerHttpRequest request, Map<String, String> queryParams) {
-        RealtimeProperties.AuthProperties authProps = (properties != null && properties.getAuth() != null)
-                ? properties.getAuth()
-                : new RealtimeProperties.AuthProperties();
-
-        List<String> tokenParamNames = (authProps.getTokenQueryParamNames() != null && !authProps.getTokenQueryParamNames().isEmpty())
-                ? authProps.getTokenQueryParamNames()
-                : List.of("token", "satoken", "access_token");
-
-        // 一阶：Query 参数
-        for (String paramName : tokenParamNames) {
-            String val = queryParams.get(paramName);
-            if (val != null && !val.isBlank()) {
-                return val.trim();
-            }
-        }
-
-        // 二阶：Header 请求头（自定义 headerName + tokenPrefix 或 Sec-WebSocket-Protocol）
-        String headerName = (authProps.getHeaderName() != null && !authProps.getHeaderName().isBlank())
-                ? authProps.getHeaderName()
-                : "Authorization";
-        String tokenPrefix = (authProps.getTokenPrefix() != null)
-                ? authProps.getTokenPrefix()
-                : "Bearer ";
-
-        String authHeader = request.getHeaders().getFirst(headerName);
-        if (authHeader != null && !authHeader.isBlank()) {
-            String trimmed = authHeader.trim();
-            if (!tokenPrefix.isEmpty() && trimmed.regionMatches(true, 0, tokenPrefix, 0, tokenPrefix.length())) {
-                return trimmed.substring(tokenPrefix.length()).trim();
-            }
-            return trimmed;
-        }
-
-        String protocolHeader = request.getHeaders().getFirst("Sec-WebSocket-Protocol");
-        if (protocolHeader != null && !protocolHeader.isBlank()) {
-            String[] parts = protocolHeader.split(",");
-            for (String part : parts) {
-                String p = part.trim();
-                if (!p.isBlank() && !p.equalsIgnoreCase("bearer")) {
-                    return p;
-                }
-            }
-        }
-
-        // 三阶：Cookie
-        if (request instanceof ServletServerHttpRequest servletRequest) {
-            HttpServletRequest httpServletRequest = servletRequest.getServletRequest();
-            Cookie[] cookies = httpServletRequest.getCookies();
-            if (cookies != null) {
-                String cookieName = authProps.getCookieName();
-                for (Cookie cookie : cookies) {
-                    if (cookieName != null && cookieName.equalsIgnoreCase(cookie.getName()) && cookie.getValue() != null && !cookie.getValue().isBlank()) {
-                        return cookie.getValue().trim();
-                    }
-                    for (String name : tokenParamNames) {
-                        if (name.equalsIgnoreCase(cookie.getName()) && cookie.getValue() != null && !cookie.getValue().isBlank()) {
-                            return cookie.getValue().trim();
-                        }
-                    }
-                }
-            }
-        }
-
-        return null;
+        RealtimeTokenExtractor extractor = tokenExtractorProvider != null
+                ? tokenExtractorProvider.getIfAvailable(() -> fallbackTokenExtractor)
+                : fallbackTokenExtractor;
+        return extractor.extract(request, queryParams);
     }
 
     private void handleSecWebSocketProtocol(ServerHttpRequest request, ServerHttpResponse response) {

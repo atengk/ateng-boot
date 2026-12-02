@@ -41,8 +41,28 @@ _Avoid_: AuthResult, UserPrincipal, AuthToken, RealtimeUser
 _Avoid_: HandshakeInterceptor, AuthProvider, TokenParser
 
 **SaTokenRealtimeAuthProvider**:
-基于 Sa-Token 框架的实时通信握手鉴权具体实现，自适应提取 userId、多租户 tenantId、多端 deviceType 及 LoginUser 会话实体。
+基于 Sa-Token 框架的实时通信握手鉴权具体实现，按单实例可配 `loginType` 经由 `RealtimeStpLogicResolver` 动态解析 `StpLogic`，并通过 `RealtimeUserIdResolver` 对称归一 `userId` 与租户 `tenantId`，自适应提取 `deviceType` 及 `LoginUser` 会话实体。
 _Avoid_: SaTokenAuthService, SaTokenHandshakeHandler
+
+**RealtimeSaTokenListener**:
+基于 Sa-Token `SaTokenListener` 的安全下线联动侦听器，按当前实时域配置的 `loginType` 严格过滤 `doLogout` / `doKickout` / `doReplaced` / `doDisable` 事件，并借助 `RealtimeUserIdResolver` 对称归一身份触发本地及集群 `4002` 精准断连。
+_Avoid_: SaTokenKickoutListener, RealtimeAuthEventListener, SessionEvictionListener
+
+**RealtimeStpLogicResolver**:
+实时通信多账号体系 `StpLogic` 动态解析 SPI 扩展点，负责按配置的 `loginType` 在自定义解析器、Spring 容器 `StpLogic` Bean、`SaManager` 与 `LoginHelper` 间动态定位目标鉴权逻辑。
+_Avoid_: StpLogicProvider, LoginTypeResolver, AccountLogicFactory
+
+**RealtimeTokenExtractor**:
+面向 WebSocket 握手与 SSE 建连的统一三阶凭据提取组件，按 Query -> Header -> Cookie 优先级解析显式 `token-name`、目标 `StpLogic.getTokenName()` 及兼容回退凭据键。
+_Avoid_: TokenParser, HandshakeTokenReader, CredentialExtractor
+
+**RealtimeUserIdResolver**:
+实时通信复合 `loginId` 身份归一化函数式 SPI 扩展点，在握手鉴权与安全下线事件两端共享同一套映射规则，将多租户复合标识或自定义账号标识对称归一为会话用户键与可选租户标识。
+_Avoid_: LoginIdNormalizer, UserKeyMapper, PrincipalResolver
+
+**RealtimeUserIdentity**:
+实时通信身份归一化不可变值对象，规范化承载经由 `RealtimeUserIdResolver` 解析出的会话用户主键（`userId`）与可选多租户归属标识（`tenantId`）。
+_Avoid_: NormalizedUser, ResolvedAccount, AuthIdentityTuple
 
 **AtengHandshakeInterceptor**:
 实时通信原生 WebSocket 握手拦截器，自适应执行 Query -> Header -> Cookie 三阶凭据提取，支持匿名放行与 Sec-WebSocket-Protocol 协议回执。

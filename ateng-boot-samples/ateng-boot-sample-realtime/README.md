@@ -34,10 +34,10 @@
 
 | 功能场景 | Controller 类 | 请求方式与路径 | 快速体验 cURL 命令 |
 | :--- | :--- | :--- | :--- |
-| **模拟登录签发凭据** | `RealtimeAuthController` | `POST /sample/realtime/auth/login` | `curl -X POST "http://localhost:8080/sample/realtime/auth/login?userId=user1001"` |
-| **主动注销登录会话** | `RealtimeAuthController` | `POST /sample/realtime/auth/logout` | `curl -X POST "http://localhost:8080/sample/realtime/auth/logout?userId=user1001"` |
-| **Sa-Token 踢人下线** | `RealtimeAuthController` | `POST /sample/realtime/auth/kickout` | `curl -X POST "http://localhost:8080/sample/realtime/auth/kickout?userId=user1001"` |
-| **Sa-Token 账号封禁** | `RealtimeAuthController` | `POST /sample/realtime/auth/disable` | `curl -X POST "http://localhost:8080/sample/realtime/auth/disable?userId=user1001&disableTime=86400"` |
+| **模拟登录签发凭据** | `RealtimeAuthController` | `POST /sample/realtime/auth/login` | `curl -X POST "http://localhost:8080/sample/realtime/auth/login?userId=user1001&tenantId=100&loginType=admin"`（`tenantId` 与 `loginType` 均可选） |
+| **主动注销登录会话** | `RealtimeAuthController` | `POST /sample/realtime/auth/logout` | `curl -X POST "http://localhost:8080/sample/realtime/auth/logout?userId=user1001&tenantId=100&loginType=admin"` |
+| **Sa-Token 踢人下线** | `RealtimeAuthController` | `POST /sample/realtime/auth/kickout` | `curl -X POST "http://localhost:8080/sample/realtime/auth/kickout?userId=user1001&tenantId=100&loginType=admin"` |
+| **Sa-Token 账号封禁** | `RealtimeAuthController` | `POST /sample/realtime/auth/disable` | `curl -X POST "http://localhost:8080/sample/realtime/auth/disable?userId=user1001&disableTime=86400&tenantId=100&loginType=admin"` |
 | **用户单播消息** | `RealtimePushController` | `POST /sample/realtime/push/user` | `curl -X POST "http://localhost:8080/sample/realtime/push/user" -H "Content-Type: application/json" -d '{"userId":"user1001","event":"notice:order","content":"订单已支付成功"}'` |
 | **事务提交后用户推送** | `RealtimePushController` | `POST /sample/realtime/push/user-after-commit` | `curl -X POST "http://localhost:8080/sample/realtime/push/user-after-commit" -H "Content-Type: application/json" -d '{"userId":"user1001","event":"order:paid","content":"订单事务提交后通知"}'` |
 | **排除指定会话单播** | `RealtimePushController` | `POST /sample/realtime/push/user-except` | `curl -X POST "http://localhost:8080/sample/realtime/push/user-except" -H "Content-Type: application/json" -d '{"userId":"user1001","event":"cart:sync","content":"同步购物车","deviceType":"WEB","excludeClientIds":["tab-01"]}'` |
@@ -54,7 +54,7 @@
 | **本地在线连接指标** | `RealtimeSessionController` | `GET /sample/realtime/session/metrics` | `curl -X GET "http://localhost:8080/sample/realtime/session/metrics"` |
 | **集群在线连接汇总** | `RealtimeSessionController` | `GET /sample/realtime/session/cluster-metrics` | `curl -X GET "http://localhost:8080/sample/realtime/session/cluster-metrics"` |
 | **用户在线状态探测** | `RealtimeSessionController` | `GET /sample/realtime/session/user-online` | `curl -X GET "http://localhost:8080/sample/realtime/session/user-online?userId=user1001"` |
-| **主动踢出用户下线** | `RealtimeSessionController` | `POST /sample/realtime/session/kickout-user` | `curl -X POST "http://localhost:8080/sample/realtime/session/kickout-user?userId=user1001"` |
+| **主动踢出用户下线** | `RealtimeSessionController` | `POST /sample/realtime/session/kickout-user` | `curl -X POST "http://localhost:8080/sample/realtime/session/kickout-user?userId=user1001&tenantId=100"`（`tenantId` 可选） |
 | **按租户批量切断** | `RealtimeSessionController` | `POST /sample/realtime/session/kickout-tenant` | `curl -X POST "http://localhost:8080/sample/realtime/session/kickout-tenant?tenantId=1001"` |
 | **发送持久化离线消息** | `RealtimeOfflineController` | `POST /sample/realtime/offline/send-persistent` | `curl -X POST "http://localhost:8080/sample/realtime/offline/send-persistent" -H "Content-Type: application/json" -d '{"userId":"user1001","event":"alert:urgent","content":"系统告警：CPU使用率超限"}'` |
 | **查询未读离线消息数** | `RealtimeOfflineController` | `GET /sample/realtime/offline/count` | `curl -X GET "http://localhost:8080/sample/realtime/offline/count?userId=user1001"` |

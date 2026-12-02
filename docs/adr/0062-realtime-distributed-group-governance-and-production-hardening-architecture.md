@@ -124,6 +124,21 @@ flowchart TD
    - `InMemoryRealtimeOfflineMessageProvider` 彻底移除全部 `synchronized` 关键字，改为每用户独立 `UserMailbox` + `ReentrantLock` 保护与 `retired` 状态重试闭环，严格在 `finally` 中判定 `isHeldByCurrentThread()` 后解锁，契合 JDK 21+ 虚拟线程防 Carrier Pinning 契约；
    - 新增配置开关 `ateng.boot.realtime.offline.auto-push-on-connect`（默认 `false`），在 `AtengWebSocketHandler#afterConnectionEstablished` 注册成功后针对实名认证用户自动拉取并按序补发离线消息；若下发中途异常，立即将失败项及后续未投递项按序回存以保障零丢消息。
 
+### 8. 多账号鉴权隔离、对称身份归一化与跨域防呆演进（#1199 专题）
+1. **单实例单域 `loginType` 隔离与动态 `StpLogic` 解析**：
+   - `ateng.boot.realtime.auth.login-type` 未配置或为 `"login"` 时严格回退默认 `StpUtil`，不隐式继承 `ateng.boot.satoken.primary-login-type`，保障存量单体系应用 100% 向后兼容与 `SessionKey` 三维坐标纯净；
+   - 配置自定义 `login-type` 时，每次握手鉴权按 `RealtimeStpLogicResolver`（可选 SPI）> Spring 容器 `StpLogic` Bean > `SaManager.getStpLogic(loginType, false)` > `LoginHelper.getStpLogic(loginType)`（仅当类路径存在 `ateng-boot-satoken`）顺序动态解析目标 `StpLogic`；仅引入纯 `sa-token-core` 且目标 `loginType` 未注册时直接拒绝握手并打印 `WARN` 日志，严禁私自实例化污染 `SaManager`。
+2. **统一三阶令牌提取（`RealtimeTokenExtractor`）与 `StpLogic.getTokenName()` 自动感知**：
+   - 将原分散在 `AtengHandshakeInterceptor` 与 `AtengSseController` 的 Query -> Header -> Cookie 凭据提取收敛至 `RealtimeTokenExtractor`，新增可选配置 `ateng.boot.realtime.auth.token-name` 作为三阶最高优先级统一令牌名（Cookie 阶段替换默认 `"satoken"` 兜底，Query `tokenQueryParamNames` 与 Header `headerName` 保留为安全次级回退，Header 兼容裸值与 `tokenPrefix`）；
+   - 未显式配置 `auth.token-name` 且引入 Sa-Token 时，自动探测目标 `StpLogic.getTokenName()` 并纳入三阶优先提取候选，既消除自定义 `tokenName` 体系的重复配置，又修复默认 `Header: satoken` 握手盲区。
+3. **对称复合 `loginId` 归一化（`RealtimeUserIdResolver` / `RealtimeUserIdentity`）与租户作用域强退**：
+   - 引入 `@FunctionalInterface` SPI `RealtimeUserIdResolver`（单抽象方法 `resolveUserId(loginType, loginId)` + `default resolveTenantId` + `default resolve(loginType, loginId, loginUser)` 返回不可变 `RealtimeUserIdentity(userId, tenantId)`），使 `SaTokenRealtimeAuthProvider` 握手与 `RealtimeSaTokenListener` 下线事件共享同一归一化规则，并在配置自定义 Bean 时以业务映射为绝对优先；
+   - 默认实现 `DefaultRealtimeUserIdResolver` 在无 `LoginUser` 回退场景下仅当首个 `_` 前缀可解析为合法 `Long` 时拆分为 `(userId, tenantId)`，避免无租户含下划线用户名（如 `user_abc`）在强退侧被误拆；
+   - `RealtimeSaTokenListener` 严格校验事件 `loginType` 匹配后再联动强退，保持按用户+租户维度切断全部长连接的轻量契约，并同步补齐 `RealtimeTemplate.kickoutUser(userId, tenantId, status)` 与集群 `KICKOUT` 信令 `tenantId` 过滤（`tenantId == null` 保持既有全租户踢人语义）。
+4. **WebSocket/SSE 跨域配置统一与高危通配符防呆**：
+   - 保持 `ateng.boot.realtime.cors.allowed-origins` 默认 `["*"]` 100% 向后兼容，新增 `allow-credentials`（默认 `false`），修复 `AtengWebSocketConfigurer` 空列表 `[]` 静默回退 `"*"` 缺陷；移除 `AtengSseController` 硬编码 `@CrossOrigin`，改由 `AtengSseConfiguration` 注册 `WebMvcConfigurer` 统一消费 `RealtimeProperties.CorsProperties`（精准作用于 `sse.path`）；
+   - 启动期校验：当 `allow-credentials=true` 且 `allowed-origins` 包含无边界全局通配符（`"*"`、`"http://*"`、`"https://*"`）时直接 Fail-Fast 抛出 `IllegalStateException`，对受限子域模式（如 `"https://*.example.com"`）合法放行；当 `allow-credentials=false` 且包含无边界 `"*"` 时打印生产安全提醒 `WARN` 日志。
+
 ---
 
 ## 收益与不变量保证 (Consequences & Invariants)

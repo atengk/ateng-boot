@@ -12,6 +12,7 @@ import org.springframework.web.socket.config.annotation.WebSocketHandlerRegistry
 import org.springframework.web.socket.server.standard.ServletServerContainerFactoryBean;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.*;
 import static org.mockito.Mockito.*;
 
@@ -77,5 +78,43 @@ class AtengWebSocketConfigurerTest {
 
         verify(registry, times(1)).addHandler(any(ConcurrentWebSocketHandlerDecorator.class), eq("/ws/custom"));
         verify(registration, times(1)).setAllowedOriginPatterns(eq("*"));
+    }
+
+    @Test
+    void testEmptyAllowedOriginsDoesNotFallbackToWildcard() {
+        RealtimeProperties properties = new RealtimeProperties();
+        properties.getCors().setAllowedOrigins(java.util.Collections.emptyList());
+        AtengWebSocketHandler handler = new AtengWebSocketHandler();
+        AtengWebSocketConfigurer configurer = new AtengWebSocketConfigurer(
+                properties,
+                handler,
+                new StaticListableBeanFactory().getBeanProvider(org.springframework.web.socket.server.HandshakeInterceptor.class)
+        );
+
+        WebSocketHandlerRegistry registry = mock(WebSocketHandlerRegistry.class);
+        WebSocketHandlerRegistration registration = mock(WebSocketHandlerRegistration.class);
+        when(registry.addHandler(any(), eq("/ws/realtime"))).thenReturn(registration);
+
+        configurer.registerWebSocketHandlers(registry);
+
+        verify(registration, never()).setAllowedOriginPatterns(any());
+        verify(registration, never()).setAllowedOrigins(any());
+    }
+
+    @Test
+    void testWildcardWithAllowCredentialsFailsFast() {
+        RealtimeProperties properties = new RealtimeProperties();
+        properties.getCors().setAllowedOrigins(java.util.List.of("*"));
+        properties.getCors().setAllowCredentials(true);
+        AtengWebSocketHandler handler = new AtengWebSocketHandler();
+        AtengWebSocketConfigurer configurer = new AtengWebSocketConfigurer(
+                properties,
+                handler,
+                new StaticListableBeanFactory().getBeanProvider(org.springframework.web.socket.server.HandshakeInterceptor.class)
+        );
+
+        WebSocketHandlerRegistry registry = mock(WebSocketHandlerRegistry.class);
+        assertThatThrownBy(() -> configurer.registerWebSocketHandlers(registry))
+                .isInstanceOf(IllegalStateException.class);
     }
 }

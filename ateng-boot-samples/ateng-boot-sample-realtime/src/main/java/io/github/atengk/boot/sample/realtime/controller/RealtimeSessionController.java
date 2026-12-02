@@ -1,6 +1,7 @@
 package io.github.atengk.boot.sample.realtime.controller;
 
 import io.github.atengk.boot.core.model.Result;
+import io.github.atengk.boot.realtime.constant.RealtimeCloseStatus;
 import io.github.atengk.boot.realtime.enums.ChannelType;
 import io.github.atengk.boot.realtime.template.RealtimeTemplate;
 import io.github.atengk.boot.sample.realtime.vo.LocalMetricsVo;
@@ -60,12 +61,15 @@ public class RealtimeSessionController {
     }
 
     /**
-     * 主动驱逐指定用户下线（全集群广播切断长连接，返回 4002 USER_KICKED_OUT 状态码）
+     * 主动驱逐指定用户下线（支持可选 tenantId 租户作用域隔离，全集群广播切断长连接并返回 4002 状态码）
      */
     @PostMapping("/kickout-user")
-    public Result<Integer> kickoutUser(@RequestParam String userId) {
-        log.info("[Sample] 主动踢出用户下线: userId={}", userId);
-        int count = realtimeTemplate.kickoutUser(userId);
+    public Result<Integer> kickoutUser(@RequestParam String userId,
+                                       @RequestParam(required = false) Long tenantId) {
+        log.info("[Sample] 主动踢出用户下线: userId={}, tenantId={}", userId, tenantId);
+        int count = tenantId != null
+                ? realtimeTemplate.kickoutUser(userId, tenantId, RealtimeCloseStatus.USER_KICKED_OUT)
+                : realtimeTemplate.kickoutUser(userId);
         return Result.success(count);
     }
 

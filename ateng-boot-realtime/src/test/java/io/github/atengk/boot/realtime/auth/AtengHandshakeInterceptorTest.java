@@ -272,4 +272,51 @@ class AtengHandshakeInterceptorTest {
         assertThat(key).isNotNull();
         assertThat(key.getUserId()).isEqualTo("user-custom");
     }
+
+    @Test
+    @DisplayName("配置 auth.token-name 时三阶优先提取且 Cookie 不串读默认 satoken")
+    void testCustomTokenNameInWebSocketHandshake() throws Exception {
+        RealtimeProperties properties = new RealtimeProperties();
+        properties.getAuth().setTokenName("X-Admin-Token");
+
+        RealtimeAuthHandshakeProvider authProvider = mock(RealtimeAuthHandshakeProvider.class);
+        when(authProvider.authenticate(eq("admin-ws-token"), any())).thenReturn(RealtimeAuthPayload.of("admin-1", "pc", 10L));
+
+        StaticListableBeanFactory beanFactory = new StaticListableBeanFactory();
+        beanFactory.addBean("authProvider", authProvider);
+
+        AtengHandshakeInterceptor interceptor = new AtengHandshakeInterceptor(
+                properties,
+                beanFactory.getBeanProvider(RealtimeAuthHandshakeProvider.class),
+                null,
+                beanFactory.getBeanProvider(RealtimeTokenExtractor.class));
+
+        // Cookie 中仅携带旧 satoken，不应串读，应返回 401
+        HttpServletRequest cookieOnlyServletReq = mock(HttpServletRequest.class);
+        when(cookieOnlyServletReq.getCookies()).thenReturn(new Cookie[]{new Cookie("satoken", "other-token")});
+        ServletServerHttpRequest cookieOnlyReq = mock(ServletServerHttpRequest.class);
+        when(cookieOnlyReq.getServletRequest()).thenReturn(cookieOnlyServletReq);
+        when(cookieOnlyReq.getURI()).thenReturn(URI.create("ws://localhost:8080/ws/realtime"));
+        when(cookieOnlyReq.getHeaders()).thenReturn(new HttpHeaders());
+
+        ServerHttpResponse rejectResponse = mock(ServerHttpResponse.class);
+        when(rejectResponse.getHeaders()).thenReturn(new HttpHeaders());
+        assertThat(interceptor.beforeHandshake(cookieOnlyReq, rejectResponse, wsHandler, new HashMap<>())).isFalse();
+        verify(rejectResponse).setStatusCode(HttpStatus.UNAUTHORIZED);
+
+        // Header 携带 X-Admin-Token 优先于 Authorization 命中并鉴权通过
+        HttpHeaders headers = new HttpHeaders();
+        headers.set("Authorization", "Bearer fallback-token");
+        headers.set("X-Admin-Token", "admin-ws-token");
+        ServerHttpRequest validReq = mock(ServerHttpRequest.class);
+        when(validReq.getURI()).thenReturn(URI.create("ws://localhost:8080/ws/realtime"));
+        when(validReq.getHeaders()).thenReturn(headers);
+
+        ServerHttpResponse okResponse = mock(ServerHttpResponse.class);
+        when(okResponse.getHeaders()).thenReturn(new HttpHeaders());
+        Map<String, Object> attrs = new HashMap<>();
+        assertThat(interceptor.beforeHandshake(validReq, okResponse, wsHandler, attrs)).isTrue();
+        SessionKey key = (SessionKey) attrs.get(AtengWebSocketHandler.SESSION_KEY_ATTR);
+        assertThat(key.getUserId()).isEqualTo("admin-1");
+    }
 }

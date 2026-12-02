@@ -1,5 +1,10 @@
 package io.github.atengk.boot.realtime.autoconfigure;
 
+import io.github.atengk.boot.realtime.auth.RealtimeAuthHandshakeProvider;
+import io.github.atengk.boot.realtime.auth.RealtimeStpLogicResolver;
+import io.github.atengk.boot.realtime.auth.RealtimeTokenExtractor;
+import io.github.atengk.boot.realtime.auth.RealtimeUserIdResolver;
+import io.github.atengk.boot.realtime.auth.SaTokenRealtimeAuthProvider;
 import io.github.atengk.boot.realtime.cluster.RealtimeClusterBroadcaster;
 import io.github.atengk.boot.realtime.cluster.RealtimeClusterMetricsProvider;
 import io.github.atengk.boot.realtime.cluster.RedissonClusterMetricsReporter;
@@ -7,6 +12,7 @@ import io.github.atengk.boot.realtime.cluster.RedissonRealtimeClusterBroadcaster
 import io.github.atengk.boot.realtime.cluster.StandaloneClusterMetricsProvider;
 import io.github.atengk.boot.realtime.cluster.StandaloneRealtimeClusterBroadcaster;
 import io.github.atengk.boot.realtime.model.SessionKey;
+import io.github.atengk.boot.realtime.satoken.RealtimeSaTokenListener;
 import io.github.atengk.boot.realtime.session.RealtimeSession;
 import io.github.atengk.boot.realtime.session.RealtimeSessionManager;
 import io.github.atengk.boot.realtime.shutdown.RealtimeGracefulShutdownHandler;
@@ -144,6 +150,61 @@ class AtengRealtimeAutoConfigurationTest {
                     assertThat(context.getBean("realtimeClusterSessionListenerConfigurer"))
                             .isSameAs(CustomListenerConfigurerConfiguration.SENTINEL);
                 });
+    }
+
+    @Test
+    @DisplayName("默认自动装配 RealtimeTokenExtractor、RealtimeStpLogicResolver、RealtimeUserIdResolver 与 SaToken 组件")
+    void testSaTokenMultiAccountBeansAutoConfigured() {
+        runner.run(context -> {
+            assertThat(context).hasSingleBean(RealtimeTokenExtractor.class);
+            assertThat(context).hasSingleBean(RealtimeStpLogicResolver.class);
+            assertThat(context).hasSingleBean(RealtimeUserIdResolver.class);
+            assertThat(context).hasSingleBean(RealtimeAuthHandshakeProvider.class);
+            assertThat(context.getBean(RealtimeAuthHandshakeProvider.class))
+                    .isInstanceOf(SaTokenRealtimeAuthProvider.class);
+            assertThat(context).hasSingleBean(RealtimeSaTokenListener.class);
+        });
+    }
+
+    @Test
+    @DisplayName("用户自定义覆盖 RealtimeStpLogicResolver / RealtimeUserIdResolver / RealtimeTokenExtractor 满足 @ConditionalOnMissingBean")
+    void testCustomAuthExtensionsOverride() {
+        runner.withUserConfiguration(CustomAuthExtensionsConfiguration.class)
+                .run(context -> {
+                    assertThat(context).hasSingleBean(RealtimeStpLogicResolver.class);
+                    assertThat(context.getBean(RealtimeStpLogicResolver.class))
+                            .isSameAs(CustomAuthExtensionsConfiguration.CUSTOM_LOGIC_RESOLVER);
+
+                    assertThat(context).hasSingleBean(RealtimeUserIdResolver.class);
+                    assertThat(context.getBean(RealtimeUserIdResolver.class))
+                            .isSameAs(CustomAuthExtensionsConfiguration.CUSTOM_USER_ID_RESOLVER);
+
+                    assertThat(context).hasSingleBean(RealtimeTokenExtractor.class);
+                    assertThat(context.getBean(RealtimeTokenExtractor.class))
+                            .isSameAs(CustomAuthExtensionsConfiguration.CUSTOM_EXTRACTOR);
+                });
+    }
+
+    @Configuration(proxyBeanMethods = false)
+    static class CustomAuthExtensionsConfiguration {
+        static final RealtimeStpLogicResolver CUSTOM_LOGIC_RESOLVER = loginType -> null;
+        static final RealtimeUserIdResolver CUSTOM_USER_ID_RESOLVER = (loginType, loginId) -> "custom-" + loginId;
+        static final RealtimeTokenExtractor CUSTOM_EXTRACTOR = new RealtimeTokenExtractor(null);
+
+        @Bean
+        public RealtimeStpLogicResolver realtimeStpLogicResolver() {
+            return CUSTOM_LOGIC_RESOLVER;
+        }
+
+        @Bean
+        public RealtimeUserIdResolver realtimeUserIdResolver() {
+            return CUSTOM_USER_ID_RESOLVER;
+        }
+
+        @Bean
+        public RealtimeTokenExtractor realtimeTokenExtractor() {
+            return CUSTOM_EXTRACTOR;
+        }
     }
 
     @Configuration(proxyBeanMethods = false)

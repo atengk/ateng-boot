@@ -1,5 +1,6 @@
 package io.github.atengk.boot.realtime.websocket;
 
+import io.github.atengk.boot.realtime.autoconfigure.RealtimeCorsSupport;
 import io.github.atengk.boot.realtime.properties.RealtimeProperties;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -48,12 +49,12 @@ public class AtengWebSocketConfigurer implements WebSocketConfigurer {
 
         WebSocketHandlerRegistration registration = registry.addHandler(concurrentHandler, path);
 
-        // 跨域来源模式配置（优先 setAllowedOriginPatterns 规避携带 Cookie 时的通配限制）
-        List<String> allowedOrigins = properties.getCors().getAllowedOrigins();
-        if (allowedOrigins != null && !allowedOrigins.isEmpty()) {
+        // 跨域来源模式校验与装配（空列表仅同源，不再静默回退 "*"）
+        RealtimeProperties.CorsProperties cors = properties.getCors();
+        RealtimeCorsSupport.validate(cors);
+        List<String> allowedOrigins = RealtimeCorsSupport.sanitizeOrigins(cors);
+        if (!allowedOrigins.isEmpty()) {
             registration.setAllowedOriginPatterns(allowedOrigins.toArray(new String[0]));
-        } else {
-            registration.setAllowedOriginPatterns("*");
         }
 
         // 注入握手拦截器（若已配置或后续装配）

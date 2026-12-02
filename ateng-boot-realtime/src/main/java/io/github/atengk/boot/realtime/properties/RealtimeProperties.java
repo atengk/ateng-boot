@@ -97,6 +97,16 @@ public class RealtimeProperties {
         private boolean allowAnonymous = false;
 
         /**
+         * 绑定的 Sa-Token 多账号体系类型（为空或 "login" 时回退默认 StpUtil）
+         */
+        private String loginType;
+
+        /**
+         * 统一鉴权令牌名称（配置后在 Query / Header / Cookie 三阶提取中作为最高优先级名称；Cookie 阶段替换默认 "satoken" 兜底）
+         */
+        private String tokenName;
+
+        /**
          * Query URL 参数中凭据提取参数名列表（按序匹配）
          */
         private List<String> tokenQueryParamNames = new ArrayList<>(List.of("token", "satoken", "access_token"));
@@ -250,9 +260,14 @@ public class RealtimeProperties {
     public static class CorsProperties {
 
         /**
-         * 允许跨域来源列表（默认: *）
+         * 允许跨域来源列表（默认: *；置空表示仅允许同源）
          */
         private List<String> allowedOrigins = new ArrayList<>(List.of("*"));
+
+        /**
+         * 是否允许跨域请求携带凭证（如 Cookie / Authorization，默认: false；严禁与无边界通配符 "*" 组合）
+         */
+        private boolean allowCredentials = false;
     }
 
     /**

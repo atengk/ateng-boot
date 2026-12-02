@@ -211,4 +211,122 @@ class RealtimeSaTokenSecurityTest {
                 defensiveListener.doDisable("login", "user-error", "user", 1, 3600)
         );
     }
+
+    @Test
+    @DisplayName("多账号隔离：非目标 loginType 的注销/踢人/顶下线/封禁事件全部忽略")
+    void testIgnoresNonMatchingLoginType() throws Exception {
+        RealtimeProperties adminProps = new RealtimeProperties();
+        adminProps.getAuth().setLoginType("admin");
+        RealtimeSaTokenListener adminListener = new RealtimeSaTokenListener(
+                template, adminProps, new io.github.atengk.boot.realtime.auth.DefaultRealtimeUserIdResolver());
+
+        WebSocketSession mockWs = mock(WebSocketSession.class);
+        when(mockWs.isOpen()).thenReturn(true);
+        SessionKey key = SessionKey.of("1001", "WEB", "c1");
+        sessionManager.registerSession(RealtimeSession.ofWebSocket(key, mockWs, 100L, null));
+
+        adminListener.doLogout("login", "100_1001", "t1");
+        adminListener.doKickout("member", "100_1001", "t2");
+        adminListener.doReplaced("login", "100_1001", "t3");
+        adminListener.doDisable("member", "100_1001", "all", 1, 60L);
+
+        assertThat(sessionManager.containsSession(key)).isTrue();
+        verify(mockWs, never()).close(any());
+        verify(clusterBroadcaster, never()).broadcast(any());
+
+        // 匹配 admin loginType 的事件应准确切断
+        adminListener.doKickout("admin", "100_1001", "t-admin");
+        assertThat(sessionManager.containsSession(key)).isFalse();
+        verify(mockWs, times(1)).close(any(CloseStatus.class));
+        verify(clusterBroadcaster, times(1)).broadcast(any(RealtimeClusterPacket.class));
+    }
+
+    @Test
+    @DisplayName("复合 loginId (100_1001) 与含下划线用户名 (user_abc) 强退精确匹配且不误伤异租户")
+    void testCompositeLoginIdAndUnderlinedUserKickoutIsolation() throws Exception {
+        RealtimeProperties props = new RealtimeProperties();
+        props.getAuth().setLoginType("admin");
+        RealtimeSaTokenListener adminListener = new RealtimeSaTokenListener(
+                template, props, new io.github.atengk.boot.realtime.auth.DefaultRealtimeUserIdResolver());
+
+        WebSocketSession ws100 = mock(WebSocketSession.class);
+        WebSocketSession ws200 = mock(WebSocketSession.class);
+        WebSocketSession wsUnderlined = mock(WebSocketSession.class);
+        when(ws100.isOpen()).thenReturn(true);
+        when(ws200.isOpen()).thenReturn(true);
+        when(wsUnderlined.isOpen()).thenReturn(true);
+
+        SessionKey k100 = SessionKey.of("1001", "WEB", "c-100");
+        SessionKey k200 = SessionKey.of("1001", "WEB", "c-200");
+        SessionKey kUnderlined = SessionKey.of("user_abc", "WEB", "c-under");
+        sessionManager.registerSession(RealtimeSession.ofWebSocket(k100, ws100, 100L, null));
+        sessionManager.registerSession(RealtimeSession.ofWebSocket(k200, ws200, 200L, null));
+        sessionManager.registerSession(RealtimeSession.ofWebSocket(kUnderlined, wsUnderlined));
+
+        // 租户 100 的 1001 注销：仅切断租户 100，保留租户 200 的 1001
+        adminListener.doLogout("admin", "100_1001", "t-100");
+        assertThat(sessionManager.containsSession(k100)).isFalse();
+        assertThat(sessionManager.containsSession(k200)).isTrue();
+        verify(ws100, times(1)).close(any(CloseStatus.class));
+        verify(ws200, never()).close(any());
+
+        ArgumentCaptor<RealtimeClusterPacket> captor = ArgumentCaptor.forClass(RealtimeClusterPacket.class);
+        verify(clusterBroadcaster, times(1)).broadcast(captor.capture());
+        assertThat(captor.getValue().getTargetKey()).isEqualTo("1001");
+        assertThat(captor.getValue().getTenantId()).isEqualTo(100L);
+
+        // 无租户含下划线 user_abc 被踢：完整匹配并关闭
+        adminListener.doKickout("admin", "user_abc", "t-under");
+        assertThat(sessionManager.containsSession(kUnderlined)).isFalse();
+        verify(wsUnderlined, times(1)).close(any(CloseStatus.class));
+    }
+
+    @Test
+    @DisplayName("自定义 RealtimeUserIdResolver 在下线监听器中生效并决定会话用户主键与租户作用域")
+    void testCustomUserIdResolverInListener() throws Exception {
+        RealtimeProperties props = new RealtimeProperties();
+        io.github.atengk.boot.realtime.auth.RealtimeUserIdResolver customResolver =
+                (type, id) -> "mapped-" + id;
+        RealtimeSaTokenListener customListener = new RealtimeSaTokenListener(template, props, customResolver);
+
+        WebSocketSession mockWs = mock(WebSocketSession.class);
+        when(mockWs.isOpen()).thenReturn(true);
+        SessionKey key = SessionKey.of("mapped-raw99", "WEB", "c1");
+        sessionManager.registerSession(RealtimeSession.ofWebSocket(key, mockWs));
+
+        customListener.doReplaced("login", "raw99", "token-99");
+        assertThat(sessionManager.containsSession(key)).isFalse();
+        verify(mockWs, times(1)).close(any(CloseStatus.class));
+    }
+
+    @Test
+    @DisplayName("远端节点消费带 tenantId 的 KICKOUT 信令包不误伤其他租户同名用户")
+    void testRemoteTenantScopedKickoutPacketDoesNotAffectOtherTenant() throws Exception {
+        RealtimeClusterBroadcaster remoteBroadcaster = mock(RealtimeClusterBroadcaster.class);
+        when(remoteBroadcaster.getNodeId()).thenReturn("node-remote");
+        when(remoteBroadcaster.isClusterEnabled()).thenReturn(true);
+
+        @SuppressWarnings("unchecked")
+        ArgumentCaptor<java.util.function.Consumer<RealtimeClusterPacket>> consumerCaptor =
+                ArgumentCaptor.forClass(java.util.function.Consumer.class);
+        new RealtimeTemplate(sessionManager, groupManager, properties, remoteBroadcaster);
+        verify(remoteBroadcaster).addConsumer(consumerCaptor.capture());
+        java.util.function.Consumer<RealtimeClusterPacket> consumer = consumerCaptor.getValue();
+
+        WebSocketSession ws100 = mock(WebSocketSession.class);
+        WebSocketSession ws200 = mock(WebSocketSession.class);
+        when(ws100.isOpen()).thenReturn(true);
+        when(ws200.isOpen()).thenReturn(true);
+
+        SessionKey k100 = SessionKey.of("1001", "c1");
+        SessionKey k200 = SessionKey.of("1001", "c2");
+        sessionManager.registerSession(RealtimeSession.ofWebSocket(k100, ws100, 100L, null));
+        sessionManager.registerSession(RealtimeSession.ofWebSocket(k200, ws200, 200L, null));
+
+        consumer.accept(RealtimeClusterPacket.ofKickout("node-source", "1001", 100L, 4002, "Tenant 100 logout"));
+        assertThat(sessionManager.containsSession(k100)).isFalse();
+        assertThat(sessionManager.containsSession(k200)).isTrue();
+        verify(ws100, times(1)).close(any(CloseStatus.class));
+        verify(ws200, never()).close(any());
+    }
 }

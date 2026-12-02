@@ -147,11 +147,14 @@ public class RealtimeTemplate {
                 String targetUserId = packet.getTargetKey();
                 if (targetUserId != null) {
                     List<RealtimeSession> sessions = sessionManager.getSessionsByUser(targetUserId);
+                    Long tenantId = packet.getTenantId();
                     CloseStatus closeStatus = packet.getCloseStatusCode() != null
                             ? new CloseStatus(packet.getCloseStatusCode(), packet.getReason())
                             : RealtimeCloseStatus.USER_KICKED_OUT;
                     for (RealtimeSession s : sessions) {
-                        sessionManager.removeAndClose(s.getSessionKey(), closeStatus);
+                        if (tenantId == null || Objects.equals(tenantId, s.getTenantId())) {
+                            sessionManager.removeAndClose(s.getSessionKey(), closeStatus);
+                        }
                     }
                 }
             }
@@ -877,6 +880,18 @@ public class RealtimeTemplate {
      * @return 成功驱逐的会话数量
      */
     public int kickoutUser(Object userId, CloseStatus status) {
+        return kickoutUser(userId, null, status);
+    }
+
+    /**
+     * 主动驱逐指定租户下指定用户的所有在线设备会话下线（携带自定义关闭状态码）
+     *
+     * @param userId   用户标识
+     * @param tenantId 可选多租户标识（为 null 时匹配该用户全租户会话）
+     * @param status   关闭状态原因
+     * @return 成功驱逐的会话数量
+     */
+    public int kickoutUser(Object userId, Long tenantId, CloseStatus status) {
         if (userId == null) {
             return 0;
         }
@@ -884,13 +899,15 @@ public class RealtimeTemplate {
         int count = 0;
         CloseStatus closeStatus = status != null ? status : RealtimeCloseStatus.USER_KICKED_OUT;
         for (RealtimeSession s : sessions) {
-            if (sessionManager.removeAndClose(s.getSessionKey(), closeStatus) != null) {
-                count++;
+            if (tenantId == null || Objects.equals(tenantId, s.getTenantId())) {
+                if (sessionManager.removeAndClose(s.getSessionKey(), closeStatus) != null) {
+                    count++;
+                }
             }
         }
         if (clusterBroadcaster.isClusterEnabled()) {
             clusterBroadcaster.broadcast(RealtimeClusterPacket.ofKickout(
-                    clusterBroadcaster.getNodeId(), userId, closeStatus.getCode(), closeStatus.getReason()));
+                    clusterBroadcaster.getNodeId(), userId, tenantId, closeStatus.getCode(), closeStatus.getReason()));
         }
         return count;
     }
@@ -902,7 +919,7 @@ public class RealtimeTemplate {
      * @return 成功驱逐的会话数量
      */
     public int kickoutUser(Object userId) {
-        return kickoutUser(userId, RealtimeCloseStatus.USER_KICKED_OUT);
+        return kickoutUser(userId, null, RealtimeCloseStatus.USER_KICKED_OUT);
     }
 
     /**

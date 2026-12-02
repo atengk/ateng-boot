@@ -1,8 +1,14 @@
 package io.github.atengk.boot.realtime.autoconfigure;
 
+import cn.dev33.satoken.stp.StpLogic;
 import cn.dev33.satoken.stp.StpUtil;
 import io.github.atengk.boot.realtime.auth.AtengHandshakeInterceptor;
+import io.github.atengk.boot.realtime.auth.DefaultRealtimeStpLogicResolver;
+import io.github.atengk.boot.realtime.auth.DefaultRealtimeUserIdResolver;
 import io.github.atengk.boot.realtime.auth.RealtimeAuthHandshakeProvider;
+import io.github.atengk.boot.realtime.auth.RealtimeStpLogicResolver;
+import io.github.atengk.boot.realtime.auth.RealtimeTokenExtractor;
+import io.github.atengk.boot.realtime.auth.RealtimeUserIdResolver;
 import io.github.atengk.boot.realtime.auth.SaTokenRealtimeAuthProvider;
 import io.github.atengk.boot.realtime.cluster.RealtimeClusterBroadcaster;
 import io.github.atengk.boot.realtime.cluster.RealtimeClusterMetricsProvider;
@@ -31,6 +37,7 @@ import io.github.atengk.boot.realtime.template.RealtimeTemplate;
 import io.github.atengk.boot.realtime.websocket.AtengWebSocketConfigurer;
 import io.github.atengk.boot.realtime.websocket.AtengWebSocketHandler;
 import org.redisson.api.RedissonClient;
+import org.springframework.beans.factory.InitializingBean;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.SmartInitializingSingleton;
 import org.springframework.boot.autoconfigure.AutoConfiguration;
@@ -44,6 +51,8 @@ import org.springframework.boot.context.properties.EnableConfigurationProperties
 import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
+import org.springframework.web.servlet.config.annotation.CorsRegistry;
+import org.springframework.web.servlet.config.annotation.WebMvcConfigurer;
 import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 import org.springframework.web.socket.config.annotation.EnableWebSocket;
 import org.springframework.web.socket.config.annotation.WebSocketConfigurer;
@@ -59,11 +68,21 @@ import org.springframework.web.socket.server.standard.ServletServerContainerFact
 @AutoConfiguration
 @AutoConfigureAfter(name = {
         "io.github.atengk.boot.redis.autoconfigure.AtengRedisAutoConfiguration",
-        "org.redisson.spring.starter.RedissonAutoConfiguration"
+        "org.redisson.spring.starter.RedissonAutoConfiguration",
+        "io.github.atengk.boot.satoken.autoconfigure.AtengSaTokenAutoConfiguration"
 })
 @EnableConfigurationProperties(RealtimeProperties.class)
 @ConditionalOnProperty(prefix = "ateng.boot.realtime", name = "enabled", havingValue = "true", matchIfMissing = true)
 public class AtengRealtimeAutoConfiguration {
+
+    /**
+     * 启动期校验 WebSocket/SSE 跨域安全策略（Fail-Fast 拦截 allow-credentials + 无边界通配符组合）
+     */
+    @Bean
+    @ConditionalOnMissingBean(name = "realtimeCorsValidator")
+    public InitializingBean realtimeCorsValidator(RealtimeProperties properties) {
+        return () -> RealtimeCorsSupport.validate(properties.getCors());
+    }
 
     /**
      * 注册受管核心会话中心
@@ -102,6 +121,20 @@ public class AtengRealtimeAutoConfiguration {
     }
 
     /**
+     * 注册统一三阶凭据提取组件（显式 token-name 优先，未显式配置且引入 Sa-Token 时自动探测目标 StpLogic.getTokenName()）
+     */
+    @Bean
+    @ConditionalOnMissingBean(RealtimeTokenExtractor.class)
+    public RealtimeTokenExtractor realtimeTokenExtractor(
+            RealtimeProperties properties,
+            ObjectProvider<RealtimeDynamicTokenNameProvider> dynamicTokenNameProvider) {
+        return new RealtimeTokenExtractor(properties, () -> {
+            RealtimeDynamicTokenNameProvider provider = dynamicTokenNameProvider.getIfAvailable();
+            return provider != null ? provider.getTokenName() : null;
+        });
+    }
+
+    /**
      * 注册默认 WebSocket 握手拦截器
      */
     @Bean
@@ -109,8 +142,9 @@ public class AtengRealtimeAutoConfiguration {
     public AtengHandshakeInterceptor atengHandshakeInterceptor(
             RealtimeProperties properties,
             ObjectProvider<RealtimeAuthHandshakeProvider> authProvider,
-            ObjectProvider<RealtimeGracefulShutdownHandler> shutdownHandlerProvider) {
-        return new AtengHandshakeInterceptor(properties, authProvider, shutdownHandlerProvider);
+            ObjectProvider<RealtimeGracefulShutdownHandler> shutdownHandlerProvider,
+            ObjectProvider<RealtimeTokenExtractor> tokenExtractorProvider) {
+        return new AtengHandshakeInterceptor(properties, authProvider, shutdownHandlerProvider, tokenExtractorProvider);
     }
 
     /**
@@ -175,15 +209,49 @@ public class AtengRealtimeAutoConfiguration {
     public static class SaTokenRealtimeAuthConfiguration {
 
         @Bean
+        @ConditionalOnMissingBean(RealtimeStpLogicResolver.class)
+        public RealtimeStpLogicResolver realtimeStpLogicResolver(ObjectProvider<StpLogic> stpLogicBeans) {
+            return new DefaultRealtimeStpLogicResolver(stpLogicBeans);
+        }
+
+        @Bean
+        @ConditionalOnMissingBean(RealtimeUserIdResolver.class)
+        public RealtimeUserIdResolver realtimeUserIdResolver() {
+            return new DefaultRealtimeUserIdResolver();
+        }
+
+        @Bean
+        @ConditionalOnMissingBean(RealtimeDynamicTokenNameProvider.class)
+        public RealtimeDynamicTokenNameProvider realtimeDynamicTokenNameProvider(
+                RealtimeProperties properties,
+                RealtimeStpLogicResolver stpLogicResolver) {
+            return () -> {
+                String loginType = (properties.getAuth() != null
+                        && properties.getAuth().getLoginType() != null
+                        && !properties.getAuth().getLoginType().isBlank())
+                        ? properties.getAuth().getLoginType().trim()
+                        : StpUtil.TYPE;
+                StpLogic logic = stpLogicResolver.resolve(loginType);
+                return logic != null ? logic.getTokenName() : null;
+            };
+        }
+
+        @Bean
         @ConditionalOnMissingBean(RealtimeAuthHandshakeProvider.class)
-        public SaTokenRealtimeAuthProvider saTokenRealtimeAuthProvider() {
-            return new SaTokenRealtimeAuthProvider();
+        public SaTokenRealtimeAuthProvider saTokenRealtimeAuthProvider(
+                RealtimeProperties properties,
+                RealtimeStpLogicResolver stpLogicResolver,
+                RealtimeUserIdResolver userIdResolver) {
+            return new SaTokenRealtimeAuthProvider(properties, stpLogicResolver, userIdResolver);
         }
 
         @Bean
         @ConditionalOnMissingBean(RealtimeSaTokenListener.class)
-        public RealtimeSaTokenListener realtimeSaTokenListener(RealtimeTemplate realtimeTemplate) {
-            return new RealtimeSaTokenListener(realtimeTemplate);
+        public RealtimeSaTokenListener realtimeSaTokenListener(
+                RealtimeTemplate realtimeTemplate,
+                RealtimeProperties properties,
+                RealtimeUserIdResolver userIdResolver) {
+            return new RealtimeSaTokenListener(realtimeTemplate, properties, userIdResolver);
         }
     }
 
@@ -378,8 +446,37 @@ public class AtengRealtimeAutoConfiguration {
                                                      RealtimeSessionManager sessionManager,
                                                      ObjectProvider<RealtimeAuthHandshakeProvider> authProvider,
                                                      ObjectProvider<RealtimeGracefulShutdownHandler> shutdownHandlerProvider,
-                                                     ObjectProvider<RealtimeOfflineMessageProvider> offlineMessageProvider) {
-            return new AtengSseController(properties, sessionManager, authProvider, shutdownHandlerProvider, offlineMessageProvider);
+                                                     ObjectProvider<RealtimeOfflineMessageProvider> offlineMessageProvider,
+                                                     ObjectProvider<RealtimeTokenExtractor> tokenExtractorProvider) {
+            return new AtengSseController(properties, sessionManager, authProvider, shutdownHandlerProvider,
+                    offlineMessageProvider, tokenExtractorProvider);
+        }
+
+        /**
+         * 统一消费 RealtimeProperties.CorsProperties 装配 SSE 端点跨域映射
+         */
+        @Bean
+        @ConditionalOnMissingBean(name = "realtimeSseCorsWebMvcConfigurer")
+        public WebMvcConfigurer realtimeSseCorsWebMvcConfigurer(RealtimeProperties properties) {
+            return new WebMvcConfigurer() {
+                @Override
+                public void addCorsMappings(CorsRegistry registry) {
+                    RealtimeProperties.CorsProperties cors = properties.getCors();
+                    java.util.List<String> origins = RealtimeCorsSupport.sanitizeOrigins(cors);
+                    if (origins.isEmpty()) {
+                        return;
+                    }
+                    String ssePath = (properties.getSse() != null
+                            && properties.getSse().getPath() != null
+                            && !properties.getSse().getPath().isBlank())
+                            ? properties.getSse().getPath().trim()
+                            : "/sse/realtime";
+                    registry.addMapping(ssePath)
+                            .allowedOriginPatterns(origins.toArray(new String[0]))
+                            .allowedMethods("GET", "OPTIONS")
+                            .allowCredentials(cors != null && cors.isAllowCredentials());
+                }
+            };
         }
     }
 }

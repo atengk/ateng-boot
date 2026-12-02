@@ -215,4 +215,41 @@ class AtengSseControllerTest {
 
         verify(mockOfflineProvider).getOfflineMessagesSince("u-replay", "1700000000000");
     }
+
+    @Test
+    @DisplayName("配置 auth.token-name 时 SSE 端到端优先提取并拒绝旧 satoken Cookie 串读")
+    void testCustomTokenNameSseExtraction() {
+        RealtimeProperties properties = new RealtimeProperties();
+        properties.getAuth().setTokenName("X-Admin-Token");
+        properties.getAuth().setAllowAnonymous(false);
+
+        RealtimeSessionManager sessionManager = new RealtimeSessionManager(properties);
+        RealtimeAuthHandshakeProvider authProvider = mock(RealtimeAuthHandshakeProvider.class);
+        when(authProvider.authenticate("admin-sse-token")).thenReturn(RealtimeAuthPayload.of("u-admin", "web", 500L));
+
+        StaticListableBeanFactory beanFactory = new StaticListableBeanFactory();
+        beanFactory.addBean("authProvider", authProvider);
+
+        AtengSseController controller = new AtengSseController(
+                properties,
+                sessionManager,
+                beanFactory.getBeanProvider(RealtimeAuthHandshakeProvider.class),
+                null,
+                null,
+                beanFactory.getBeanProvider(io.github.atengk.boot.realtime.auth.RealtimeTokenExtractor.class)
+        );
+
+        HttpServletRequest badCookieReq = mock(HttpServletRequest.class);
+        when(badCookieReq.getCookies()).thenReturn(new Cookie[]{new Cookie("satoken", "other-token")});
+        assertThatThrownBy(() -> controller.connect("c-sse-bad", null, null, null, badCookieReq))
+                .isInstanceOf(ResponseStatusException.class);
+
+        HttpServletRequest validReq = mock(HttpServletRequest.class);
+        when(validReq.getHeader("X-Admin-Token")).thenReturn("admin-sse-token");
+        SseEmitter emitter = controller.connect("c-sse-ok", null, null, null, validReq);
+        assertThat(emitter).isNotNull();
+        RealtimeSession session = sessionManager.getSession(SessionKey.of("u-admin", "web", "c-sse-ok"));
+        assertThat(session).isNotNull();
+        assertThat(session.getTenantId()).isEqualTo(500L);
+    }
 }

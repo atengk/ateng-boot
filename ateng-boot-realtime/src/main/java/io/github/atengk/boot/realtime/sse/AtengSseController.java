@@ -2,18 +2,17 @@ package io.github.atengk.boot.realtime.sse;
 
 import io.github.atengk.boot.realtime.auth.RealtimeAuthHandshakeProvider;
 import io.github.atengk.boot.realtime.auth.RealtimeAuthPayload;
+import io.github.atengk.boot.realtime.auth.RealtimeTokenExtractor;
 import io.github.atengk.boot.realtime.constant.RealtimeCloseStatus;
 import io.github.atengk.boot.realtime.model.SessionKey;
 import io.github.atengk.boot.realtime.properties.RealtimeProperties;
 import io.github.atengk.boot.realtime.session.RealtimeSession;
 import io.github.atengk.boot.realtime.session.RealtimeSessionManager;
 import io.github.atengk.boot.realtime.shutdown.RealtimeGracefulShutdownHandler;
-import jakarta.servlet.http.Cookie;
 import jakarta.servlet.http.HttpServletRequest;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.http.HttpStatus;
-import org.springframework.web.bind.annotation.CrossOrigin;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
@@ -36,7 +35,6 @@ import java.util.UUID;
  */
 @Slf4j
 @RestController
-@CrossOrigin(originPatterns = "${ateng.boot.realtime.cors.allowed-origins:*}")
 public class AtengSseController {
 
     private final RealtimeProperties properties;
@@ -44,23 +42,25 @@ public class AtengSseController {
     private final ObjectProvider<RealtimeAuthHandshakeProvider> authProvider;
     private final ObjectProvider<RealtimeGracefulShutdownHandler> shutdownHandlerProvider;
     private final ObjectProvider<io.github.atengk.boot.realtime.spi.RealtimeOfflineMessageProvider> offlineMessageProvider;
+    private final ObjectProvider<RealtimeTokenExtractor> tokenExtractorProvider;
+    private final RealtimeTokenExtractor fallbackTokenExtractor;
 
     public AtengSseController(RealtimeProperties properties,
                               RealtimeSessionManager sessionManager) {
-        this(properties, sessionManager, null, null, null);
+        this(properties, sessionManager, null, null, null, null);
     }
 
     public AtengSseController(RealtimeProperties properties,
                               RealtimeSessionManager sessionManager,
                               ObjectProvider<RealtimeAuthHandshakeProvider> authProvider) {
-        this(properties, sessionManager, authProvider, null, null);
+        this(properties, sessionManager, authProvider, null, null, null);
     }
 
     public AtengSseController(RealtimeProperties properties,
                               RealtimeSessionManager sessionManager,
                               ObjectProvider<RealtimeAuthHandshakeProvider> authProvider,
                               ObjectProvider<RealtimeGracefulShutdownHandler> shutdownHandlerProvider) {
-        this(properties, sessionManager, authProvider, shutdownHandlerProvider, null);
+        this(properties, sessionManager, authProvider, shutdownHandlerProvider, null, null);
     }
 
     public AtengSseController(RealtimeProperties properties,
@@ -68,11 +68,22 @@ public class AtengSseController {
                               ObjectProvider<RealtimeAuthHandshakeProvider> authProvider,
                               ObjectProvider<RealtimeGracefulShutdownHandler> shutdownHandlerProvider,
                               ObjectProvider<io.github.atengk.boot.realtime.spi.RealtimeOfflineMessageProvider> offlineMessageProvider) {
+        this(properties, sessionManager, authProvider, shutdownHandlerProvider, offlineMessageProvider, null);
+    }
+
+    public AtengSseController(RealtimeProperties properties,
+                              RealtimeSessionManager sessionManager,
+                              ObjectProvider<RealtimeAuthHandshakeProvider> authProvider,
+                              ObjectProvider<RealtimeGracefulShutdownHandler> shutdownHandlerProvider,
+                              ObjectProvider<io.github.atengk.boot.realtime.spi.RealtimeOfflineMessageProvider> offlineMessageProvider,
+                              ObjectProvider<RealtimeTokenExtractor> tokenExtractorProvider) {
         this.properties = properties;
         this.sessionManager = sessionManager;
         this.authProvider = authProvider;
         this.shutdownHandlerProvider = shutdownHandlerProvider;
         this.offlineMessageProvider = offlineMessageProvider;
+        this.tokenExtractorProvider = tokenExtractorProvider;
+        this.fallbackTokenExtractor = new RealtimeTokenExtractor(properties);
     }
 
     /**
@@ -235,56 +246,10 @@ public class AtengSseController {
     }
 
     private String extractToken(HttpServletRequest request) {
-        RealtimeProperties.AuthProperties authProps = (properties != null && properties.getAuth() != null)
-                ? properties.getAuth()
-                : new RealtimeProperties.AuthProperties();
-
-        List<String> tokenParamNames = (authProps.getTokenQueryParamNames() != null && !authProps.getTokenQueryParamNames().isEmpty())
-                ? authProps.getTokenQueryParamNames()
-                : List.of("token", "satoken", "access_token");
-
-        // 一阶: Query
-        for (String param : tokenParamNames) {
-            String val = request.getParameter(param);
-            if (val != null && !val.isBlank()) {
-                return val.trim();
-            }
-        }
-
-        // 二阶: Header
-        String headerName = (authProps.getHeaderName() != null && !authProps.getHeaderName().isBlank())
-                ? authProps.getHeaderName()
-                : "Authorization";
-        String tokenPrefix = (authProps.getTokenPrefix() != null)
-                ? authProps.getTokenPrefix()
-                : "Bearer ";
-
-        String authHeader = request.getHeader(headerName);
-        if (authHeader != null && !authHeader.isBlank()) {
-            String trimmed = authHeader.trim();
-            if (!tokenPrefix.isEmpty() && trimmed.regionMatches(true, 0, tokenPrefix, 0, tokenPrefix.length())) {
-                return trimmed.substring(tokenPrefix.length()).trim();
-            }
-            return trimmed;
-        }
-
-        // 三阶: Cookie
-        Cookie[] cookies = request.getCookies();
-        if (cookies != null) {
-            String cookieName = authProps.getCookieName();
-            for (Cookie c : cookies) {
-                if (cookieName != null && cookieName.equalsIgnoreCase(c.getName()) && c.getValue() != null && !c.getValue().isBlank()) {
-                    return c.getValue().trim();
-                }
-                for (String param : tokenParamNames) {
-                    if (param.equalsIgnoreCase(c.getName()) && c.getValue() != null && !c.getValue().isBlank()) {
-                        return c.getValue().trim();
-                    }
-                }
-            }
-        }
-
-        return null;
+        RealtimeTokenExtractor extractor = tokenExtractorProvider != null
+                ? tokenExtractorProvider.getIfAvailable(() -> fallbackTokenExtractor)
+                : fallbackTokenExtractor;
+        return extractor.extract(request);
     }
 
     private boolean isDraining() {

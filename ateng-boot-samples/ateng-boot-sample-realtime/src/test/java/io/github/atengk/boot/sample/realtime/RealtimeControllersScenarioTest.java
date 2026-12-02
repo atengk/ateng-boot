@@ -187,9 +187,15 @@ class RealtimeControllersScenarioTest {
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.code").value(200));
 
-        // 4. 驱逐用户
+        // 4. 驱逐用户（全租户与指定租户作用域）
         mockMvc.perform(post("/sample/realtime/session/kickout-user")
                         .param("userId", "user-ctrl-03"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code").value(200));
+
+        mockMvc.perform(post("/sample/realtime/session/kickout-user")
+                        .param("userId", "user-ctrl-03")
+                        .param("tenantId", "1002"))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.code").value(200));
 
@@ -262,28 +268,32 @@ class RealtimeControllersScenarioTest {
     void testAuthController() throws Exception {
         String userId = "user-ctrl-auth-01";
 
-        // 1. 模拟登录获取凭据
+        // 1. 模拟登录获取凭据（支持可选 tenantId）
         mockMvc.perform(post("/sample/realtime/auth/login")
-                        .param("userId", userId))
+                        .param("userId", userId)
+                        .param("tenantId", "1001"))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.code").value(200))
                 .andExpect(jsonPath("$.data").isString());
 
         // 2. 主动注销
         mockMvc.perform(post("/sample/realtime/auth/logout")
-                        .param("userId", userId))
+                        .param("userId", userId)
+                        .param("tenantId", "1001"))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.code").value(200));
 
         // 3. 强制踢退
         mockMvc.perform(post("/sample/realtime/auth/kickout")
-                        .param("userId", userId))
+                        .param("userId", userId)
+                        .param("tenantId", "1001"))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.code").value(200));
 
         // 4. 账号封禁
         mockMvc.perform(post("/sample/realtime/auth/disable")
                         .param("userId", userId)
+                        .param("tenantId", "1001")
                         .param("disableTime", "3600"))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.code").value(200));
