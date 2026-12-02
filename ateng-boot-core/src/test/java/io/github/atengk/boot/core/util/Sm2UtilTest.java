@@ -185,4 +185,22 @@ class Sm2UtilTest {
         assertFalse(Sm2Util.verify(dataBytes, derSig, Sm2Util.Sm2Point.INFINITY));
         assertFalse(Sm2Util.verifyBase64(data, sigB64, "invalid-pub-key"));
     }
+
+    @Test
+    @DisplayName("SM2/SM3 验签：裸 64 字节签名首字节恰为 0x30 时不得误判为 ASN.1 DER 导致验签失败")
+    void shouldVerifyRaw64ByteSignatureStartingWith0x30() {
+        String pubHex = "0443fc2f497aee899bc1fe036efa388ca4d1b88120078ad667857cb54e20f75247af27ef2a047464501c81cd9346b92510540b7a2810a78d19351db6da6170bf3d";
+        String rawHex = "303c636d9349489af9184b3941cd7a43cab63dbf0ff58f432159d002e80dce6778f9d8bd5ca8eaee3b1f7e98beb8b6f50cfbd672417033613afd280771dcd2a5";
+        String rawB64 = "MDxjbZNJSJr5GEs5Qc16Q8q2Pb8P9Y9DIVnQAugNzmd4+di9XKjq7jsffpi+uLb1DPvWckFwM2E6/SgHcdzSpQ==";
+        String data = "sm2-raw-0x30-regression-test";
+
+        Sm2Util.Sm2Point pub = Sm2Util.parsePublicKey(pubHex);
+        byte[] rawBytes = HexUtil.decodeHex(rawHex);
+        assertEquals(64, rawBytes.length);
+        assertEquals((byte) 0x30, rawBytes[0]);
+
+        assertTrue(Sm2Util.verify(data.getBytes(StandardCharsets.UTF_8), rawBytes, pub));
+        assertTrue(Sm2Util.verifyBase64(data, rawHex, pubHex));
+        assertTrue(Sm2Util.verifyBase64(data, rawB64, pubHex));
+    }
 }

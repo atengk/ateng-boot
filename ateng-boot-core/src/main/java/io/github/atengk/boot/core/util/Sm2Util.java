@@ -1060,13 +1060,20 @@ public final class Sm2Util {
     }
 
     private static BigInteger[] decodeSignatureDerOrRaw(byte[] bytes) {
-        if (bytes[0] == 0x30) {
-            return decodeSignatureDer(bytes);
-        }
         if (bytes.length == 64) {
+            if (bytes[0] == 0x30) {
+                try {
+                    return decodeSignatureDer(bytes);
+                } catch (IllegalArgumentException ignored) {
+                    // 裸 64 字节 r || s 签名首字节恰好为 0x30 时，回退按定长裸签名解析
+                }
+            }
             BigInteger r = new BigInteger(1, Arrays.copyOfRange(bytes, 0, 32));
             BigInteger s = new BigInteger(1, Arrays.copyOfRange(bytes, 32, 64));
             return new BigInteger[]{r, s};
+        }
+        if (bytes[0] == 0x30) {
+            return decodeSignatureDer(bytes);
         }
         throw new IllegalArgumentException("不支持的 SM2 签名编码格式");
     }
