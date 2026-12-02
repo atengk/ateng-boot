@@ -23,6 +23,7 @@ import io.github.atengk.boot.flyway.model.MigrationTarget;
 import io.github.atengk.boot.flyway.model.MigrationTargetInfo;
 import io.github.atengk.boot.flyway.model.MigrationValidationResult;
 import io.github.atengk.boot.flyway.properties.AtengFlywayProperties;
+import io.github.atengk.boot.flyway.routing.FlywayHistoryTableRegistry;
 import io.github.atengk.boot.flyway.security.TransientFlywayExecutor;
 import io.github.atengk.boot.flyway.spi.DefaultFlywayLockProvider;
 import io.github.atengk.boot.flyway.spi.FlywayLockProvider;
@@ -93,6 +94,7 @@ public class FlywayTemplate implements DisposableBean {
     private final FlywayMigrationStrategy migrationStrategy;
     private final FlywayExecutionNotifier notifier;
     private final Executor taskExecutor;
+    private final FlywayHistoryTableRegistry historyTableRegistry;
     private final AtomicReference<MigrationSummary> lastMigrationSummary = new AtomicReference<>();
     private final AtomicLong summaryVersion = new AtomicLong(0);
     private final AtomicReference<CompletableFuture<BatchMigrationResult>> startupTenantMigrationFuture = new AtomicReference<>();
@@ -205,6 +207,39 @@ public class FlywayTemplate implements DisposableBean {
                           ApplicationEventPublisher eventPublisher,
                           ObjectProvider<FlywayMigrationListener> listenersProvider,
                           Executor taskExecutor) {
+        this(primaryFlyway, primaryTransientExecutor, targetBuilderSupport, targetResolver,
+                lockProvider, properties, safetyGuard, migrationStrategy, eventPublisher,
+                listenersProvider, taskExecutor, null);
+    }
+
+    /**
+     * 构造支持受管线程池注入与历史表清单注册的全场景多数据源及同库模块迁移门面
+     *
+     * @param primaryFlyway            正常模式主目标 Flyway 实例（隔离模式下可为 null）
+     * @param primaryTransientExecutor 主目标瞬态执行器（非全局隔离模式下为 null）
+     * @param targetBuilderSupport     多目标配置与瞬态凭据执行支撑（可为 null）
+     * @param targetResolver           迁移目标路由器（可为 null，回退单目标模式）
+     * @param lockProvider             并发迁移互斥锁提供者（为空时使用默认实现）
+     * @param properties               ateng-boot-flyway 配置属性
+     * @param safetyGuard              生产安全守卫
+     * @param migrationStrategy        可选的自定义迁移策略
+     * @param eventPublisher           Spring 领域事件发布器（可为 null）
+     * @param listenersProvider        迁移监听器延迟提供者（可为 null）
+     * @param taskExecutor             受管异步线程池（为空时回退至 Core {@link AsyncUtil#getExecutor()}）
+     * @param historyTableRegistry     纯元数据迁移历史表清单注册表（为空时构建默认属性视图）
+     */
+    public FlywayTemplate(Flyway primaryFlyway,
+                          TransientFlywayExecutor primaryTransientExecutor,
+                          TransientFlywayExecutor targetBuilderSupport,
+                          FlywayTargetResolver targetResolver,
+                          FlywayLockProvider lockProvider,
+                          AtengFlywayProperties properties,
+                          ProductionSafetyGuard safetyGuard,
+                          FlywayMigrationStrategy migrationStrategy,
+                          ApplicationEventPublisher eventPublisher,
+                          ObjectProvider<FlywayMigrationListener> listenersProvider,
+                          Executor taskExecutor,
+                          FlywayHistoryTableRegistry historyTableRegistry) {
         Assert.state(primaryFlyway != null || primaryTransientExecutor != null || targetResolver != null,
                 "primaryFlyway、primaryTransientExecutor 与 targetResolver 不能同时为空");
         this.primaryFlyway = primaryFlyway;
@@ -217,6 +252,9 @@ public class FlywayTemplate implements DisposableBean {
         this.migrationStrategy = migrationStrategy;
         this.notifier = new FlywayExecutionNotifier(this, eventPublisher, listenersProvider);
         this.taskExecutor = taskExecutor;
+        this.historyTableRegistry = historyTableRegistry != null
+                ? historyTableRegistry
+                : new FlywayHistoryTableRegistry(this.properties, null, Collections.emptyList());
     }
 
     /**
@@ -403,6 +441,240 @@ public class FlywayTemplate implements DisposableBean {
         List<String> tenantKeys = resolveTenantTargetKeys();
         return executeBatchList(tenantKeys, FlywayExecutionMode.VALIDATE_ONLY, effectivePolicy,
                 resolveTenantConcurrency(), true);
+    }
+
+    /**
+     * 对指定同库可插拔模块执行版本化迁移
+     *
+     * @param moduleName 模块逻辑名称（无需 {@code module:} 前缀）
+     * @return 迁移执行结果
+     */
+    public MigrationOutcome migrateModule(String moduleName) {
+        return migrate(MigrationTarget.moduleTargetKey(moduleName));
+    }
+
+    /**
+     * 按静态失败策略顺序迁移全部已启用同库可插拔模块
+     *
+     * @return 全模块批量迁移聚合回执
+     */
+    public BatchMigrationResult migrateAllModules() {
+        return migrateAllModules(resolveStaticFailurePolicy());
+    }
+
+    /**
+     * 按指定容错策略顺序迁移全部已启用同库可插拔模块
+     *
+     * @param policy 批量执行容错策略
+     * @return 全模块批量迁移聚合回执
+     */
+    public BatchMigrationResult migrateAllModules(BatchExecutionPolicy policy) {
+        BatchExecutionPolicy effectivePolicy = policy != null ? policy : resolveStaticFailurePolicy();
+        List<String> moduleKeys = resolveModuleTargetKeys();
+        return executeBatchList(moduleKeys, FlywayExecutionMode.MIGRATE, effectivePolicy, 1, true);
+    }
+
+    /**
+     * 对指定同库可插拔模块执行只读一致性校验
+     *
+     * @param moduleName 模块逻辑名称（无需 {@code module:} 前缀）
+     * @return 校验结果视图对象
+     */
+    public MigrationValidationResult validateModule(String moduleName) {
+        return validate(MigrationTarget.moduleTargetKey(moduleName));
+    }
+
+    /**
+     * 按静态失败策略顺序校验全部已启用同库可插拔模块
+     *
+     * @return 全模块批量校验聚合回执
+     */
+    public BatchMigrationResult validateAllModules() {
+        return validateAllModules(resolveStaticFailurePolicy());
+    }
+
+    /**
+     * 按指定容错策略顺序校验全部已启用同库可插拔模块
+     *
+     * @param policy 批量执行容错策略
+     * @return 全模块批量校验聚合回执
+     */
+    public BatchMigrationResult validateAllModules(BatchExecutionPolicy policy) {
+        BatchExecutionPolicy effectivePolicy = policy != null ? policy : resolveStaticFailurePolicy();
+        List<String> moduleKeys = resolveModuleTargetKeys();
+        return executeBatchList(moduleKeys, FlywayExecutionMode.VALIDATE_ONLY, effectivePolicy, 1, true);
+    }
+
+    /**
+     * 查询指定同库可插拔模块尚未执行的待迁移脚本列表
+     *
+     * @param moduleName 模块逻辑名称（无需 {@code module:} 前缀）
+     * @return 待迁移脚本列表（永不为 null）
+     */
+    public List<MigrationScriptInfo> pendingModule(String moduleName) {
+        return pending(MigrationTarget.moduleTargetKey(moduleName));
+    }
+
+    /**
+     * 按静态失败策略预检全部已启用同库可插拔模块的待迁移脚本列表
+     *
+     * @return 全模块泛型批量预检回执
+     */
+    public BatchOperationResult<List<MigrationScriptInfo>> pendingAllModules() {
+        return pendingAllModules(resolveStaticFailurePolicy());
+    }
+
+    /**
+     * 按指定容错策略预检全部已启用同库可插拔模块的待迁移脚本列表
+     *
+     * @param policy 批量执行容错策略
+     * @return 全模块泛型批量预检回执
+     */
+    public BatchOperationResult<List<MigrationScriptInfo>> pendingAllModules(BatchExecutionPolicy policy) {
+        return executeGenericModules(policy, FlywayResultCode.MIGRATION_FAILED, this::pending);
+    }
+
+    /**
+     * 查询指定同库可插拔模块完整迁移历史与状态视图
+     *
+     * @param moduleName 模块逻辑名称（无需 {@code module:} 前缀）
+     * @return 模块迁移历史视图对象
+     */
+    public MigrationTargetInfo infoModule(String moduleName) {
+        return info(MigrationTarget.moduleTargetKey(moduleName));
+    }
+
+    /**
+     * 按静态失败策略聚合探查全部已启用同库可插拔模块迁移历史与状态
+     *
+     * @return 全模块泛型批量状态聚合回执
+     */
+    public BatchOperationResult<MigrationTargetInfo> infoAllModules() {
+        return infoAllModules(resolveStaticFailurePolicy());
+    }
+
+    /**
+     * 按指定容错策略聚合探查全部已启用同库可插拔模块迁移历史与状态
+     *
+     * @param policy 批量执行容错策略
+     * @return 全模块泛型批量状态聚合回执
+     */
+    public BatchOperationResult<MigrationTargetInfo> infoAllModules(BatchExecutionPolicy policy) {
+        return executeGenericModules(policy, FlywayResultCode.MIGRATION_FAILED, this::info);
+    }
+
+    /**
+     * 对指定同库可插拔模块执行受控基线初始化
+     *
+     * @param moduleName 模块逻辑名称（无需 {@code module:} 前缀）
+     * @return 基线初始化结果
+     */
+    public MigrationBaselineResult baselineModule(String moduleName) {
+        return baseline(MigrationTarget.moduleTargetKey(moduleName));
+    }
+
+    /**
+     * 对指定同库可插拔模块使用指定版本号与描述执行受控基线初始化
+     *
+     * @param moduleName  模块逻辑名称（无需 {@code module:} 前缀）
+     * @param version     基线版本号（为空则继承配置默认值）
+     * @param description 基线描述（为空则继承配置默认值）
+     * @return 基线初始化结果
+     */
+    public MigrationBaselineResult baselineModule(String moduleName, String version, String description) {
+        return baseline(MigrationTarget.moduleTargetKey(moduleName), version, description);
+    }
+
+    /**
+     * 按静态失败策略对全部已启用同库可插拔模块执行批量基线初始化
+     *
+     * @return 全模块泛型批量基线初始化回执
+     */
+    public BatchOperationResult<MigrationBaselineResult> baselineAllModules() {
+        return baselineAllModules(null, null, resolveStaticFailurePolicy());
+    }
+
+    /**
+     * 按指定容错策略对全部已启用同库可插拔模块执行批量基线初始化
+     *
+     * @param policy 批量执行容错策略
+     * @return 全模块泛型批量基线初始化回执
+     */
+    public BatchOperationResult<MigrationBaselineResult> baselineAllModules(BatchExecutionPolicy policy) {
+        return baselineAllModules(null, null, policy);
+    }
+
+    /**
+     * 按静态失败策略对全部已启用同库可插拔模块使用指定版本号与描述执行批量基线初始化
+     *
+     * @param version     基线版本号（为空则继承配置默认值）
+     * @param description 基线描述（为空则继承配置默认值）
+     * @return 全模块泛型批量基线初始化回执
+     */
+    public BatchOperationResult<MigrationBaselineResult> baselineAllModules(String version, String description) {
+        return baselineAllModules(version, description, resolveStaticFailurePolicy());
+    }
+
+    /**
+     * 按指定容错策略对全部已启用同库可插拔模块使用指定版本号与描述执行批量基线初始化
+     *
+     * @param version     基线版本号（为空则继承配置默认值）
+     * @param description 基线描述（为空则继承配置默认值）
+     * @param policy      批量执行容错策略
+     * @return 全模块泛型批量基线初始化回执
+     */
+    public BatchOperationResult<MigrationBaselineResult> baselineAllModules(String version,
+                                                                            String description,
+                                                                            BatchExecutionPolicy policy) {
+        return executeGenericModules(policy, FlywayResultCode.BASELINE_FAILED,
+                key -> baseline(key, version, description));
+    }
+
+    /**
+     * 对指定同库可插拔模块执行历史表校验修复
+     *
+     * @param moduleName 模块逻辑名称（无需 {@code module:} 前缀）
+     * @return 修复结果
+     */
+    public MigrationRepairResult repairModule(String moduleName) {
+        return repair(MigrationTarget.moduleTargetKey(moduleName));
+    }
+
+    /**
+     * 按静态失败策略对全部已启用同库可插拔模块执行批量历史表修复
+     *
+     * @return 全模块泛型批量修复回执
+     */
+    public BatchOperationResult<MigrationRepairResult> repairAllModules() {
+        return repairAllModules(resolveStaticFailurePolicy());
+    }
+
+    /**
+     * 按指定容错策略对全部已启用同库可插拔模块执行批量历史表修复
+     *
+     * @param policy 批量执行容错策略
+     * @return 全模块泛型批量修复回执
+     */
+    public BatchOperationResult<MigrationRepairResult> repairAllModules(BatchExecutionPolicy policy) {
+        return executeGenericModules(policy, FlywayResultCode.REPAIR_FAILED, this::repair);
+    }
+
+    /**
+     * 获取全部受管迁移历史记录表名只读集合（含主库表、静态/租户表覆写及全量已注册模块独立历史表）
+     *
+     * @return 去重后的不可变历史表名集合（永不为 null）
+     */
+    public Set<String> getManagedHistoryTables() {
+        return historyTableRegistry.getAllHistoryTables();
+    }
+
+    /**
+     * 获取当前处于启用状态的受管迁移历史记录表名只读集合
+     *
+     * @return 去重后的不可变已启用历史表名集合（永不为 null）
+     */
+    public Set<String> getEnabledHistoryTables() {
+        return historyTableRegistry.getEnabledHistoryTables();
     }
 
     /**
@@ -1089,6 +1361,10 @@ public class FlywayTemplate implements DisposableBean {
      */
     public MigrationCleanResult clean(String targetKey) {
         String resolvedKey = requireTargetKey(targetKey);
+        if (isModuleTarget(resolvedKey)) {
+            throw new FlywayException(FlywayResultCode.CLEAN_FORBIDDEN,
+                    "共享数据库模块目标 [" + resolvedKey + "] 禁止执行 clean 操作，以免误删同库主库与其他模块数据表；如需清库请针对物理库目标执行");
+        }
         safetyGuard.assertCleanAllowed(resolvedKey, null);
         return executeOperation(resolvedKey, true, FlywayResultCode.MIGRATION_FAILED,
                 "目标数据源 [" + resolvedKey + "] 清理操作失败",
@@ -1103,6 +1379,11 @@ public class FlywayTemplate implements DisposableBean {
                             .warnings(copyList(result.warnings))
                             .build();
                 });
+    }
+
+    private boolean isModuleTarget(String resolvedKey) {
+        return resolvedKey.startsWith(MigrationTarget.MODULE_TARGET_KEY_PREFIX)
+                || resolveTargetKind(resolvedKey) == MigrationTargetKind.MODULE;
     }
 
     /**
@@ -1238,6 +1519,9 @@ public class FlywayTemplate implements DisposableBean {
                 return resolved.getKind();
             }
         }
+        if (normalized.startsWith(MigrationTarget.MODULE_TARGET_KEY_PREFIX)) {
+            return MigrationTargetKind.MODULE;
+        }
         if (Objects.equals(resolvePrimaryTargetKey(), normalized)) {
             return MigrationTargetKind.PRIMARY;
         }
@@ -1308,6 +1592,14 @@ public class FlywayTemplate implements DisposableBean {
         BatchExecutionPolicy effectivePolicy = policy != null ? policy : resolveTenantFailurePolicy();
         List<String> tenantKeys = resolveTenantTargetKeys();
         return executeGenericList(tenantKeys, effectivePolicy, resolveTenantConcurrency(), fallbackCode, action);
+    }
+
+    private <T> BatchOperationResult<T> executeGenericModules(BatchExecutionPolicy policy,
+                                                               FlywayResultCode fallbackCode,
+                                                               Function<String, T> action) {
+        BatchExecutionPolicy effectivePolicy = policy != null ? policy : resolveStaticFailurePolicy();
+        List<String> moduleKeys = resolveModuleTargetKeys();
+        return executeGenericList(moduleKeys, effectivePolicy, 1, fallbackCode, action);
     }
 
     private <T> BatchOperationResult<T> executeGenericList(List<String> targetKeys,
@@ -1386,9 +1678,10 @@ public class FlywayTemplate implements DisposableBean {
         Instant start = Instant.now();
         notifier.notifyBeforeMigrate(resolvedKey);
         try {
+            boolean useGlobalStrategy = migrationStrategy != null && !shouldIsolateGlobalStrategy(resolvedKey);
             MigrationOutcome outcome = executeWithFlyway(resolvedKey, true, flyway -> {
                 safetyGuard.assertPendingSqlSafe(resolvedKey, flyway);
-                if (migrationStrategy != null) {
+                if (useGlobalStrategy) {
                     int beforeApplied = safeAppliedCount(flyway);
                     migrationStrategy.migrate(flyway);
                     int afterApplied = safeAppliedCount(flyway);
@@ -1535,6 +1828,23 @@ public class FlywayTemplate implements DisposableBean {
             return Collections.emptyList();
         }
         return extractTargetKeys(targetResolver.resolveTenantTargets(), target -> true);
+    }
+
+    private List<String> resolveModuleTargetKeys() {
+        if (targetResolver == null) {
+            return Collections.emptyList();
+        }
+        return extractTargetKeys(targetResolver.resolveModuleTargets(), target -> true);
+    }
+
+    private boolean shouldIsolateGlobalStrategy(String resolvedKey) {
+        if (targetResolver != null) {
+            MigrationTarget target = targetResolver.resolveTarget(resolvedKey);
+            if (target != null && target.isIsolateGlobalExtensions()) {
+                return true;
+            }
+        }
+        return resolvedKey.startsWith(MigrationTarget.MODULE_TARGET_KEY_PREFIX);
     }
 
     private List<String> filterTargetKeys(Predicate<MigrationTarget> filter, List<String> emptyFallback) {

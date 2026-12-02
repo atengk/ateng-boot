@@ -108,6 +108,10 @@ _Avoid_: TenantContextCopy, TenantStackSnapshot
 供外部多租户接入以提供当前租户上下文标识（租户 ID）的函数式 SPI 接口。
 _Avoid_: TenantSupplier, TenantResolver
 
+**TenantIgnoreTableProvider**:
+供各基础设施模块与业务插件声明免受行级多租户过滤表名集合的函数式 SPI 契约，用于以零编译耦合方式向持久层多租户处理器贡献平台级与元信息忽略表。
+_Avoid_: IgnoreTableSupplier, TenantExcludeTableProvider, TenantWhitelistProvider
+
 **SensitiveType**:
 敏感数据脱敏类型枚举，统一内聚映射 DesensitizeUtil 核心脱敏算法，供 Jackson 序列化与 Excel 导出跨模块复用。
 _Avoid_: MaskType, DesensitizeType

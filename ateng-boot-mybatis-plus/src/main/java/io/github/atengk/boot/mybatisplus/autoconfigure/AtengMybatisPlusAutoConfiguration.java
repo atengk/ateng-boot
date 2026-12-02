@@ -12,6 +12,7 @@ import com.baomidou.mybatisplus.extension.plugins.inner.BlockAttackInnerIntercep
 import com.baomidou.mybatisplus.extension.plugins.inner.OptimisticLockerInnerInterceptor;
 import com.baomidou.mybatisplus.extension.plugins.inner.PaginationInnerInterceptor;
 import io.github.atengk.boot.core.spi.CurrentUserProvider;
+import io.github.atengk.boot.core.spi.TenantIgnoreTableProvider;
 import io.github.atengk.boot.mybatisplus.handler.DefaultMetaObjectHandler;
 import io.github.atengk.boot.mybatisplus.handler.EncryptTypeHandler;
 import io.github.atengk.boot.mybatisplus.permission.AtengDataPermissionInnerInterceptor;
@@ -188,13 +189,17 @@ public class AtengMybatisPlusAutoConfiguration {
     /**
      * 注册默认行级多租户处理器
      *
+     * @param ignoreTableProviders 可选的跨模块免租户过滤表名提供者 SPI 集合
      * @return 默认行级多租户处理器实例
      */
     @Bean
     @ConditionalOnMissingBean(TenantLineHandler.class)
     @ConditionalOnProperty(prefix = "ateng.boot.mybatis-plus.tenant", name = "enabled", havingValue = "true")
-    public TenantLineHandler tenantLineHandler() {
-        return new DefaultTenantLineHandler(properties.getTenant());
+    public TenantLineHandler tenantLineHandler(ObjectProvider<TenantIgnoreTableProvider> ignoreTableProviders) {
+        List<TenantIgnoreTableProvider> providers = ignoreTableProviders != null
+                ? ignoreTableProviders.orderedStream().toList()
+                : List.of();
+        return new DefaultTenantLineHandler(properties.getTenant(), providers);
     }
 
     /**
@@ -215,20 +220,25 @@ public class AtengMybatisPlusAutoConfiguration {
      *
      * @param tenantLineHandlerProvider     可选的多租户处理器提供者
      * @param dataPermissionHandlerProvider 可选的数据权限处理器提供者
+     * @param ignoreTableProviders          可选的跨模块免租户过滤表名提供者 SPI 集合
      * @return 组合插件拦截器
      */
     @Bean
     @ConditionalOnMissingBean(MybatisPlusInterceptor.class)
     public MybatisPlusInterceptor mybatisPlusInterceptor(
             ObjectProvider<TenantLineHandler> tenantLineHandlerProvider,
-            ObjectProvider<DataPermissionHandler> dataPermissionHandlerProvider) {
+            ObjectProvider<DataPermissionHandler> dataPermissionHandlerProvider,
+            ObjectProvider<TenantIgnoreTableProvider> ignoreTableProviders) {
         MybatisPlusInterceptor interceptor = new MybatisPlusInterceptor();
 
         // 1. 装配多租户插件（必须置于数据权限与分页插件之前，保障全局多租户隔离最外层生效）
         MybatisPlusProperties.TenantProperties tenant = properties.getTenant();
         if (tenant.isEnabled()) {
             TenantLineHandler tenantLineHandler = tenantLineHandlerProvider.getIfAvailable(
-                    () -> new DefaultTenantLineHandler(tenant)
+                    () -> new DefaultTenantLineHandler(
+                            tenant,
+                            ignoreTableProviders != null ? ignoreTableProviders.orderedStream().toList() : List.of()
+                    )
             );
             interceptor.addInnerInterceptor(new AtengTenantLineInnerInterceptor(tenantLineHandler));
         }

@@ -1,5 +1,6 @@
 package io.github.atengk.boot.flyway.autoconfigure;
 
+import io.github.atengk.boot.core.spi.TenantIgnoreTableProvider;
 import io.github.atengk.boot.flyway.config.FlywayConfigurationSupport;
 import io.github.atengk.boot.flyway.enums.MigrationTargetKind;
 import io.github.atengk.boot.flyway.guard.ProductionSafetyGuard;
@@ -9,6 +10,7 @@ import io.github.atengk.boot.flyway.observability.FlywayHealthIndicator;
 import io.github.atengk.boot.flyway.observability.FlywayMetricsBinder;
 import io.github.atengk.boot.flyway.properties.AtengFlywayProperties;
 import io.github.atengk.boot.flyway.routing.DynamicDatasourceFlywayTargetResolver;
+import io.github.atengk.boot.flyway.routing.FlywayHistoryTableRegistry;
 import io.github.atengk.boot.flyway.routing.FlywayTenantLifecycleListener;
 import io.github.atengk.boot.flyway.routing.SingleDataSourceFlywayTargetResolver;
 import io.github.atengk.boot.flyway.routing.TargetRoutingSupport;
@@ -16,6 +18,7 @@ import io.github.atengk.boot.flyway.security.FlywayPasswordDecryptor;
 import io.github.atengk.boot.flyway.security.TransientFlywayExecutor;
 import io.github.atengk.boot.flyway.spi.DefaultFlywayLockProvider;
 import io.github.atengk.boot.flyway.spi.FlywayLockProvider;
+import io.github.atengk.boot.flyway.spi.FlywayModuleRegistration;
 import io.github.atengk.boot.flyway.spi.FlywayTargetResolver;
 import io.github.atengk.boot.flyway.template.FlywayTemplate;
 import io.micrometer.core.instrument.MeterRegistry;
@@ -127,13 +130,17 @@ public class AtengFlywayAutoConfiguration {
                 FlywayProperties flywayProperties,
                 ObjectProvider<DataSource> dataSourceProvider,
                 ObjectProvider<io.github.atengk.boot.datasource.properties.DatasourceProperties> datasourcePropertiesProvider,
-                ObjectProvider<io.github.atengk.boot.datasource.tenant.TenantDataSourceProvider> tenantDataSourceProviderProvider) {
+                ObjectProvider<io.github.atengk.boot.datasource.tenant.TenantDataSourceProvider> tenantDataSourceProviderProvider,
+                ObjectProvider<FlywayModuleRegistration> moduleRegistrationsProvider) {
             return new DynamicDatasourceFlywayTargetResolver(
                     atengProperties,
                     flywayProperties,
                     dataSourceProvider != null ? dataSourceProvider.getIfAvailable() : null,
                     datasourcePropertiesProvider != null ? datasourcePropertiesProvider.getIfAvailable() : null,
-                    tenantDataSourceProviderProvider != null ? tenantDataSourceProviderProvider.getIfAvailable() : null
+                    tenantDataSourceProviderProvider != null ? tenantDataSourceProviderProvider.getIfAvailable() : null,
+                    moduleRegistrationsProvider != null
+                            ? moduleRegistrationsProvider.orderedStream().toList()
+                            : Collections.emptyList()
             );
         }
     }
@@ -150,8 +157,16 @@ public class AtengFlywayAutoConfiguration {
         public FlywayTargetResolver singleDataSourceFlywayTargetResolver(
                 AtengFlywayProperties atengProperties,
                 FlywayProperties flywayProperties,
-                ObjectProvider<DataSource> dataSourceProvider) {
-            return new SingleDataSourceFlywayTargetResolver(atengProperties, flywayProperties, dataSourceProvider);
+                ObjectProvider<DataSource> dataSourceProvider,
+                ObjectProvider<FlywayModuleRegistration> moduleRegistrationsProvider) {
+            return new SingleDataSourceFlywayTargetResolver(
+                    atengProperties,
+                    flywayProperties,
+                    dataSourceProvider,
+                    moduleRegistrationsProvider != null
+                            ? moduleRegistrationsProvider.orderedStream().toList()
+                            : Collections.emptyList()
+            );
         }
     }
 
@@ -272,24 +287,62 @@ public class AtengFlywayAutoConfiguration {
         }
 
         /**
-         * 注册对称编程式迁移门面 {@link FlywayTemplate}（统一适配单库、隔离凭据与 L1/L2 多数据源）
+         * 注册纯元数据迁移历史表清单注册表（零 DataSource/Flyway 依赖，防初始化循环依赖）
          *
-         * @param flywayProvider            正常模式 Flyway 提供者
-         * @param transientExecutorProvider 全局隔离模式瞬态执行器提供者
-         * @param targetResolverProvider    目标路由器提供者
-         * @param lockProviderProvider      分布式互斥锁提供者
-         * @param atengProperties           增强配置属性
-         * @param flywayProperties          Spring Boot 原生 Flyway 属性
-         * @param passwordDecryptor         密码瞬态解密器
-         * @param resourceLoader            资源加载器
-         * @param customizersProvider       配置定制器提供者
-         * @param migrationsProvider        Java 迁移脚本提供者
-         * @param callbacksProvider         生命周期回调提供者
-         * @param safetyGuard               生产安全守卫
-         * @param dataSourceProvider        运行期数据源提供者
-         * @param migrationStrategyProvider 可选的自定义迁移策略
-         * @param eventPublisher            Spring 领域事件发布器
-         * @param listenersProvider         迁移监听器延迟提供者
+         * @param atengProperties             增强配置属性
+         * @param flywayProperties            Spring Boot 原生 Flyway 属性
+         * @param moduleRegistrationsProvider 同库模块迁移注册 SPI 提供者
+         * @return 迁移历史表清单注册表
+         */
+        @Bean
+        @ConditionalOnMissingBean(FlywayHistoryTableRegistry.class)
+        public FlywayHistoryTableRegistry flywayHistoryTableRegistry(
+                AtengFlywayProperties atengProperties,
+                FlywayProperties flywayProperties,
+                ObjectProvider<FlywayModuleRegistration> moduleRegistrationsProvider) {
+            return new FlywayHistoryTableRegistry(
+                    atengProperties,
+                    flywayProperties,
+                    toOrderedList(moduleRegistrationsProvider)
+            );
+        }
+
+        /**
+         * 默认向 Core {@link TenantIgnoreTableProvider} 贡献全部受管 Flyway 历史表名（自动联动 MyBatis-Plus 排除行级多租户过滤）
+         *
+         * @param historyTableRegistry 迁移历史表清单注册表
+         * @return 免多租户过滤表名提供者
+         */
+        @Bean(name = "flywayHistoryTenantIgnoreTableProvider")
+        @ConditionalOnProperty(prefix = "ateng.boot.flyway", name = "auto-ignore-tenant-history-tables", havingValue = "true", matchIfMissing = true)
+        @ConditionalOnMissingBean(name = "flywayHistoryTenantIgnoreTableProvider")
+        public TenantIgnoreTableProvider flywayHistoryTenantIgnoreTableProvider(
+                FlywayHistoryTableRegistry historyTableRegistry) {
+            return historyTableRegistry::getAllHistoryTables;
+        }
+
+        /**
+         * 注册对称编程式迁移门面 {@link FlywayTemplate}（统一适配单库、隔离凭据与 L1/L2/Module/L3 全场景）
+         *
+         * @param flywayProvider               正常模式 Flyway 提供者
+         * @param transientExecutorProvider    全局隔离模式瞬态执行器提供者
+         * @param targetResolverProvider       目标路由器提供者
+         * @param lockProviderProvider         分布式互斥锁提供者
+         * @param atengProperties              增强配置属性
+         * @param flywayProperties             Spring Boot 原生 Flyway 属性
+         * @param passwordDecryptor            密码瞬态解密器
+         * @param resourceLoader               资源加载器
+         * @param customizersProvider          配置定制器提供者
+         * @param migrationsProvider           Java 迁移脚本提供者
+         * @param callbacksProvider            生命周期回调提供者
+         * @param safetyGuard                  生产安全守卫
+         * @param dataSourceProvider           运行期数据源提供者
+         * @param migrationStrategyProvider    可选的自定义迁移策略
+         * @param eventPublisher               Spring 领域事件发布器
+         * @param listenersProvider            迁移监听器延迟提供者
+         * @param beanFactory                  Spring Bean 工厂
+         * @param executorProvider             受管线程池提供者
+         * @param historyTableRegistryProvider 历史表清单注册表提供者
          * @return 迁移门面实例
          */
         @Bean
@@ -312,7 +365,8 @@ public class AtengFlywayAutoConfiguration {
                                              ApplicationEventPublisher eventPublisher,
                                              ObjectProvider<FlywayMigrationListener> listenersProvider,
                                              ListableBeanFactory beanFactory,
-                                             ObjectProvider<Executor> executorProvider) {
+                                             ObjectProvider<Executor> executorProvider,
+                                             ObjectProvider<FlywayHistoryTableRegistry> historyTableRegistryProvider) {
             Flyway primaryFlyway = flywayProvider != null ? flywayProvider.getIfAvailable() : null;
             TransientFlywayExecutor primaryTransientExecutor = transientExecutorProvider != null
                     ? transientExecutorProvider.getIfAvailable()
@@ -332,7 +386,8 @@ public class AtengFlywayAutoConfiguration {
                     migrationStrategyProvider != null ? migrationStrategyProvider.getIfAvailable() : null,
                     eventPublisher,
                     listenersProvider,
-                    resolveManagedExecutor(beanFactory, executorProvider)
+                    resolveManagedExecutor(beanFactory, executorProvider),
+                    historyTableRegistryProvider != null ? historyTableRegistryProvider.getIfAvailable() : null
             );
         }
 

@@ -1,7 +1,12 @@
 package io.github.atengk.boot.mybatisplus.tenant;
 
+import com.baomidou.mybatisplus.extension.plugins.handler.TenantLineHandler;
 import io.github.atengk.boot.core.context.TenantContextHolder;
+import io.github.atengk.boot.core.spi.TenantIgnoreTableProvider;
+import io.github.atengk.boot.mybatisplus.autoconfigure.AtengMybatisPlusAutoConfiguration;
 import io.github.atengk.boot.mybatisplus.properties.MybatisPlusProperties;
+import io.github.atengk.boot.mybatisplus.util.BatchUtil;
+import io.github.atengk.boot.mybatisplus.util.PageUtil;
 import net.sf.jsqlparser.expression.Expression;
 import net.sf.jsqlparser.expression.LongValue;
 import net.sf.jsqlparser.expression.NullValue;
@@ -10,10 +15,16 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.springframework.boot.autoconfigure.AutoConfigurations;
+import org.springframework.boot.test.context.runner.ApplicationContextRunner;
 
+import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
+import java.util.Set;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * DefaultTenantLineHandler 单元测试
@@ -29,6 +40,11 @@ class DefaultTenantLineHandlerTest {
     @AfterEach
     void clear() {
         TenantContextHolder.clear();
+        BatchUtil.setCurrentUserProvider(null);
+        BatchUtil.setAuditEnabled(true);
+        BatchUtil.setDefaultOperator(null);
+        BatchUtil.setDefaultBatchSize(0);
+        PageUtil.setDefaultMaxLimit(500L);
     }
 
     @Test
@@ -88,5 +104,74 @@ class DefaultTenantLineHandlerTest {
         TenantContextHolder.clear();
         Expression exprNull = handler.getTenantId();
         assertThat(exprNull).isInstanceOf(NullValue.class);
+    }
+
+    @Test
+    @DisplayName("4. 跨模块 SPI 聚合：合并静态白名单与多个 TenantIgnoreTableProvider（含空值防御与不可变视图）")
+    void shouldMergeStaticIgnoreTablesAndTenantIgnoreTableProviders() {
+        MybatisPlusProperties.TenantProperties props = new MybatisPlusProperties.TenantProperties();
+        props.setIgnoreTables(List.of("sys_dict", " `SYS_LOG` "));
+
+        TenantIgnoreTableProvider flywayProvider = () -> Set.of(
+                "flyway_schema_history",
+                "FLYWAY_SCHEMA_HISTORY_WORKFLOW",
+                "`flyway_schema_history_billing`",
+                "   "
+        );
+        TenantIgnoreTableProvider nullReturningProvider = () -> null;
+        TenantIgnoreTableProvider listWithNullProvider = () -> new java.util.HashSet<>(Arrays.asList(null, "\"sys_dict\"", "plugin_meta"));
+
+        DefaultTenantLineHandler handler = new DefaultTenantLineHandler(
+                props,
+                Arrays.asList(flywayProvider, null, nullReturningProvider, listWithNullProvider)
+        );
+
+        assertThat(handler.ignoreTable("sys_dict")).isTrue();
+        assertThat(handler.ignoreTable("sys_log")).isTrue();
+        assertThat(handler.ignoreTable("flyway_schema_history")).isTrue();
+        assertThat(handler.ignoreTable("`flyway_schema_history_workflow`")).isTrue();
+        assertThat(handler.ignoreTable("\"FLYWAY_SCHEMA_HISTORY_BILLING\"")).isTrue();
+        assertThat(handler.ignoreTable("plugin_meta")).isTrue();
+        assertThat(handler.ignoreTable("biz_order")).isFalse();
+
+        Set<String> ignoreTables = handler.getIgnoreTables();
+        assertThat(ignoreTables).containsExactlyInAnyOrder(
+                "sys_dict",
+                "sys_log",
+                "flyway_schema_history",
+                "flyway_schema_history_workflow",
+                "flyway_schema_history_billing",
+                "plugin_meta"
+        );
+        assertThatThrownBy(() -> ignoreTables.add("hack_table"))
+                .isInstanceOf(UnsupportedOperationException.class);
+
+        DefaultTenantLineHandler nullProvidersHandler = new DefaultTenantLineHandler(props, null);
+        assertThat(nullProvidersHandler.getIgnoreTables()).containsExactlyInAnyOrder("sys_dict", "sys_log");
+    }
+
+    @Test
+    @DisplayName("5. 自动装配协同：开启多租户时自动聚合容器内全部 TenantIgnoreTableProvider Bean")
+    void shouldAutoAggregateTenantIgnoreTableProvidersInSpringContext() {
+        new ApplicationContextRunner()
+                .withConfiguration(AutoConfigurations.of(AtengMybatisPlusAutoConfiguration.class))
+                .withBean("flywayHistoryProvider", TenantIgnoreTableProvider.class,
+                        () -> () -> Set.of("flyway_schema_history", "flyway_schema_history_workflow"))
+                .withBean("customModuleProvider", TenantIgnoreTableProvider.class,
+                        () -> () -> Collections.singleton("sys_plugin_registry"))
+                .withPropertyValues(
+                        "ateng.boot.mybatis-plus.tenant.enabled=true",
+                        "ateng.boot.mybatis-plus.tenant.ignore-tables=sys_dict"
+                )
+                .run(context -> {
+                    assertThat(context).hasNotFailed();
+                    assertThat(context).hasSingleBean(TenantLineHandler.class);
+                    TenantLineHandler handler = context.getBean(TenantLineHandler.class);
+                    assertThat(handler.ignoreTable("sys_dict")).isTrue();
+                    assertThat(handler.ignoreTable("flyway_schema_history")).isTrue();
+                    assertThat(handler.ignoreTable("flyway_schema_history_workflow")).isTrue();
+                    assertThat(handler.ignoreTable("sys_plugin_registry")).isTrue();
+                    assertThat(handler.ignoreTable("biz_order")).isFalse();
+                });
     }
 }

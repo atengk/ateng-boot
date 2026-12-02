@@ -30,6 +30,11 @@ public enum MigrationTargetKind implements IBaseEnum<String> {
     TENANT("TENANT", "SaaS物理租户数据源"),
 
     /**
+     * 同库可插拔功能/业务模块（共享宿主物理数据源并持有独立迁移路径与历史表）
+     */
+    MODULE("MODULE", "同库可插拔模块"),
+
+    /**
      * 通过自定义 {@code FlywayTargetResolver} 注册的扩展目标
      */
     CUSTOM("CUSTOM", "自定义扩展数据源");

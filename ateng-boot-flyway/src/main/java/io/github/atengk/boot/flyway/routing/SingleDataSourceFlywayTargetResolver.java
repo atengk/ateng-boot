@@ -6,6 +6,7 @@ import io.github.atengk.boot.flyway.enums.MigrationTargetKind;
 import io.github.atengk.boot.flyway.exception.FlywayException;
 import io.github.atengk.boot.flyway.model.MigrationTarget;
 import io.github.atengk.boot.flyway.properties.AtengFlywayProperties;
+import io.github.atengk.boot.flyway.spi.FlywayModuleRegistration;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.boot.autoconfigure.flyway.FlywayProperties;
 import org.springframework.util.CollectionUtils;
@@ -21,8 +22,9 @@ import java.util.Objects;
 /**
  * 标准单数据源迁移目标路由器（无动态多数据源生态时激活）
  * <p>
- * 将容器主数据源解析为 {@link MigrationTargetKind#PRIMARY}，并兼容通过
- * {@code ateng.boot.flyway.datasources.<dsKey>.credential.url} 配置的独立 DDL URL 目标。
+ * 将容器主数据源解析为 {@link MigrationTargetKind#PRIMARY}，兼容通过
+ * {@code ateng.boot.flyway.datasources.<dsKey>.credential.url} 配置的独立 DDL URL 目标，
+ * 并联动 {@link FlywayModuleRegistration} 与 {@code ateng.boot.flyway.modules.*} 解析同库可插拔模块迁移目标。
  * </p>
  *
  * @author Ateng
@@ -34,6 +36,7 @@ public class SingleDataSourceFlywayTargetResolver implements io.github.atengk.bo
     private final FlywayProperties flywayProperties;
     private final ObjectProvider<DataSource> dataSourceProvider;
     private final DataSource directDataSource;
+    private final List<FlywayModuleRegistration> moduleRegistrations;
 
     /**
      * 构造单数据源目标路由器
@@ -43,7 +46,7 @@ public class SingleDataSourceFlywayTargetResolver implements io.github.atengk.bo
      */
     public SingleDataSourceFlywayTargetResolver(AtengFlywayProperties properties,
                                                 ObjectProvider<DataSource> dataSourceProvider) {
-        this(properties, null, dataSourceProvider);
+        this(properties, null, dataSourceProvider, Collections.emptyList());
     }
 
     /**
@@ -56,10 +59,28 @@ public class SingleDataSourceFlywayTargetResolver implements io.github.atengk.bo
     public SingleDataSourceFlywayTargetResolver(AtengFlywayProperties properties,
                                                 FlywayProperties flywayProperties,
                                                 ObjectProvider<DataSource> dataSourceProvider) {
+        this(properties, flywayProperties, dataSourceProvider, Collections.emptyList());
+    }
+
+    /**
+     * 构造支持独立 {@code spring.flyway.url} 兜底与同库可插拔模块注册的单数据源目标路由器
+     *
+     * @param properties          ateng-boot-flyway 配置属性
+     * @param flywayProperties    Spring Boot 原生 Flyway 属性（可为 null）
+     * @param dataSourceProvider  主数据源提供者
+     * @param moduleRegistrations 模块迁移注册 SPI 列表（可为 null）
+     */
+    public SingleDataSourceFlywayTargetResolver(AtengFlywayProperties properties,
+                                                FlywayProperties flywayProperties,
+                                                ObjectProvider<DataSource> dataSourceProvider,
+                                                List<FlywayModuleRegistration> moduleRegistrations) {
         this.properties = Objects.requireNonNull(properties, "properties 不能为空");
         this.flywayProperties = flywayProperties;
         this.dataSourceProvider = dataSourceProvider;
         this.directDataSource = null;
+        this.moduleRegistrations = moduleRegistrations != null
+                ? List.copyOf(moduleRegistrations)
+                : Collections.emptyList();
     }
 
     /**
@@ -70,7 +91,7 @@ public class SingleDataSourceFlywayTargetResolver implements io.github.atengk.bo
      */
     public SingleDataSourceFlywayTargetResolver(AtengFlywayProperties properties,
                                                 DataSource directDataSource) {
-        this(properties, null, directDataSource);
+        this(properties, null, directDataSource, Collections.emptyList());
     }
 
     /**
@@ -83,10 +104,28 @@ public class SingleDataSourceFlywayTargetResolver implements io.github.atengk.bo
     public SingleDataSourceFlywayTargetResolver(AtengFlywayProperties properties,
                                                 FlywayProperties flywayProperties,
                                                 DataSource directDataSource) {
+        this(properties, flywayProperties, directDataSource, Collections.emptyList());
+    }
+
+    /**
+     * 基于直接传入的单数据源实例、原生 Flyway 属性与模块注册构造目标路由器
+     *
+     * @param properties          ateng-boot-flyway 配置属性
+     * @param flywayProperties    Spring Boot 原生 Flyway 属性（可为 null）
+     * @param directDataSource    单数据源实例（可为 null）
+     * @param moduleRegistrations 模块迁移注册 SPI 列表（可为 null）
+     */
+    public SingleDataSourceFlywayTargetResolver(AtengFlywayProperties properties,
+                                                FlywayProperties flywayProperties,
+                                                DataSource directDataSource,
+                                                List<FlywayModuleRegistration> moduleRegistrations) {
         this.properties = Objects.requireNonNull(properties, "properties 不能为空");
         this.flywayProperties = flywayProperties;
         this.dataSourceProvider = null;
         this.directDataSource = directDataSource;
+        this.moduleRegistrations = moduleRegistrations != null
+                ? List.copyOf(moduleRegistrations)
+                : Collections.emptyList();
     }
 
     @Override
@@ -150,6 +189,21 @@ public class SingleDataSourceFlywayTargetResolver implements io.github.atengk.bo
                 }
             }
         }
+
+        ModuleTargetResolverSupport.appendModuleTargets(targets,
+                ModuleTargetResolverSupport.ModuleBindingContext.builder()
+                        .atengProperties(properties)
+                        .flywayProperties(flywayProperties)
+                        .moduleRegistrations(moduleRegistrations)
+                        .primaryKey(primaryKey)
+                        .primaryPhysical(unwrappedPrimary)
+                        .primaryCredential(primaryCred)
+                        .physicalMap(Collections.emptyMap())
+                        .readOnlyGroupMembers(Collections.emptySet())
+                        .dataSourceUnwrapper(TargetRoutingSupport::unwrapBasicProxy)
+                        .staticPolicy(staticPolicy)
+                        .build());
+
         return Collections.unmodifiableList(targets);
     }
 }

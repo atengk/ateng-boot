@@ -4,8 +4,11 @@ import io.github.atengk.boot.flyway.enums.BatchExecutionPolicy;
 import io.github.atengk.boot.flyway.enums.DynamicMountFailurePolicy;
 import io.github.atengk.boot.flyway.enums.FlywayExecutionMode;
 import io.github.atengk.boot.flyway.enums.ObservabilityTargetScope;
+import lombok.AccessLevel;
 import lombok.Data;
 import lombok.EqualsAndHashCode;
+import lombok.Getter;
+import lombok.Setter;
 import lombok.ToString;
 import org.springframework.boot.context.properties.ConfigurationProperties;
 import org.springframework.boot.context.properties.NestedConfigurationProperty;
@@ -88,6 +91,16 @@ public class AtengFlywayProperties {
      * 显式纳管的静态多业务库独立迁移配置（dsKey -> 独立迁移参数与凭据覆盖）
      */
     private Map<String, DataSourceMigrationProperties> datasources = new LinkedHashMap<>();
+
+    /**
+     * 同库多可插拔功能/业务模块独立迁移配置（moduleName -> 模块迁移参数与局部覆写，可与 FlywayModuleRegistration SPI 合并）
+     */
+    private Map<String, ModuleMigrationProperties> modules = new LinkedHashMap<>();
+
+    /**
+     * 是否自动向 MyBatis-Plus 行级多租户处理器贡献全部受管 Flyway 历史表名以防止租户 SQL 改写误拦截（默认 true）
+     */
+    private boolean autoIgnoreTenantHistoryTables = true;
 
     /**
      * SaaS 物理多租户（L3）启动批量迁移与动态挂载生命周期配置
@@ -272,6 +285,11 @@ public class AtengFlywayProperties {
          * 租户标识占位符变量名（默认 ateng_tenant_id）
          */
         private String tenantIdName = "ateng_tenant_id";
+
+        /**
+         * 同库可插拔模块名称占位符变量名（默认 ateng_module_name）
+         */
+        private String moduleName = "ateng_module_name";
     }
 
     /**
@@ -478,5 +496,52 @@ public class AtengFlywayProperties {
          * 租户数据源名称前缀覆写（为空时自动继承 ateng.boot.datasource.multi-tenancy.data-source-prefix，缺省 tenant_）
          */
         private String dataSourcePrefix;
+    }
+
+    /**
+     * 同库多可插拔模块（Module）迁移参数与覆写配置
+     * <p>
+     * 对 {@code enabled} 显式记录是否由外部配置传入，对 {@code order} 使用可空包装类型，
+     * 防止在 YAML 仅覆写局部字段时误覆盖 {@code FlywayModuleRegistration} SPI Bean 声明的默认值。
+     * </p>
+     */
+    @Data
+    @EqualsAndHashCode(callSuper = true)
+    @ToString(callSuper = true)
+    public static class ModuleMigrationProperties extends DataSourceMigrationProperties {
+
+        /**
+         * 显式覆写同库模块执行顺序（为空时继承 SPI Bean 声明的 order，缺省 0）
+         */
+        private Integer order;
+
+        /**
+         * 绑定的宿主物理数据源标识（为空时默认绑定当前主库）
+         */
+        private String dataSourceKey;
+
+        /**
+         * 记录外部配置是否显式调用过 setEnabled，避免局部 YAML 覆写误抹平 SPI 的 enabled=false
+         */
+        @Getter(AccessLevel.NONE)
+        @Setter(AccessLevel.NONE)
+        @EqualsAndHashCode.Exclude
+        @ToString.Exclude
+        private transient Boolean explicitEnabled;
+
+        @Override
+        public void setEnabled(boolean enabled) {
+            super.setEnabled(enabled);
+            this.explicitEnabled = enabled;
+        }
+
+        /**
+         * 解析外部配置是否显式声明了 {@code enabled} 开关（未显式配置时返回 {@code null}）
+         *
+         * @return 显式配置的开关值，未配置返回 {@code null}
+         */
+        public Boolean resolveExplicitEnabled() {
+            return explicitEnabled;
+        }
     }
 }

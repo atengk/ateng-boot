@@ -308,7 +308,7 @@ _Avoid_: LogicDeleteInterceptor, CustomLogicDeleteHandler, BypassDeletePlugin
 _Avoid_: CustomTenantInterceptor, TenantSqlInterceptor
 
 **DefaultTenantLineHandler**:
-默认行级多租户处理器，桥接 `TenantContextHolder` 动态提取当前租户标识并结合配置表白名单判定忽略规则。
+默认行级多租户处理器，桥接 `TenantContextHolder` 动态提取当前租户标识，并合并静态配置白名单与 Core `TenantIgnoreTableProvider` SPI 贡献表名以判定行级租户忽略规则。
 _Avoid_: SimpleTenantHandler, CustomTenantLineHandler
 
 **AtengSqlInjector**:

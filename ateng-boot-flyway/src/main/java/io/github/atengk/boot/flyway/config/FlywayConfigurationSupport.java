@@ -140,25 +140,35 @@ public final class FlywayConfigurationSupport {
         applyProperties(configuration, target, flywayProperties, atengProperties, dsToUse, safetyGuard);
         applyTargetOverridesAndPlaceholders(configuration, target, dsToUse, flywayProperties, atengProperties);
 
-        if (!CollectionUtils.isEmpty(javaMigrations)) {
-            configuration.javaMigrations(javaMigrations.toArray(new JavaMigration[0]));
+        boolean isolateGlobal = target.isIsolateGlobalExtensions();
+        List<JavaMigration> effectiveJavaMigrations = isolateGlobal ? target.getModuleJavaMigrations() : javaMigrations;
+        List<Callback> effectiveCallbacks = isolateGlobal ? target.getModuleCallbacks() : callbacks;
+        List<FlywayConfigurationCustomizer> effectiveCustomizers = isolateGlobal ? target.getModuleCustomizers() : customizers;
+
+        if (!CollectionUtils.isEmpty(effectiveJavaMigrations)) {
+            configuration.javaMigrations(effectiveJavaMigrations.toArray(new JavaMigration[0]));
         }
-        if (!CollectionUtils.isEmpty(callbacks)) {
-            configuration.callbacks(callbacks.toArray(new Callback[0]));
+        if (!CollectionUtils.isEmpty(effectiveCallbacks)) {
+            configuration.callbacks(effectiveCallbacks.toArray(new Callback[0]));
         }
-        if (!CollectionUtils.isEmpty(customizers)) {
-            for (FlywayConfigurationCustomizer customizer : customizers) {
+        if (!CollectionUtils.isEmpty(effectiveCustomizers)) {
+            for (FlywayConfigurationCustomizer customizer : effectiveCustomizers) {
                 if (customizer != null) {
                     customizer.customize(configuration);
                 }
             }
         }
 
-        // 在定制器执行之后再次强制锁死生产环境守卫，并对 Customizer 违规开启 cleanOnValidationError 执行 Fail-Fast 阻断
+        // 在定制器执行之后再次强制锁死生产环境守卫与共享库模块禁 clean 不变量，并对违规开启 cleanOnValidationError 执行 Fail-Fast 阻断
         if (safetyGuard != null) {
             boolean effectiveCleanDisabled = safetyGuard.resolveEffectiveCleanDisabled(configuration.isCleanDisabled());
+            if (target.getKind() == MigrationTargetKind.MODULE) {
+                effectiveCleanDisabled = true;
+            }
             configuration.cleanDisabled(effectiveCleanDisabled);
             safetyGuard.validateConfiguration(targetKey, configuration.isCleanOnValidationError());
+        } else if (target.getKind() == MigrationTargetKind.MODULE) {
+            configuration.cleanDisabled(true);
         }
 
         return configuration.load();
@@ -249,6 +259,17 @@ public final class FlywayConfigurationSupport {
                     ? atengProps.getTenant().getLocations()
                     : List.of("classpath:db/migration/tenant");
         }
+        if (target.getKind() == MigrationTargetKind.MODULE) {
+            String rawName = StringUtils.hasText(target.getModuleName())
+                    ? target.getModuleName()
+                    : target.getTargetKey();
+            if (!StringUtils.hasText(target.getModuleName())
+                    && rawName != null
+                    && rawName.startsWith(MigrationTarget.MODULE_TARGET_KEY_PREFIX)) {
+                rawName = rawName.substring(MigrationTarget.MODULE_TARGET_KEY_PREFIX.length());
+            }
+            return List.of("classpath:db/migration/" + TargetRoutingSupport.sanitizeModuleName(rawName));
+        }
         if (target.getKind() != MigrationTargetKind.PRIMARY) {
             return List.of("classpath:db/migration/" + TargetRoutingSupport.sanitizePathSegment(target.getTargetKey()));
         }
@@ -279,9 +300,16 @@ public final class FlywayConfigurationSupport {
                     && StringUtils.hasText(atengProps.getPlaceholder().getTenantIdName())
                     ? atengProps.getPlaceholder().getTenantIdName().trim()
                     : "ateng_tenant_id";
+            String moduleNameVar = atengProps != null && atengProps.getPlaceholder() != null
+                    && StringUtils.hasText(atengProps.getPlaceholder().getModuleName())
+                    ? atengProps.getPlaceholder().getModuleName().trim()
+                    : "ateng_module_name";
 
-            if (StringUtils.hasText(target.getTargetKey())) {
-                merged.put(dsKeyVar, target.getTargetKey().trim());
+            String dsKeyValue = StringUtils.hasText(target.getHostDataSourceKey())
+                    ? target.getHostDataSourceKey().trim()
+                    : target.getTargetKey();
+            if (StringUtils.hasText(dsKeyValue)) {
+                merged.put(dsKeyVar, dsKeyValue.trim());
             }
             String tenantId = StringUtils.hasText(target.getTenantId())
                     ? target.getTenantId().trim()
@@ -289,6 +317,9 @@ public final class FlywayConfigurationSupport {
                     ? TenantContextHolder.getTenantId().trim()
                     : "");
             merged.put(tenantIdVar, tenantId);
+            if (StringUtils.hasText(target.getModuleName())) {
+                merged.put(moduleNameVar, target.getModuleName().trim());
+            }
         }
         if (globalProps != null && !CollectionUtils.isEmpty(globalProps.getPlaceholders())) {
             merged.putAll(globalProps.getPlaceholders());
@@ -554,7 +585,13 @@ public final class FlywayConfigurationSupport {
         return StringUtils.hasText(fallbackUrl) ? fallbackUrl : null;
     }
 
-    private static String extractConfiguredJdbcUrl(DataSource dataSource) {
+    /**
+     * 尝试从 {@link DataSource} 配置元数据或代理中提取只读 JDBC URL（不打开数据库连接）
+     *
+     * @param dataSource 数据源实例
+     * @return 提取到的 JDBC URL；若不可直接获取则返回 {@code null}
+     */
+    public static String extractConfiguredJdbcUrl(DataSource dataSource) {
         DataSource unwrapped = TargetRoutingSupport.unwrapBasicProxy(dataSource);
         if (unwrapped == null) {
             return null;

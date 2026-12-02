@@ -1,6 +1,6 @@
 # ateng-boot-sample-flyway 数据库版本化迁移与多数据源协同体验工程
 
-> 专注于演示与自验 `ateng-boot-flyway` 核心特性在 L1 主从锁主库迁移、L2 静态多业务库隔离迁移、L3 SaaS 物理多租户有界并发与动态挂载自动建表、MyBatis-Plus 启动初始化顺序屏障、破坏性 `clean`/DDL 硬守卫熔断、SM4 瞬态加密 DDL 凭据、对称泛型批处理回执（`BatchOperationResult<T>`）以及 Actuator/Prometheus 低基数可观测场景下的开箱使用。
+> 专注于演示与自验 `ateng-boot-flyway` 核心特性在 L1 主从锁主库迁移、L2 静态多业务库隔离迁移、同库多可插拔模块独立注册与多租户历史表联动（`FlywayModuleRegistration` SPI、`workflow`/`billing` 与 `legacy_report` 孤儿跳过演示）、L3 SaaS 物理多租户有界并发与动态挂载自动建表、MyBatis-Plus 启动初始化顺序屏障、破坏性 `clean`/DDL 硬守卫熔断、SM4 瞬态加密 DDL 凭据、对称泛型批处理回执（`BatchOperationResult<T>`）以及 Actuator/Prometheus 低基数可观测场景下的开箱使用。
 
 ---
 
@@ -18,7 +18,10 @@
 
 ## 2. 运行环境与双模切换
 
-- **默认/CI 模式（`!local` 离线自洽）**：内置 5 套 H2 内存数据库（MySQL 兼容模式：`master`、`slave`、`log_db`、`tenant_1001`、`tenant_1002`，示例配置中的 `sa` 与空密码仅用于离线 H2 内存验证），启动自动隔离执行各自 SQL 脚本与 Spring Bean `V2__SeedPlatformPresetTenantMigration`（`slave` 只读从库保持零表、零 `flyway_schema_history` 入侵），并在 Flyway 迁移彻底就绪后再放行 MyBatis-Plus 初始化。
+- **默认/CI 模式（`!local` 离线自洽）**：内置 5 套 H2 内存数据库（MySQL 兼容模式：`master`、`slave`、`log_db`、`tenant_1001`、`tenant_1002`，示例配置中的 `sa` 与空密码仅用于离线 H2 内存验证），启动自动隔离执行各自 SQL 脚本与 Spring Bean `V2__SeedPlatformPresetTenantMigration`（`slave` 只读从库保持零表、零 `flyway_schema_history` 入侵），并在 Flyway 迁移彻底就绪后再放行 MyBatis-Plus 初始化。同时在 `master` 主库同库运行两个独立可插拔模块与一个孤儿模块演示：
+  - `workflow`（SPI 注册 `order=100`）：`classpath:db/migration/modules/workflow/{vendor}`，`flyway_schema_history_workflow`，附带局部 `Callback` 且绝不接收宿主全局 `V2__SeedPlatformPresetTenantMigration`；
+  - `billing`（YAML 声明 `order=200`）：`classpath:db/migration/modules/billing`，`flyway_schema_history_billing`，注入自定义占位符 `${currency}=CNY`；
+  - `legacy_report`（孤儿 YAML `order=300`）：无 SPI 且无 `locations`，模拟插件 JAR 裁剪后安全跳过迁移且仍将显式表 `flyway_schema_history_legacy_report` 纳入全量受管历史表防租户 SQL 误改写。
 - **Local 真实模式（`local` 外部联调）**：如需连接真实 MySQL 或 PostgreSQL 实例，复制 `src/main/resources/application-local.example.yml` 为 `src/main/resources/application-local.yml`，填入真实数据库 URL 与账号密码（支持 `enc:sm4:` / `enc:aes:` 加密高权限 DDL 凭据），通过 `-Dspring-boot.run.profiles=local` 启动即自动生效（`application-local.yml` 已被 `.gitignore` 忽略，CI 零凭据泄漏风险）。
 
 ---
@@ -61,6 +64,22 @@
 | **查看 Actuator 多目标健康详情 (`flyway`)** | `HealthEndpoint` (Spring Actuator) | `GET /actuator/health` | `curl "http://localhost:8080/actuator/health"` |
 | **查看低基数租户归一化迁移计数器 (`target=tenant`)** | `MetricsEndpoint` (Spring Actuator) | `GET /actuator/metrics/ateng.flyway.migrations.total` | `curl "http://localhost:8080/actuator/metrics/ateng.flyway.migrations.total"` |
 | **查看受控作用域待执行脚本总数 Gauge** | `MetricsEndpoint` (Spring Actuator) | `GET /actuator/metrics/ateng.flyway.migrations.pending` | `curl "http://localhost:8080/actuator/metrics/ateng.flyway.migrations.pending"` |
+| **查询工作流模块迁移历史 (`infoModule`)** | `FlywayModuleController` | `GET /sample/flyway/module/info` | `curl "http://localhost:8080/sample/flyway/module/info?moduleName=workflow"` |
+| **聚合探查全部启用模块 (`infoAllModules`)** | `FlywayModuleController` | `GET /sample/flyway/module/info-all` | `curl "http://localhost:8080/sample/flyway/module/info-all?policy=FAIL_FAST"` |
+| **预检工作流模块待迁移脚本 (`pendingModule`)** | `FlywayModuleController` | `GET /sample/flyway/module/pending` | `curl "http://localhost:8080/sample/flyway/module/pending?moduleName=workflow"` |
+| **批量预检全部启用模块 (`pendingAllModules`)** | `FlywayModuleController` | `GET /sample/flyway/module/pending-all` | `curl "http://localhost:8080/sample/flyway/module/pending-all?policy=FAIL_SAFE"` |
+| **手动迁移指定同库模块 (`migrateModule`)** | `FlywayModuleController` | `POST /sample/flyway/module/migrate` | `curl -X POST "http://localhost:8080/sample/flyway/module/migrate" -H "Content-Type: application/json" -d '{"moduleName":"workflow"}'` |
+| **顺序迁移全部启用模块 (`migrateAllModules`)** | `FlywayModuleController` | `POST /sample/flyway/module/migrate-all` | `curl -X POST "http://localhost:8080/sample/flyway/module/migrate-all" -H "Content-Type: application/json" -d '{"policy":"FAIL_FAST"}'` |
+| **校验计费模块一致性 (`validateModule`)** | `FlywayModuleController` | `POST /sample/flyway/module/validate` | `curl -X POST "http://localhost:8080/sample/flyway/module/validate" -H "Content-Type: application/json" -d '{"moduleName":"billing"}'` |
+| **批量校验全部启用模块 (`validateAllModules`)** | `FlywayModuleController` | `POST /sample/flyway/module/validate-all` | `curl -X POST "http://localhost:8080/sample/flyway/module/validate-all"` |
+| **单模块幂等基线 (`baselineModule`)** | `FlywayModuleController` | `POST /sample/flyway/module/baseline` | `curl -X POST "http://localhost:8080/sample/flyway/module/baseline" -H "Content-Type: application/json" -d '{"moduleName":"workflow"}'` |
+| **全模块批量基线 (`baselineAllModules`)** | `FlywayModuleController` | `POST /sample/flyway/module/baseline-all` | `curl -X POST "http://localhost:8080/sample/flyway/module/baseline-all" -H "Content-Type: application/json" -d '{"policy":"FAIL_SAFE"}'` |
+| **单模块历史表修复 (`repairModule`)** | `FlywayModuleController` | `POST /sample/flyway/module/repair` | `curl -X POST "http://localhost:8080/sample/flyway/module/repair" -H "Content-Type: application/json" -d '{"moduleName":"workflow"}'` |
+| **全模块批量历史表修复 (`repairAllModules`)** | `FlywayModuleController` | `POST /sample/flyway/module/repair-all` | `curl -X POST "http://localhost:8080/sample/flyway/module/repair-all" -H "Content-Type: application/json" -d '{"policy":"FAIL_FAST"}'` |
+| **演练同库模块 `clean` 无条件禁令 (`62003`)** | `FlywayModuleController` | `POST /sample/flyway/module/clean-guard` | `curl -X POST "http://localhost:8080/sample/flyway/module/clean-guard" -H "Content-Type: application/json" -d '{"moduleName":"workflow"}'` |
+| **查询全量历史表（含孤儿 `legacy_report`）与局部回调轨迹** | `FlywayModuleController` | `GET /sample/flyway/module/history-tables` | `curl "http://localhost:8080/sample/flyway/module/history-tables"` |
+| **查询工作流模块预置流程定义（VO 出参）** | `FlywayModuleController` | `GET /sample/flyway/module/workflows` | `curl "http://localhost:8080/sample/flyway/module/workflows"` |
+| **查询计费模块预置套餐配置（VO 出参）** | `FlywayModuleController` | `GET /sample/flyway/module/billing-plans` | `curl "http://localhost:8080/sample/flyway/module/billing-plans"` |
 
 ---
 
@@ -70,6 +89,6 @@
 mvn test -pl ateng-boot-flyway,ateng-boot-samples/ateng-boot-sample-flyway -am -T 1C -nsu -B
 ```
 
-- 上述回归同时覆盖 `ateng-boot-flyway` 底座单测（含 `FlywayVendorResolutionTest` 的 `{vendor}` 方言目录迁移、H2 `MODE=` 兼容推导与 `BasicDataSource` 代理穿透，以及 `TenantMultiTenancyLifecycleTest` 的物理租户 `vendor` 继承/覆写）与 `ateng-boot-sample-flyway` 端到端控制器及安全守卫集成测试。
+- 上述回归同时覆盖 `ateng-boot-flyway` 底座单测（含 `FlywayVendorResolutionTest` 的 `{vendor}` 方言目录迁移、H2 `MODE=` 兼容推导与 `BasicDataSource` 代理穿透、`FlywayModuleRegistrationTest` 的同库多模块独立迁移与孤儿 YAML/全局扩展隔离对抗验证、`FlywayMybatisPlusBarrierTest` 的多租户历史表自动豁免联动，以及 `TenantMultiTenancyLifecycleTest` 的物理租户 `vendor` 继承/覆写）与 `ateng-boot-sample-flyway` 全控制器端到端 MockMvc（`FlywaySampleControllersMockMvcTest`、`FlywayModuleControllerMockMvcTest`）及安全守卫集成测试。
 
 > 详细原理机制、全景 API 速查矩阵、生产防线与完整 YAML 配置附录，请参阅核心 Starter 文档：[ateng-boot-flyway README](../../ateng-boot-flyway/README.md)。
