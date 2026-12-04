@@ -11,6 +11,7 @@ import io.github.atengk.boot.sample.core.dto.SlowAlertAndFileRequest;
 import io.github.atengk.boot.sample.core.dto.SlowAlertSampleRequest;
 import io.github.atengk.boot.sample.core.service.CoreSystemScenarioService;
 import io.github.atengk.boot.sample.core.vo.AuditAndDiagnoseVO;
+import io.github.atengk.boot.sample.core.vo.FrameworkVersionVO;
 import io.github.atengk.boot.sample.core.vo.SlowAlertAndFileVO;
 import io.github.atengk.boot.sample.core.vo.SlowAlertSampleVO;
 import io.github.atengk.boot.sample.core.vo.SystemBaselineAndNetVO;
@@ -119,5 +120,15 @@ public class CoreSystemAndAuditController {
             @RequestHeader(value = "User-Agent", required = false) String headerUa) {
         String targetUa = StringUtils.hasText(ua) ? ua : headerUa;
         return Result.success(UserAgentUtil.parse(targetUa));
+    }
+
+    /**
+     * 探测框架与运行依赖真实版本号（支持 MANIFEST.MF 与 Maven pom.properties 双级解析）
+     *
+     * @return 框架与运行库版本号视图
+     */
+    @GetMapping("/framework-version")
+    public Result<FrameworkVersionVO> getFrameworkVersion() {
+        return Result.success(systemScenarioService.getFrameworkVersionInfo());
     }
 }

@@ -59,6 +59,7 @@
 | **方法级慢调用主动告警** | 声明式慢方法执行耗时毫秒级监控、复合敏感参数脱敏与领域事件发布 | `@SlowAlert`, `SlowAlertAspect`, `SlowAlertEvent`, `SlowAlertProperties` | `ateng.boot.core.slow-alert.enabled`, `default-threshold`, `include-args`, `max-args-length` | `@SlowAlert(threshold = 30, includeArgs = true)` 监控耗时，超阈值输出 `[SLOW-ALERT]` WARN 并发布 `SlowAlertEvent`（含 `traceId`/异常隔离），入参复合键脱敏与 1KB 截断防爆 | `SlowAlertAspectTest.java`, `AtengCoreAutoConfigurationTest.java`, `SampleSlowAlertEventListener.java`, `CoreSystemScenarioServiceTest.java`, `CoreSystemAndAuditControllerTest.java` (`POST /sample/core/system/slow-alert`) |
 | **慢 Bean 初始化耗时诊断** | Spring 容器启动期慢 Bean 耗时精准诊断定位与运行时快照回溯 | `SlowBeanDiagnosticPostProcessor`, `SlowBeanDiagnosticPostProcessor.SlowBeanInfo` | `ateng.boot.core.system.slow-bean-threshold` | 监听 Spring 容器 Bean 初始化耗时，超阈值（默认 500ms）输出 `[SLOW-BEAN]` 告警，并支持通过 `getRecordedSlowBeans()` / `getSlowBeans()` 获取不可变耗时快照 | `SlowBeanDiagnosticPostProcessorTest.java`, `CoreSystemScenarioServiceTest.java`, `CoreSystemAndAuditControllerTest.java` (`POST /sample/core/system/slow-alert`) |
 | **受管临时目录与生命周期治理** | 应用专属隔离临时目录、安全递归清理与关机存活时长摘要 | `FileUtil`, `AppTempDirCleanupListener`, `AppShutdownListener` | `ateng.boot.core.system.shutdown-uptime-enabled` | `FileUtil.getAppTempDirectory(appName)` 生成受管隔离临时目录，`cleanDirectorySafely(dir)` 递归安全清理，JVM 关闭钩子自动清理临时目录并输出优雅关机 Uptime 摘要 | `FileUtilTest.java`, `AppTempDirCleanupListenerTest.java`, `AppShutdownListenerTest.java`, `CoreSystemScenarioServiceTest.java`, `CoreSystemAndAuditControllerTest.java` |
+| **构件版本号动态解析** | 基于 `pom.properties` 与 `MANIFEST.MF` 的双级构件版本嗅探与安全回退 | `VersionUtil` | - | `VersionUtil.getVersion(anchorClass)`, `getVersion(anchorClass, groupId, artifactId)`, `getVersionOrDefault(anchorClass, defaultVersion)`, `getVersionOrDefault(anchorClass, groupId, artifactId, defaultVersion)`, `VersionUtil.UNKNOWN_VERSION`（`"unknown"`）；优先读取坐标专属 `pom.properties`（抗 Shade 覆写），缺失时回退 JAR 清单 `Implementation-Version` | `VersionUtilTest.java`, `CoreSystemAndAuditControllerTest.java` (`GET /sample/core/system/framework-version`) |
 
 ---
 
@@ -2753,6 +2754,25 @@ public Result<UserAgentInfo> parseUserAgent(
     String targetUa = StringUtils.hasText(ua) ? ua : headerUa;
     return Result.success(UserAgentUtil.parse(targetUa));
 }
+```
+
+### 7.20 框架与构件版本号运行时解析 (`VersionUtil`)
+提供跨模块统一的无状态版本探测原语：当传入 Maven 坐标 `(groupId, artifactId)` 时，优先读取类路径内坐标专属 `META-INF/maven/<groupId>/<artifactId>/pom.properties`（可在 Fat JAR / Shade 重打包场景下规避主清单覆盖失真），缺失时平滑回退至 `Package.getImplementationVersion()`；同时支持单参数类清单探测、路径穿越坐标参数 Fail-Fast 拦截及 `VersionUtil.UNKNOWN_VERSION`（`"unknown"`）兜底返回。
+
+代码锚定样例：[`CoreSystemAndAuditController.java`](../ateng-boot-samples/ateng-boot-sample-core/src/main/java/io/github/atengk/boot/sample/core/controller/CoreSystemAndAuditController.java)（`GET /sample/core/system/framework-version`）、[`CoreSystemScenarioService.java`](../ateng-boot-samples/ateng-boot-sample-core/src/main/java/io/github/atengk/boot/sample/core/service/CoreSystemScenarioService.java)
+
+```java
+import io.github.atengk.boot.core.util.VersionUtil;
+
+String coreVersion = VersionUtil.getVersionOrDefault(
+        VersionUtil.class, "io.github.atengk", "ateng-boot-core", VersionUtil.UNKNOWN_VERSION);
+String springBootVersion = VersionUtil.getVersionOrDefault(
+        org.springframework.boot.SpringApplication.class, VersionUtil.UNKNOWN_VERSION);
+String jacksonVersion = VersionUtil.getVersionOrDefault(
+        com.fasterxml.jackson.databind.ObjectMapper.class,
+        "com.fasterxml.jackson.core",
+        "jackson-databind",
+        VersionUtil.UNKNOWN_VERSION);
 ```
 
 ---

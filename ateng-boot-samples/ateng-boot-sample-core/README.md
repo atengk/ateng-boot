@@ -66,6 +66,7 @@
 | **操作审计动作枚举字典选项下发** | `CoreSystemAndAuditController` | `GET /sample/core/system/audit-operate-types` | `curl "http://localhost:8080/sample/core/system/audit-operate-types"` |
 | **慢调用事件消费与慢 Bean 启动诊断** | `CoreSystemAndAuditController` | `POST /sample/core/system/slow-alert` | `curl -X POST "http://localhost:8080/sample/core/system/slow-alert" -H "Content-Type: application/json" -d '{"taskId":"slow-diag-001","secretToken":"secretToken-Demo-950"}'` |
 | **轻量级零依赖 User-Agent 解析与净化** | `CoreSystemAndAuditController` | `GET /sample/core/system/user-agent` | `curl "http://localhost:8080/sample/core/system/user-agent" -H "User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/126.0.0.0 Safari/537.36"` |
+| **框架与运行库真实版本号探测** | `CoreSystemAndAuditController` | `GET /sample/core/system/framework-version` | `curl "http://localhost:8080/sample/core/system/framework-version"` |
 
 ---
 

@@ -19,12 +19,14 @@ import io.github.atengk.boot.core.util.JsonUtil;
 import io.github.atengk.boot.core.util.NetUtil;
 import io.github.atengk.boot.core.util.SpringUtil;
 import io.github.atengk.boot.core.util.StopWatch;
+import io.github.atengk.boot.core.util.VersionUtil;
 import io.github.atengk.boot.sample.core.dto.AuditAndDiagnoseRequest;
 import io.github.atengk.boot.sample.core.dto.SlowAlertAndFileRequest;
 import io.github.atengk.boot.sample.core.dto.SlowAlertSampleRequest;
 import io.github.atengk.boot.sample.core.listener.SampleAuditEventListener;
 import io.github.atengk.boot.sample.core.listener.SampleSlowAlertEventListener;
 import io.github.atengk.boot.sample.core.vo.AuditAndDiagnoseVO;
+import io.github.atengk.boot.sample.core.vo.FrameworkVersionVO;
 import io.github.atengk.boot.sample.core.vo.SlowAlertAndFileVO;
 import io.github.atengk.boot.sample.core.vo.SlowAlertSampleVO;
 import io.github.atengk.boot.sample.core.vo.SystemBaselineAndNetVO;
@@ -377,6 +379,25 @@ public class CoreSystemScenarioService {
                 .slowBeanDiagnosticEnabled(postProcessor != null)
                 .recordedSlowBeanCount(slowBeans.size())
                 .recordedSlowBeans(slowBeans)
+                .build();
+    }
+
+    /**
+     * 探测框架核心底座及关键运行库真实版本号
+     *
+     * @return 运行时版本号视图
+     */
+    public FrameworkVersionVO getFrameworkVersionInfo() {
+        return FrameworkVersionVO.builder()
+                .coreVersion(VersionUtil.getVersionOrDefault(
+                        VersionUtil.class, "io.github.atengk", "ateng-boot-core", VersionUtil.UNKNOWN_VERSION))
+                .springBootVersion(VersionUtil.getVersionOrDefault(
+                        org.springframework.boot.SpringApplication.class, VersionUtil.UNKNOWN_VERSION))
+                .jacksonVersion(VersionUtil.getVersionOrDefault(
+                        com.fasterxml.jackson.databind.ObjectMapper.class,
+                        "com.fasterxml.jackson.core",
+                        "jackson-databind",
+                        VersionUtil.UNKNOWN_VERSION))
                 .build();
     }
 }

@@ -50,6 +50,8 @@ class WebReadyCardSampleTest {
         // 验证边框与标头
         assertThat(card).contains("╔════════════════════════════════════════════════════════════════════════════╗");
         assertThat(card).contains(":: Ateng Boot ::");
+        assertThat(card).doesNotContain("(vunknown)");
+        assertThat(card).doesNotContain("(v1.2.0)");
         assertThat(card).contains("Application   : ateng-boot-sample-web");
 
         // 验证动态端口与在线接口文档直达地址

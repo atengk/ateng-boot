@@ -505,5 +505,10 @@ _Avoid_: Sm2Helper, Sm2CryptoUtil, GmSm2Util, NationalSm2Util
 纯 JDK 原生 RFC 5869 基于 HMAC 的密钥派生原语门面，支持 `HKDF-SHA256` 与国密 `HKDF-SM3` 提取-扩展（Extract-and-Expand）及多用途子密钥域隔离派生。
 _Avoid_: KdfUtil, KeyDeriveUtil, KeyDerivationUtil, HkdfHelper
 
+**VersionUtil**:
+纯 JDK 原生框架与构件版本号解析门面，采用“Maven 精确坐标元数据（`pom.properties`）优先、JAR 清单 `Implementation-Version` 回退”双级策略安全解析构件真实版本，并统一提供 `UNKNOWN_VERSION` 占位常量与防路径穿越坐标校验。
+_Avoid_: AppVersionUtil, FrameworkVersionHelper, ManifestVersionUtil, PomVersionUtil
+
+
 
 

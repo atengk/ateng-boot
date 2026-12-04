@@ -385,4 +385,16 @@ class CoreSystemAndAuditControllerTest {
                 .andExpect(jsonPath("$.data.os", is("iOS")))
                 .andExpect(jsonPath("$.data.mobile", is(true)));
     }
+
+    @Test
+    @DisplayName("测试 VersionUtil 框架与运行库真实版本号双级解析端点")
+    void testGetFrameworkVersion_Success() throws Exception {
+        mockMvc.perform(get("/sample/core/system/framework-version"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code", is(200)))
+                .andExpect(jsonPath("$.success", is(true)))
+                .andExpect(jsonPath("$.data.coreVersion", notNullValue()))
+                .andExpect(jsonPath("$.data.springBootVersion", is("3.3.13")))
+                .andExpect(jsonPath("$.data.jacksonVersion", notNullValue()));
+    }
 }
