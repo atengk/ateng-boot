@@ -277,4 +277,75 @@ class PayloadLoggingFilterTest {
         assertThat(event.getFormattedMessage()).contains("status=[500]");
         assertThat(event.getFormattedMessage()).contains("uri=[/api/crash]");
     }
+
+    @Test
+    @DisplayName("响应 Content-Type 未携带 charset 且容器默认编码为 ISO-8859-1 时，仍按 UTF-8 正常解码中文 JSON 载荷")
+    void shouldDecodeUtf8ChineseJsonWhenResponseEncodingDefaultsToIso88591() throws ServletException, IOException {
+        PayloadLoggingFilter filter = new PayloadLoggingFilter();
+        MockHttpServletRequest request = new MockHttpServletRequest("POST", "/api/chinese");
+        request.setContentType("application/json");
+        request.setCharacterEncoding(StandardCharsets.ISO_8859_1.name());
+        String reqBody = "{\"name\":\"阿腾\",\"remark\":\"手机号格式不正确\"}";
+        request.setContent(reqBody.getBytes(StandardCharsets.UTF_8));
+
+        MockHttpServletResponse response = new MockHttpServletResponse();
+        assertThat(response.getCharacterEncoding()).isEqualToIgnoringCase(StandardCharsets.ISO_8859_1.name());
+
+        FilterChain chain = (req, res) -> {
+            res.setContentType("application/json");
+            res.getOutputStream().write("{\"code\":200,\"msg\":\"操作成功\"}".getBytes(StandardCharsets.UTF_8));
+        };
+
+        filter.doFilter(request, response, chain);
+
+        assertThat(appender.list).hasSize(1);
+        String logMsg = appender.list.get(0).getFormattedMessage();
+        assertThat(logMsg).contains("reqBody=[{\"name\":\"阿腾\",\"remark\":\"手机号格式不正确\"}]");
+        assertThat(logMsg).contains("respBody=[{\"code\":200,\"msg\":\"操作成功\"}]");
+    }
+
+    @Test
+    @DisplayName("Content-Type 显式指定非 UTF-8 字符集时，严格按显式字符集解码")
+    void shouldRespectExplicitCharsetInContentType() throws ServletException, IOException {
+        PayloadLoggingFilter filter = new PayloadLoggingFilter();
+        MockHttpServletRequest request = new MockHttpServletRequest("GET", "/api/gbk");
+        MockHttpServletResponse response = new MockHttpServletResponse();
+        java.nio.charset.Charset gbk = java.nio.charset.Charset.forName("GBK");
+
+        FilterChain chain = (req, res) -> {
+            res.setContentType("text/plain;charset=GBK");
+            res.getOutputStream().write("中文GBK响应".getBytes(gbk));
+        };
+
+        filter.doFilter(request, response, chain);
+
+        assertThat(appender.list).hasSize(1);
+        String logMsg = appender.list.get(0).getFormattedMessage();
+        assertThat(logMsg).contains("respBody=[中文GBK响应]");
+    }
+
+    @Test
+    @DisplayName("按字节截断刚好落在 UTF-8 中文多字节边界中间时，不输出残留替换字符")
+    void shouldNotProduceReplacementCharWhenTruncatingMultiByteUtf8() throws ServletException, IOException {
+        // "{\"a\":\"中文\"}" 的 UTF-8 字节为: 6字节前缀 {"a":" + 3字节(中) + 3字节(文) + 2字节 "}
+        // 设置上限为 8 字节，刚好切在 "中" 的第 2 个字节处
+        PayloadLoggingFilter filter = new PayloadLoggingFilter(DataSize.ofBytes(8));
+        MockHttpServletRequest request = new MockHttpServletRequest("POST", "/api/truncate-utf8");
+        request.setContentType("application/json");
+        request.setContent("{\"a\":\"中文\"}".getBytes(StandardCharsets.UTF_8));
+        MockHttpServletResponse response = new MockHttpServletResponse();
+
+        FilterChain chain = (req, res) -> {
+            res.setContentType("application/json");
+            res.getOutputStream().write("{\"b\":\"测试\"}".getBytes(StandardCharsets.UTF_8));
+        };
+
+        filter.doFilter(request, response, chain);
+
+        assertThat(appender.list).hasSize(1);
+        String logMsg = appender.list.get(0).getFormattedMessage();
+        assertThat(logMsg).doesNotContain("\uFFFD");
+        assertThat(logMsg).contains("reqBody=[{\"a\":\" ... [TRUNCATED]]");
+        assertThat(logMsg).contains("respBody=[{\"b\":\" ... [TRUNCATED]]");
+    }
 }

@@ -12,13 +12,18 @@ import jakarta.servlet.http.HttpServletResponse;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.core.Ordered;
+import org.springframework.http.MediaType;
 import org.springframework.util.AntPathMatcher;
 import org.springframework.util.unit.DataSize;
 import org.springframework.web.filter.OncePerRequestFilter;
 import org.springframework.web.util.ContentCachingResponseWrapper;
 
 import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.CharBuffer;
 import java.nio.charset.Charset;
+import java.nio.charset.CharsetDecoder;
+import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -279,7 +284,7 @@ public class PayloadLoggingFilter extends OncePerRequestFilter implements Ordere
             bodyBytes = cachedReq.getCachedBody();
         }
 
-        Charset charset = getCharset(request.getCharacterEncoding());
+        Charset charset = resolveCharset(contentType, request.getCharacterEncoding());
 
         // 若请求体流未缓存但属于表单提交，从已解析的 parameterMap 提取键值对
         if ((bodyBytes == null || bodyBytes.length == 0) && isForm(contentType)) {
@@ -331,7 +336,7 @@ public class PayloadLoggingFilter extends OncePerRequestFilter implements Ordere
             return BINARY_STREAM_PLACEHOLDER;
         }
 
-        Charset charset = getCharset(response.getCharacterEncoding());
+        Charset charset = resolveCharset(contentType, response.getCharacterEncoding());
         return formatPayload(bodyBytes, charset);
     }
 
@@ -343,11 +348,25 @@ public class PayloadLoggingFilter extends OncePerRequestFilter implements Ordere
             return "";
         }
 
-        int limit = (int) maxPayloadSize.toBytes();
+        int limit = (int) Math.max(0L, maxPayloadSize.toBytes());
         boolean truncated = bytes.length > limit;
         int lengthToDecode = truncated ? limit : bytes.length;
 
-        String content = new String(bytes, 0, lengthToDecode, charset);
+        String content;
+        if (!truncated) {
+            content = new String(bytes, 0, lengthToDecode, charset);
+        } else if (lengthToDecode == 0) {
+            content = "";
+        } else {
+            CharsetDecoder decoder = charset.newDecoder()
+                    .onMalformedInput(CodingErrorAction.REPLACE)
+                    .onUnmappableCharacter(CodingErrorAction.REPLACE);
+            int maxChars = Math.max(1, (int) Math.ceil(lengthToDecode * (double) decoder.maxCharsPerByte()));
+            CharBuffer out = CharBuffer.allocate(maxChars);
+            decoder.decode(ByteBuffer.wrap(bytes, 0, lengthToDecode), out, false);
+            out.flip();
+            content = out.toString();
+        }
         String masked = maskSensitiveData(content);
 
         if (truncated) {
@@ -454,13 +473,37 @@ public class PayloadLoggingFilter extends OncePerRequestFilter implements Ordere
         return true;
     }
 
-    private Charset getCharset(String characterEncoding) {
+    private Charset resolveCharset(String contentType, String characterEncoding) {
+        if (contentType != null && !contentType.isBlank()) {
+            try {
+                Charset mediaCharset = MediaType.parseMediaType(contentType).getCharset();
+                if (mediaCharset != null) {
+                    // RFC 8259 规定 JSON 默认编码为 UTF-8，防止容器/包装器在 application/json 后追加默认 ISO-8859-1 导致中文乱码
+                    if (StandardCharsets.ISO_8859_1.equals(mediaCharset) && isJsonMediaType(contentType)) {
+                        return StandardCharsets.UTF_8;
+                    }
+                    return mediaCharset;
+                }
+            } catch (Exception ignored) {
+            }
+        }
         if (characterEncoding != null && !characterEncoding.isBlank()) {
             try {
-                return Charset.forName(characterEncoding);
+                Charset charset = Charset.forName(characterEncoding);
+                // Content-Type 未显式声明 charset 且容器返回默认 ISO-8859-1 时，回退为 UTF-8 避免 JSON 中文乱码
+                if (!StandardCharsets.ISO_8859_1.equals(charset)) {
+                    return charset;
+                }
             } catch (Exception ignored) {
             }
         }
         return StandardCharsets.UTF_8;
+    }
+
+    private static boolean isJsonMediaType(String contentType) {
+        String mediaType = normalizeMediaType(contentType);
+        return "application/json".equals(mediaType)
+                || "application/problem+json".equals(mediaType)
+                || mediaType.endsWith("+json");
     }
 }
