@@ -55,7 +55,7 @@
 | **单机流量整形与限流** | 纯无锁 CAS 纳秒级平滑令牌桶限流器 | `TokenBucketLimiter` | - | `new TokenBucketLimiter(capacity, refillRatePerSecond)`, `tryAcquire()`, `tryAcquire(permits)`, `tryAcquire(permits, timeout)`, `acquire()`, `acquire(permits)`, `getAvailableTokens()` | `TokenBucketLimiterTest.java`, `CoreResilienceScenarioServiceTest.java`, `CoreResilienceAndPipelineControllerTest.java` |
 | **核心配置外置化与发号器装配** | Core 配置属性绑定、受管雪花发号器与缓存自动装配 | `CoreProperties`, `SnowflakeProperties`, `CacheProperties`, `AtengCoreAutoConfiguration`, `CoreCacheInitializer`, `CoreSnowflakeInitializer`, `Snowflake` | `ateng.boot.core.snowflake.enabled`, `worker-id`, `datacenter-id`, `epoch`, `clock-backoff-tolerance`, `ateng.boot.core.cache.default-max-capacity`, `default-ttl` | 自动装配 `@Bean Snowflake`，自适应网卡/IP推导；时钟回拨熔断转译；`CoreSnowflakeInitializer` 同步受管 `Snowflake` 至 `IdUtil` 并在销毁时对称解绑；`CoreCacheInitializer` 自动将 `cache` 配置绑定至 `SpelUtil` 与 `LambdaUtil` | `AtengCoreAutoConfigurationTest.java`, `SnowflakeTest.java`, `CoreSecurityControllerTest.java`, `CoreResilienceScenarioServiceTest.java` |
 | **系统环境基线防卫** | 启动前置正交校准网络、Headless/Socket 超时与时区编码 | `SystemEnvironmentPostProcessor`, `SystemProperties` | `ateng.boot.core.system.enabled`, `timezone`, `timezone-guard-enabled`, `slow-bean-threshold`, `shutdown-uptime-enabled` | 通过 `META-INF/spring.factories` (`EnvironmentPostProcessor`) 触发三阶段正交防卫：无条件绑定 `ateng.boot.core.net.*` 至 `NetUtil`（不受 `system.enabled` 影响），激活 Headless 与底层 Socket `10000ms` 默认超时，按 `timezone-guard-enabled` 独立控制 `Asia/Shanghai` 时区与 `UTF-8` 校准 | `SystemEnvironmentPostProcessorTest.java`, `CoreSystemScenarioServiceTest.java`, `CoreSystemAndAuditControllerTest.java` |
-| **零 XML 工业级日志引擎** | 零 XML 模式高亮彩色控制台、traceId 注入与双文件异步切片落盘 | `LoggingEnvironmentPostProcessor`, `LoggingProperties` | `ateng.boot.core.logging.enabled`, `console.enabled`, `file.enabled`, `file.path`, `file.max-file-size`, `file.max-history`, `file.total-size-cap`, `file.split-error`, `file.clean-history-on-start` | 零 XML 自动注入控制台彩色高亮与 MDC `traceId` 追踪格式；支持纯配置开启磁盘双文件落盘 (`${spring.application.name}-info.log` / `-error.log`，缺省 `application-info.log` / `-error.log`)、大小时间滚动切片与启动自清理 | `LoggingEnvironmentPostProcessorTest.java`, `CoreSystemScenarioServiceTest.java`, `CoreSystemAndAuditControllerTest.java` |
+| **零 XML 工业级日志引擎** | Spring Boot 原生格式对齐、`traceId` 关联注入与双文件滚动切片落盘 | `LoggingEnvironmentPostProcessor`, `LoggingProperties` | `ateng.boot.core.logging.enabled`, `console.enabled`（兼容保留）, `file.enabled`, `file.path`, `file.max-file-size`, `file.max-history`, `file.total-size-cap`, `file.split-error`, `file.clean-history-on-start` | 复用 Spring Boot 官方默认格式与 ANSI 配色，仅通过 `logging.pattern.correlation` 注入 MDC `traceId`（有值输出 `[<traceId>]`，无值留空）；支持正交退让与纯配置开启磁盘双文件落盘 (`${spring.application.name}-info.log` / `-error.log`，缺省 `application-info.log` / `-error.log`)、大小时间滚动切片与启动自清理 | `LoggingEnvironmentPostProcessorTest.java`, `CoreSystemScenarioServiceTest.java`, `CoreSystemAndAuditControllerTest.java` |
 | **方法级慢调用主动告警** | 声明式慢方法执行耗时毫秒级监控、复合敏感参数脱敏与领域事件发布 | `@SlowAlert`, `SlowAlertAspect`, `SlowAlertEvent`, `SlowAlertProperties` | `ateng.boot.core.slow-alert.enabled`, `default-threshold`, `include-args`, `max-args-length` | `@SlowAlert(threshold = 30, includeArgs = true)` 监控耗时，超阈值输出 `[SLOW-ALERT]` WARN 并发布 `SlowAlertEvent`（含 `traceId`/异常隔离），入参复合键脱敏与 1KB 截断防爆 | `SlowAlertAspectTest.java`, `AtengCoreAutoConfigurationTest.java`, `SampleSlowAlertEventListener.java`, `CoreSystemScenarioServiceTest.java`, `CoreSystemAndAuditControllerTest.java` (`POST /sample/core/system/slow-alert`) |
 | **慢 Bean 初始化耗时诊断** | Spring 容器启动期慢 Bean 耗时精准诊断定位与运行时快照回溯 | `SlowBeanDiagnosticPostProcessor`, `SlowBeanDiagnosticPostProcessor.SlowBeanInfo` | `ateng.boot.core.system.slow-bean-threshold` | 监听 Spring 容器 Bean 初始化耗时，超阈值（默认 500ms）输出 `[SLOW-BEAN]` 告警，并支持通过 `getRecordedSlowBeans()` / `getSlowBeans()` 获取不可变耗时快照 | `SlowBeanDiagnosticPostProcessorTest.java`, `CoreSystemScenarioServiceTest.java`, `CoreSystemAndAuditControllerTest.java` (`POST /sample/core/system/slow-alert`) |
 | **受管临时目录与生命周期治理** | 应用专属隔离临时目录、安全递归清理与关机存活时长摘要 | `FileUtil`, `AppTempDirCleanupListener`, `AppShutdownListener` | `ateng.boot.core.system.shutdown-uptime-enabled` | `FileUtil.getAppTempDirectory(appName)` 生成受管隔离临时目录，`cleanDirectorySafely(dir)` 递归安全清理，JVM 关闭钩子自动清理临时目录并输出优雅关机 Uptime 摘要 | `FileUtilTest.java`, `AppTempDirCleanupListenerTest.java`, `AppShutdownListenerTest.java`, `CoreSystemScenarioServiceTest.java`, `CoreSystemAndAuditControllerTest.java` |
@@ -138,7 +138,7 @@ flowchart TD
     subgraph CoreBaseline["系统环境基线与运行时诊断"]
         direction TB
         SYS["时区/字符集/网络防挂死<br/>SystemEnvironmentPostProcessor"]
-        LOG["零 XML 彩色异步切片日志<br/>LoggingEnvironmentPostProcessor"]
+        LOG["零 XML 原生日志与滚动切片<br/>LoggingEnvironmentPostProcessor"]
         SLOW["慢调用/慢 Bean 耗时诊断<br/>@SlowAlert / SlowBeanDiagnosticPostProcessor"]
     end
 
@@ -2873,10 +2873,14 @@ String activeProfile = SpringUtil.getActiveProfile(); // "default"
 代码锚定样例：[`CoreSystemScenarioServiceTest.java`](../ateng-boot-samples/ateng-boot-sample-core/src/test/java/io/github/atengk/boot/sample/core/CoreSystemScenarioServiceTest.java)
 
 #### 核心机制与特性
-无需在各工程中维护脆弱冗长的 `logback-spring.xml`，`LoggingEnvironmentPostProcessor`（通过 `META-INF/spring.factories` 注册为 `EnvironmentPostProcessor`）纯原生接管 Logback 配置：
-1. **控制台日志（默认开启）**：自动注入高亮彩色与 MDC `traceId` 追踪格式（`DEFAULT_CONSOLE_PATTERN`），天然打通全链路追踪；当检测到用户工程自带 `logback*.xml` 或显式配置 `logging.config` / `logging.pattern.console` 时自动静默退让；
-2. **磁盘双文件异步切片落盘（可选开启）**：
-   - 仅需在 YAML 中配置 `ateng.boot.core.logging.file.enabled: true`，无需任何 XML 文件；
+无需在各工程中维护脆弱冗长的 `logback-spring.xml`，`LoggingEnvironmentPostProcessor`（通过 `META-INF/spring.factories` 注册为 `EnvironmentPostProcessor`）纯原生协同 Spring Boot 3.3 日志体系：
+1. **100% 复用 Spring Boot 原生格式 + `traceId` 关联槽位（默认开启）**：不覆写 `logging.pattern.console`、`logging.pattern.file` 与 `logging.pattern.dateformat`，完整保留官方 ISO-8601 带时区时间戳、`PID`、`---`、`%applicationName`、`%clr` ANSI 配色与 `%wEx` 异常格式；仅通过 Spring Boot 原生 `logging.pattern.correlation` 槽位注入 `DEFAULT_CORRELATION_PATTERN`（MDC 存在 `traceId` 时展示 `[<traceId>]`，无值时彻底留空消除 `[NO-TRACE]` 噪声）；
+2. **正交按需退让守卫**：
+   - 检测到用户自带 `logback*.xml/groovy` 或显式配置 `logging.config` 时**全量静默退让**；
+   - 检测到显式配置 `logging.pattern.correlation` 时**仅跳过默认关联注入**，不阻断双文件归档；
+   - 用户仅微调 `logging.pattern.console` / `logging.pattern.file` / `logging.pattern.dateformat` 时**不阻断**，由内置模板继承的 Spring Boot `defaults.xml` 自动生效；
+3. **磁盘双文件滚动切片落盘（可选开启）**：
+   - 仅需在 YAML 中配置 `ateng.boot.core.logging.file.enabled: true`，无需任何 XML 文件（内置模板复用官方 `defaults.xml` 与 `console-appender.xml`）；
    - 自动按应用名分流生成 `${spring.application.name}-info.log`（全量运行日志，缺省应用名时为 `application-info.log`）与 `${spring.application.name}-error.log`（`ERROR` 阈值独立分流日志，可通过 `split-error: false` 切换单文件）；
    - 支持基于大小（默认 100MB）与时间（天）的滚动压缩归档（`.gz`），支持历史保留天数（默认 30 天）与磁盘总占用上限（默认 10GB）自动清理；
    - 支持启动期自动清理过期历史归档日志（`ateng.boot.core.logging.file.clean-history-on-start` 自动桥接至 `LOG_FILE_CLEAN_HISTORY_ON_START`），适用于边缘端或临时测试容器。
@@ -2891,7 +2895,7 @@ ateng:
         # 日志引擎总开关（默认 true，为 false 时完全保留 Spring 官方原生裸行为）
         enabled: true
         console:
-          # 是否开启高亮彩色 + traceId 控制台输出（默认 true）
+          # 是否注入默认 traceId 关联格式（兼容保留，默认 true；设为 false 时保持纯原生无关联占位）
           enabled: true
         file:
           # 是否开启磁盘文件持久化落盘（默认 false）
@@ -2912,7 +2916,11 @@ ateng:
 
 #### 控制台真实输出示例
 ```text
-2026-11-07 18:00:00.123 INFO  [           main] [a1b2c3d4e5f67890a1b2c3d4e5f67890] i.g.a.b.s.c.s.CoreSystemScenarioService  : 系统运行基线校准完成
+# 启动期或后台线程无 traceId 时（100% 与 Spring Boot 原生默认格式一致，无占位噪声）
+2026-12-04T16:24:43.988+08:00  INFO 34808 --- [ateng-boot-sample-core] [           main] i.g.a.b.s.c.s.CoreSystemScenarioService  : 慢计算任务执行完成 [taskId=bench-task-999, cost=46ms]
+
+# 请求链路带有 MDC traceId 时（仅在 logger 前柔和展示 [<traceId>]）
+2026-12-04T16:24:43.991+08:00  INFO 34808 --- [ateng-boot-sample-core] [           main] [trace-file-001] i.g.a.b.s.c.s.CoreSystemScenarioService  : 系统运行基线校准完成
 ```
 
 ---
@@ -3008,7 +3016,7 @@ List<SlowBeanInfo> slowBeans = SlowBeanDiagnosticPostProcessor.getSlowBeans();
 
 #### 诊断日志输出示例
 ```text
-2026-11-07 18:00:00.950 WARN  [           main] [NO-TRACE] i.g.a.b.c.d.SlowBeanDiagnosticPostProcessor : [SLOW-BEAN] Spring Bean [heavyDataEngine] 初始化耗时 752 ms (阈值: 500 ms)
+2026-12-04T16:24:43.988+08:00  WARN 34808 --- [ateng-boot-sample-core] [           main] i.g.a.b.c.d.SlowBeanDiagnosticPostProcessor : [SLOW-BEAN] Spring Bean [heavyDataEngine] 初始化耗时 752 ms (阈值: 500 ms)
 ```
 
 ---
@@ -3169,7 +3177,7 @@ ateng:
         # 日志引擎总开关（默认 true）
         enabled: true
         console:
-          # 是否开启高亮彩色 + traceId 控制台输出（默认 true）
+          # 是否注入默认 traceId 关联格式（兼容保留，默认 true；设为 false 时保持纯原生无关联占位）
           enabled: true
         file:
           # 是否开启磁盘文件持久化落盘（默认 false）

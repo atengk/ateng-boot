@@ -21,7 +21,7 @@
 - **默认/CI 模式**：本工程坚守纯原生零重型外部依赖原则，无需安装任何外部中间件（零 Redis/DB/MQ 依赖），开箱即用，默认模式与 CI 流水线均 100% 全真自洽运行；
 - **Local 真实环境调优模式**：复制 `src/main/resources/application-local.example.yml` 为 `application-local.yml` 并按需调整（该文件已被 Git 忽略，CI 零风险），启动自动探测生效：
   - 支持在本地开启 **JDK 21+ 虚拟线程模式**（`spring.threads.virtual.enabled: true`）；
-  - 支持开启 **磁盘双文件异步切片落盘日志**（`ateng.boot.core.logging.file.enabled: true`）；
+  - 支持开启 **磁盘双文件滚动切片落盘日志**（`ateng.boot.core.logging.file.enabled: true`）；
   - 支持配置 **多网卡环境首选物理网段**（`ateng.boot.core.net.preferred-networks`）。
 
 ---

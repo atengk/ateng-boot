@@ -410,7 +410,7 @@ _Avoid_: IpMatcher, SubnetUtil, IpWhitelistChecker
 _Avoid_: SystemInitConfig, TimezoneInitializer, EnvBootstrap
 
 **LoggingEnvironmentPostProcessor**:
-无需维护 XML 配置文件即可自动注入彩色控制台、MDC traceId 追踪格式与双文件滚动落盘的零 XML 日志引擎后置处理器。
+无需维护 XML 配置文件即可自动复用 Spring Boot 原生日志格式、按需注入 MDC `traceId` 关联标记与双文件滚动落盘的零 XML 日志引擎后置处理器。
 _Avoid_: LogbackConfig, LoggingInitializer, XmlFreeLogConfig
 
 **SlowAlert**:
@@ -434,7 +434,7 @@ _Avoid_: ShutdownLogger, UptimeListener, ExitHook
 _Avoid_: MemoryCacheProperties, LruProperties
 
 **LoggingProperties**:
-核心日志引擎与文件持久化嵌套配置属性类，统管总开关、`ConsoleProperties` 高亮控制台输出及 `FileProperties` 双文件滚动归档策略。
+核心日志引擎与文件持久化嵌套配置属性类，统管总开关、`ConsoleProperties`（兼容保留的关联开关）及 `FileProperties` 双文件滚动归档策略。
 _Avoid_: LogProperties, LogbackProperties
 
 **NetProperties**:

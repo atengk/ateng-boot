@@ -58,11 +58,14 @@ class CoreSystemScenarioServiceTest {
     }
 
     @Test
-    @DisplayName("全真验证：零 XML 工业级日志引擎自动激活并注入带 traceId 控制台模式")
+    @DisplayName("全真验证：零 XML 日志引擎自动通过 Spring Boot 原生 logging.pattern.correlation 注入 traceId 且不覆写官方默认格式")
     void shouldVerifyZeroXmlLoggingPatternInjected() {
-        String pattern = environment.getProperty("logging.pattern.console");
-        assertThat(pattern).isNotNull();
-        assertThat(pattern).contains("traceId");
+        String correlationPattern = environment.getProperty("logging.pattern.correlation");
+        assertThat(correlationPattern).isNotNull();
+        assertThat(correlationPattern).contains("traceId");
+        assertThat(environment.getProperty("logging.pattern.console")).isNull();
+        assertThat(environment.getProperty("logging.pattern.file")).isNull();
+        assertThat(environment.getProperty("logging.pattern.dateformat")).isNull();
     }
 
     @Test
