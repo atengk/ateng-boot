@@ -139,6 +139,17 @@ flowchart TD
    - 保持 `ateng.boot.realtime.cors.allowed-origins` 默认 `["*"]` 100% 向后兼容，新增 `allow-credentials`（默认 `false`），修复 `AtengWebSocketConfigurer` 空列表 `[]` 静默回退 `"*"` 缺陷；移除 `AtengSseController` 硬编码 `@CrossOrigin`，改由 `AtengSseConfiguration` 注册 `WebMvcConfigurer` 统一消费 `RealtimeProperties.CorsProperties`（精准作用于 `sse.path`）；
    - 启动期校验：当 `allow-credentials=true` 且 `allowed-origins` 包含无边界全局通配符（`"*"`、`"http://*"`、`"https://*"`）时直接 Fail-Fast 抛出 `IllegalStateException`，对受限子域模式（如 `"https://*.example.com"`）合法放行；当 `allow-credentials=false` 且包含无边界 `"*"` 时打印生产安全提醒 `WARN` 日志。
 
+### 9. 单向 SSE 心跳保活豁免与非匿名鉴权防越权巩固（#1202 专题）
+1. **`GhostConnectionDetector` 双通道差异化探测**：
+   - `idleTimeout`（默认 `60s`）仅作用于需要客户端上行应答的双工 `ChannelType.WEBSOCKET`；
+   - `ChannelType.SSE` 为纯服务端单向下行流，豁免 `idleTimeout` 强杀（最大生命周期由 `ateng.boot.realtime.sse.default-timeout` 默认 `30m` 托管），且不因 `:keepalive` 注释保活刷新 `RealtimeSession.getLastActiveTime()`，保障单用户连接配额 FIFO 淘汰排序真实反映业务活跃度，并避免 `heartbeat.interval >= heartbeat.idleTimeout` 时误杀 SSE；
+   - 当 `SseStreamHelper.sendComment(emitter, "keepalive")` 返回 `false`（客户端断连或传输写失败）时，立即调用 `sessionManager.removeAndClose(sessionKey, RealtimeCloseStatus.IDLE_TIMEOUT)` 回收死链索引与发布下线事件，不被动等待 Servlet 异步回调。
+2. **`AtengSseController` 非匿名鉴权权威性与防参数篡改边界**：
+   - 只要容器存在 `RealtimeAuthHandshakeProvider` 且请求携带 Token（无论 `allowAnonymous` 取何值），强制执行 `authProvider.authenticate(token)`：无效令牌返回 `401 Unauthorized`；有效令牌下若 URL 传入与 `RealtimeAuthPayload` 冲突的 `?userId=` 或 `?tenantId=`，直接 Fail-Fast 返回 `403 Forbidden`，严格以令牌载荷身份为准（`?deviceType=` 维持多端坐标覆盖语义）；
+   - `allowAnonymous = false` 且存在 `authProvider` 时，未携带 Token 一律返回 `401`（禁止通过 `?userId=` 或 `request.getAttribute("userId")` 绕过）；
+   - `allowAnonymous = false` 且无 `authProvider` 时，忽略客户端不可信 URL `?userId=` / `?tenantId=`，仅信任服务端内部注入的 `request.getAttribute("userId")` 与可选 `request.getAttribute("tenantId")`，缺失则返回 `401`；
+   - 仅当 `allowAnonymous = true` 且未携带 Token（或无 `authProvider`）时，保持向后兼容允许 `?userId=` / `?tenantId=` 或服务端 Attribute 兜底，缺省生成 `anon:<clientId>`。
+
 ---
 
 ## 收益与不变量保证 (Consequences & Invariants)

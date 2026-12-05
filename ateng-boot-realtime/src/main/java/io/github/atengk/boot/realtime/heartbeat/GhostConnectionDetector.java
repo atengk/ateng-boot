@@ -25,8 +25,9 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * 幽灵连接与死链安全排空心跳探针
  * <p>
  * 周期性扫描受管会话活跃状态：
- * 1. 向 WebSocket 下发协议 Ping 帧、向 SSE 下发 :keepalive\n\n 注释保活帧；
- * 2. 超过 idleTimeout 未产生任何上行动静的死链，服务端强制执行物理 Close 释放句柄并排空会话。
+ * 1. 向 WebSocket 下发协议 Ping 帧；超过 idleTimeout 未产生任何上行动静的死链，服务端强制执行物理 Close 释放句柄并排空会话；
+ * 2. 向单向 SSE 通道下发 :keepalive\n\n 注释保活帧（豁免 idleTimeout 上行静默误杀，由 sse.defaultTimeout 管理生命周期）；
+ *    当保活注释写失败时立即判定为客户端断连并回收会话。
  * </p>
  *
  * @author Ateng
@@ -113,15 +114,10 @@ public class GhostConnectionDetector implements SmartLifecycle {
             List<RealtimeSession> allSessions = sessionManager.getAllSessions();
 
             for (RealtimeSession session : allSessions) {
-                long idleMillis = now - session.getLastActiveTime();
-                if (idleMillis > idleTimeoutMillis) {
-                    // 超过空闲阈值，认定为假死幽灵连接，服务端强制排空
-                    log.warn("[Realtime] 探测到幽灵死链，强制安全排空: sessionKey={}, idleMillis={}ms, channel={}",
-                            session.getSessionKey(), idleMillis, session.getChannelType());
-                    sessionManager.removeAndClose(session.getSessionKey(), RealtimeCloseStatus.IDLE_TIMEOUT);
+                if (session.getChannelType() == ChannelType.SSE) {
+                    sendSseHeartbeatProbe(session);
                 } else {
-                    // 未超期，主动下发保底心跳探针
-                    sendHeartbeatProbe(session);
+                    handleWebSocketSession(session, now, idleTimeoutMillis);
                 }
             }
         } catch (Throwable t) {
@@ -129,8 +125,16 @@ public class GhostConnectionDetector implements SmartLifecycle {
         }
     }
 
-    private void sendHeartbeatProbe(RealtimeSession session) {
-        if (session.getChannelType() == ChannelType.WEBSOCKET && session.getRawSession() instanceof WebSocketSession ws) {
+    private void handleWebSocketSession(RealtimeSession session, long now, long idleTimeoutMillis) {
+        long idleMillis = now - session.getLastActiveTime();
+        if (idleMillis > idleTimeoutMillis) {
+            // 超过空闲阈值，认定为假死幽灵连接，服务端强制排空
+            log.warn("[Realtime] 探测到幽灵死链，强制安全排空: sessionKey={}, idleMillis={}ms, channel={}",
+                    session.getSessionKey(), idleMillis, session.getChannelType());
+            sessionManager.removeAndClose(session.getSessionKey(), RealtimeCloseStatus.IDLE_TIMEOUT);
+            return;
+        }
+        if (session.getRawSession() instanceof WebSocketSession ws) {
             try {
                 if (ws.isOpen()) {
                     ws.sendMessage(new PingMessage(ByteBuffer.wrap(new byte[]{0})));
@@ -138,8 +142,20 @@ public class GhostConnectionDetector implements SmartLifecycle {
             } catch (Throwable t) {
                 log.debug("[Realtime] WebSocket 协议 Ping 发送失败: sessionKey={}", session.getSessionKey());
             }
-        } else if (session.getChannelType() == ChannelType.SSE && session.getRawSession() instanceof SseEmitter emitter) {
-            SseStreamHelper.sendComment(emitter, "keepalive");
+        }
+    }
+
+    private void sendSseHeartbeatProbe(RealtimeSession session) {
+        if (!session.isOpen()) {
+            sessionManager.removeAndClose(session.getSessionKey(), RealtimeCloseStatus.IDLE_TIMEOUT);
+            return;
+        }
+        if (session.getRawSession() instanceof SseEmitter emitter) {
+            boolean sent = SseStreamHelper.sendComment(emitter, "keepalive");
+            if (!sent) {
+                log.debug("[Realtime] SSE 保活注释发送失败，立即回收死链会话: sessionKey={}", session.getSessionKey());
+                sessionManager.removeAndClose(session.getSessionKey(), RealtimeCloseStatus.IDLE_TIMEOUT);
+            }
         }
     }
 }

@@ -207,6 +207,55 @@ class RealtimeMultiAccountAndCorsScenarioTest {
     }
 
     @Test
+    @DisplayName("非匿名模式下 SSE 禁止 ?userId= 跳过鉴权且拒绝冲突 ?userId=/?tenantId= 越权绑定")
+    void testSseNonAnonymousRejectsQueryBypassAndSpoofing() throws Exception {
+        String adminToken = login("admin01", 100L, "admin");
+
+        // 1. 无 Token 仅传 ?userId=admin01&tenantId=100 -> 401
+        HttpRequest noTokenReq = HttpRequest.newBuilder()
+                .uri(URI.create("http://127.0.0.1:" + port + "/sse/realtime?userId=admin01&tenantId=100&clientId=sse-bypass"))
+                .header("Accept", "text/event-stream")
+                .GET()
+                .build();
+        assertThat(httpClient.send(noTokenReq, HttpResponse.BodyHandlers.discarding()).statusCode()).isEqualTo(401);
+
+        // 2. 携带有效 Token 但拼接冲突 ?userId=victim -> 403
+        HttpRequest spoofUserReq = HttpRequest.newBuilder()
+                .uri(URI.create("http://127.0.0.1:" + port + "/sse/realtime?userId=victim&clientId=sse-spoof-u"))
+                .header("Accept", "text/event-stream")
+                .header("X-Admin-Token", adminToken)
+                .GET()
+                .build();
+        assertThat(httpClient.send(spoofUserReq, HttpResponse.BodyHandlers.discarding()).statusCode()).isEqualTo(403);
+
+        // 3. 携带有效 Token 但拼接冲突 ?tenantId=999 -> 403
+        HttpRequest spoofTenantReq = HttpRequest.newBuilder()
+                .uri(URI.create("http://127.0.0.1:" + port + "/sse/realtime?tenantId=999&clientId=sse-spoof-t"))
+                .header("Accept", "text/event-stream")
+                .header("X-Admin-Token", adminToken)
+                .GET()
+                .build();
+        assertThat(httpClient.send(spoofTenantReq, HttpResponse.BodyHandlers.discarding()).statusCode()).isEqualTo(403);
+
+        // 4. 携带有效 Token 且传入一致的 ?userId=admin01&tenantId=100 -> 200 且会话绑定到 Token 身份
+        HttpRequest matchReq = HttpRequest.newBuilder()
+                .uri(URI.create("http://127.0.0.1:" + port + "/sse/realtime?userId=admin01&tenantId=100&clientId=sse-match-ok"))
+                .header("Accept", "text/event-stream")
+                .header("X-Admin-Token", adminToken)
+                .GET()
+                .build();
+        CompletableFuture<HttpResponse<InputStream>> okFuture =
+                httpClient.sendAsync(matchReq, HttpResponse.BodyHandlers.ofInputStream());
+        HttpResponse<InputStream> okResp = okFuture.get(5, TimeUnit.SECONDS);
+        try (InputStream sseBody = okResp.body()) {
+            assertThat(okResp.statusCode()).isEqualTo(200);
+            RealtimeSession sseSession = awaitSession(SessionKey.of("admin01", "DEF", "sse-match-ok"));
+            assertThat(sseSession).isNotNull();
+            assertThat(sseSession.getTenantId()).isEqualTo(100L);
+        }
+    }
+
+    @Test
     @DisplayName("非目标 loginType 注销不误伤，目标体系复合 loginId 强退仅切断对应租户连接")
     void testCrossLoginTypeNonInterferenceAndTenantScopedKickout() throws Exception {
         String tokenAdmin100 = login("admin01", 100L, "admin");

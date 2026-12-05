@@ -17,9 +17,9 @@
 | **声明式双向路由** | 上行事件路由注解、DTO 校验与上下文分发引擎 | `@RealtimeAction`<br>`RealtimeMessageDispatcher` | - | `@RealtimeAction("event")` 自适应绑定 `RealtimeSession`、`SessionKey`、`RealtimeMessage` 及强类型 DTO；入参自动 JSR-303 校验（失败回发 400 错误帧）；返回非 `void`/`null` 自动单播 `{event}:reply`；执行前后自动装配/清理 MDC `traceId`、`UserContextHolder`、`TenantContextHolder`；`BusinessException` 转译为 `Result.failure` | `RealtimeActionDispatcherTest` / `ChatActionHandler` / `WebSocketActionScenarioTest` |
 | **上行动作拦截器 SPI** | 上行 `@RealtimeAction` 责任链拦截扩展点 | `RealtimeActionInterceptor` | - | `preHandle(session, message, targetBean, targetMethod, args)` / `afterCompletion(session, message, targetBean, targetMethod, result, ex)`，按 `@Order` 编排权限校验、审计日志与耗时统计，`afterCompletion` 早于上下文 `clear()` 执行 | `RealtimeActionDispatcherTest` / `SampleActionAuditInterceptor` / `WebSocketActionScenarioTest` |
 | **原始与二进制监听 SPI** | 上行文本兜底与原生二进制帧消费 SPI | `RealtimeMessageListener`<br>`RealtimeBinaryMessageListener` | `ateng.boot.realtime.websocket.max-binary-message-buffer-size` | `RealtimeMessageListener#onMessage(session, message)`（未匹配 `@RealtimeAction` 时回退）；`RealtimeBinaryMessageListener#onBinaryMessage(session, payload)`（直收语音 ASR/Protobuf/分片流，对称 `sendBinary`） | `RealtimeActionDispatcherTest` / `AtengWebSocketHandlerTest` / `AudioBinaryStreamListener` |
-| **打字机流助手** | 专职 SSE 命令式流助手与托管端点 | `SseStreamHelper`<br>`AtengSseController` | `ateng.boot.realtime.sse.enabled`<br>`ateng.boot.realtime.sse.path`<br>`ateng.boot.realtime.sse.default-timeout` | `create([timeout])` / `sendChunk(emitter, chunk)` / `sendEvent(emitter, eventName, data)` / `sendEvent(emitter, message)` / `sendComment(emitter, comment)` / `complete(emitter)` / `completeWithError(emitter, error)` / `isClientAbortException(throwable)`，静默吞咽客户端断开防日志风暴 | `SseStreamHelperTest` / `AtengSseControllerTest` / `RealtimeSseStreamController` / `SseSubscriptionScenarioTest` |
+| **打字机流助手** | 专职 SSE 命令式流助手与托管端点 | `SseStreamHelper`<br>`AtengSseController` | `ateng.boot.realtime.sse.enabled`<br>`ateng.boot.realtime.sse.path`<br>`ateng.boot.realtime.sse.default-timeout` | `create([timeout])` / `sendChunk(emitter, chunk)` / `sendEvent(emitter, eventName, data)` / `sendEvent(emitter, message)` / `sendComment(emitter, comment)` / `complete(emitter)` / `completeWithError(emitter, error)` / `isClientAbortException(throwable)`，静默吞咽客户端断开防日志风暴；非匿名强鉴权防参数越权覆写 | `SseStreamHelperTest` / `AtengSseControllerTest` / `RealtimeSseStreamController` / `SseSubscriptionScenarioTest` / `SseKeepaliveSurvivalScenarioTest` |
 | **并发写安全装饰器** | WebSocket 处理器与会话并发写包装 | `ConcurrentWebSocketHandlerDecorator`<br>Spring `ConcurrentWebSocketSessionDecorator` | `ateng.boot.realtime.websocket.enabled`<br>`ateng.boot.realtime.websocket.path`<br>`ateng.boot.realtime.websocket.max-text-message-buffer-size`<br>`ateng.boot.realtime.websocket.async-send-timeout`<br>`ateng.boot.realtime.websocket.send-buffer-limit`<br>`ateng.boot.realtime.websocket.send-timeout` | `getConcurrentSession(session)`，建连时自动为物理 `WebSocketSession` 装配 Spring 原生 `ConcurrentWebSocketSessionDecorator`，提供 512KB 有界写队列与 `10s` 发送超时熔断，彻底消除 `TEXT_PARTIAL_WRITING` | `ConcurrentWebSocketSessionDecoratorTest` / `AtengWebSocketHandlerTest` |
-| **死链心跳探针** | 幽灵死链定时探测与空闲排空 | `GhostConnectionDetector` | `ateng.boot.realtime.heartbeat.interval`<br>`ateng.boot.realtime.heartbeat.idle-timeout` | 基于 Spring `SmartLifecycle` 周期向 WebSocket 发送 Ping 帧、向 SSE 下发 `:keepalive\n\n` 注释，空闲超过 60s 以 `IDLE_TIMEOUT (4004)` 强制排空 | `GhostConnectionDetectorTest` |
+| **死链心跳探针** | 幽灵死链定时探测与空闲排空 | `GhostConnectionDetector` | `ateng.boot.realtime.heartbeat.interval`<br>`ateng.boot.realtime.heartbeat.idle-timeout` | 基于 Spring `SmartLifecycle` 周期向 WebSocket 发送 Ping 帧（空闲超 60s 以 `IDLE_TIMEOUT (4004)` 强制排空），向单向 SSE 下发 `:keepalive\n\n` 保活注释（豁免 `idleTimeout` 误杀，写失败时立即回收死链） | `GhostConnectionDetectorTest` / `SseKeepaliveSurvivalScenarioTest` |
 | **三阶握手鉴权与统一跨域** | 多账号端点握手提取、解析 SPI 与 WS/SSE 跨域防呆 | `AtengHandshakeInterceptor`<br>`RealtimeTokenExtractor`<br>`RealtimeAuthHandshakeProvider`<br>`SaTokenRealtimeAuthProvider`<br>`RealtimeStpLogicResolver`<br>`RealtimeUserIdResolver`<br>`RealtimeUserIdentity`<br>`RealtimeCorsSupport` | `ateng.boot.realtime.auth.login-type`<br>`ateng.boot.realtime.auth.token-name`<br>`ateng.boot.realtime.auth.allow-anonymous`<br>`ateng.boot.realtime.auth.token-query-param-names`<br>`ateng.boot.realtime.auth.header-name`<br>`ateng.boot.realtime.auth.token-prefix`<br>`ateng.boot.realtime.auth.cookie-name`<br>`ateng.boot.realtime.cors.allowed-origins`<br>`ateng.boot.realtime.cors.allow-credentials` | `RealtimeTokenExtractor` 统一按 `Query -> Header -> Cookie` 提取（支持自定义 `token-name` 与动态探测 `StpLogic.getTokenName()`）；`RealtimeStpLogicResolver` 按 `login-type` 解析目标体系；`RealtimeUserIdResolver` 对称归一化复合 `loginId`；WS/SSE 共享 `cors.*` 与 `allow-credentials` 通配符 Fail-Fast 防呆 | `AtengHandshakeInterceptorTest` / `RealtimeTokenExtractorTest` / `RealtimeStpLogicResolverTest` / `RealtimeUserIdResolverTest` / `SaTokenRealtimeAuthProviderTest` / `RealtimeCorsConfigurationTest` / `RealtimeAuthScenarioTest` / `RealtimeMultiAccountAndCorsScenarioTest` |
 | **权限事件联动切断** | Sa-Token 封禁/踢退实时租户级切断监听 | `RealtimeSaTokenListener` | `ateng.boot.realtime.auth.login-type` | 实现 `SaTokenListener`，按 `auth.login-type` 严格过滤事件后监听 `doLogout` / `doReplaced` / `doKickout` / `doDisable`，经 `RealtimeUserIdResolver` 对称归一化后向集群广播租户作用域 `4002 (USER_KICKED_OUT)` 强制切断 | `RealtimeSaTokenSecurityTest` / `ClusterAndOfflineScenarioTest` / `RealtimeMultiAccountAndCorsScenarioTest` |
 | **优雅停机排空** | 云原生四阶优雅停机处理器 | `RealtimeGracefulShutdownHandler` | `ateng.boot.realtime.shutdown.enabled`<br>`ateng.boot.realtime.shutdown.drain-timeout`<br>`ateng.boot.realtime.shutdown.quiet-period` | `SmartLifecycle` 停机阶段拒绝新握手 -> 广播 `1012 (SERVICE_RESTART)` 帧 -> 缓冲冲刷排空 -> 确定性物理断开 | `RealtimeGracefulShutdownTest` |
@@ -421,7 +421,7 @@ private boolean sendViaDedicatedChannel(String userId, String clientId, String e
 
 #### 核心机制与生产边界
 - **双通道统一索引**：`AtengSseController` 创建的 `SseEmitter` 同样包装为 `RealtimeSession`（`ChannelType.SSE`）注册进 `RealtimeSessionManager`，支持按用户、租户、群组及 `sendViaSse` 定向推送；
-- **网关防断链保活**：`GhostConnectionDetector` 周期向 SSE 会话下发标准 `:keepalive\n\n` 注释帧（由 `SseStreamHelper.sendComment(emitter, "keepalive")` 驱动），避免 Nginx/ALB 因 `proxy_read_timeout` 静默掐断空闲连接。
+- **单向保活防误杀与死链即时回收**：`GhostConnectionDetector` 周期向 SSE 会话下发标准 `:keepalive\n\n` 注释帧（由 `SseStreamHelper.sendComment(emitter, "keepalive")` 驱动），避免 Nginx/ALB 因 `proxy_read_timeout` 静默掐断空闲连接；由于 SSE 为纯服务端下行通道无客户端 Pong 应答，SSE 豁免 `heartbeat.idle-timeout` 误杀（生命周期受 `sse.default-timeout` 默认 `30m` 托管），且当 `:keepalive` 写失败时立即清理失效会话。
 
 ---
 
@@ -879,7 +879,7 @@ public class RealtimeAuthController {
 #### 核心机制与生产边界
 - **多账号体系隔离原则**：`ateng.boot.realtime.auth.login-type` 未显式设置（`null`、空串或 `"login"`）时严格绑定 `StpUtil` 主体系，绝不隐式继承 `ateng.boot.satoken.primary-login-type`；`DefaultRealtimeStpLogicResolver` 按序探测 `Spring StpLogic Bean` $\rightarrow$ `"login"` 主体系 $\rightarrow$ `SaManager.getStpLogic(loginType, false)` $\rightarrow$ `ateng-boot-satoken` 弱依赖桥接（若类路径仅存在纯 `sa-token-core` 且未注册对应 `StpLogic` 实例，记录 `WARN` 后拒绝握手返回 HTTP 401）。
 - **三阶统一提取与动态 TokenName 感知**：WebSocket（`AtengHandshakeInterceptor`）与 SSE（`AtengSseController`）共用 `RealtimeTokenExtractor`，严格遵循 `URL Query 参数` $\rightarrow$ `HTTP Header` $\rightarrow$ `Cookie` 优先级（Header 自动兼容裸令牌或 `Bearer ` 前缀）；配置 `auth.token-name` 时最高优先级生效，未配置时若目标 `StpLogic` 存在则优先尝试其 `getTokenName()`，再回落默认参数/请求头/Cookie 列表。
-- **严格安全拦截与复合主体归一化**：携带非法/跨体系 Token 或未携带 Token 且 `allow-anonymous=false` 时直接返回 HTTP 401；`DefaultRealtimeUserIdResolver` 兼容 `LoginUser` 上下文与纯文本复合 `loginId`（仅当首个 `_` 前缀可解析为合法 `Long` 且后缀非空时拆分为 `(userId=suffix, tenantId=prefix)`，`user_abc` 类普通下划线账号名完整保留）。
+- **严格安全拦截与防查询参数越权覆写**：携带非法/跨体系 Token 或在 `allow-anonymous=false` 下未携带有效凭据时直接返回 HTTP 401；在 SSE 端点上，只要请求携带 Token 并经 `RealtimeAuthHandshakeProvider` 鉴权通过，即强制锁定 `RealtimeAuthPayload` 解析出的 `userId` 与 `tenantId` 为唯一权威身份，若 URL 显式传入冲突的 `?userId=` 或 `?tenantId=` 直接返回 HTTP 403（`allow-anonymous=false` 且存在 `authProvider` 时禁止通过 `?userId=` 或 `RequestAttribute` 绕过鉴权；仅无 `authProvider` 的非匿名模式才回退服务端注入的 `RequestAttribute`，匿名模式且未携带 Token 时兼容 `?userId=` / `?tenantId=` 与 `anon:<clientId>` 兜底）；`DefaultRealtimeUserIdResolver` 兼容 `LoginUser` 上下文与纯文本复合 `loginId`（仅当首个 `_` 前缀可解析为合法 `Long` 且后缀非空时拆分为 `(userId=suffix, tenantId=prefix)`，`user_abc` 类普通下划线账号名完整保留）。
 
 ---
 
@@ -948,8 +948,8 @@ ateng:
 ```
 
 #### 核心机制与生产边界
-- **双模探测**：探针基于 Spring `SmartLifecycle` 托管生命周期，周期性向 WebSocket 下发协议 Ping 帧、向 SSE 会话下发 `:keepalive\n\n` 注释；
-- **死链确定性排空**：若连接超过 `idleTimeout`（默认 60s）未发生任何上行动静，探针强制调用 `session.close(RealtimeCloseStatus.IDLE_TIMEOUT)` 释放物理句柄与内存索引。
+- **双模探测**：探针基于 Spring `SmartLifecycle` 托管生命周期，周期性向 WebSocket 下发协议 Ping 帧、向 SSE 会话下发 `:keepalive\n\n` 保活注释；
+- **死链确定性排空**：对于双工 WebSocket 连接，若超过 `idleTimeout`（默认 `60s`）未发生任何上行动静，探针强制调用 `sessionManager.removeAndClose(sessionKey, RealtimeCloseStatus.IDLE_TIMEOUT)` 释放物理句柄与内存索引；对于纯服务端下行的单向 SSE 连接，豁免 `idleTimeout` 强杀（由 `sse.default-timeout` 控制最大时长），当 `:keepalive` 写失败时立即回收死链。
 
 ---
 
@@ -1254,7 +1254,7 @@ public class CustomRealtimeAuthSpiConfig {
 | `ateng.boot.realtime.session.max-connections-per-user` | `int` | `10` | 单用户最大并发连接数配额（0 表示不限制） | 第 7.5 节 |
 | `ateng.boot.realtime.session.eviction-policy` | `EvictionPolicy` | `FIFO` | 连接数超过配额时的驱逐策略 (`FIFO` / `REJECT`) | 第 7.5 节 |
 | `ateng.boot.realtime.heartbeat.interval` | `Duration` | `25s` | 服务端保底心跳探测间隔 | 第 7.3 节 |
-| `ateng.boot.realtime.heartbeat.idle-timeout` | `Duration` | `60s` | 连接无动静的空闲超时阈值，超时主动排空（`4004`） | 第 7.3 节 |
+| `ateng.boot.realtime.heartbeat.idle-timeout` | `Duration` | `60s` | WebSocket 连接无上行动静的空闲超时阈值，超时主动排空（`4004`；SSE 单向通道豁免） | 第 7.3 节 |
 | `ateng.boot.realtime.auth.login-type` | `String` | `null` | 实时通道绑定的 Sa-Token 账号体系标识（为空或 `"login"` 时回落默认主体系） | 第 7.1 / 7.2 节 |
 | `ateng.boot.realtime.auth.token-name` | `String` | `null` | 最高优先级统一令牌名（未配置时优先探测目标 `StpLogic.getTokenName()`） | 第 7.1 节 |
 | `ateng.boot.realtime.auth.allow-anonymous` | `boolean` | `false` | 是否允许未携带凭据的匿名访客连接 | 第 7.1 节 |

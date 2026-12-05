@@ -8,6 +8,7 @@ import io.github.atengk.boot.realtime.session.RealtimeSession;
 import io.github.atengk.boot.realtime.session.RealtimeSessionManager;
 import jakarta.servlet.http.Cookie;
 import jakarta.servlet.http.HttpServletRequest;
+import org.assertj.core.api.ThrowableAssert;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.support.StaticListableBeanFactory;
@@ -35,14 +36,21 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 class AtengSseControllerTest {
 
     @Test
-    @DisplayName("已认证用户建立 SSE 连接并自动托管会话")
+    @DisplayName("已认证用户通过 Token 建立 SSE 连接并自动托管会话")
     void testAuthorizedUserConnect() {
         RealtimeProperties properties = new RealtimeProperties();
         RealtimeSessionManager sessionManager = new RealtimeSessionManager(properties);
-        AtengSseController controller = new AtengSseController(properties, sessionManager);
+        RealtimeAuthHandshakeProvider authProvider = mock(RealtimeAuthHandshakeProvider.class);
+        when(authProvider.authenticate("tok-u-001")).thenReturn(RealtimeAuthPayload.of("u-001", "web", 100L));
+
+        StaticListableBeanFactory beanFactory = new StaticListableBeanFactory();
+        beanFactory.addBean("authProvider", authProvider);
+        AtengSseController controller = new AtengSseController(
+                properties, sessionManager, beanFactory.getBeanProvider(RealtimeAuthHandshakeProvider.class));
 
         HttpServletRequest request = mock(HttpServletRequest.class);
-        SseEmitter emitter = controller.connect("c-001", "u-001", "web", 100L, request);
+        when(request.getHeader("Authorization")).thenReturn("Bearer tok-u-001");
+        SseEmitter emitter = controller.connect("c-001", null, "web", null, request);
 
         assertThat(emitter).isNotNull();
         SessionKey key = SessionKey.of("u-001", "web", "c-001");
@@ -108,9 +116,10 @@ class AtengSseControllerTest {
     }
 
     @Test
-    @DisplayName("MockMvc HTTP GET /sse/realtime 端点调用")
+    @DisplayName("MockMvc HTTP GET /sse/realtime 端点调用（匿名模式）")
     void testMockMvcGetSseEndpoint() throws Exception {
         RealtimeProperties properties = new RealtimeProperties();
+        properties.getAuth().setAllowAnonymous(true);
         RealtimeSessionManager sessionManager = new RealtimeSessionManager(properties);
         AtengSseController controller = new AtengSseController(properties, sessionManager);
 
@@ -187,6 +196,7 @@ class AtengSseControllerTest {
     @DisplayName("重连携带 Last-Event-ID 触发离线消息只读重放")
     void testLastEventIdReplay() {
         RealtimeProperties properties = new RealtimeProperties();
+        properties.getAuth().setAllowAnonymous(true);
         RealtimeSessionManager sessionManager = new RealtimeSessionManager(properties);
         io.github.atengk.boot.realtime.spi.RealtimeOfflineMessageProvider mockOfflineProvider =
                 mock(io.github.atengk.boot.realtime.spi.RealtimeOfflineMessageProvider.class);
@@ -251,5 +261,138 @@ class AtengSseControllerTest {
         RealtimeSession session = sessionManager.getSession(SessionKey.of("u-admin", "web", "c-sse-ok"));
         assertThat(session).isNotNull();
         assertThat(session.getTenantId()).isEqualTo(500L);
+    }
+
+    @Test
+    @DisplayName("非匿名且存在 authProvider 时禁止通过 URL ?userId= 或 RequestAttribute 绕过 Token 鉴权 (401)")
+    void testRejectQueryParamBypassWhenAuthProviderConfigured() {
+        RealtimeProperties properties = new RealtimeProperties();
+        properties.getAuth().setAllowAnonymous(false);
+
+        RealtimeSessionManager sessionManager = new RealtimeSessionManager(properties);
+        RealtimeAuthHandshakeProvider authProvider = mock(RealtimeAuthHandshakeProvider.class);
+        StaticListableBeanFactory beanFactory = new StaticListableBeanFactory();
+        beanFactory.addBean("authProvider", authProvider);
+
+        AtengSseController controller = new AtengSseController(
+                properties, sessionManager, beanFactory.getBeanProvider(RealtimeAuthHandshakeProvider.class));
+
+        HttpServletRequest request = mock(HttpServletRequest.class);
+        when(request.getAttribute("userId")).thenReturn("forged-attr-user");
+
+        assertThatThrownBy(() -> controller.connect("c-bypass", "victim-user", "web", 999L, request))
+                .satisfies(ex -> assertResponseStatus(ex, HttpStatus.UNAUTHORIZED));
+
+        assertThat(sessionManager.getOnlineCount()).isZero();
+    }
+
+    @Test
+    @DisplayName("非匿名且存在 authProvider 时携带冲突 ?userId= 或 ?tenantId= 返回 403，匹配或省略则以 Token 载荷为准")
+    void testRejectConflictingQueryUserIdOrTenantIdWith403() {
+        RealtimeProperties properties = new RealtimeProperties();
+        properties.getAuth().setAllowAnonymous(false);
+
+        RealtimeSessionManager sessionManager = new RealtimeSessionManager(properties);
+        RealtimeAuthHandshakeProvider authProvider = mock(RealtimeAuthHandshakeProvider.class);
+        when(authProvider.authenticate("valid-tok")).thenReturn(RealtimeAuthPayload.of("alice", "web", 100L));
+
+        StaticListableBeanFactory beanFactory = new StaticListableBeanFactory();
+        beanFactory.addBean("authProvider", authProvider);
+
+        AtengSseController controller = new AtengSseController(
+                properties, sessionManager, beanFactory.getBeanProvider(RealtimeAuthHandshakeProvider.class));
+
+        HttpServletRequest reqWithToken = mock(HttpServletRequest.class);
+        when(reqWithToken.getHeader("Authorization")).thenReturn("Bearer valid-tok");
+
+        // 1. 冲突 userId -> 403
+        assertResponseStatus(HttpStatus.FORBIDDEN, () -> controller.connect("c-1", "bob", null, null, reqWithToken));
+
+        // 2. 冲突 tenantId -> 403
+        assertResponseStatus(HttpStatus.FORBIDDEN, () -> controller.connect("c-2", null, null, 200L, reqWithToken));
+
+        // 3. 匹配 userId & tenantId 且覆盖 deviceType -> 200
+        SseEmitter emitter = controller.connect("c-3", "alice", "APP", 100L, reqWithToken);
+        assertThat(emitter).isNotNull();
+        RealtimeSession session = sessionManager.getSession(SessionKey.of("alice", "APP", "c-3"));
+        assertThat(session).isNotNull();
+        assertThat(session.getTenantId()).isEqualTo(100L);
+    }
+
+    @Test
+    @DisplayName("非匿名且无 authProvider 时拒绝 URL ?userId=，仅采纳服务端 RequestAttribute 的 userId 与 tenantId")
+    void testNonAnonymousWithoutAuthProviderIgnoresQueryParamsAndAcceptsAttributeOnly() {
+        RealtimeProperties properties = new RealtimeProperties();
+        properties.getAuth().setAllowAnonymous(false);
+
+        RealtimeSessionManager sessionManager = new RealtimeSessionManager(properties);
+        AtengSseController controller = new AtengSseController(properties, sessionManager);
+
+        // 1. 仅传 URL ?userId= -> 401
+        HttpServletRequest noAttrReq = mock(HttpServletRequest.class);
+        assertResponseStatus(HttpStatus.UNAUTHORIZED, () -> controller.connect("c-no-attr", "attacker", "web", 999L, noAttrReq));
+
+        // 2. 有 RequestAttribute("userId") 但 URL 企图注入 ?userId=attacker&tenantId=999 -> 忽略 URL 参数
+        HttpServletRequest attrReq = mock(HttpServletRequest.class);
+        when(attrReq.getAttribute("userId")).thenReturn("u-attr-safe");
+        when(attrReq.getAttribute("tenantId")).thenReturn(888L);
+
+        SseEmitter emitter = controller.connect("c-attr-ok", "attacker", "mobile", 999L, attrReq);
+        assertThat(emitter).isNotNull();
+        assertThat(sessionManager.getSession(SessionKey.of("attacker", "mobile", "c-attr-ok"))).isNull();
+        RealtimeSession safeSession = sessionManager.getSession(SessionKey.of("u-attr-safe", "mobile", "c-attr-ok"));
+        assertThat(safeSession).isNotNull();
+        assertThat(safeSession.getTenantId()).isEqualTo(888L);
+    }
+
+    @Test
+    @DisplayName("匿名模式携带 Token 时强制走 authProvider 校验并拦截冲突参数，无 Token 时兼容 ?userId= 与匿名回退")
+    void testAnonymousModeWithTokenStillEnforcesAuthAndRejectsConflict() {
+        RealtimeProperties properties = new RealtimeProperties();
+        properties.getAuth().setAllowAnonymous(true);
+
+        RealtimeSessionManager sessionManager = new RealtimeSessionManager(properties);
+        RealtimeAuthHandshakeProvider authProvider = mock(RealtimeAuthHandshakeProvider.class);
+        when(authProvider.authenticate("valid-tok")).thenReturn(RealtimeAuthPayload.of("alice", "web", 100L));
+        when(authProvider.authenticate("bad-tok")).thenReturn(null);
+
+        StaticListableBeanFactory beanFactory = new StaticListableBeanFactory();
+        beanFactory.addBean("authProvider", authProvider);
+
+        AtengSseController controller = new AtengSseController(
+                properties, sessionManager, beanFactory.getBeanProvider(RealtimeAuthHandshakeProvider.class));
+
+        // 1. 匿名模式下携带无效 Token -> 仍返回 401
+        HttpServletRequest badTokenReq = mock(HttpServletRequest.class);
+        when(badTokenReq.getHeader("Authorization")).thenReturn("Bearer bad-tok");
+        assertResponseStatus(HttpStatus.UNAUTHORIZED, () -> controller.connect("c-anon-bad", "guest", null, null, badTokenReq));
+
+        // 2. 匿名模式下携带有效 Token 但传入冲突 ?userId= -> 返回 403
+        HttpServletRequest goodTokenReq = mock(HttpServletRequest.class);
+        when(goodTokenReq.getHeader("Authorization")).thenReturn("Bearer valid-tok");
+        assertResponseStatus(HttpStatus.FORBIDDEN, () -> controller.connect("c-anon-conflict", "bob", null, null, goodTokenReq));
+
+        // 3. 匿名模式下不带 Token 兼容 ?userId= 与 ?tenantId=
+        HttpServletRequest noTokenReq = mock(HttpServletRequest.class);
+        controller.connect("c-anon-guest", "guest-user", "web", 50L, noTokenReq);
+        RealtimeSession guestSession = sessionManager.getSession(SessionKey.of("guest-user", "web", "c-anon-guest"));
+        assertThat(guestSession).isNotNull();
+        assertThat(guestSession.getTenantId()).isEqualTo(50L);
+
+        // 4. 匿名模式下不带 Token 且无 ?userId= -> 回退 anon:<clientId>
+        controller.connect("c-anon-id", null, null, null, noTokenReq);
+        RealtimeSession anonSession = sessionManager.getSession(SessionKey.anonymous("c-anon-id"));
+        assertThat(anonSession).isNotNull();
+        assertThat(anonSession.getSessionKey().isAnonymous()).isTrue();
+    }
+
+    private void assertResponseStatus(HttpStatus expected, ThrowableAssert.ThrowingCallable callable) {
+        assertThatThrownBy(callable)
+                .satisfies(ex -> assertResponseStatus(ex, expected));
+    }
+
+    private void assertResponseStatus(Throwable ex, HttpStatus expected) {
+        assertThat(ex).isInstanceOf(ResponseStatusException.class);
+        assertThat(((ResponseStatusException) ex).getStatusCode()).isEqualTo(expected);
     }
 }

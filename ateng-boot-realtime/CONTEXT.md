@@ -17,7 +17,7 @@ _Avoid_: UserSession, ClientConnection, SocketSession, ConnectionHolder
 _Avoid_: SessionRegistry, ConnectionPool, SessionStore, WsSessionManager
 
 **AtengSseController**:
-实时通信原生 Server-Sent Events 长连接端点控制器，对外暴露 `/sse/realtime` HTTP GET 端点，托管 SseEmitter 生命周期并纳管至 RealtimeSessionManager。
+实时通信原生 Server-Sent Events 长连接端点控制器，对外暴露 `/sse/realtime` HTTP GET 端点，托管 SseEmitter 生命周期并纳管至 RealtimeSessionManager；非匿名且存在鉴权提供者时强制执行凭据鉴权并拒绝冲突查询参数覆写（403），仅在匿名兜底或无鉴权提供者内部透传场景兼容备用身份来源。
 _Avoid_: SseEndpoint, RealtimeSseHandler, SseResource, SsePushController
 
 **SessionKey**:
@@ -77,7 +77,7 @@ _Avoid_: SessionEventDispatcher, RealtimeEventBroadcaster
 _Avoid_: MessageBroadcaster, ClusterManager, RedisBroadcaster
 
 **GhostConnectionDetector**:
-幽灵连接与死链安全排空探针组件，按周期发起协议帧/JSON 双模心跳探测与 SSE 保活注释推流，超时无应答时强制安全关闭并释放物理连接句柄。
+幽灵连接与死链安全排空探针组件，对双工 WebSocket 周期发起 Ping 探测并在超过 `idleTimeout` 无上行应答时强制排空关闭，对单向 SSE 豁免 `idleTimeout` 误杀并周期下发 `:keepalive` 保活注释、在写失败时立即回收死链会话。
 _Avoid_: HeartbeatScheduler, IdleChecker, PingPongTask
 
 **RealtimeAction**:
