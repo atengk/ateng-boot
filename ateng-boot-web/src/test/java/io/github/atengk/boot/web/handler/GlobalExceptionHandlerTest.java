@@ -54,6 +54,11 @@ class GlobalExceptionHandlerTest {
             throw new BusinessException(403, "账户已被封禁");
         }
 
+        @GetMapping(value = "/test/sse-business-exception", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
+        public Result<Void> triggerSseBusinessException() {
+            throw new BusinessException(403, "流式端点被前置拒绝");
+        }
+
         @GetMapping("/test/business-exception-remote-trace")
         public Result<Void> triggerRemoteTraceBusinessException() {
             throw new BusinessException(502, "下游订单服务异常").withTraceId("remote-trace-777");
@@ -624,5 +629,29 @@ class GlobalExceptionHandlerTest {
         );
         assertEquals(400, cyclicPlainResult.getCode());
         assertEquals("文件上传请求格式不合法或内容解析失败", cyclicPlainResult.getMsg());
+    }
+
+    @Test
+    @DisplayName("SSE / Accept: text/event-stream 请求命中 BusinessException 时应退避输出标准 JSON Result（防 406/500）")
+    void shouldWriteJsonResultWhenAcceptOrProducibleIsTextEventStream() throws Exception {
+        mockMvc.perform(get("/test/business-exception").accept(MediaType.TEXT_EVENT_STREAM))
+                .andExpect(status().isOk())
+                .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.content()
+                        .contentTypeCompatibleWith(MediaType.APPLICATION_JSON))
+                .andExpect(jsonPath("$.code").value(403))
+                .andExpect(jsonPath("$.msg").value("账户已被封禁"));
+
+        mockMvc.perform(get("/test/sse-business-exception").accept(MediaType.TEXT_EVENT_STREAM))
+                .andExpect(status().isOk())
+                .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.content()
+                        .contentTypeCompatibleWith(MediaType.APPLICATION_JSON))
+                .andExpect(jsonPath("$.code").value(403))
+                .andExpect(jsonPath("$.msg").value("流式端点被前置拒绝"));
+
+        mockMvc.perform(get("/test/sse-business-exception"))
+                .andExpect(status().isOk())
+                .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.content()
+                        .contentTypeCompatibleWith(MediaType.APPLICATION_JSON))
+                .andExpect(jsonPath("$.code").value(403));
     }
 }

@@ -4,6 +4,7 @@ import io.github.atengk.boot.core.util.JsonUtil;
 import jakarta.servlet.http.Cookie;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
+import org.springframework.http.InvalidMediaTypeException;
 import org.springframework.http.MediaType;
 import org.springframework.util.AntPathMatcher;
 import org.springframework.util.PathMatcher;
@@ -11,6 +12,7 @@ import org.springframework.util.StringUtils;
 import org.springframework.web.context.request.RequestAttributes;
 import org.springframework.web.context.request.RequestContextHolder;
 import org.springframework.web.context.request.ServletRequestAttributes;
+import org.springframework.web.servlet.HandlerMapping;
 
 import java.io.IOException;
 import java.io.InputStream;
@@ -18,6 +20,7 @@ import java.io.OutputStream;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.util.Collection;
+import java.util.List;
 
 /**
  * Servlet 上下文与请求响应静态操作工具门面
@@ -333,6 +336,127 @@ public final class ServletUtil {
             }
         }
         return false;
+    }
+
+    /**
+     * 判断当前请求/响应上下文是否因仅接受或预置非 JSON 媒体类型（如 {@code Accept: text/event-stream}
+     * 或流式控制器预设 {@code produces = text/event-stream}）而不兼容 {@code @ResponseBody} 默认 JSON 转换。
+     *
+     * @param request  HTTP 请求对象（允许为 null）
+     * @param response HTTP 响应对象（允许为 null）
+     * @return true 表示需清理媒体协商状态并直接向响应写出 JSON
+     */
+    public static boolean requiresDirectJsonResponse(HttpServletRequest request, HttpServletResponse response) {
+        if (response == null) {
+            return false;
+        }
+        String presetContentType = response.getContentType();
+        if (StringUtils.hasText(presetContentType) && !isMediaTypeCompatibleWithJson(presetContentType)) {
+            return true;
+        }
+        if (request != null) {
+            Object producibleAttr = request.getAttribute(HandlerMapping.PRODUCIBLE_MEDIA_TYPES_ATTRIBUTE);
+            if (producibleAttr instanceof Collection<?> producibleTypes && !producibleTypes.isEmpty()) {
+                boolean supportsJson = false;
+                for (Object item : producibleTypes) {
+                    if (item instanceof MediaType mt && mt.isCompatibleWith(MediaType.APPLICATION_JSON)) {
+                        supportsJson = true;
+                        break;
+                    }
+                }
+                if (!supportsJson) {
+                    return true;
+                }
+            }
+            String acceptHeader = getHeader(request, HEADER_ACCEPT);
+            if (StringUtils.hasText(acceptHeader) && !isAcceptCompatibleWithJson(acceptHeader)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * 当请求/响应处于非 JSON 媒体协商上下文（如 {@code Accept: text/event-stream}）时，
+     * 清理 {@link HandlerMapping#PRODUCIBLE_MEDIA_TYPES_ATTRIBUTE} 并直接写入标准 UTF-8 JSON 错误响应，
+     * 避免 Spring MVC {@code ExceptionHandlerExceptionResolver} 抛出 406/500 次生异常。
+     *
+     * @param payload     待写入的响应体对象（null 直接忽略）
+     * @param traceHeader 可选链路追踪响应头名称（如 {@code X-Trace-Id}）
+     * @param traceId     可选链路追踪标识值
+     * @return true 表示已接管并直接写入响应（调用方应返回 {@code null}）；false 表示按常规 Spring MVC 转换器写出
+     * @throws IOException 写入响应流异常
+     */
+    public static boolean writeDirectJsonIfNonJsonNegotiation(
+            Object payload,
+            String traceHeader,
+            String traceId
+    ) throws IOException {
+        if (payload == null) {
+            return false;
+        }
+        HttpServletRequest request = getRequest();
+        HttpServletResponse response = getResponse();
+        if (!requiresDirectJsonResponse(request, response)) {
+            return false;
+        }
+        writeDirectJson(request, response, payload, traceHeader, traceId);
+        return true;
+    }
+
+    /**
+     * 清理请求可生产媒体类型属性并向未提交的 HTTP 响应直接写入 UTF-8 JSON（保留既有 CORS/链路响应头）。
+     *
+     * @param request     HTTP 请求对象（允许为 null）
+     * @param response    HTTP 响应对象
+     * @param payload     响应体对象
+     * @param traceHeader 可选链路追踪响应头名称
+     * @param traceId     可选链路追踪标识值
+     * @throws IOException 写入响应流异常
+     */
+    public static void writeDirectJson(
+            HttpServletRequest request,
+            HttpServletResponse response,
+            Object payload,
+            String traceHeader,
+            String traceId
+    ) throws IOException {
+        if (response == null || response.isCommitted()) {
+            return;
+        }
+        if (request != null) {
+            request.removeAttribute(HandlerMapping.PRODUCIBLE_MEDIA_TYPES_ATTRIBUTE);
+        }
+        if (StringUtils.hasText(traceHeader) && StringUtils.hasText(traceId) && !response.containsHeader(traceHeader)) {
+            response.setHeader(traceHeader, traceId);
+        }
+        response.resetBuffer();
+        writeJson(response, HttpServletResponse.SC_OK, payload);
+    }
+
+    private static boolean isMediaTypeCompatibleWithJson(String rawMediaType) {
+        try {
+            return MediaType.parseMediaType(rawMediaType).isCompatibleWith(MediaType.APPLICATION_JSON);
+        } catch (InvalidMediaTypeException ex) {
+            return false;
+        }
+    }
+
+    private static boolean isAcceptCompatibleWithJson(String acceptHeader) {
+        try {
+            List<MediaType> accepted = MediaType.parseMediaTypes(acceptHeader);
+            if (accepted.isEmpty()) {
+                return true;
+            }
+            for (MediaType mediaType : accepted) {
+                if (mediaType.isCompatibleWith(MediaType.APPLICATION_JSON)) {
+                    return true;
+                }
+            }
+            return false;
+        } catch (InvalidMediaTypeException ex) {
+            return false;
+        }
     }
 }
 
