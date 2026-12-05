@@ -560,6 +560,7 @@ public class AtengSaTokenAutoConfiguration implements SmartInitializingSingleton
      *
      * @param broadcaster    集群广播器
      * @param cacheService   缓存管理服务
+     * @param eventPublisher Spring 事件发布器（用于在接收异地安全下线广播后向可选实时组件传递本地同步事件）
      * @return SaTokenClusterSyncListener 实例
      */
     @Bean
@@ -567,8 +568,9 @@ public class AtengSaTokenAutoConfiguration implements SmartInitializingSingleton
     @ConditionalOnProperty(prefix = "ateng.boot.satoken.cluster-sync", name = "enabled", havingValue = "true", matchIfMissing = true)
     public SaTokenClusterSyncListener saTokenClusterSyncListener(
             SaTokenClusterBroadcaster broadcaster,
-            PermissionCacheService cacheService) {
-        return new SaTokenClusterSyncListener(broadcaster, cacheService);
+            PermissionCacheService cacheService,
+            ApplicationEventPublisher eventPublisher) {
+        return new SaTokenClusterSyncListener(broadcaster, cacheService, eventPublisher);
     }
 
     /**

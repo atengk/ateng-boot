@@ -146,16 +146,10 @@ public class RealtimeTemplate {
             case KICKOUT -> {
                 String targetUserId = packet.getTargetKey();
                 if (targetUserId != null) {
-                    List<RealtimeSession> sessions = sessionManager.getSessionsByUser(targetUserId);
-                    Long tenantId = packet.getTenantId();
                     CloseStatus closeStatus = packet.getCloseStatusCode() != null
                             ? new CloseStatus(packet.getCloseStatusCode(), packet.getReason())
                             : RealtimeCloseStatus.USER_KICKED_OUT;
-                    for (RealtimeSession s : sessions) {
-                        if (tenantId == null || Objects.equals(tenantId, s.getTenantId())) {
-                            sessionManager.removeAndClose(s.getSessionKey(), closeStatus);
-                        }
-                    }
+                    kickoutUserLocally(targetUserId, packet.getTenantId(), closeStatus);
                 }
             }
             case DISMISS_GROUP -> {
@@ -884,14 +878,17 @@ public class RealtimeTemplate {
     }
 
     /**
-     * 主动驱逐指定租户下指定用户的所有在线设备会话下线（携带自定义关闭状态码）
+     * 仅在当前节点本地驱逐指定租户下指定用户的所有在线设备会话下线（不触发集群二次广播）。
+     *
+     * <p>专用于消费来自上游安全同步事件或远端 {@code KICKOUT} 集群信令包的场景，
+     * 避免每个订阅节点再次向实时集群重复发送 {@code KICKOUT} 广播。</p>
      *
      * @param userId   用户标识
      * @param tenantId 可选多租户标识（为 null 时匹配该用户全租户会话）
      * @param status   关闭状态原因
-     * @return 成功驱逐的会话数量
+     * @return 本地成功驱逐的会话数量
      */
-    public int kickoutUser(Object userId, Long tenantId, CloseStatus status) {
+    public int kickoutUserLocally(Object userId, Long tenantId, CloseStatus status) {
         if (userId == null) {
             return 0;
         }
@@ -905,6 +902,23 @@ public class RealtimeTemplate {
                 }
             }
         }
+        return count;
+    }
+
+    /**
+     * 主动驱逐指定租户下指定用户的所有在线设备会话下线（携带自定义关闭状态码）
+     *
+     * @param userId   用户标识
+     * @param tenantId 可选多租户标识（为 null 时匹配该用户全租户会话）
+     * @param status   关闭状态原因
+     * @return 成功驱逐的会话数量
+     */
+    public int kickoutUser(Object userId, Long tenantId, CloseStatus status) {
+        if (userId == null) {
+            return 0;
+        }
+        CloseStatus closeStatus = status != null ? status : RealtimeCloseStatus.USER_KICKED_OUT;
+        int count = kickoutUserLocally(userId, tenantId, closeStatus);
         if (clusterBroadcaster.isClusterEnabled()) {
             clusterBroadcaster.broadcast(RealtimeClusterPacket.ofKickout(
                     clusterBroadcaster.getNodeId(), userId, tenantId, closeStatus.getCode(), closeStatus.getReason()));

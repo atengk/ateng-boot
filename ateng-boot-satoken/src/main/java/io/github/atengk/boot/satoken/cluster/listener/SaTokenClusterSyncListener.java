@@ -1,5 +1,6 @@
 package io.github.atengk.boot.satoken.cluster.listener;
 
+import cn.dev33.satoken.stp.StpUtil;
 import io.github.atengk.boot.core.context.TenantContextHolder;
 import io.github.atengk.boot.core.util.JsonUtil;
 import io.github.atengk.boot.satoken.cache.PermissionCacheService;
@@ -7,6 +8,7 @@ import io.github.atengk.boot.satoken.cluster.broadcaster.SaTokenClusterBroadcast
 import io.github.atengk.boot.satoken.cluster.enums.SaTokenClusterEventType;
 import io.github.atengk.boot.satoken.cluster.model.SaTokenClusterMessage;
 import io.github.atengk.boot.satoken.constant.SaTokenConstant;
+import io.github.atengk.boot.satoken.event.SaClusterSecuritySyncEvent;
 import io.github.atengk.boot.satoken.event.SaDisableEvent;
 import io.github.atengk.boot.satoken.event.SaKickoutEvent;
 import io.github.atengk.boot.satoken.event.SaLogoutEvent;
@@ -15,8 +17,8 @@ import io.github.atengk.boot.satoken.event.SaUntieDisableEvent;
 import io.github.atengk.boot.satoken.model.LoginUser;
 import io.github.atengk.boot.satoken.model.ParsedLoginId;
 import io.github.atengk.boot.satoken.util.LoginHelper;
-import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.context.event.EventListener;
 
 /**
@@ -29,11 +31,23 @@ import org.springframework.context.event.EventListener;
  * @since 2026-10-20
  */
 @Slf4j
-@RequiredArgsConstructor
 public class SaTokenClusterSyncListener {
 
     private final SaTokenClusterBroadcaster broadcaster;
     private final PermissionCacheService cacheService;
+    private final ApplicationEventPublisher eventPublisher;
+
+    public SaTokenClusterSyncListener(SaTokenClusterBroadcaster broadcaster, PermissionCacheService cacheService) {
+        this(broadcaster, cacheService, null);
+    }
+
+    public SaTokenClusterSyncListener(SaTokenClusterBroadcaster broadcaster,
+                                      PermissionCacheService cacheService,
+                                      ApplicationEventPublisher eventPublisher) {
+        this.broadcaster = broadcaster;
+        this.cacheService = cacheService;
+        this.eventPublisher = eventPublisher;
+    }
 
     // ==================== 1. Spring 安全事件监听与广播触发 ====================
 
@@ -143,12 +157,23 @@ public class SaTokenClusterSyncListener {
             case USER_PERMISSION_REFRESH, KICKOUT, LOGOUT, REPLACED, DISABLE, UNTIE_DISABLE -> {
                 if (targetKey != null && !targetKey.isBlank()) {
                     String tenantId = clusterMessage.getTenantId();
-                    if (tenantId != null && !tenantId.isBlank()) {
-                        cacheService.clearLocalUserCache(defaultType ? null : loginType.trim(), tenantId.trim(), targetKey);
+                    String normalizedTenantId = (tenantId != null && !tenantId.isBlank()) ? tenantId.trim() : null;
+                    if (normalizedTenantId != null) {
+                        cacheService.clearLocalUserCache(defaultType ? null : loginType.trim(), normalizedTenantId, targetKey);
                     } else if (defaultType) {
                         cacheService.clearLocalUserCache(targetKey);
                     } else {
                         cacheService.clearLocalUserCache(loginType.trim(), targetKey);
+                    }
+                    if (clusterMessage.getEventType().isSecurityTerminationEvent() && eventPublisher != null) {
+                        String normalizedLoginType = defaultType ? StpUtil.TYPE : loginType.trim();
+                        eventPublisher.publishEvent(new SaClusterSecuritySyncEvent(
+                                this,
+                                clusterMessage.getEventType(),
+                                normalizedLoginType,
+                                normalizedTenantId,
+                                targetKey.trim()
+                        ));
                     }
                 }
             }

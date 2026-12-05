@@ -25,6 +25,7 @@ import io.github.atengk.boot.realtime.event.RealtimeSessionEventPublisher;
 import io.github.atengk.boot.realtime.group.RealtimeGroupManager;
 import io.github.atengk.boot.realtime.heartbeat.GhostConnectionDetector;
 import io.github.atengk.boot.realtime.properties.RealtimeProperties;
+import io.github.atengk.boot.realtime.satoken.RealtimeClusterSecuritySyncListener;
 import io.github.atengk.boot.realtime.satoken.RealtimeSaTokenListener;
 import io.github.atengk.boot.realtime.session.RealtimeSessionListener;
 import io.github.atengk.boot.realtime.session.RealtimeSessionManager;
@@ -252,6 +253,23 @@ public class AtengRealtimeAutoConfiguration {
                 RealtimeProperties properties,
                 RealtimeUserIdResolver userIdResolver) {
             return new RealtimeSaTokenListener(realtimeTemplate, properties, userIdResolver);
+        }
+
+        /**
+         * 跨服务 Sa-Token 集群安全下线广播桥接配置（按类路径条件探测新事件类型以保持向下兼容）
+         */
+        @Configuration(proxyBeanMethods = false)
+        @ConditionalOnClass(name = "io.github.atengk.boot.satoken.event.SaClusterSecuritySyncEvent")
+        public static class ClusterSecuritySyncConfiguration {
+
+            @Bean
+            @ConditionalOnMissingBean(RealtimeClusterSecuritySyncListener.class)
+            public RealtimeClusterSecuritySyncListener realtimeClusterSecuritySyncListener(
+                    RealtimeTemplate realtimeTemplate,
+                    RealtimeProperties properties,
+                    RealtimeUserIdResolver userIdResolver) {
+                return new RealtimeClusterSecuritySyncListener(realtimeTemplate, properties, userIdResolver);
+            }
         }
     }
 

@@ -329,4 +329,71 @@ class RealtimeSaTokenSecurityTest {
         verify(ws100, times(1)).close(any(CloseStatus.class));
         verify(ws200, never()).close(any());
     }
+
+    @Test
+    @DisplayName("跨服务收到 SaClusterSecuritySyncEvent 仅按 loginType 与 tenantId 精确切断目标长连接并忽略非强退事件")
+    void testClusterSecuritySyncEventClosesMatchingTenantAndLoginTypeOnly() throws Exception {
+        RealtimeProperties adminProps = new RealtimeProperties();
+        adminProps.getAuth().setLoginType("admin");
+        RealtimeClusterSecuritySyncListener syncListener = new RealtimeClusterSecuritySyncListener(
+                template,
+                adminProps,
+                new io.github.atengk.boot.realtime.auth.DefaultRealtimeUserIdResolver()
+        );
+
+        WebSocketSession wsTarget = mock(WebSocketSession.class);
+        WebSocketSession wsOtherTenant = mock(WebSocketSession.class);
+        when(wsTarget.isOpen()).thenReturn(true);
+        when(wsOtherTenant.isOpen()).thenReturn(true);
+
+        SessionKey kTarget = SessionKey.of("122697454499733504", "c1");
+        SessionKey kOther = SessionKey.of("122697454499733504", "c2");
+        sessionManager.registerSession(RealtimeSession.ofWebSocket(kTarget, wsTarget, 122697448455745536L, null));
+        sessionManager.registerSession(RealtimeSession.ofWebSocket(kOther, wsOtherTenant, 999L, null));
+
+        // 1. 不同 loginType 不触发切断
+        syncListener.onClusterSecuritySync(new io.github.atengk.boot.satoken.event.SaClusterSecuritySyncEvent(
+                this,
+                io.github.atengk.boot.satoken.cluster.enums.SaTokenClusterEventType.KICKOUT,
+                "member",
+                "122697448455745536",
+                "122697454499733504"
+        ));
+        assertThat(sessionManager.containsSession(kTarget)).isTrue();
+
+        // 2. 权限刷新事件不触发切断
+        syncListener.onClusterSecuritySync(new io.github.atengk.boot.satoken.event.SaClusterSecuritySyncEvent(
+                this,
+                io.github.atengk.boot.satoken.cluster.enums.SaTokenClusterEventType.USER_PERMISSION_REFRESH,
+                "admin",
+                "122697448455745536",
+                "122697454499733504"
+        ));
+        assertThat(sessionManager.containsSession(kTarget)).isTrue();
+
+        // 3. 非数值 tenantId 不得退化为 null 误踢全租户会话
+        syncListener.onClusterSecuritySync(new io.github.atengk.boot.satoken.event.SaClusterSecuritySyncEvent(
+                this,
+                io.github.atengk.boot.satoken.cluster.enums.SaTokenClusterEventType.KICKOUT,
+                "admin",
+                "tenant_alpha",
+                "122697454499733504"
+        ));
+        assertThat(sessionManager.containsSession(kTarget)).isTrue();
+        assertThat(sessionManager.containsSession(kOther)).isTrue();
+
+        // 4. 匹配 admin + 目标租户 KICKOUT 精准切断当前节点会话且不向集群二次广播 KICKOUT
+        syncListener.onClusterSecuritySync(new io.github.atengk.boot.satoken.event.SaClusterSecuritySyncEvent(
+                this,
+                io.github.atengk.boot.satoken.cluster.enums.SaTokenClusterEventType.KICKOUT,
+                "admin",
+                "122697448455745536",
+                "122697454499733504"
+        ));
+        assertThat(sessionManager.containsSession(kTarget)).isFalse();
+        assertThat(sessionManager.containsSession(kOther)).isTrue();
+        verify(wsTarget, times(1)).close(any(CloseStatus.class));
+        verify(wsOtherTenant, never()).close(any());
+        verify(clusterBroadcaster, never()).broadcast(any());
+    }
 }

@@ -102,37 +102,69 @@ public class RealtimeSaTokenListener implements SaTokenListener {
         if (loginId == null) {
             return;
         }
-        String expectedLoginType = resolveExpectedLoginType();
-        if (!expectedLoginType.equals(loginType)) {
+        String expectedLoginType = resolveExpectedLoginType(properties);
+        String actualLoginType = normalizeLoginType(loginType);
+        if (!expectedLoginType.equals(actualLoginType)) {
             log.debug("[Realtime] 忽略非目标账号体系 Sa-Token 安全事件: expectedLoginType={}, actualLoginType={}, reason={}",
                     expectedLoginType, loginType, reason);
             return;
         }
         try {
-            RealtimeUserIdentity identity = userIdResolver.resolve(loginType, loginId, null);
+            RealtimeUserIdentity identity = userIdResolver.resolve(actualLoginType, loginId, null);
             if (identity == null || !identity.hasUserId()) {
                 log.warn("[Realtime] Sa-Token 安全事件身份归一化为空，跳过强退: loginType={}, loginId={}, reason={}",
-                        loginType, loginId, reason);
+                        actualLoginType, loginId, reason);
                 return;
             }
-            log.info("[Realtime] 捕获 Sa-Token 安全下线事件，触发跨集群切断: loginType={}, userId={}, tenantId={}, reason={}",
-                    loginType, identity.userId(), identity.tenantId(), reason);
-            if (identity.tenantId() != null) {
-                realtimeTemplate.kickoutUser(identity.userId(), identity.tenantId(), RealtimeCloseStatus.USER_KICKED_OUT);
-            } else {
-                realtimeTemplate.kickoutUser(identity.userId(), RealtimeCloseStatus.USER_KICKED_OUT);
-            }
+            dispatchKickout(realtimeTemplate, properties, actualLoginType, identity.userId(), identity.tenantId(), reason, false);
         } catch (Throwable t) {
             log.warn("[Realtime] 处理 Sa-Token 安全下线联动切断异常，受控防御防止阻断业务事务: loginType={}, loginId={}, reason={}, error={}",
-                    loginType, loginId, reason, t.getMessage());
+                    actualLoginType, loginId, reason, t.getMessage());
         }
     }
 
-    private String resolveExpectedLoginType() {
+    static void dispatchKickout(RealtimeTemplate realtimeTemplate,
+                                RealtimeProperties properties,
+                                String loginType,
+                                String userId,
+                                Long tenantId,
+                                String reason,
+                                boolean localOnly) {
+        if (userId == null || userId.isBlank()) {
+            return;
+        }
+        String expectedLoginType = resolveExpectedLoginType(properties);
+        String actualLoginType = normalizeLoginType(loginType);
+        if (!expectedLoginType.equals(actualLoginType)) {
+            log.debug("[Realtime] 忽略非目标账号体系安全下线同步事件: expectedLoginType={}, actualLoginType={}, reason={}",
+                    expectedLoginType, actualLoginType, reason);
+            return;
+        }
+        try {
+            log.info("[Realtime] 捕获 Sa-Token 安全下线事件，触发{}切断: loginType={}, userId={}, tenantId={}, reason={}",
+                    localOnly ? "本节点本地" : "跨集群", actualLoginType, userId, tenantId, reason);
+            if (localOnly) {
+                realtimeTemplate.kickoutUserLocally(userId, tenantId, RealtimeCloseStatus.USER_KICKED_OUT);
+            } else if (tenantId != null) {
+                realtimeTemplate.kickoutUser(userId, tenantId, RealtimeCloseStatus.USER_KICKED_OUT);
+            } else {
+                realtimeTemplate.kickoutUser(userId, RealtimeCloseStatus.USER_KICKED_OUT);
+            }
+        } catch (Throwable t) {
+            log.warn("[Realtime] 处理 Sa-Token 安全下线联动切断异常，受控防御防止阻断业务事务: loginType={}, userId={}, reason={}, error={}",
+                    actualLoginType, userId, reason, t.getMessage());
+        }
+    }
+
+    static String resolveExpectedLoginType(RealtimeProperties properties) {
         RealtimeProperties.AuthProperties authProps = properties != null ? properties.getAuth() : null;
         if (authProps == null || authProps.getLoginType() == null || authProps.getLoginType().isBlank()) {
             return StpUtil.TYPE;
         }
         return authProps.getLoginType().trim();
+    }
+
+    static String normalizeLoginType(String loginType) {
+        return (loginType == null || loginType.isBlank()) ? StpUtil.TYPE : loginType.trim();
     }
 }
