@@ -1,5 +1,6 @@
 package io.github.atengk.boot.job.snail.env;
 
+import io.github.atengk.boot.job.snail.support.SnailJobInternalSupport;
 import org.springframework.boot.SpringApplication;
 import org.springframework.boot.env.EnvironmentPostProcessor;
 import org.springframework.core.Ordered;
@@ -8,6 +9,7 @@ import org.springframework.core.env.MapPropertySource;
 import org.springframework.util.StringUtils;
 
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 
 /**
@@ -55,7 +57,8 @@ public class SnailJobEnvironmentPostProcessor implements EnvironmentPostProcesso
         }
 
         String server = environment.getProperty(PREFIX + "server");
-        if (!StringUtils.hasText(server)) {
+        List<SnailJobInternalSupport.ServerNode> serverNodes = SnailJobInternalSupport.parseServerNodes(server);
+        if (serverNodes.isEmpty()) {
             return;
         }
 
@@ -66,25 +69,12 @@ public class SnailJobEnvironmentPostProcessor implements EnvironmentPostProcesso
         Map<String, Object> defaults = new LinkedHashMap<>();
         defaults.put("snail-job.enabled", Boolean.TRUE);
 
-        // 1. 解析首节点服务端地址与默认端口
-        String primaryNode = server.contains(",") ? server.split(",")[0].trim() : server.trim();
-        String serverHost = primaryNode;
-        int serverPort = 17888;
-        int colonIdx = primaryNode.lastIndexOf(':');
-        if (colonIdx > 0 && colonIdx < primaryNode.length() - 1) {
-            serverHost = primaryNode.substring(0, colonIdx).trim();
-            try {
-                serverPort = Integer.parseInt(primaryNode.substring(colonIdx + 1).trim());
-            } catch (NumberFormatException ignored) {
-                serverPort = 17888;
-            }
-        }
-        if (StringUtils.hasText(serverHost)) {
-            defaults.put("snail-job.server.host", serverHost);
-        }
-        defaults.put("snail-job.server.port", serverPort);
+        // 1. 解析首节点服务端地址与默认端口 (官方 gRPC 仅单入口，多节点由 Bridge 日志告警并供探针多活检测)
+        SnailJobInternalSupport.ServerNode primaryNode = serverNodes.get(0);
+        defaults.put("snail-job.server.host", primaryNode.host());
+        defaults.put("snail-job.server.port", primaryNode.port());
 
-        // 2. 同步组名、命名空间、令牌与本地客户端端口
+        // 2. 同步组名、命名空间、令牌与本地客户端端口 (未显式配置时不写入默认 namespace/token)
         String group = environment.getProperty(PREFIX + "group");
         if (!StringUtils.hasText(group)) {
             group = environment.getProperty("spring.application.name");
@@ -110,7 +100,9 @@ public class SnailJobEnvironmentPostProcessor implements EnvironmentPostProcesso
 
         // 3. 同步 OpenAPI 连接配置
         String openApiHost = environment.getProperty(PREFIX + "openapi.host");
-        String resolvedOpenApiHost = StringUtils.hasText(openApiHost) ? openApiHost.trim() : serverHost;
+        String resolvedOpenApiHost = StringUtils.hasText(openApiHost)
+                ? SnailJobInternalSupport.formatHostForUri(openApiHost)
+                : SnailJobInternalSupport.formatHostForUri(primaryNode.host());
         if (StringUtils.hasText(resolvedOpenApiHost)) {
             defaults.put("snail-job.openapi.host", resolvedOpenApiHost);
         }

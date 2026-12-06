@@ -64,67 +64,83 @@ class AtengSnailJobAutoConfigurationTest {
             .withConfiguration(AutoConfigurations.of(AtengSnailJobAutoConfiguration.class));
 
     @Test
-    @DisplayName("测试默认配置下自动装配激活且属性具备生产合理默认值")
-    void testDefaultAutoConfigurationEnabled() {
+    @DisplayName("测试零配置引入 Starter 时：完整旁路退让，绝不激活假配置与 HealthIndicator")
+    void testZeroConfigFullBypass() {
         contextRunner.run(context -> {
-            assertThat(context).hasSingleBean(AtengSnailJobAutoConfiguration.class);
-            assertThat(context).hasSingleBean(io.github.atengk.boot.job.snail.properties.SnailJobProperties.class);
-            assertThat(context).hasSingleBean(SnailJobPropertiesBridge.class);
-            assertThat(context).hasSingleBean(io.github.atengk.boot.job.snail.template.SnailShardingBatchTemplate.class);
-            assertThat(context).hasSingleBean(io.github.atengk.boot.job.snail.template.TenantJobTemplate.class);
-            assertThat(context).hasSingleBean(io.github.atengk.boot.job.snail.template.SnailJobAdminTemplate.class);
-            assertThat(context).hasSingleBean(io.github.atengk.boot.job.snail.log.SnailJobLogbackAppenderRegistrar.class);
-            assertThat(context).hasSingleBean(io.github.atengk.boot.job.snail.drain.GracefulDrainStateMachine.class);
-            assertThat(context).hasSingleBean(io.github.atengk.boot.job.snail.alert.SnailJobAlertAggregator.class);
-            assertThat(context).hasSingleBean(io.github.atengk.boot.job.snail.retry.callback.SnailRetryDeadLetterCallback.class);
-            assertThat(context).hasSingleBean(io.github.atengk.boot.job.snail.metrics.SnailJobMetricsBinder.class);
-            assertThat(context).hasSingleBean(io.github.atengk.boot.job.snail.actuator.SnailJobEndpoint.class);
-            assertThat(context).hasSingleBean(io.github.atengk.boot.job.snail.actuator.SnailJobHealthIndicator.class);
-
-            io.github.atengk.boot.job.snail.properties.SnailJobProperties props =
-                    context.getBean(io.github.atengk.boot.job.snail.properties.SnailJobProperties.class);
-            assertThat(props.isEnabled()).isTrue();
-            assertThat(props.getServer()).isEqualTo("127.0.0.1:17888");
-            assertThat(props.getNamespace()).isEqualTo("default");
-            assertThat(props.getPort()).isEqualTo(17889);
-            assertThat(props.getTimeout()).isEqualTo(Duration.ofSeconds(10));
-            assertThat(props.getDrainTimeout()).isEqualTo(Duration.ofSeconds(30));
-            assertThat(props.getDefaultJobTimeout()).isEqualTo(Duration.ofHours(1));
-            assertThat(props.getMaxPayloadSize()).isEqualTo(DataSize.ofMegabytes(1));
-            assertThat(props.isLogMirrorEnabled()).isTrue();
-            assertThat(props.isManagedPoolEnabled()).isTrue();
-
-            assertThat(props.getJob().isEnabled()).isTrue();
-            assertThat(props.getJob().isContextAspectEnabled()).isTrue();
-
-            assertThat(props.getRetry().isEnabled()).isTrue();
-            assertThat(props.getRetry().isContextAspectEnabled()).isTrue();
-
-            assertThat(props.getOpenapi().isEnabled()).isTrue();
-            assertThat(props.getOpenapi().getPort()).isEqualTo(8080);
-            assertThat(props.getOpenapi().getPrefix()).isEqualTo("snail-job");
-            assertThat(props.getOpenapi().getTimeout()).isEqualTo(Duration.ofSeconds(10));
-            assertThat(props.getOpenapi().getMaxRetries()).isEqualTo(3);
-            assertThat(props.getOpenapi().getRetryInterval()).isEqualTo(Duration.ofMillis(500));
-
-            assertThat(props.getAlert().isEnabled()).isTrue();
-            assertThat(props.getAlert().getSuppressDuration()).isEqualTo(Duration.ofMinutes(5));
-            assertThat(props.getAlert().getSuppressThreshold()).isEqualTo(3);
-
-            assertThat(props.getHealthCacheTtl()).isEqualTo(Duration.ofSeconds(10));
-            assertThat(props.getHealthProbeTimeout()).isEqualTo(Duration.ofMillis(800));
-            assertThat(props.getRetry().getContextTtl()).isEqualTo(Duration.ofHours(24));
-            assertThat(props.getRetry().getLocalMaxAttempts()).isEqualTo(3);
-            assertThat(props.getRetry().getLocalBackoff()).isEqualTo(Duration.ofMillis(200));
-            assertThat(props.getRetry().getInMemoryMaxSize()).isEqualTo(10000);
-            assertThat(props.getBatch().getDefaultBatchSize()).isEqualTo(1000);
-            assertThat(props.getBatch().getDefaultMaxConcurrency()).isEqualTo(8);
-            assertThat(props.getBatch().getProgressLogInterval()).isEqualTo(5000);
-            assertThat(props.getBatch().getMaxFailedItems()).isEqualTo(500);
-
-            SnailJobPropertiesBridge bridge = context.getBean(SnailJobPropertiesBridge.class);
-            assertThat(bridge.isServerConfigured()).isTrue();
+            assertThat(context).doesNotHaveBean(AtengSnailJobAutoConfiguration.class);
+            assertThat(context).doesNotHaveBean(SnailJobPropertiesBridge.class);
+            assertThat(context).doesNotHaveBean(SnailJobHealthIndicator.class);
+            assertThat(context).doesNotHaveBean(SnailJobLogbackAppenderRegistrar.class);
+            assertThat(context).doesNotHaveBean(SnailJobContextAspect.class);
         });
+    }
+
+    @Test
+    @DisplayName("测试显式启用且配置 server 时自动装配激活且属性具备生产合理默认值")
+    void testDefaultAutoConfigurationEnabled() {
+        contextRunner
+                .withPropertyValues("ateng.boot.job.snail.enabled=true")
+                .run(context -> {
+                    assertThat(context).hasSingleBean(AtengSnailJobAutoConfiguration.class);
+                    assertThat(context).hasSingleBean(io.github.atengk.boot.job.snail.properties.SnailJobProperties.class);
+                    assertThat(context).hasSingleBean(SnailJobPropertiesBridge.class);
+                    assertThat(context).hasSingleBean(io.github.atengk.boot.job.snail.template.SnailShardingBatchTemplate.class);
+                    assertThat(context).hasSingleBean(io.github.atengk.boot.job.snail.template.TenantJobTemplate.class);
+                    assertThat(context).hasSingleBean(io.github.atengk.boot.job.snail.template.SnailJobAdminTemplate.class);
+                    assertThat(context).hasSingleBean(io.github.atengk.boot.job.snail.drain.GracefulDrainStateMachine.class);
+                    assertThat(context).hasSingleBean(io.github.atengk.boot.job.snail.alert.SnailJobAlertAggregator.class);
+                    assertThat(context).hasSingleBean(io.github.atengk.boot.job.snail.retry.callback.SnailRetryDeadLetterCallback.class);
+                    assertThat(context).hasSingleBean(io.github.atengk.boot.job.snail.metrics.SnailJobMetricsBinder.class);
+                    assertThat(context).hasSingleBean(io.github.atengk.boot.job.snail.actuator.SnailJobEndpoint.class);
+                    // 未配置 server 时不注册 Logback Appender 与 HealthIndicator
+                    assertThat(context).doesNotHaveBean(io.github.atengk.boot.job.snail.log.SnailJobLogbackAppenderRegistrar.class);
+                    assertThat(context).doesNotHaveBean(io.github.atengk.boot.job.snail.actuator.SnailJobHealthIndicator.class);
+
+                    io.github.atengk.boot.job.snail.properties.SnailJobProperties props =
+                            context.getBean(io.github.atengk.boot.job.snail.properties.SnailJobProperties.class);
+                    assertThat(props.isEnabled()).isTrue();
+                    assertThat(props.getServer()).isEmpty();
+                    assertThat(props.getNamespace()).isEmpty();
+                    assertThat(props.getToken()).isEmpty();
+                    assertThat(props.getPort()).isEqualTo(17889);
+                    assertThat(props.getTimeout()).isEqualTo(Duration.ofSeconds(10));
+                    assertThat(props.getDrainTimeout()).isEqualTo(Duration.ofSeconds(30));
+                    assertThat(props.getDefaultJobTimeout()).isEqualTo(Duration.ofHours(1));
+                    assertThat(props.getMaxPayloadSize()).isEqualTo(DataSize.ofMegabytes(1));
+                    assertThat(props.isLogMirrorEnabled()).isTrue();
+                    assertThat(props.isManagedPoolEnabled()).isTrue();
+
+                    assertThat(props.getJob().isEnabled()).isTrue();
+                    assertThat(props.getJob().isContextAspectEnabled()).isTrue();
+
+                    assertThat(props.getRetry().isEnabled()).isTrue();
+                    assertThat(props.getRetry().isContextAspectEnabled()).isTrue();
+
+                    assertThat(props.getOpenapi().isEnabled()).isTrue();
+                    assertThat(props.getOpenapi().getPort()).isEqualTo(8080);
+                    assertThat(props.getOpenapi().getPrefix()).isEqualTo("snail-job");
+                    assertThat(props.getOpenapi().getTimeout()).isEqualTo(Duration.ofSeconds(10));
+                    assertThat(props.getOpenapi().getMaxRetries()).isEqualTo(3);
+                    assertThat(props.getOpenapi().getRetryInterval()).isEqualTo(Duration.ofMillis(500));
+
+                    assertThat(props.getAlert().isEnabled()).isTrue();
+                    assertThat(props.getAlert().getSuppressDuration()).isEqualTo(Duration.ofMinutes(5));
+                    assertThat(props.getAlert().getSuppressThreshold()).isEqualTo(3);
+
+                    assertThat(props.getHealthCacheTtl()).isEqualTo(Duration.ofSeconds(10));
+                    assertThat(props.getHealthProbeTimeout()).isEqualTo(Duration.ofMillis(800));
+                    assertThat(props.getRetry().getContextTtl()).isEqualTo(Duration.ofHours(24));
+                    assertThat(props.getRetry().getLocalMaxAttempts()).isEqualTo(3);
+                    assertThat(props.getRetry().getLocalBackoff()).isEqualTo(Duration.ofMillis(200));
+                    assertThat(props.getRetry().getInMemoryMaxSize()).isEqualTo(10000);
+                    assertThat(props.getBatch().getDefaultBatchSize()).isEqualTo(1000);
+                    assertThat(props.getBatch().getDefaultMaxConcurrency()).isEqualTo(8);
+                    assertThat(props.getBatch().getProgressLogInterval()).isEqualTo(5000);
+                    assertThat(props.getBatch().getMaxFailedItems()).isEqualTo(500);
+
+                    SnailJobPropertiesBridge bridge = context.getBean(SnailJobPropertiesBridge.class);
+                    assertThat(bridge.isServerConfigured()).isFalse();
+                });
     }
 
     @Test
@@ -191,11 +207,16 @@ class AtengSnailJobAutoConfigurationTest {
     @DisplayName("测试当服务端地址为空时平滑探测旁路不崩溃")
     void testSilentProbeWhenServerBlank() {
         contextRunner
-                .withPropertyValues("ateng.boot.job.snail.server=")
+                .withPropertyValues(
+                        "ateng.boot.job.snail.enabled=true",
+                        "ateng.boot.job.snail.server="
+                )
                 .run(context -> {
                     assertThat(context).hasSingleBean(SnailJobPropertiesBridge.class);
                     SnailJobPropertiesBridge bridge = context.getBean(SnailJobPropertiesBridge.class);
                     assertThat(bridge.isServerConfigured()).isFalse();
+                    assertThat(context).doesNotHaveBean(SnailJobHealthIndicator.class);
+                    assertThat(context).doesNotHaveBean(SnailJobLogbackAppenderRegistrar.class);
                 });
     }
 
@@ -203,6 +224,7 @@ class AtengSnailJobAutoConfigurationTest {
     @DisplayName("测试用户自定义 Bean 可平滑接管默认装配 (@ConditionalOnMissingBean)")
     void testMissingBeanOverride() {
         contextRunner
+                .withPropertyValues("ateng.boot.job.snail.enabled=true")
                 .withUserConfiguration(CustomBridgeConfiguration.class)
                 .run(context -> {
                     assertThat(context).hasSingleBean(SnailJobPropertiesBridge.class);
@@ -212,7 +234,7 @@ class AtengSnailJobAutoConfigurationTest {
     }
 
     @Test
-    @DisplayName("测试同步映射至 SnailJob 原生配置对象 (支持逗号分隔集群地址)")
+    @DisplayName("测试同步映射至 SnailJob 原生配置对象 (支持逗号分隔集群地址，且不强覆盖显式 snail-job.*)")
     void testSyncNativeProperties() {
         contextRunner
                 .withUserConfiguration(NativePropertiesConfiguration.class)
@@ -231,6 +253,30 @@ class AtengSnailJobAutoConfigurationTest {
                     assertThat(nativeProps.getGroup()).isEqualTo("test-group");
                     assertThat(nativeProps.getToken()).isEqualTo("token-abc");
                     assertThat(nativeProps.getPort()).isEqualTo(19999);
+                    SnailJobPropertiesBridge bridge = context.getBean(SnailJobPropertiesBridge.class);
+                    assertThat(bridge.isServerConfigured()).isTrue();
+                    assertThat(bridge.getServerNodes()).hasSize(2);
+                    assertThat(bridge.getPrimaryServer().raw()).isEqualTo("10.0.0.1:18888");
+                    assertThat(context).hasSingleBean(SnailJobHealthIndicator.class);
+                    assertThat(context).hasSingleBean(SnailJobLogbackAppenderRegistrar.class);
+                });
+
+        // 未配置 ateng namespace/token 且用户显式配置了原生 snail-job.* 时，绝不强行覆盖
+        contextRunner
+                .withUserConfiguration(PreConfiguredNativePropertiesConfiguration.class)
+                .withPropertyValues(
+                        "ateng.boot.job.snail.server=10.0.0.1:18888",
+                        "snail-job.namespace=native-ns",
+                        "snail-job.token=native-token",
+                        "snail-job.server.host=native-host",
+                        "snail-job.server.port=27888"
+                )
+                .run(context -> {
+                    SnailJobProperties nativeProps = context.getBean(SnailJobProperties.class);
+                    assertThat(nativeProps.getNamespace()).isEqualTo("native-ns");
+                    assertThat(nativeProps.getToken()).isEqualTo("native-token");
+                    assertThat(nativeProps.getServer().getHost()).isEqualTo("native-host");
+                    assertThat(nativeProps.getServer().getPort()).isEqualTo(27888);
                 });
     }
 
@@ -239,6 +285,8 @@ class AtengSnailJobAutoConfigurationTest {
     void testOpenApiAndLogMirrorDisabled() {
         contextRunner
                 .withPropertyValues(
+                        "ateng.boot.job.snail.enabled=true",
+                        "ateng.boot.job.snail.server=127.0.0.1:17888",
                         "ateng.boot.job.snail.openapi.enabled=false",
                         "ateng.boot.job.snail.log-mirror-enabled=false"
                 )
@@ -252,6 +300,7 @@ class AtengSnailJobAutoConfigurationTest {
     @DisplayName("测试自定义 SnailJobAdminTemplate 可平滑接管默认装配 (@ConditionalOnMissingBean)")
     void testCustomAdminTemplateOverride() {
         contextRunner
+                .withPropertyValues("ateng.boot.job.snail.enabled=true")
                 .withUserConfiguration(CustomAdminTemplateConfiguration.class)
                 .run(context -> {
                     assertThat(context).hasSingleBean(io.github.atengk.boot.job.snail.template.SnailJobAdminTemplate.class);
@@ -266,6 +315,7 @@ class AtengSnailJobAutoConfigurationTest {
     void testCoreTaskExecutorInjectionWithoutForkJoinFallback() {
         new ApplicationContextRunner()
                 .withConfiguration(AutoConfigurations.of(AtengAsyncAutoConfiguration.class, AtengSnailJobAutoConfiguration.class))
+                .withPropertyValues("ateng.boot.job.snail.enabled=true")
                 .run(context -> {
                     Executor coreExecutor = context.getBean("taskExecutor", Executor.class);
                     SnailShardingBatchTemplate batchTemplate = context.getBean(SnailShardingBatchTemplate.class);
@@ -328,7 +378,10 @@ class AtengSnailJobAutoConfigurationTest {
     @DisplayName("测试 job.enabled 与 retry.enabled 条件门控准确控制对应组件装配")
     void testJobAndRetryEnabledGates() {
         contextRunner
-                .withPropertyValues("ateng.boot.job.snail.job.enabled=false")
+                .withPropertyValues(
+                        "ateng.boot.job.snail.enabled=true",
+                        "ateng.boot.job.snail.job.enabled=false"
+                )
                 .run(context -> {
                     assertThat(context).hasSingleBean(io.github.atengk.boot.job.snail.properties.SnailJobProperties.class);
                     assertThat(context).doesNotHaveBean(SnailLocalWatchdog.class);
@@ -340,7 +393,10 @@ class AtengSnailJobAutoConfigurationTest {
                 });
 
         contextRunner
-                .withPropertyValues("ateng.boot.job.snail.retry.enabled=false")
+                .withPropertyValues(
+                        "ateng.boot.job.snail.enabled=true",
+                        "ateng.boot.job.snail.retry.enabled=false"
+                )
                 .run(context -> {
                     assertThat(context).doesNotHaveBean(SnailRetryTemplate.class);
                     assertThat(context).doesNotHaveBean(SnailRetryContextAspect.class);
@@ -355,6 +411,10 @@ class AtengSnailJobAutoConfigurationTest {
     @DisplayName("测试缺省 Logback 类路径下 SnailJobLogbackAppenderRegistrar 自动平滑退避跳过")
     void testLogbackRegistrarSkippedWithoutLogbackClass() {
         contextRunner
+                .withPropertyValues(
+                        "ateng.boot.job.snail.enabled=true",
+                        "ateng.boot.job.snail.server=127.0.0.1:17888"
+                )
                 .withClassLoader(new FilteredClassLoader("ch.qos.logback.classic.LoggerContext"))
                 .run(context -> {
                     assertThat(context).hasSingleBean(AtengSnailJobAutoConfiguration.class);
@@ -366,6 +426,7 @@ class AtengSnailJobAutoConfigurationTest {
     @DisplayName("测试 AtengSnailJobScanner 独立扫描 @AtengSnailJob 且与双写 @JobExecutor 幂等共存")
     void testAtengSnailJobScannerStandaloneAndDualCompatibility() {
         contextRunner
+                .withPropertyValues("ateng.boot.job.snail.enabled=true")
                 .withUserConfiguration(StandaloneJobScannerConfiguration.class)
                 .run(context -> {
                     assertThat(context).hasSingleBean(AtengSnailJobScanner.class);
@@ -390,6 +451,7 @@ class AtengSnailJobAutoConfigurationTest {
                         org.springframework.boot.autoconfigure.aop.AopAutoConfiguration.class,
                         AtengAsyncAutoConfiguration.class,
                         AtengSnailJobAutoConfiguration.class))
+                .withPropertyValues("ateng.boot.job.snail.enabled=true")
                 .withUserConfiguration(NativePropertiesConfiguration.class, StandaloneJobScannerConfiguration.class)
                 .withBean(com.aizuda.snailjob.common.core.context.SnailSpringContext.class)
                 .run(context -> {
@@ -435,7 +497,11 @@ class AtengSnailJobAutoConfigurationTest {
     @Test
     @DisplayName("测试 AtengSnailJobScanner 检测到独立任务重名冲突时 Fail-Fast 抛出异常")
     void testAtengSnailJobScannerFailsFastOnDuplicateStandaloneName() {
-        contextRunner
+        new ApplicationContextRunner()
+                .withConfiguration(AutoConfigurations.of(
+                        org.springframework.boot.autoconfigure.aop.AopAutoConfiguration.class,
+                        AtengSnailJobAutoConfiguration.class))
+                .withPropertyValues("ateng.boot.job.snail.enabled=true")
                 .withUserConfiguration(DuplicateStandaloneNameConfiguration.class)
                 .run(context -> {
                     AtengSnailJobScanner scanner = context.getBean(AtengSnailJobScanner.class);
@@ -449,6 +515,7 @@ class AtengSnailJobAutoConfigurationTest {
     @DisplayName("测试 AtengSnailJobScanner 类级注解缺少目标执行方法时 Fail-Fast 抛出异常")
     void testAtengSnailJobScannerFailsFastWhenClassLevelMethodMissing() {
         contextRunner
+                .withPropertyValues("ateng.boot.job.snail.enabled=true")
                 .withUserConfiguration(MissingClassMethodConfiguration.class)
                 .run(context -> {
                     AtengSnailJobScanner scanner = context.getBean(AtengSnailJobScanner.class);
@@ -468,7 +535,10 @@ class AtengSnailJobAutoConfigurationTest {
                         AtengAsyncAutoConfiguration.class,
                         AtengSnailJobAutoConfiguration.class))
                 .withUserConfiguration(StandaloneJobScannerConfiguration.class)
-                .withPropertyValues("ateng.boot.job.snail.managed-pool-enabled=false")
+                .withPropertyValues(
+                        "ateng.boot.job.snail.enabled=true",
+                        "ateng.boot.job.snail.managed-pool-enabled=false"
+                )
                 .run(context -> {
                     SnailJobAdminTemplate adminTemplate = context.getBean(SnailJobAdminTemplate.class);
                     assertThat(adminTemplate.getTaskExecutor()).isNull();
@@ -486,13 +556,16 @@ class AtengSnailJobAutoConfigurationTest {
     @DisplayName("测试存在 StringRedisTemplate 时自动装配 RedisSnailRetryContextStore，缺失时降级内存且允许用户接管")
     void testRetryContextStoreConditionalAutoConfiguration() {
         // 1. 无 StringRedisTemplate 时降级为 InMemorySnailRetryContextStore
-        contextRunner.run(context -> {
-            assertThat(context).hasSingleBean(SnailRetryContextStore.class);
-            assertThat(context.getBean(SnailRetryContextStore.class)).isInstanceOf(InMemorySnailRetryContextStore.class);
-        });
+        contextRunner
+                .withPropertyValues("ateng.boot.job.snail.enabled=true")
+                .run(context -> {
+                    assertThat(context).hasSingleBean(SnailRetryContextStore.class);
+                    assertThat(context.getBean(SnailRetryContextStore.class)).isInstanceOf(InMemorySnailRetryContextStore.class);
+                });
 
         // 1.1 缺省 Redis 类路径下平滑跳过 Redis 配置类并回退 InMemorySnailRetryContextStore
         contextRunner
+                .withPropertyValues("ateng.boot.job.snail.enabled=true")
                 .withClassLoader(new FilteredClassLoader(StringRedisTemplate.class))
                 .run(context -> {
                     assertThat(context).hasSingleBean(SnailRetryContextStore.class);
@@ -501,6 +574,7 @@ class AtengSnailJobAutoConfigurationTest {
 
         // 2. 引入 StringRedisTemplate 且开启重试时自动装配 RedisSnailRetryContextStore
         contextRunner
+                .withPropertyValues("ateng.boot.job.snail.enabled=true")
                 .withUserConfiguration(MockRedisTemplateConfiguration.class)
                 .run(context -> {
                     assertThat(context).hasSingleBean(SnailRetryContextStore.class);
@@ -509,12 +583,61 @@ class AtengSnailJobAutoConfigurationTest {
 
         // 3. 存在自定义 SnailRetryContextStore Bean 时不覆盖用户实现
         contextRunner
+                .withPropertyValues("ateng.boot.job.snail.enabled=true")
                 .withUserConfiguration(MockRedisTemplateConfiguration.class, CustomRetryContextStoreConfiguration.class)
                 .run(context -> {
                     assertThat(context).hasSingleBean(SnailRetryContextStore.class);
                     assertThat(context.getBean(SnailRetryContextStore.class))
                             .isNotInstanceOf(RedisSnailRetryContextStore.class)
                             .isNotInstanceOf(InMemorySnailRetryContextStore.class);
+                });
+    }
+
+    @Test
+    @DisplayName("测试仅配置原生 snail-job.enabled=true（及原生 server.host）兼容装配，且可被 ateng.boot.job.snail.enabled=false 压制")
+    void testNativePropertyActivationAndOverridePrecedence() {
+        // 1. 仅配 snail-job.enabled=true 时激活本地能力，但服务端未配则探针/日志镜像旁路
+        contextRunner
+                .withPropertyValues("snail-job.enabled=true")
+                .withUserConfiguration(NativePropertiesConfiguration.class)
+                .run(context -> {
+                    assertThat(context).hasSingleBean(AtengSnailJobAutoConfiguration.class);
+                    assertThat(context).hasSingleBean(SnailJobPropertiesBridge.class);
+                    assertThat(context.getBean(SnailJobPropertiesBridge.class).isServerConfigured()).isFalse();
+                    assertThat(context).doesNotHaveBean(SnailJobHealthIndicator.class);
+                    assertThat(context).doesNotHaveBean(SnailJobLogbackAppenderRegistrar.class);
+                    // namespace 与 token 留空时原生属性对象保持 null（交由官方默认常量兜底）
+                    SnailJobProperties nativeProps = context.getBean(SnailJobProperties.class);
+                    assertThat(nativeProps.getNamespace()).isNull();
+                    assertThat(nativeProps.getToken()).isNull();
+                });
+
+        // 2. 原生 snail-job.enabled=true + snail-job.server.host 激活健康探针与 Bridge 节点识别对称性
+        contextRunner
+                .withPropertyValues(
+                        "snail-job.enabled=true",
+                        "snail-job.server.host=127.0.0.1",
+                        "snail-job.server.port=17888"
+                )
+                .withUserConfiguration(NativePropertiesConfiguration.class)
+                .run(context -> {
+                    assertThat(context).hasSingleBean(SnailJobHealthIndicator.class);
+                    assertThat(context).hasSingleBean(SnailJobLogbackAppenderRegistrar.class);
+                    SnailJobPropertiesBridge bridge = context.getBean(SnailJobPropertiesBridge.class);
+                    assertThat(bridge.isServerConfigured()).isTrue();
+                    assertThat(bridge.getPrimaryServer()).isNotNull();
+                    assertThat(bridge.getPrimaryServer().raw()).isEqualTo("127.0.0.1:17888");
+                });
+
+        // 3. ateng.boot.job.snail.enabled=false 最高优先级压制原生 snail-job.enabled=true
+        contextRunner
+                .withPropertyValues(
+                        "ateng.boot.job.snail.enabled=false",
+                        "snail-job.enabled=true"
+                )
+                .run(context -> {
+                    assertThat(context).doesNotHaveBean(AtengSnailJobAutoConfiguration.class);
+                    assertThat(context).doesNotHaveBean(SnailJobPropertiesBridge.class);
                 });
     }
 
@@ -629,6 +752,19 @@ class AtengSnailJobAutoConfigurationTest {
         @Bean
         public SnailJobProperties nativeProperties() {
             return new SnailJobProperties();
+        }
+    }
+
+    @Configuration(proxyBeanMethods = false)
+    static class PreConfiguredNativePropertiesConfiguration {
+        @Bean
+        public SnailJobProperties preConfiguredNativeProperties() {
+            SnailJobProperties props = new SnailJobProperties();
+            props.setNamespace("native-ns");
+            props.setToken("native-token");
+            props.getServer().setHost("native-host");
+            props.getServer().setPort(27888);
+            return props;
         }
     }
 

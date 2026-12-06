@@ -31,10 +31,13 @@ import static org.assertj.core.api.Assertions.assertThat;
  * @author Ateng
  * @since 2026-11-02
  */
-@SpringBootTest(classes = {
-        AtengSnailJobAutoConfiguration.class,
-        SnailJobRuntimeGovernorAspectTest.TestConfig.class
-})
+@SpringBootTest(
+        classes = {
+                AtengSnailJobAutoConfiguration.class,
+                SnailJobRuntimeGovernorAspectTest.TestConfig.class
+        },
+        properties = "ateng.boot.job.snail.enabled=true"
+)
 class SnailJobRuntimeGovernorAspectTest {
 
     @Autowired

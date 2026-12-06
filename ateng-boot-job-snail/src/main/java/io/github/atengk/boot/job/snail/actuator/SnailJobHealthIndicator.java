@@ -7,7 +7,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.boot.actuate.health.Health;
 import org.springframework.boot.actuate.health.HealthIndicator;
-import org.springframework.util.StringUtils;
+import org.springframework.core.env.Environment;
 
 import java.net.InetSocketAddress;
 import java.net.Socket;
@@ -15,9 +15,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Collections;
-import java.util.LinkedHashSet;
 import java.util.List;
-import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executor;
 import java.util.concurrent.TimeUnit;
@@ -41,27 +39,36 @@ import java.util.concurrent.locks.ReentrantLock;
 public class SnailJobHealthIndicator implements HealthIndicator {
 
     private static final Logger log = LoggerFactory.getLogger(SnailJobHealthIndicator.class);
-    private static final int DEFAULT_SERVER_PORT = 17888;
     private static final long DEFAULT_CACHE_TTL_MS = 10_000L;
     private static final long DEFAULT_PROBE_TIMEOUT_MS = 800L;
 
     private final SnailJobProperties properties;
     private final GracefulDrainStateMachine drainStateMachine;
     private final Executor taskExecutor;
+    private final Environment environment;
     private final ReentrantLock cacheLock = new ReentrantLock();
     private volatile CachedProbeResult cachedProbeResult;
 
     public SnailJobHealthIndicator(SnailJobProperties properties, GracefulDrainStateMachine drainStateMachine) {
-        this(properties, drainStateMachine, null);
+        this(properties, drainStateMachine, null, null);
     }
 
     public SnailJobHealthIndicator(
             SnailJobProperties properties,
             GracefulDrainStateMachine drainStateMachine,
             Executor taskExecutor) {
+        this(properties, drainStateMachine, taskExecutor, null);
+    }
+
+    public SnailJobHealthIndicator(
+            SnailJobProperties properties,
+            GracefulDrainStateMachine drainStateMachine,
+            Executor taskExecutor,
+            Environment environment) {
         this.properties = properties != null ? properties : new SnailJobProperties();
         this.drainStateMachine = drainStateMachine;
         this.taskExecutor = taskExecutor;
+        this.environment = environment;
     }
 
     @Override
@@ -73,16 +80,17 @@ public class SnailJobHealthIndicator implements HealthIndicator {
                     .build();
         }
 
-        if (!StringUtils.hasText(properties.getServer())) {
-            return Health.unknown()
+        String effectiveServer = SnailJobInternalSupport.resolveEffectiveServer(properties, environment);
+        if (SnailJobInternalSupport.parseServerNodes(effectiveServer).isEmpty()) {
+            return Health.up()
                     .withDetail("status", "BYPASSED")
-                    .withDetail("message", "未配置 SnailJob 服务端通信地址 ('ateng.boot.job.snail.server')，处于静默旁路模式")
+                    .withDetail("message", "未配置有效 SnailJob 服务端通信地址 ('ateng.boot.job.snail.server')，处于静默旁路模式")
                     .build();
         }
 
         Duration cacheTtl = resolveCacheTtl();
         int probeTimeoutMs = resolveProbeTimeoutMs();
-        ProbeResolution resolution = resolveProbeSnapshot(properties.getServer(), cacheTtl, probeTimeoutMs);
+        ProbeResolution resolution = resolveProbeSnapshot(effectiveServer, cacheTtl, probeTimeoutMs);
         ProbeSnapshot snapshot = resolution.snapshot();
 
         boolean draining = drainStateMachine != null && drainStateMachine.isDraining();
@@ -90,7 +98,7 @@ public class SnailJobHealthIndicator implements HealthIndicator {
         boolean degraded = serverReachable && !snapshot.offlineServers().isEmpty();
 
         Health.Builder builder = serverReachable ? Health.up() : Health.down();
-        builder.withDetail("server", properties.getServer())
+        builder.withDetail("server", effectiveServer)
                 .withDetail("namespace", properties.getNamespace())
                 .withDetail("group", properties.getGroup())
                 .withDetail("port", properties.getPort())
@@ -203,33 +211,15 @@ public class SnailJobHealthIndicator implements HealthIndicator {
     }
 
     private List<ServerEndpoint> parseServerEndpoints(String serverConfig) {
-        if (!StringUtils.hasText(serverConfig)) {
+        List<SnailJobInternalSupport.ServerNode> nodes = SnailJobInternalSupport.parseServerNodes(serverConfig);
+        if (nodes.isEmpty()) {
             return Collections.emptyList();
         }
-        String[] rawServers = serverConfig.split(",");
-        Set<ServerEndpoint> endpoints = new LinkedHashSet<>();
-        for (String server : rawServers) {
-            String clean = server.trim();
-            if (clean.isEmpty()) {
-                continue;
-            }
-            String host = clean;
-            int port = DEFAULT_SERVER_PORT;
-            int colonIdx = clean.lastIndexOf(':');
-            if (colonIdx > 0 && colonIdx < clean.length() - 1) {
-                host = clean.substring(0, colonIdx).trim();
-                try {
-                    port = Integer.parseInt(clean.substring(colonIdx + 1).trim());
-                } catch (NumberFormatException ex) {
-                    log.trace("[SnailJobHealthIndicator] 解析节点端口失败 [{}]，回退默认端口 {}: {}", clean, DEFAULT_SERVER_PORT, ex.getMessage());
-                    port = DEFAULT_SERVER_PORT;
-                }
-            }
-            if (StringUtils.hasText(host)) {
-                endpoints.add(new ServerEndpoint(host, port, host + ":" + port));
-            }
+        List<ServerEndpoint> endpoints = new ArrayList<>(nodes.size());
+        for (SnailJobInternalSupport.ServerNode node : nodes) {
+            endpoints.add(new ServerEndpoint(node.host(), node.port(), node.raw()));
         }
-        return new ArrayList<>(endpoints);
+        return endpoints;
     }
 
     private Duration resolveCacheTtl() {

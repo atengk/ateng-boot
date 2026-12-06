@@ -15,8 +15,9 @@ ateng:
       snail:
         server: YOUR_SNAIL_JOB_SERVER_HOST:17888
         group: YOUR_SNAIL_JOB_GROUP
-        namespace: default
-        token: YOUR_SNAIL_JOB_TOKEN
+        # 留空默认沿用 SnailJob 1.10.0 官方默认命名空间 764d604ec6fc45f68cd92514c40e9e1a 与官方 Token；如需自定义可显式覆盖
+        # namespace: YOUR_SNAIL_JOB_NAMESPACE
+        # token: YOUR_SNAIL_JOB_TOKEN
         openapi:
           port: 8080
           prefix: snail-job

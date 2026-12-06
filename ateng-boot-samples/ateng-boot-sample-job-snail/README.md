@@ -135,13 +135,13 @@ mvn spring-boot:run -pl ateng-boot-samples/ateng-boot-sample-job-snail -Dspring-
 
 ### 4.1 定向构建与离线全真测试（CI 默认模式）
 
-在仓库根目录执行阶梯二协同准出命令，联动验证 Starter 单元测试（**197** 项，`21` 个测试类）与 Sample 场景测试（**42** 项，合计 **239** 项）：
+在仓库根目录执行阶梯二协同准出命令，联动验证 Starter 单元测试（**210** 项，`21` 个测试类）与 Sample 场景测试（**43** 项，合计 **253** 项）：
 
 ```bash
 mvn test -pl ateng-boot-job-snail,ateng-boot-samples/ateng-boot-sample-job-snail -am -T 1C -nsu -B
 ```
 
-- [`SampleJobSnailIntegrationTest.java`](./src/test/java/io/github/atengk/boot/sample/job/snail/SampleJobSnailIntegrationTest.java)（**17** 项）：覆盖 `systemWarmupJob`、`timeoutGuardedJob`、JSR-303 防卫、独立 `@AtengSnailJob` 本地退避重试（含 JSR-303 快速失败零重试与重试耗尽清理）、物流流式分片（含 `BatchFailureHandler`）、多租户三模与受管并发背压（`tenantParallelBatchJob`）、独立 `@AtengSnailRetry`（`scene`/`value` 别名与 `@Retryable` 混用显式优先）、告警自愈、MapReduce、灰度拦截、节点治理、`SnailJobScenarioService` 与 Actuator 端点。
+- [`SampleJobSnailIntegrationTest.java`](./src/test/java/io/github/atengk/boot/sample/job/snail/SampleJobSnailIntegrationTest.java)（**18** 项）：覆盖 `systemWarmupJob`、`timeoutGuardedJob`、JSR-303 防卫、独立 `@AtengSnailJob` 本地退避重试（含 JSR-303 快速失败零重试与重试耗尽清理）、物流流式分片（含 `BatchFailureHandler`）、多租户三模与受管并发背压（`tenantParallelBatchJob`）、独立 `@AtengSnailRetry`（`scene`/`value` 别名与 `@Retryable` 混用显式优先）、告警自愈、MapReduce、灰度拦截、节点治理、`SnailJobScenarioService`、Actuator 端点、入参用户防伪造与 K8s `PreStop` 排空。
 - [`SampleJobSnailWebControllerTest.java`](./src/test/java/io/github/atengk/boot/sample/job/snail/SampleJobSnailWebControllerTest.java)（**25** 项）：基于 `MockMvc` 覆盖 5 大控制器全部 HTTP 端点（含 `/trigger/local-retry`、`/trigger/tenant/parallel`、`/retry/refund`、`/retry/legacy-compat`、`/admin/jobs/{jobId}/status|enable|disable`）、JSR-303 快速失败与 OpenAPI 异常透明抛出契约。
 
 ### 4.2 真实服务端（`local` Profile）联调回归

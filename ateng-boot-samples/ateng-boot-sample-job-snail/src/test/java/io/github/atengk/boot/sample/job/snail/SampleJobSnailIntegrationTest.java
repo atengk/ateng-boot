@@ -37,6 +37,8 @@ import org.slf4j.MDC;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.actuate.health.Health;
 import org.springframework.boot.actuate.health.Status;
+import org.springframework.boot.availability.AvailabilityChangeEvent;
+import org.springframework.boot.availability.ReadinessState;
 import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.context.ApplicationContext;
@@ -138,6 +140,8 @@ class SampleJobSnailIntegrationTest {
         logisticsBatchJobHandler.clearDeadLetterBatches();
         auditJobInterceptor.reset();
         runtimeGovernor.resumeAll();
+        drainStateMachine.setDraining(false);
+        AvailabilityChangeEvent.publish(applicationContext, this, ReadinessState.ACCEPTING_TRAFFIC);
     }
 
     @Test
@@ -598,5 +602,31 @@ class SampleJobSnailIntegrationTest {
         Map<String, Object> endpointPaused = snailJobEndpoint.triggerJob("tenantParallelBatchJob", null);
         assertThat(endpointPaused.get("success")).isEqualTo(false);
         assertThat(String.valueOf(endpointPaused.get("error"))).contains("暂停");
+    }
+
+    @Test
+    @DisplayName("18. 默认入参操作人防伪造与 K8s PreStop REFUSING_TRAFFIC 平滑排空实测")
+    void testParamUserImpersonationBlockedAndPreStopDrainTriggered() {
+        UserContextHolder.set("trusted-caller");
+        SnailJobTestResult result = testHelper.triggerJob("logisticsStatusSyncJob", "{\"traceId\":\"sample-trace-sec\",\"userId\":\"attacker\"}");
+        assertThat(result.isSuccess()).isTrue();
+        // 在任务执行期由拦截器真实观测到的上下文应严格保持 trusted-caller（绝不被 attacker 伪造），且 traceId 正常注入
+        assertThat(auditJobInterceptor.getLastObservedUser()).isEqualTo("trusted-caller");
+        assertThat(auditJobInterceptor.getLastObservedTraceId()).isEqualTo("sample-trace-sec");
+        assertThat(UserContextHolder.getExplicit()).isEqualTo("trusted-caller");
+
+        try {
+            AvailabilityChangeEvent.publish(applicationContext, this, ReadinessState.REFUSING_TRAFFIC);
+            assertThat(drainStateMachine.isPreStopTriggered()).isTrue();
+            assertThat(drainStateMachine.isDraining()).isTrue();
+
+            Map<String, Object> jobsSummary = snailJobEndpoint.listJobs();
+            assertThat(jobsSummary.get("preStopTriggered")).isEqualTo(true);
+            assertThat(jobsSummary.get("draining")).isEqualTo(true);
+        } finally {
+            AvailabilityChangeEvent.publish(applicationContext, this, ReadinessState.ACCEPTING_TRAFFIC);
+            assertThat(drainStateMachine.isDraining()).isFalse();
+            assertThat(drainStateMachine.isPreStopTriggered()).isFalse();
+        }
     }
 }

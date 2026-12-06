@@ -25,10 +25,10 @@
 | **`SnailJobAlertAggregator`**<br>`...snail.alert` | 三阶告警防风暴聚合与自愈引擎：`onJobFailure(...)`（3 组重载，支持方法级抑制阈值覆写）、`onJobSuccess(...)`（2 组重载）、`onRetryFailure(...)`（2 组重载）、`onRetrySuccess(...)`（2 组重载）、`onRetryDeadLetter(...)` | [第 7 章](#7-运行时动态治理灰度拦截与告警自愈套件) |
 | **`SnailJobAdminTemplate`**<br>`...snail.template` | SnailJob OpenAPI 编程式管理门面：任务 CRUD 与启停触发（`addJob` / `updateJob` / `getJobDetail` / `getJobBatchDetail` / `triggerJob` / `updateJobStatus` / `enableJob` / `disableJob` / `deleteJob` / `deleteJobs` / `existsJobById` / `existsJob` 及全套 `*ByBizId`）、工作流控制（`getWorkflowBatchDetail` / `triggerWorkflow` / `updateWorkflowStatus` / `enableWorkflow` / `disableWorkflow` / `deleteWorkflow` / `deleteWorkflows` / `existsWorkflowById` / `existsWorkflow` 及全套 `*ByBizId`）、重试运维（`queryRetryTask` / `triggerRetryTask` / `updateRetryTaskStatus`）、底层客户端获取（`getJobClient()` / `getRetryClient()`） | [第 8 章](#8-调度中心-openapi-编程式管理与脱网极速调试套件) |
 | **`SnailJobTestHelper` & `SnailJobInvocationSupport`**<br>`...helper` / `...support` | 脱网纯内存调试驱动器与共享调度解析内核：`SnailJobInvocationSupport` 集中收口 `@JobExecutor` / 独立 `@AtengSnailJob` / `@Retryable` / `@AtengSnailRetry` 扫描、多参数绑定、`maxPayloadSize` 字节守卫、`@Valid` 校验与暂停拦截；`SnailJobTestHelper` 提供 `triggerJob(...)`（6 组重载）、`triggerMap`、`triggerReduce`、`triggerMergeReduce`、`triggerRetry`、`triggerRetryWithExecutor`、`clear()`、`getRegisteredJobNames()`、`getRegisteredRetryScenes()` | [第 8 章](#8-调度中心-openapi-编程式管理与脱网极速调试套件) |
-| **`SnailLocalWatchdog` & `GracefulDrainStateMachine`**<br>`...snail.watchdog` / `...drain` | 本地硬超时看门狗：`startWatch(thread, timeout, metadata)`、`getGracePeriod()`、`getFallbackHandlers()`、`destroy()`（`WatchdogSession`：`cancel()` / `isTimedOut()` / `isCancelled()`）；平滑停机排空状态机（`SmartLifecycle`，`phase=Integer.MAX_VALUE`）：`isDraining()`、`setDraining(boolean)`、`incrementInFlightJob()` / `decrementInFlightJob()` / `getInFlightJobCount()`、`incrementInFlightRetry()` / `decrementInFlightRetry()` / `getInFlightRetryCount()`、`getTotalInFlightCount()`、`start()`、`stop()` / `stop(Runnable)`、`destroy()`、`isRunning()`、`getPhase()`、`isAutoStartup()` | [第 2 章](#2-核心架构与设计不变量)<br>[第 9 章](#9-生产扩展接管与核心非功能边界) |
+| **`SnailLocalWatchdog` & `GracefulDrainStateMachine`**<br>`...snail.watchdog` / `...drain` | 本地硬超时看门狗：`startWatch(thread, timeout, metadata)`、`getGracePeriod()`、`getFallbackHandlers()`、`destroy()`（`WatchdogSession`：`cancel()` / `isTimedOut()` / `isCancelled()`）；平滑停机排空状态机（`SmartLifecycle` + `SmartApplicationListener` + `Ordered.HIGHEST_PRECEDENCE`）：`isDraining()`、`setDraining(boolean)`、`isPreStopTriggered()`、`triggerPreStopDrain()`、`cleanupScheduledExecutor(ScheduledExecutorService)`、`incrementInFlightJob()` / `decrementInFlightJob()` / `getInFlightJobCount()`、`incrementInFlightRetry()` / `decrementInFlightRetry()` / `getInFlightRetryCount()`、`getTotalInFlightCount()`、`start()`、`stop()` / `stop(Runnable)`、`destroy()`、`isRunning()`、`getPhase()`、`isAutoStartup()` | [第 2 章](#2-核心架构与设计不变量)<br>[第 9 章](#9-生产扩展接管与核心非功能边界) |
 | **`SnailJobEndpoint` / `SnailJobHealthIndicator` / `SnailJobMetricsBinder`**<br>`...actuator` / `...metrics` | 运维管控、健康探针与观测指标：`SnailJobEndpoint`（`GET /actuator/snailjobs`、`GET /actuator/snailjobs/{name}`、`POST /actuator/snailjobs/{jobName}`、`POST /actuator/snailjobs`）；`SnailJobHealthIndicator#health()`（`ReentrantLock` TTL 缓存 + 受管并发有界 Socket 探活，多活节点至少 1 个可达返回 `UP` 并透出 `degraded` 与在线/离线列表，无 `GrpcChannel` 反射）；`SnailJobMetricsBinder`（`bindTo`、`recordJobExecution`、`recordRetryExecution`、`getRegistry`） | [第 9 章](#9-生产扩展接管与核心非功能边界) |
 | **`SnailJobLogbackAppender` & `Registrar`**<br>`...snail.log` | SLF4J 日志无感镜像扩展：`isTaskActive()`、`attachToRootLogger()`、`detachFromRootLogger()`、`setMaxPayloadBytes(long)`、`getMaxPayloadBytes()`、`setMirrorConsumer(Consumer)`；`SnailJobLogbackAppenderRegistrar`（`getAppender()`、`afterSingletonsInstantiated()`、`destroy()`） | [第 2 章](#2-核心架构与设计不变量) |
-| **`AtengSnailJobAutoConfiguration` & `SnailJobInternalSupport`**<br>`...autoconfigure` / `...support` | 防御性自动装配与内部共享支撑：`AtengSnailJobAutoConfiguration`（绑定 `taskExecutor`、全量同步 `openapi` 至官方属性、按 `job.enabled` / `retry.enabled` / 类路径条件装配全部双擎组件与默认 Bean）；`SnailJobInternalSupport`（解析主机节点、构建执行元数据与默认原生类型兜底）；`SnailRetryFailureTracker`（本地/远端重试连续失败隔离追踪器） | [第 2 章](#2-核心架构与设计不变量)<br>[第 10 章](#10-完整-yaml-配置属性清单) |
+| **`AtengSnailJobAutoConfiguration` & `SnailJobInternalSupport`**<br>`...autoconfigure` / `...support` | 防御性自动装配与内部共享支撑：`SnailJobConfiguredCondition` / `SnailJobServerConfiguredCondition`（零配置静默全量旁路）、`AtengSnailJobAutoConfiguration`（绑定 `taskExecutor`、`SnailJobPropertiesBridge#getServerNodes()` / `getPrimaryServer()`、不覆写显式原生配置并透传至官方属性、按 `job.enabled` / `retry.enabled` 条件装配全部双擎组件）；`SnailJobInternalSupport`（`parseServerNodes()`、`hasExplicitNativeProperty()`、受管并发与上下文透传包装）；`SnailRetryFailureTracker`（本地/远端重试连续失败隔离追踪器） | [第 2 章](#2-核心架构与设计不变量)<br>[第 10 章](#10-完整-yaml-配置属性清单) |
 
 ### 0.2 增强注解与枚举契约
 
@@ -42,7 +42,7 @@
 
 | 类别 | 标识 / 接口 / 指标名 | 核心契约与默认行为 | 扩展 / 消费方式 |
 | :--- | :--- | :--- | :--- |
-| **配置前缀** | `ateng.boot.job.snail.*`（41 项强类型属性） | 顶层核心：`enabled`、`server`、`group`、`namespace`、`token`、`port`、`timeout`、`drain-timeout`、`default-job-timeout`、`watchdog-grace-period`、`log-mirror-enabled`、`managed-pool-enabled`、`max-payload-size`、`health-cache-ttl`、`health-probe-timeout`；嵌套分域：`job.*`（5 项）、`retry.*`（6 项）、`batch.*`（4 项）、`openapi.*`（8 项）、`alert.*`（3 项） | 全量类型、默认值与模板详见 [第 10 章](#10-完整-yaml-配置属性清单) |
+| **配置前缀** | `ateng.boot.job.snail.*`（45 项强类型属性） | 顶层核心：`enabled`、`server`、`group`、`namespace`、`token`、`port`、`timeout`、`drain-timeout`、`default-job-timeout`、`watchdog-grace-period`、`log-mirror-enabled`、`managed-pool-enabled`、`max-payload-size`、`health-cache-ttl`、`health-probe-timeout`；嵌套分域：`job.*`（9 项，含 4 项入参上下文安全开关）、`retry.*`（6 项）、`batch.*`（4 项）、`openapi.*`（8 项）、`alert.*`（3 项） | 全量类型、默认值与模板详见 [第 10 章](#10-完整-yaml-配置属性清单) |
 | **SPI 接口 (6 个)** | `SnailJobInterceptor`<br>`JobTimeoutFallbackHandler`<br>`TenantListProvider`<br>`SnailRetryContextStore`<br>`BatchFailureHandler<K>`<br>`RetryCompleteCallback`（默认 `SnailRetryDeadLetterCallback`） | 所有 SPI 与内置 `@Bean` 均支持 Spring 注入与 `@Order` 排序或 `@ConditionalOnMissingBean` 接管（其中 `BatchFailureHandler` 与 `SnailRetryContextStore` 支持全局默认 Bean 与局部/条件覆盖） | 注册为 Spring Bean 即可无感生效，详见 [第 9 章](#9-生产扩展接管与核心非功能边界) |
 | **领域事件 (3 类)** | `SnailJobAlertEvent`（`INITIAL_FAILURE` / `FAILURE_SUMMARY` / `RECOVERY`）<br>`SnailJobTimeoutEvent`<br>`SnailRetryDeadLetterEvent` | 故障首报、防风暴聚合、恢复自愈、硬看门狗超时中断与重试最大次数死信均广播标准 `ApplicationEvent` | 使用 `@EventListener` 消费对接外部工单/审计系统 |
 | **Micrometer 指标** | `ateng.job.snail.job.execution`<br>`ateng.job.snail.retry.execution`<br>`ateng.job.snail.job.inflight`<br>`ateng.job.snail.retry.inflight` | Tag 维度：`job` / `scene`、`status`（`SUCCESS` / `FAILURE` / `SKIPPED`）、`tenant`；发布 `P50 / P95 / P99` 耗时百分位 | 接入 Prometheus / Grafana 自动采集 |
@@ -85,7 +85,7 @@
 
 ### 1.2 最小配置与第一个任务（5 分钟跑通）
 
-在 `application.yml` 中配置 SnailJob 基础连接坐标（当 `ateng.boot.job.snail.server` 留空时，自动装配会打印警告日志并平滑旁路，绝不阻断本地无调度中心启动）：
+在 `application.yml` 中配置 SnailJob 基础连接坐标（`ateng.boot.job.snail.server` 默认为空字符串 `""`：零配置引入 Starter 时，由 `SnailJobConfiguredCondition` 触发全量静默旁路，不挂载客户端、Logback 追加器或健康探针；`namespace` 与 `token` 留空时不覆写显式 `snail-job.*` 原生配置或官方 `1.10.0` 默认常量 `764d604ec6fc45f68cd92514c40e9e1a`）：
 
 ```yaml
 ateng:
@@ -95,8 +95,9 @@ ateng:
         enabled: true
         server: "127.0.0.1:17888"
         group: "${spring.application.name}"
-        namespace: "default"
-        token: "YOUR_SNAIL_JOB_TOKEN"
+        # 留空时不覆盖原生 snail-job.* 或官方默认值；多空间隔离时按需指定
+        # namespace: "YOUR_SNAIL_JOB_NAMESPACE"
+        # token: "YOUR_SNAIL_JOB_TOKEN"
         port: 17889
 ```
 
@@ -131,7 +132,7 @@ flowchart TD
     B -- "否" --> D["在途计数 +1\n编排四维上下文: traceId / User / TenantSnapshot / SnailJobContext"]
     D --> E{"SnailJobRuntimeGovernor\nisPaused(jobName)?"}
     E -- "是" --> F["记录 SKIPPED 指标并直接返回成功\n优雅绕过本节点执行"]
-    E -- "否" --> G["校验 maxPayloadSize 字节上限 & 解析强类型形参\n二次探测 PARAM 租户 ID"]
+    E -- "否" --> G["校验 maxPayloadSize 字节上限 & 解析强类型形参\n按安全开关探测 PARAM 租户 ID"]
     G --> H["按 @Order 正序执行 SnailJobInterceptor.preHandle()"]
     H -- "任一返回 false" --> I["短路中断后续链，返回拦截跳过成功"]
     H -- "全部放行" --> J["执行 JSR-303 参数校验\n参数/JSON/负载超限异常强制 Fail-Fast"]
@@ -184,16 +185,19 @@ sequenceDiagram
 
 ### 2.3 K8s 三阶平滑停机排空与防资源泄漏（`GracefulDrainStateMachine`）
 
-为防止滚动发布或 Pod 缩容期间正在执行的批处理与异步重试被 `SIGTERM` 强制腰斩，`GracefulDrainStateMachine` 实现 `SmartLifecycle`（返回 `Integer.MAX_VALUE` 最高停机优先级）与 `DisposableBean`：
+为防止滚动发布或 Pod 缩容期间正在执行的批处理与异步重试被 `SIGTERM` 强制腰斩，`GracefulDrainStateMachine` 同时实现 `SmartLifecycle`、`DisposableBean` 与最高优先级事件监听器 `SmartApplicationListener`（`Ordered.HIGHEST_PRECEDENCE`），严格保证在官方 `SnailJobCloseListener` 销毁底层 gRPC 连接前完成全量在途任务排空：
 
 ```mermaid
 stateDiagram-v2
-    [*] --> RUNNING: 容器启动 start() 时 draining=false
-    RUNNING --> OFFLINE_MARK: 收到停机信号 stop(callback) 阶段一设 draining.set(true)
-    OFFLINE_MARK --> DRAINING: 阶段二 切面拒绝新流量 (503)\n每 50ms 轮询 inFlightJob == 0 且 inFlightRetry == 0 且池空闲
-    DRAINING --> TEARDOWN: 在途清零且池空闲，或达到 drainTimeout (默认 30s) 超时阈值
-    TEARDOWN --> [*]: 阶段三 GrpcChannel.shutdown() 等待 3s 未终止则 shutdownNow()，触发 callback
+    [*] --> RUNNING: 容器启动 start() 重置 draining/preStopTriggered
+    RUNNING --> OFFLINE_MARK: 收到 PreStop REFUSING_TRAFFIC 或最高优先级 ContextClosedEvent
+    OFFLINE_MARK --> DRAINING: 阶段一设 draining.set(true) 拒接新流量 (503)\n阶段二每 50ms 轮询等待在途任务清零或达 drainTimeout
+    DRAINING --> TEARDOWN: 收到 SnailClientClosedEvent 或 SmartLifecycle stop()\n幂等清理 gRPC 通道与静态周期调度任务（不永久 shutdown）
+    TEARDOWN --> [*]: 停机收尾完成，触发 callback
 ```
+
+- **K8s `PreStop` 协同与防事件倒挂**：监听 Spring Boot `AvailabilityChangeEvent(ReadinessState.REFUSING_TRAFFIC)` 提前进入拒流与在途排空而不提前拔除 gRPC 通道；监听 `ContextClosedEvent` 依托 `Ordered.HIGHEST_PRECEDENCE` 抢先于默认排序的 `SnailJobCloseListener` 完成在途等待；收尾阶段通过 `cleanupScheduledExecutor(...)` 取消残留周期调度并开启核心线程空闲回收，保持静态单实例池在同 JVM 多上下文测试或热重载下的可复用性。
+- **入参上下文注入安全防卫（`SnailJobContextAspect`）**：支持通过 `job.allow-context-override-from-params` 总开关与细粒度开关管控入参 `traceId` / `userId` / `tenantId` 提取，其中 `job.allow-user-id-from-params` 默认设为 `false` 防止入参伪造操作身份；同时过滤 `null`、字面量 `"null"` / `"undefined"` 及 `\r` / `\n` 控制字符。
 
 ### 2.4 本地硬看门狗与 SLF4J 双轨 `maxPayloadSize` 日志镜像
 
@@ -294,7 +298,7 @@ public ExecuteResult userSyncJob(JobArgs args) {
 
 **核心机制与边界说明**：
 - **独立注解一键注册**：仅声明 `@AtengSnailJob(name = "...")` 或 `@AtengSnailJob("...")` 即可由 `AtengSnailJobScanner` 扫描生成 `JobExecutorInfo`（留空回退方法名），类级注解默认调度方法为 `method = "jobExecute"`，并对跨方法同名任务在启动期 Fail-Fast 报错阻断；若方法已共存原生 `@JobExecutor` 则幂等让渡由原生扫描接管。
-- **双轨 `maxPayloadSize` 与两道校验防线**：入口侧在进入拦截链前后对调度原始 JSON 载荷校验 `ateng.boot.job.snail.max-payload-size`（默认 `1MB`）超限抛出 `BusinessException(400)`；切面按形参自动反序列化 DTO 并对 `@Valid` / `@Validated` 形参执行 JSR-303 Fail-Fast；若调度入参携带 `traceId` 或 `userId` 字段，自动同步绑定至 MDC 与 `UserContextHolder`。
+- **双轨 `maxPayloadSize` 与两道校验防线**：入口侧在进入拦截链前后对调度原始 JSON 载荷校验 `ateng.boot.job.snail.max-payload-size`（默认 `1MB`）超限抛出 `BusinessException(400)`；切面按形参自动反序列化 DTO 并对 `@Valid` / `@Validated` 形参执行 JSR-303 Fail-Fast；入参上下文注入统一受 `job.allow-context-override-from-params` 与细粒度开关保护，默认仅提取有效 `traceId` 绑定 MDC，而 `job.allow-user-id-from-params` **默认关闭（`false`）** 以防伪造操作身份（过滤 `null`/空白/字面量 `"null"` 与 `"undefined"`/CRLF 控制字符），仅显式开启后方同步至 `UserContextHolder`。
 - **方法级本地退避重试与快速失败边界**：当 `@AtengSnailJob(retryCount > 0)` 时，仅对**业务执行期瞬态异常**按 `retryInterval` 执行方法级退避重试（注解留空时自动回退 `ateng.boot.job.snail.job.default-retry-interval`，默认 `1s`；若触发中断则恢复中断标记立即退出）；对于参数校验失败、JSON 解析错误、`maxPayloadSize` 超限、看门狗超时、节点治理暂停或停机排空拒绝，强制执行 **0 次重试（Fail-Fast）**。
 
 ### 3.2 本地硬超时看门狗与同 Bean `fallbackMethod` 就地降级补偿
@@ -1152,13 +1156,13 @@ public class SnailJobDomainEventListener {
 ### 9.3 Actuator 运维管控与 Micrometer 度量指标
 
 - **`/actuator/snailjobs` 运维端点**：
-  - `GET /actuator/snailjobs`：汇总输出 `group`、`namespace`、`server`、`port`、`draining`、`inFlightJobs`、`inFlightRetries`、`pausedJobs`、`jobs` 与 `retryScenes`；
+  - `GET /actuator/snailjobs`：汇总输出 `group`、`namespace`、`server`、`port`、`draining`、`preStopTriggered`、`inFlightJobs`、`inFlightRetries`、`pausedJobs`、`jobs` 与 `retryScenes`；
   - `GET /actuator/snailjobs/{name}`：查询指定执行器或重试场景的 `parameterTypes`、MapReduce 拓扑标记、本地重试次数与当前暂停态；
   - `POST /actuator/snailjobs/{jobName}`：传入 `{"action":"pause"}` 或 `{"action":"resume"}` 实施单任务动态启停，或传入 `{"action":"trigger","args":"..."}` 脱机触发并回显 `traceId` 与耗时；
   - `POST /actuator/snailjobs`：传入 `{"action":"resumeAll"}` 一键恢复全部已暂停任务。
 - **`/actuator/health` 双擎非阻塞缓存健康探针**：
-  - 未启用（`enabled=false`）时返回 `UP`（`status=DISABLED`）；
-  - 未配置 `server` 时返回 `UNKNOWN`（`status=BYPASSED`）；
+  - 未启用（`enabled=false`）时自动配置旁路退让，直接调用探针返回 `UP`（`status=DISABLED`）；
+  - 未配置有效 `server` 时由 `SnailJobServerConfiguredCondition` 旁路跳过探针注册（直接调用探针返回 `UP` + `status=BYPASSED`，绝不产生假激活 `DOWN` 干扰容器就绪）；
   - 基于 `ReentrantLock` 保护的 `health-cache-ttl`（默认 `10s`）缓存与受管并行有界 Socket 探活（单节点探测超时 `health-probe-timeout = 800ms`），彻底移除对底层 `GrpcChannel` 私有字段的反射耦合；多活服务端节点至少 1 个可达返回 `UP`（部分节点失联时显式标注 `degraded=true` 并列出 `onlineServers` / `offlineServers`），全部节点失联返回 `DOWN`，且无论是否命中缓存均实时透出 `draining`、`inFlightJobs` 与 `inFlightRetries`。
 - **Micrometer 度量指标（`SnailJobMetricsBinder`）**：
   - `ateng.job.snail.job.execution` / `ateng.job.snail.retry.execution`：Timer，按 `job`（或 `scene`）、`status`（`SUCCESS` / `FAILURE` / `SKIPPED`）、`tenant` 打点并发布 `0.5 / 0.95 / 0.99` 耗时百分位；
@@ -1169,21 +1173,21 @@ public class SnailJobDomainEventListener {
 1. **受管并发、无野线程与虚拟线程零 Pinning（ADR-0029）**：`SnailShardingBatchTemplate`、`TenantJobTemplate`、`SnailJobHealthIndicator` 与 `SnailLocalWatchdog` 绝不私自 `new Thread()`、使用无界 `Executors` 或 `ForkJoinPool.commonPool()`；所有并发经由 Core 受管线程池 `taskExecutor` 与 `Semaphore` 上限控制（默认 `batch.default-max-concurrency = 8`），全部同步临界区均采用 `ReentrantLock`（判断 `isHeldByCurrentThread()` 后在 `finally` 释放）或 `ConcurrentHashMap` / 原子原语，全面消除 JDK 21+ 虚拟线程 Carrier Pinning。
 2. **反大载荷与扇出防爆保护**：全局 `max-payload-size`（默认 `DataSize.ofMegabytes(1)`）同时约束调度入参 Fail-Fast 拒绝与 SLF4J 日志镜像 UTF-8 截断；`SnailJobContext.MAX_MAP_SUBTASK_SIZE = 500` 与 `BatchExecutionResult.MAX_FAILED_ITEMS = 500` 分别封顶单批 Map 分发规模与失败分片采集容量。
 3. **重型内存缓存与本地退避有界化**：单机 `InMemorySnailRetryContextStore` 自动装配上限为 `retry.in-memory-max-size = 10000`（直连默认 `4096`），配合 `retry.context-ttl = 24h` 惰性过期；`SnailRetryTemplate` 受 `retry.local-max-attempts = 3` 与 `retry.local-backoff = 200ms` 约束有界退出。
-4. **K8s 停机协调约束**：配置 Kubernetes `terminationGracePeriodSeconds` 时，务必保留略大于 `ateng.boot.job.snail.drain-timeout`（默认 `30s`）+ gRPC 关闭缓冲（`3s`）的时间窗口，防止容器被 `SIGKILL` 强杀。
+4. **K8s 停机协调约束**：配置 Kubernetes `terminationGracePeriodSeconds` 时，务必保留略大于 `ateng.boot.job.snail.drain-timeout`（默认 `30s`）+ gRPC 关闭缓冲（`3s`）的时间窗口，防止容器被 `SIGKILL` 强杀；若需在 JDK 17/21 独立进程热关闭时允许 `GracefulDrainStateMachine` 穿透 `Executors$DelegatedScheduledExecutorService` 取消 SnailJob 官方客户端静态周期调度任务，可在 JVM 启动参数中附加 `--add-opens java.base/java.util.concurrent=ALL-UNNAMED`（未开放时默认安全跳过且绝不永久 `shutdownNow`，保证同 JVM 多上下文测试或重载可复用）。
 
 ---
 
 ## 10. 完整 YAML 配置属性清单
 
-所有 `41` 项属性收敛于 `ateng.boot.job.snail.*`（对应 [`SnailJobProperties.java`](./src/main/java/io/github/atengk/boot/job/snail/properties/SnailJobProperties.java)），时间统一使用 `java.time.Duration`，容量统一使用 `org.springframework.util.unit.DataSize`：
+所有 `45` 项属性收敛于 `ateng.boot.job.snail.*`（对应 [`SnailJobProperties.java`](./src/main/java/io/github/atengk/boot/job/snail/properties/SnailJobProperties.java)），时间统一使用 `java.time.Duration`，容量统一使用 `org.springframework.util.unit.DataSize`：
 
 | 配置键路径 | 类型 | 默认值 | 核心说明与条件装配影响 |
 | :--- | :--- | :--- | :--- |
 | `ateng.boot.job.snail.enabled` | `boolean` | `true` | 全局双擎增强底座总开关；设为 `false` 时全量关闭自动装配 |
-| `ateng.boot.job.snail.server` | `String` | `"127.0.0.1:17888"` | 调度服务端地址（支持逗号分隔多活节点地址）；置空时打印警告并进入静默旁路模式 |
+| `ateng.boot.job.snail.server` | `String` | `""` | 调度服务端地址（支持逗号分隔多活节点地址与 IPv6；留空时全量静默旁路且不注册健康探针/Logback 镜像，多节点仅以首节点连接 RPC 并对全节点多活探测） |
 | `ateng.boot.job.snail.group` | `String` | `""` | 执行器分组名（为空时自动同步映射为 `spring.application.name`） |
-| `ateng.boot.job.snail.namespace` | `String` | `"default"` | SnailJob 隔离命名空间 ID |
-| `ateng.boot.job.snail.token` | `String` | `"default_token"` | 客户端接入调度服务端校验 Token（生产环境须替换并外置） |
+| `ateng.boot.job.snail.namespace` | `String` | `""` | SnailJob 隔离命名空间 ID（留空时不覆盖原生 `snail-job.namespace` 与官方 `1.10.0` 默认常量） |
+| `ateng.boot.job.snail.token` | `String` | `""` | 客户端接入调度服务端校验 Token（留空时不覆盖原生 `snail-job.token` 与官方默认常量；生产环境须替换并外置） |
 | `ateng.boot.job.snail.port` | `Integer` | `17889` | 本地执行器 Netty / gRPC 监听端口 |
 | `ateng.boot.job.snail.timeout` | `Duration` | `10s` | 客户端基础网络通信与心跳超时时间 |
 | `ateng.boot.job.snail.drain-timeout` | `Duration` | `30s` | `GracefulDrainStateMachine` 平滑停机在途任务等待超时上限 |
@@ -1199,6 +1203,10 @@ public class SnailJobDomainEventListener {
 | `ateng.boot.job.snail.job.batch-template-enabled` | `boolean` | `true` | 是否装配 `SnailShardingBatchTemplate` / `SnailMyBatisStreamingTemplate` |
 | `ateng.boot.job.snail.job.tenant-template-enabled` | `boolean` | `true` | 是否装配 `TenantJobTemplate` 多租户顺序/并发沙箱模板 |
 | `ateng.boot.job.snail.job.default-retry-interval` | `Duration` | `1s` | 方法级本地退避重试默认间隔（当 `@AtengSnailJob#retryInterval()` 留空时生效） |
+| `ateng.boot.job.snail.job.allow-context-override-from-params` | `boolean` | `true` | 是否允许从任务入参提取上下文字段并覆盖当前线程上下文的总开关 |
+| `ateng.boot.job.snail.job.allow-trace-id-from-params` | `boolean` | `true` | 是否允许从任务入参提取 `traceId` 写入 MDC（受总开关控制） |
+| `ateng.boot.job.snail.job.allow-user-id-from-params` | `boolean` | `false` | 是否允许从任务入参提取 `userId` / `user` 覆盖操作人上下文（默认关闭防伪造） |
+| `ateng.boot.job.snail.job.allow-tenant-id-from-params` | `boolean` | `true` | 是否允许在 `JobTenantMode.PARAM` 模式下从任务入参或 DTO 提取 `tenantId`（受总开关控制） |
 | `ateng.boot.job.snail.retry.enabled` | `boolean` | `true` | 是否启用分布式协同重试、独立 `@AtengSnailRetry` 扫描与 `SnailRetryTemplate` |
 | `ateng.boot.job.snail.retry.context-aspect-enabled` | `boolean` | `true` | 是否启用 `SnailRetryContextAspect` 远程四维快照保存与跨节点还原切面 |
 | `ateng.boot.job.snail.retry.context-ttl` | `Duration` | `24h` | 重试四维上下文快照持久化有效期（作用于 `RedisSnailRetryContextStore` 与内存惰性淘汰） |
@@ -1229,10 +1237,10 @@ ateng:
     job:
       snail:
         enabled: true
-        server: "${SNAIL_JOB_SERVER:127.0.0.1:17888}"
+        server: "${SNAIL_JOB_SERVER:}"
         group: "${spring.application.name}"
-        namespace: "${SNAIL_JOB_NAMESPACE:default}"
-        token: "${SNAIL_JOB_TOKEN:YOUR_SNAIL_JOB_TOKEN}"
+        namespace: "${SNAIL_JOB_NAMESPACE:}"
+        token: "${SNAIL_JOB_TOKEN:}"
         port: 17889
         timeout: 10s
         drain-timeout: 30s
@@ -1249,6 +1257,10 @@ ateng:
           batch-template-enabled: true
           tenant-template-enabled: true
           default-retry-interval: 1s
+          allow-context-override-from-params: true
+          allow-trace-id-from-params: true
+          allow-user-id-from-params: false
+          allow-tenant-id-from-params: true
         retry:
           enabled: true
           context-aspect-enabled: true
@@ -1299,7 +1311,7 @@ ateng:
 
 ### 11.2 自动化双轨全真回归验证矩阵
 
-通过阶梯二定向联调回归命令即可在 100% 离线自洽模式下同步验证 **Starter 单元测试**（`21` 个测试类、**197** 项用例）与 **Sample 端到端/Web 契约测试**（`SampleJobSnailIntegrationTest` **17** 项 + `SampleJobSnailWebControllerTest` **25** 项 = **42** 项，合计 **239** 项全绿）：
+通过阶梯二定向联调回归命令即可在 100% 离线自洽模式下同步验证 **Starter 单元测试**（`21` 个测试类、**210** 项用例）与 **Sample 端到端/Web 契约测试**（`SampleJobSnailIntegrationTest` **18** 项 + `SampleJobSnailWebControllerTest` **25** 项 = **43** 项，合计 **253** 项全绿）：
 
 ```bash
 mvn test -pl ateng-boot-job-snail,ateng-boot-samples/ateng-boot-sample-job-snail -am -T 1C -nsu -B

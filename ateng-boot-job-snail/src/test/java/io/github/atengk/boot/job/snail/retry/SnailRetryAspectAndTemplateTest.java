@@ -73,10 +73,13 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
  * @author Ateng
  * @since 2026-10-31
  */
-@SpringBootTest(classes = {
-        AtengSnailJobAutoConfiguration.class,
-        SnailRetryAspectAndTemplateTest.TestConfig.class
-})
+@SpringBootTest(
+        classes = {
+                AtengSnailJobAutoConfiguration.class,
+                SnailRetryAspectAndTemplateTest.TestConfig.class
+        },
+        properties = "ateng.boot.job.snail.enabled=true"
+)
 class SnailRetryAspectAndTemplateTest {
 
     @Autowired
@@ -300,6 +303,7 @@ class SnailRetryAspectAndTemplateTest {
     void testStandaloneAtengSnailRetryScannedAndInterceptedByNativeAop() {
         new ApplicationContextRunner()
                 .withConfiguration(AutoConfigurations.of(AopAutoConfiguration.class, AtengSnailJobAutoConfiguration.class))
+                .withPropertyValues("ateng.boot.job.snail.enabled=true")
                 .withUserConfiguration(NativeRetryAopTestConfig.class)
                 .run(context -> {
                     SnailJobTestHelper.clear();

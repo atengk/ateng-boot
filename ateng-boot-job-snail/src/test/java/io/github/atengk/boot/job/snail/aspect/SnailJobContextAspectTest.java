@@ -65,10 +65,13 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
  * @author Ateng
  * @since 2026-10-31
  */
-@SpringBootTest(classes = {
-        AtengSnailJobAutoConfiguration.class,
-        SnailJobContextAspectTest.TestJobConfig.class
-})
+@SpringBootTest(
+        classes = {
+                AtengSnailJobAutoConfiguration.class,
+                SnailJobContextAspectTest.TestJobConfig.class
+        },
+        properties = "ateng.boot.job.snail.enabled=true"
+)
 class SnailJobContextAspectTest {
 
     @Autowired
@@ -91,6 +94,7 @@ class SnailJobContextAspectTest {
 
     @AfterEach
     void tearDown() {
+        SnailJobContextHolder.clear();
         TenantContextHolder.clear();
         UserContextHolder.clear();
         MDC.clear();
@@ -539,6 +543,7 @@ class SnailJobContextAspectTest {
                         io.github.atengk.boot.core.autoconfigure.AtengAsyncAutoConfiguration.class,
                         AtengSnailJobAutoConfiguration.class
                 ))
+                .withPropertyValues("ateng.boot.job.snail.enabled=true")
                 .withBean(StandaloneGovernanceJobService.class)
                 .run(ctx -> {
                     StandaloneGovernanceJobService proxyService = ctx.getBean(StandaloneGovernanceJobService.class);
@@ -557,6 +562,7 @@ class SnailJobContextAspectTest {
                         org.springframework.boot.autoconfigure.aop.AopAutoConfiguration.class,
                         AtengSnailJobAutoConfiguration.class
                 ))
+                .withPropertyValues("ateng.boot.job.snail.enabled=true")
                 .withBean(StandaloneGovernanceJobService.class)
                 .run(ctx -> {
                     io.github.atengk.boot.job.snail.drain.GracefulDrainStateMachine drain =
@@ -586,7 +592,10 @@ class SnailJobContextAspectTest {
                         org.springframework.boot.autoconfigure.aop.AopAutoConfiguration.class,
                         AtengSnailJobAutoConfiguration.class
                 ))
-                .withPropertyValues("ateng.boot.job.snail.job.default-retry-interval=15ms")
+                .withPropertyValues(
+                        "ateng.boot.job.snail.enabled=true",
+                        "ateng.boot.job.snail.job.default-retry-interval=15ms"
+                )
                 .withBean(StandaloneGovernanceJobService.class)
                 .run(ctx -> {
                     StandaloneGovernanceJobService proxyService = ctx.getBean(StandaloneGovernanceJobService.class);
@@ -598,6 +607,158 @@ class SnailJobContextAspectTest {
                     assertThat(result.getStatus()).isEqualTo(1);
                     assertThat(result.getResult()).isEqualTo("default-interval-recovered");
                     assertThat(proxyService.getAttemptCount()).isEqualTo(2);
+                });
+    }
+
+    @Test
+    @DisplayName("测试显式开启 allow-user-id-from-params=true 允许入参覆盖操作人，默认 false 严禁伪造")
+    void testUserIdOverrideRequiresExplicitEnablement() {
+        new org.springframework.boot.test.context.runner.ApplicationContextRunner()
+                .withConfiguration(org.springframework.boot.autoconfigure.AutoConfigurations.of(
+                        org.springframework.boot.autoconfigure.aop.AopAutoConfiguration.class,
+                        AtengSnailJobAutoConfiguration.class
+                ))
+                .withPropertyValues(
+                        "ateng.boot.job.snail.enabled=true",
+                        "ateng.boot.job.snail.job.allow-user-id-from-params=true"
+                )
+                .withBean(SecurityProbeJobService.class)
+                .run(ctx -> {
+                    SecurityProbeJobService service = ctx.getBean(SecurityProbeJobService.class);
+                    JobArgs args = new JobArgs();
+                    args.setJobParams("{\"traceId\":\"trace-ok\",\"userId\":\"trusted-op\",\"tenantId\":\"tenant-ok\"}");
+                    service.captureContextParamJob(args);
+
+                    assertThat(service.getCapturedTraceId()).isEqualTo("trace-ok");
+                    assertThat(service.getCapturedUserId()).isEqualTo("trusted-op");
+                    assertThat(service.getCapturedTenantId()).isEqualTo("tenant-ok");
+                });
+    }
+
+    @Test
+    @DisplayName("测试上下文总开关与细粒度开关拦截 traceId / userId / tenantId 及 DTO 二次探测")
+    void testContextOverrideSecuritySwitchesAndFineGrainedToggles() {
+        // 1. 总开关 allow-context-override-from-params=false 彻底阻断 traceId / userId / tenantId（含 DTO）
+        new org.springframework.boot.test.context.runner.ApplicationContextRunner()
+                .withConfiguration(org.springframework.boot.autoconfigure.AutoConfigurations.of(
+                        org.springframework.boot.autoconfigure.aop.AopAutoConfiguration.class,
+                        AtengSnailJobAutoConfiguration.class
+                ))
+                .withPropertyValues(
+                        "ateng.boot.job.snail.enabled=true",
+                        "ateng.boot.job.snail.job.allow-context-override-from-params=false",
+                        "ateng.boot.job.snail.job.allow-user-id-from-params=true"
+                )
+                .withBean(SecurityProbeJobService.class)
+                .run(ctx -> {
+                    SecurityProbeJobService service = ctx.getBean(SecurityProbeJobService.class);
+                    JobArgs args = new JobArgs();
+                    args.setJobParams("{\"name\":\"n1\",\"count\":2,\"traceId\":\"forged-trace\",\"userId\":\"forged-user\",\"tenantId\":\"forged-tenant\"}");
+                    service.captureDtoParamJob(args, null);
+
+                    assertThat(service.getCapturedTraceId()).isNotBlank().isNotEqualTo("forged-trace");
+                    assertThat(service.getCapturedUserId()).isNotEqualTo("forged-user");
+                    assertThat(service.getCapturedTenantId()).isNull();
+                });
+
+        // 2. 细粒度开关：关闭 allow-trace-id-from-params 仅阻断 traceId；关闭 allow-tenant-id-from-params 仅阻断 tenantId
+        new org.springframework.boot.test.context.runner.ApplicationContextRunner()
+                .withConfiguration(org.springframework.boot.autoconfigure.AutoConfigurations.of(
+                        org.springframework.boot.autoconfigure.aop.AopAutoConfiguration.class,
+                        AtengSnailJobAutoConfiguration.class
+                ))
+                .withPropertyValues(
+                        "ateng.boot.job.snail.enabled=true",
+                        "ateng.boot.job.snail.job.allow-trace-id-from-params=false",
+                        "ateng.boot.job.snail.job.allow-tenant-id-from-params=false"
+                )
+                .withBean(SecurityProbeJobService.class)
+                .run(ctx -> {
+                    SecurityProbeJobService service = ctx.getBean(SecurityProbeJobService.class);
+                    JobArgs args = new JobArgs();
+                    args.setJobParams("{\"name\":\"n2\",\"count\":3,\"traceId\":\"blocked-trace\",\"tenantId\":\"blocked-tenant\"}");
+                    service.captureDtoParamJob(args, null);
+
+                    assertThat(service.getCapturedTraceId()).isNotBlank().isNotEqualTo("blocked-trace");
+                    assertThat(service.getCapturedTenantId()).isNull();
+                });
+    }
+
+    @Test
+    @DisplayName("测试 JSON/URL/DTO 中 null、字面量 null/undefined 与控制字符不污染上下文")
+    void testNullAndLiteralInvalidContextValuesAreIgnored() {
+        new org.springframework.boot.test.context.runner.ApplicationContextRunner()
+                .withConfiguration(org.springframework.boot.autoconfigure.AutoConfigurations.of(
+                        org.springframework.boot.autoconfigure.aop.AopAutoConfiguration.class,
+                        AtengSnailJobAutoConfiguration.class
+                ))
+                .withPropertyValues(
+                        "ateng.boot.job.snail.enabled=true",
+                        "ateng.boot.job.snail.job.allow-user-id-from-params=true"
+                )
+                .withBean(SecurityProbeJobService.class)
+                .run(ctx -> {
+                    SecurityProbeJobService service = ctx.getBean(SecurityProbeJobService.class);
+
+                    // 1. JSON 显式 null 与控制字符
+                    JobArgs jsonNullArgs = new JobArgs();
+                    jsonNullArgs.setJobParams("{\"traceId\":null,\"userId\":\"undefined\",\"tenantId\":\"null\"}");
+                    service.captureContextParamJob(jsonNullArgs);
+                    assertThat(service.getCapturedTraceId()).isNotBlank().isNotEqualTo("null");
+                    assertThat(service.getCapturedUserId()).isNotEqualToIgnoringCase("undefined");
+                    assertThat(service.getCapturedTenantId()).isNull();
+
+                    // 2. URL 查询参数字面量 null / undefined 与 CRLF 注入
+                    service.reset();
+                    JobArgs urlInvalidArgs = new JobArgs();
+                    urlInvalidArgs.setJobParams("traceId=null&tenantId=undefined");
+                    service.captureContextParamJob(urlInvalidArgs);
+                    assertThat(service.getCapturedTraceId()).isNotBlank().isNotEqualTo("null");
+                    assertThat(service.getCapturedTenantId()).isNull();
+
+                    service.reset();
+                    JobArgs crlfArgs = new JobArgs();
+                    crlfArgs.setJobParams("{\"traceId\":\"evil\\r\\ninjected\",\"tenantId\":\"ten\\nant\"}");
+                    service.captureContextParamJob(crlfArgs);
+                    assertThat(service.getCapturedTraceId()).doesNotContain("\r").doesNotContain("\n");
+                    assertThat(service.getCapturedTenantId()).isNull();
+
+                    // 3. DTO 实参字段包含字面量 undefined / null 不误注入
+                    service.reset();
+                    OrderTaskDto badDto = new OrderTaskDto();
+                    badDto.setName("order-null-check");
+                    badDto.setCount(1);
+                    badDto.setTenantId("undefined");
+                    service.captureDtoParamJob(null, badDto);
+                    assertThat(service.getCapturedTenantId()).isNull();
+
+                    // 4. URL raw CRLF、嵌套 JSON 对象以及 DTO 字面量 null / CRLF 均应安全忽略
+                    service.reset();
+                    JobArgs urlCrlfArgs = new JobArgs();
+                    urlCrlfArgs.setJobParams("traceId=tr\r\n&tenantId=tn\n");
+                    service.captureContextParamJob(urlCrlfArgs);
+                    assertThat(service.getCapturedTraceId()).doesNotContain("\r").doesNotContain("\n");
+                    assertThat(service.getCapturedTenantId()).isNull();
+
+                    service.reset();
+                    JobArgs nestedJsonArgs = new JobArgs();
+                    nestedJsonArgs.setJobParams("{\"tenantId\":{\"id\":1},\"traceId\":{\"nested\":true}}");
+                    service.captureContextParamJob(nestedJsonArgs);
+                    assertThat(service.getCapturedTraceId()).isNotBlank().doesNotContain("{");
+                    assertThat(service.getCapturedTenantId()).isNull();
+
+                    service.reset();
+                    OrderTaskDto nullAndCrlfDto = new OrderTaskDto();
+                    nullAndCrlfDto.setName("order-crlf-check");
+                    nullAndCrlfDto.setCount(1);
+                    nullAndCrlfDto.setTenantId("null");
+                    service.captureDtoParamJob(null, nullAndCrlfDto);
+                    assertThat(service.getCapturedTenantId()).isNull();
+
+                    service.reset();
+                    nullAndCrlfDto.setTenantId("ten\rant");
+                    service.captureDtoParamJob(null, nullAndCrlfDto);
+                    assertThat(service.getCapturedTenantId()).isNull();
                 });
     }
 
@@ -658,7 +819,8 @@ class SnailJobContextAspectTest {
         @JobExecutor(name = "testNativeJob")
         public ExecuteResult executeNative(JobArgs args) {
             assertThat(MDC.get(SnailJobContextAspect.TRACE_ID_KEY)).isEqualTo("custom-trace-999");
-            assertThat(UserContextHolder.getExplicit()).isEqualTo("admin");
+            // allowUserIdFromParams 默认 false：严禁被入参 {"userId":"admin"} 覆盖冒充，应继承外部或默认系统用户
+            assertThat(UserContextHolder.getExplicit()).isEqualTo("prev-user");
             return ExecuteResult.success();
         }
 
@@ -982,6 +1144,38 @@ class SnailJobContextAspectTest {
         public void clear() {
             events.clear();
             alertEvents.clear();
+        }
+    }
+
+    @Data
+    public static class SecurityProbeJobService {
+
+        private String capturedTraceId;
+        private String capturedUserId;
+        private String capturedTenantId;
+
+        @JobExecutor(name = "securityProbeParam")
+        @AtengSnailJob(tenantMode = JobTenantMode.PARAM)
+        public ExecuteResult captureContextParamJob(JobArgs args) {
+            this.capturedTraceId = MDC.get(SnailJobContextAspect.TRACE_ID_KEY);
+            this.capturedUserId = UserContextHolder.getExplicit();
+            this.capturedTenantId = TenantContextHolder.getTenantId();
+            return ExecuteResult.success();
+        }
+
+        @JobExecutor(name = "securityProbeDto")
+        @AtengSnailJob(tenantMode = JobTenantMode.PARAM)
+        public ExecuteResult captureDtoParamJob(JobArgs args, OrderTaskDto dto) {
+            this.capturedTraceId = MDC.get(SnailJobContextAspect.TRACE_ID_KEY);
+            this.capturedUserId = UserContextHolder.getExplicit();
+            this.capturedTenantId = TenantContextHolder.getTenantId();
+            return ExecuteResult.success();
+        }
+
+        public void reset() {
+            this.capturedTraceId = null;
+            this.capturedUserId = null;
+            this.capturedTenantId = null;
         }
     }
 }

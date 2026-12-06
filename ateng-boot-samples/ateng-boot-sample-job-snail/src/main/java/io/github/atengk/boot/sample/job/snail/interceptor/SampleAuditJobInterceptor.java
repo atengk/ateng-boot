@@ -1,14 +1,17 @@
 package io.github.atengk.boot.sample.job.snail.interceptor;
 
+import io.github.atengk.boot.core.context.UserContextHolder;
 import io.github.atengk.boot.job.snail.interceptor.SnailJobExecutionContext;
 import io.github.atengk.boot.job.snail.interceptor.SnailJobInterceptor;
 import lombok.extern.slf4j.Slf4j;
+import org.slf4j.MDC;
 import org.springframework.core.annotation.Order;
 import org.springframework.stereotype.Component;
 
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * 样例调度生命周期审计与金丝雀灰度拦截器
@@ -33,10 +36,14 @@ public class SampleAuditJobInterceptor implements SnailJobInterceptor {
     private final AtomicInteger afterCompletionCount = new AtomicInteger(0);
     private final AtomicInteger canaryBypassCount = new AtomicInteger(0);
     private final Map<String, Long> executionDurationMap = new ConcurrentHashMap<>();
+    private final AtomicReference<String> lastObservedUser = new AtomicReference<>();
+    private final AtomicReference<String> lastObservedTraceId = new AtomicReference<>();
 
     @Override
     public boolean preHandle(SnailJobExecutionContext context) {
         preHandleCount.incrementAndGet();
+        lastObservedUser.set(UserContextHolder.getExplicit());
+        lastObservedTraceId.set(MDC.get("traceId"));
         String jobName = context.getMetadata() != null ? context.getMetadata().getJobName() : "";
         Object[] args = context.getArgs();
 
@@ -103,11 +110,21 @@ public class SampleAuditJobInterceptor implements SnailJobInterceptor {
         return executionDurationMap.get(jobName);
     }
 
+    public String getLastObservedUser() {
+        return lastObservedUser.get();
+    }
+
+    public String getLastObservedTraceId() {
+        return lastObservedTraceId.get();
+    }
+
     public void reset() {
         preHandleCount.set(0);
         postHandleCount.set(0);
         afterCompletionCount.set(0);
         canaryBypassCount.set(0);
         executionDurationMap.clear();
+        lastObservedUser.set(null);
+        lastObservedTraceId.set(null);
     }
 }

@@ -27,9 +27,9 @@ public class SnailJobProperties {
     private boolean enabled = true;
 
     /**
-     * SnailJob 服务端通信地址（支持 host:port 格式，集群节点支持逗号分隔，如 "127.0.0.1:17888"）
+     * SnailJob 服务端通信地址（支持 host:port 格式，集群节点支持逗号分隔；留空时不激活远程客户端与探针，建议生产集群配置 LB/Service 域名）
      */
-    private String server = "127.0.0.1:17888";
+    private String server = "";
 
     /**
      * 客户端命名组标识（留空时默认取 spring.application.name）
@@ -37,14 +37,14 @@ public class SnailJobProperties {
     private String group = "";
 
     /**
-     * SnailJob 命名空间唯一标识
+     * SnailJob 命名空间唯一标识（留空时不覆盖原生 snail-job.namespace 与官方默认值 764d604ec6fc45f68cd92514c40e9e1a）
      */
-    private String namespace = "default";
+    private String namespace = "";
 
     /**
-     * SnailJob 客户端通信访问令牌
+     * SnailJob 客户端通信访问令牌（留空时不覆盖原生 snail-job.token 与官方默认值）
      */
-    private String token = "default_token";
+    private String token = "";
 
     /**
      * 客户端本地 RPC 通信端口
@@ -156,6 +156,26 @@ public class SnailJobProperties {
          * 方法级本地退避重试默认间隔（当 {@code @AtengSnailJob#retryInterval()} 留空时生效，默认 1s）
          */
         private Duration defaultRetryInterval = Duration.ofSeconds(1);
+
+        /**
+         * 是否允许从任务调度入参提取上下文并覆盖当前线程上下文字段的总开关（默认 true；设为 false 可彻底禁用入参覆盖）
+         */
+        private boolean allowContextOverrideFromParams = true;
+
+        /**
+         * 是否允许从任务入参提取 {@code traceId} 写入 MDC（仅在总开关开启时生效，默认 true）
+         */
+        private boolean allowTraceIdFromParams = true;
+
+        /**
+         * 是否允许从任务入参提取 {@code userId}/{@code user} 覆盖操作人上下文（默认 false，防止入参伪造操作身份）
+         */
+        private boolean allowUserIdFromParams = false;
+
+        /**
+         * 是否允许在 {@code JobTenantMode.PARAM} 模式下从任务入参提取 {@code tenantId}（仅在总开关开启时生效，默认 true）
+         */
+        private boolean allowTenantIdFromParams = true;
     }
 
     /**
