@@ -3,7 +3,10 @@ package io.github.atengk.boot.openapi.group;
 import cn.dev33.satoken.annotation.SaIgnore;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import io.github.atengk.boot.core.util.SpringUtil;
 import io.github.atengk.boot.openapi.customizer.ResultCodeDictionaryCustomizer;
+import io.github.atengk.boot.openapi.export.OpenApiExportHelper;
+import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -12,6 +15,7 @@ import org.springframework.boot.autoconfigure.EnableAutoConfiguration;
 import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.context.annotation.Import;
+import org.springframework.test.annotation.DirtiesContext;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.MvcResult;
 import org.springframework.web.bind.annotation.GetMapping;
@@ -49,8 +53,15 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
         }
 )
 @AutoConfigureMockMvc
+@DirtiesContext(classMode = DirtiesContext.ClassMode.AFTER_CLASS)
 @DisplayName("GroupedOpenApi 多分组全局 Customizer 端到端集成测试")
 class GroupedOpenApiGlobalCustomizerIntegrationTest {
+
+    @AfterAll
+    static void cleanUpStaticContext() {
+        OpenApiExportHelper.setInstance(null);
+        SpringUtil.clear();
+    }
 
     @Autowired
     private MockMvc mockMvc;

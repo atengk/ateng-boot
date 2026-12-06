@@ -4,6 +4,7 @@ import io.github.atengk.boot.core.util.SpringUtil;
 import io.swagger.v3.oas.models.OpenAPI;
 import io.swagger.v3.oas.models.info.Info;
 import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -37,6 +38,7 @@ import static org.mockito.Mockito.when;
 @DisplayName("OpenAPI 离线契约导出门面 (OpenApiExportHelper) 单元测试")
 class OpenApiExportHelperTest {
 
+    @BeforeEach
     @AfterEach
     void tearDown() {
         OpenApiExportHelper.setInstance(null);
