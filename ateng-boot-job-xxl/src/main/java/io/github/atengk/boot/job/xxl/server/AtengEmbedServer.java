@@ -20,12 +20,13 @@ import io.netty.handler.codec.http.HttpServerCodec;
 import io.netty.handler.timeout.IdleStateHandler;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.util.StringUtils;
 
+import java.time.Duration;
+import java.util.List;
 import java.util.concurrent.LinkedBlockingQueue;
-import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BooleanSupplier;
 
 /**
@@ -42,11 +43,60 @@ public class AtengEmbedServer {
     private static final Logger log = LoggerFactory.getLogger(AtengEmbedServer.class);
 
     private final ExecutorBiz executorBiz = new ExecutorBizImpl();
+    private final XxlJobProperties defaultProperties;
 
-    private Thread serverThread;
+    private volatile Thread serverThread;
     private EventLoopGroup bossGroup;
     private EventLoopGroup workerGroup;
-    private ThreadPoolExecutor bizThreadPool;
+    private volatile ThreadPoolExecutor bizThreadPool;
+
+    public AtengEmbedServer() {
+        this(new XxlJobProperties());
+    }
+
+    public AtengEmbedServer(XxlJobProperties properties) {
+        this.defaultProperties = properties != null ? properties : new XxlJobProperties();
+    }
+
+    /**
+     * 创建受 {@link XxlJobProperties} 参数化与边界钳位约束的 Netty 业务处理线程池
+     *
+     * @param properties 配置属性
+     * @return 构建完成的 ThreadPoolExecutor
+     */
+    public static ThreadPoolExecutor createBizThreadPool(XxlJobProperties properties) {
+        XxlJobProperties props = properties != null ? properties : new XxlJobProperties();
+        int corePoolSize = Math.max(1, props.getBizThreadCorePoolSize());
+        int maxPoolSize = Math.max(corePoolSize, props.getBizThreadMaxPoolSize());
+        int queueCapacity = Math.max(1, props.getBizThreadQueueCapacity());
+        Duration keepAlive = props.getBizThreadKeepAlive();
+        // 非正数 Duration 安全钳位为 1000ms (1s)，正值保留毫秒级精度
+        long keepAliveMillis = (keepAlive == null || keepAlive.isNegative() || keepAlive.isZero())
+                ? 1000L
+                : Math.max(1L, keepAlive.toMillis());
+
+        ThreadPoolExecutor pool = new ThreadPoolExecutor(
+                corePoolSize,
+                maxPoolSize,
+                keepAliveMillis,
+                TimeUnit.MILLISECONDS,
+                new LinkedBlockingQueue<>(queueCapacity),
+                new NamedThreadFactory("xxl-job-biz-worker", false),
+                (r, exec) -> {
+                    throw new RuntimeException("xxl-job, AtengEmbedServer bizThreadPool is EXHAUSTED!");
+                });
+        pool.allowCoreThreadTimeOut(props.isBizThreadAllowCoreTimeout());
+        return pool;
+    }
+
+    /**
+     * 获取当前内嵌服务端持有的 Netty 业务处理线程池
+     *
+     * @return 业务线程池（未启动时返回 null）
+     */
+    public ThreadPoolExecutor getBizThreadPool() {
+        return bizThreadPool;
+    }
 
     /**
      * 启动加固型 Netty 服务端
@@ -56,16 +106,11 @@ public class AtengEmbedServer {
      * @param isDrainingSupplier 平滑排空状态探测
      */
     public void start(XxlJobExecutor executor, XxlJobProperties properties, BooleanSupplier isDrainingSupplier) {
-        this.bizThreadPool = new ThreadPoolExecutor(
-                0,
-                200,
-                60L,
-                TimeUnit.SECONDS,
-                new LinkedBlockingQueue<>(2000),
-                new NamedThreadFactory("xxl-job-biz-worker", false),
-                (r, exec) -> {
-                    throw new RuntimeException("xxl-job, AtengEmbedServer bizThreadPool is EXHAUSTED!");
-                });
+        if (this.serverThread != null && this.serverThread.isAlive()) {
+            throw new IllegalStateException("AtengEmbedServer 已处于运行状态，严禁重复启动");
+        }
+        XxlJobProperties effectiveProps = properties != null ? properties : this.defaultProperties;
+        this.bizThreadPool = createBizThreadPool(effectiveProps);
 
         java.util.concurrent.CountDownLatch startLatch = new java.util.concurrent.CountDownLatch(1);
         java.util.concurrent.atomic.AtomicReference<Throwable> startError = new java.util.concurrent.atomic.AtomicReference<>();
@@ -86,8 +131,10 @@ public class AtengEmbedServer {
                                         .addLast(new HttpServerCodec())
                                         .addLast(new HttpObjectAggregator(5 * 1024 * 1024))
                                         .addLast(new XxlJobFirewallInboundHandler(
-                                                properties != null ? properties.getCidrWhitelist() : null,
-                                                properties != null ? properties.getAccessToken() : executor.getAccessToken(),
+                                                effectiveProps != null ? effectiveProps.getCidrWhitelist() : null,
+                                                (effectiveProps != null && StringUtils.hasText(effectiveProps.getAccessToken()))
+                                                        ? effectiveProps.getAccessToken()
+                                                        : executor.getAccessToken(),
                                                 isDrainingSupplier
                                         ))
                                         .addLast(new EmbedHttpServerHandler(executorBiz, executor, bizThreadPool));
@@ -155,6 +202,10 @@ public class AtengEmbedServer {
             }
         }
 
+        this.serverThread = null;
+        this.bossGroup = null;
+        this.workerGroup = null;
+        this.bizThreadPool = null;
         log.info(">>>>>>>>>>> ateng-boot xxl-job remoting server destroy success.");
     }
 

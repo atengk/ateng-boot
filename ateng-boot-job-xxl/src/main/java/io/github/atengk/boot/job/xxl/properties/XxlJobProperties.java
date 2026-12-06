@@ -137,4 +137,79 @@ public class XxlJobProperties {
      */
     private int progressLogInterval = 5000;
 
+    /**
+     * 是否开启 GLUE 在线脚本执行能力（默认 false 以防范 RCE 风险；确需控制台动态脚本能力可显式开启）
+     */
+    private boolean glueEnabled = false;
+
+    /**
+     * 是否允许从调度入参或方法参数提取上下文并覆盖当前线程上下文的总开关（默认 true；设为 false 时彻底阻断入参覆盖）
+     */
+    private boolean allowContextOverrideFromParams = true;
+
+    /**
+     * 是否允许从调度入参提取 {@code traceId} 写入 MDC（受总开关控制，默认 true）
+     */
+    private boolean allowTraceIdFromParams = true;
+
+    /**
+     * 是否允许从调度入参提取 {@code userId} / {@code user} 覆盖操作人上下文（默认 false，防止入参伪造操作身份）
+     */
+    private boolean allowUserIdFromParams = false;
+
+    /**
+     * 是否允许在 {@code JobTenantMode.PARAM} 模式下从调度入参或 DTO 提取 {@code tenantId}（受总开关控制，默认 true）
+     */
+    private boolean allowTenantIdFromParams = true;
+
+    /**
+     * 是否允许将无键名的纯文本单串入参（如 {@code "10001"}）兜底视作租户 ID（默认 false，防止 {@code "daily"} 等普通业务入参误污染租户）
+     */
+    private boolean allowBareTenantParam = false;
+
+    /**
+     * 内嵌 Netty 业务线程池核心线程数（默认 16，防止 core=0 退化为 2000 队列满才扩容）
+     */
+    private int bizThreadCorePoolSize = 16;
+
+    /**
+     * 内嵌 Netty 业务线程池最大线程数（默认 200）
+     */
+    private int bizThreadMaxPoolSize = 200;
+
+    /**
+     * 内嵌 Netty 业务线程池有界阻塞队列容量（默认 2000）
+     */
+    private int bizThreadQueueCapacity = 2000;
+
+    /**
+     * 内嵌 Netty 业务线程池空闲线程存活回收超时时长（默认 60s）
+     */
+    private Duration bizThreadKeepAlive = Duration.ofSeconds(60);
+
+    /**
+     * 是否允许内嵌 Netty 业务线程池核心线程在空闲后超时回收（默认 true，兼顾并发与低闲时内存占用）
+     */
+    private boolean bizThreadAllowCoreTimeout = true;
+
+    /**
+     * Micrometer 指标 {@code ateng.job.xxl.execution} 是否携带高基数 {@code tenant} 标签（默认 false 防时序基数爆炸）
+     */
+    private boolean metricsIncludeTenantTag = false;
+
+    /**
+     * Micrometer 本地 {@code Timer} 缓存最大条目上限（默认 1024，超限后聚合至 {@code _overflow_} 溢出桶）
+     */
+    private int metricsMaxCacheSize = 1024;
+
+    /**
+     * 是否装配 Actuator {@code /actuator/xxljobs} 运维管控端点（默认 true，随有效调度地址条件装配）
+     */
+    private boolean endpointEnabled = true;
+
+    /**
+     * 是否允许通过 {@code /actuator/xxljobs} 端点执行 pause / resume / trigger 等写操作（默认 false 防止未鉴权写风险）
+     */
+    private boolean endpointWriteEnabled = false;
+
 }

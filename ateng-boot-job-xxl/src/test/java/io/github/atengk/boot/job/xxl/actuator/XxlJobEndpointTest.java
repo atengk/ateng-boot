@@ -32,6 +32,7 @@ class XxlJobEndpointTest {
         properties.setPort(9999);
         properties.setEnabled(true);
         properties.setAdminAddresses("http://127.0.0.1:8080/xxl-job-admin");
+        properties.setEndpointWriteEnabled(true);
         endpoint = new XxlJobEndpoint(properties, governor);
     }
 
@@ -49,6 +50,7 @@ class XxlJobEndpointTest {
         assertThat(result.get("appname")).isEqualTo("demo-executor");
         assertThat(result.get("port")).isEqualTo(9999);
         assertThat(result.get("enabled")).isEqualTo(true);
+        assertThat(result.get("writeEnabled")).isEqualTo(true);
         assertThat(result.get("pausedCount")).isEqualTo(1);
 
         @SuppressWarnings("unchecked")
@@ -113,5 +115,25 @@ class XxlJobEndpointTest {
         Map<String, Object> operateResult = rawEndpoint.operateJob("anyJob", "pause");
         assertThat(operateResult.get("success")).isEqualTo(false);
         assertThat(operateResult.get("message")).toString().contains("JobRuntimeGovernor 未装配");
+    }
+
+    @Test
+    @DisplayName("测试写操作门控：默认 endpointWriteEnabled=false 时拒绝 operateJob / triggerJob 并返回 FORBIDDEN")
+    void testWriteOperationForbiddenByDefault() {
+        XxlJobProperties defaultProps = new XxlJobProperties();
+        defaultProps.setAppname("demo-executor");
+        defaultProps.setAdminAddresses("http://127.0.0.1:8080/xxl-job-admin");
+        XxlJobEndpoint lockedEndpoint = new XxlJobEndpoint(defaultProps, governor);
+
+        assertThat(lockedEndpoint.listJobs().get("writeEnabled")).isEqualTo(false);
+
+        Map<String, Object> pauseBlocked = lockedEndpoint.operateJob("demoJob", "pause");
+        assertThat(pauseBlocked.get("success")).isEqualTo(false);
+        assertThat(pauseBlocked.get("status")).isEqualTo("FORBIDDEN");
+        assertThat(governor.isPaused("demoJob")).isFalse();
+
+        Map<String, Object> triggerBlocked = lockedEndpoint.triggerJob("demoJob", "p1", 0, 1, null);
+        assertThat(triggerBlocked.get("success")).isEqualTo(false);
+        assertThat(triggerBlocked.get("status")).isEqualTo("FORBIDDEN");
     }
 }

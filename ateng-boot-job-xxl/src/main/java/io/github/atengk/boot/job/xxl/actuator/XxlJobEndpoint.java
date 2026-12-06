@@ -61,6 +61,7 @@ public class XxlJobEndpoint {
         result.put("appname", properties.getAppname());
         result.put("port", properties.getPort());
         result.put("enabled", properties.isEnabled());
+        result.put("writeEnabled", properties.isEndpointWriteEnabled());
         result.put("adminAddresses", properties.getAdminAddresses());
 
         Set<String> handlers = XxlJobTestHelper.getLoadedHandlers().keySet();
@@ -141,6 +142,10 @@ public class XxlJobEndpoint {
     public Map<String, Object> operateJob(
             @Selector String handler,
             @Selector String action) {
+        if (!properties.isEndpointWriteEnabled()) {
+            return forbiddenWriteResponse(handler, action);
+        }
+
         Map<String, Object> response = new LinkedHashMap<>();
         response.put("handler", handler);
         response.put("action", action);
@@ -185,6 +190,9 @@ public class XxlJobEndpoint {
             @Nullable Integer shardIndex,
             @Nullable Integer shardTotal,
             @Nullable String tenantId) {
+        if (!properties.isEndpointWriteEnabled()) {
+            return forbiddenWriteResponse(handler, "trigger");
+        }
 
         int idx = shardIndex != null ? shardIndex : 0;
         int total = shardTotal != null ? shardTotal : 1;
@@ -200,6 +208,18 @@ public class XxlJobEndpoint {
         if (testResult.throwable() != null) {
             response.put("error", testResult.throwable().getMessage());
         }
+        return response;
+    }
+
+    private Map<String, Object> forbiddenWriteResponse(String handler, String action) {
+        Map<String, Object> response = new LinkedHashMap<>();
+        response.put("handler", handler);
+        if (action != null) {
+            response.put("action", action);
+        }
+        response.put("success", false);
+        response.put("status", "FORBIDDEN");
+        response.put("message", "XxlJobEndpoint 写操作默认关闭，如需启用请配置 ateng.boot.job.xxl.endpoint-write-enabled=true");
         return response;
     }
 }

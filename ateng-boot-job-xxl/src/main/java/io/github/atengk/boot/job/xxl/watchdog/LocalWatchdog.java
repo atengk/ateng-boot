@@ -1,5 +1,6 @@
 package io.github.atengk.boot.job.xxl.watchdog;
 
+import com.xxl.job.core.context.XxlJobContext;
 import com.xxl.job.core.context.XxlJobHelper;
 import io.github.atengk.boot.job.xxl.event.JobTimeoutEvent;
 import io.netty.util.HashedWheelTimer;
@@ -40,13 +41,19 @@ public class LocalWatchdog implements DisposableBean {
 
     public LocalWatchdog(ApplicationEventPublisher eventPublisher, ThreadFactory threadFactory) {
         this.eventPublisher = eventPublisher;
-        ThreadFactory factory = (threadFactory != null) ? threadFactory : new CustomizableThreadFactory("ateng-job-watchdog-");
+        ThreadFactory baseFactory = (threadFactory != null) ? threadFactory : new CustomizableThreadFactory("ateng-job-watchdog-");
+        // 包装线程工厂并在构造期预启动，防止 XxlJobContext (InheritableThreadLocal) 从首个构造/调度线程泄露进时间轮线程
+        ThreadFactory cleanFactory = runnable -> baseFactory.newThread(() -> {
+            XxlJobContext.setXxlJobContext(null);
+            runnable.run();
+        });
         // 刻度步长 50ms，512 个槽位的时间轮，具备极低 CPU 占用与精准超时检测
-        this.timer = new HashedWheelTimer(factory, 50, TimeUnit.MILLISECONDS, 512);
+        this.timer = new HashedWheelTimer(cleanFactory, 50, TimeUnit.MILLISECONDS, 512);
+        this.timer.start();
     }
 
     /**
-     * 开启超时看门狗监听
+     * 开启超时看门狗监听（自动捕获当前调用线程上的 {@link XxlJobContext}）
      *
      * @param workerThread 正在执行任务的工作线程
      * @param timeout      本地硬超时阈值
@@ -54,6 +61,23 @@ public class LocalWatchdog implements DisposableBean {
      * @return 监听会话句柄
      */
     public WatchdogSession startWatch(Thread workerThread, Duration timeout, JobExecutionMetadata metadata) {
+        return startWatch(workerThread, timeout, metadata, XxlJobContext.getXxlJobContext());
+    }
+
+    /**
+     * 开启超时看门狗监听并显式捕获工作线程 {@link XxlJobContext}，用于时间轮回调线程安全透传并还原控制台超时状态与日志
+     *
+     * @param workerThread 正在执行任务的工作线程
+     * @param timeout      本地硬超时阈值
+     * @param metadata     任务执行元数据
+     * @param jobContext   已绑定至工作线程的任务上下文（可为 null）
+     * @return 监听会话句柄
+     */
+    public WatchdogSession startWatch(
+            Thread workerThread,
+            Duration timeout,
+            JobExecutionMetadata metadata,
+            XxlJobContext jobContext) {
         Objects.requireNonNull(workerThread, "workerThread 不能为空");
         if (timeout == null || timeout.isZero() || timeout.isNegative()) {
             return WatchdogSession.NOOP;
@@ -61,6 +85,7 @@ public class LocalWatchdog implements DisposableBean {
 
         Instant startTime = Instant.now();
         WatchdogSession session = new WatchdogSession();
+        XxlJobContext capturedContext = jobContext;
 
         Timeout timeoutHandle = timer.newTimeout(t -> {
             session.markTimedOut();
@@ -90,14 +115,20 @@ public class LocalWatchdog implements DisposableBean {
                 }
             }
 
-            // 2. 结构化记录超时日志至 XXL-Job 控制台
+            // 2. 在时间轮线程确定性绑定当前任务上下文 (包括 null 隔离)，确保不串染任何前序或继承上下文
+            XxlJobContext previousTimerContext = XxlJobContext.getXxlJobContext();
+            XxlJobContext.setXxlJobContext(capturedContext);
             try {
-                XxlJobHelper.handleTimeout("任务执行本地硬超时 (阈值: " + timeout + ")");
-                XxlJobHelper.log("<br><font color=\"red\">----------- [LOCAL-WATCHDOG] 任务执行本地硬超时 (耗时: " +
-                        elapsed.toMillis() + "ms, 阈值: " + timeout.toMillis() + "ms)，工作线程 [" +
-                        workerThread.getName() + "] 已被强中断！ -----------</font>");
+                if (capturedContext != null) {
+                    XxlJobHelper.handleTimeout("任务执行本地硬超时 (阈值: " + timeout + ")");
+                    XxlJobHelper.log("<br><font color=\"red\">----------- [LOCAL-WATCHDOG] 任务执行本地硬超时 (耗时: " +
+                            elapsed.toMillis() + "ms, 阈值: " + timeout.toMillis() + "ms)，工作线程 [" +
+                            workerThread.getName() + "] 已被强中断！ -----------</font>");
+                }
             } catch (Throwable ex) {
                 log.debug("记录 XXL-Job 超时控制台日志异常 (可能处于离线测试): {}", ex.getMessage());
+            } finally {
+                XxlJobContext.setXxlJobContext(previousTimerContext);
             }
 
             // 3. 确定性强中断工作线程

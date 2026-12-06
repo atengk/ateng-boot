@@ -99,7 +99,7 @@ public class AtengXxlJobSpringExecutor extends XxlJobSpringExecutor implements S
     }
 
     private final XxlJobProperties properties;
-    private final AtengEmbedServer atengEmbedServer = new AtengEmbedServer();
+    private final AtengEmbedServer atengEmbedServer;
 
     private final AtomicBoolean handlersScanned = new AtomicBoolean(false);
     private final AtomicBoolean running = new AtomicBoolean(false);
@@ -133,7 +133,9 @@ public class AtengXxlJobSpringExecutor extends XxlJobSpringExecutor implements S
      */
     public AtengXxlJobSpringExecutor(XxlJobProperties properties, TaskScheduler taskScheduler) {
         this.properties = properties != null ? properties : new XxlJobProperties();
+        this.atengEmbedServer = new AtengEmbedServer(this.properties);
         this.taskScheduler = taskScheduler;
+        setGlueEnabled(this.properties.isGlueEnabled());
     }
 
     /**
@@ -143,6 +145,46 @@ public class AtengXxlJobSpringExecutor extends XxlJobSpringExecutor implements S
      */
     public TaskScheduler getTaskScheduler() {
         return this.taskScheduler;
+    }
+
+    /**
+     * 检查 {@link AtengXxlJobSpringExecutor} 与底层 {@code xxl-job-core} 对接的全部反射字段与方法是否就绪
+     *
+     * @return 缺失绑定名称列表（正常兼容应为空列表）
+     */
+    public static List<String> getMissingReflectionBindings() {
+        List<String> missing = new ArrayList<>();
+        if (JOB_THREAD_REPOSITORY_FIELD == null) {
+            missing.add("XxlJobExecutor.jobThreadRepository");
+        }
+        if (CLEAN_HELPER_FIELD == null) {
+            missing.add("XxlJobExecutor.jobLogFileCleanThreadHelper");
+        }
+        if (CALLBACK_HELPER_FIELD == null) {
+            missing.add("XxlJobExecutor.triggerCallbackThreadHelper");
+        }
+        if (REGISTRY_HELPER_FIELD == null) {
+            missing.add("XxlJobExecutor.executorRegistryThreadHelper");
+        }
+        if (SINGLETON_INSTANCE_FIELD == null) {
+            missing.add("XxlJobExecutor.xxlJobExecutor");
+        }
+        if (EXCLUDED_PACKAGE_FIELD == null) {
+            missing.add("XxlJobSpringExecutor.excludedPackage");
+        }
+        if (METHOD_HANDLER_TARGET_FIELD == null) {
+            missing.add("MethodJobHandler.target");
+        }
+        if (METHOD_HANDLER_METHOD_FIELD == null) {
+            missing.add("MethodJobHandler.method");
+        }
+        if (INIT_ADMIN_BIZ_LIST_METHOD == null) {
+            missing.add("XxlJobExecutor.initAdminBizList()");
+        }
+        if (SCAN_JOB_HANDLER_METHOD == null) {
+            missing.add("XxlJobSpringExecutor.scanJobHandlerMethod(ApplicationContext)");
+        }
+        return java.util.Collections.unmodifiableList(missing);
     }
 
     /**

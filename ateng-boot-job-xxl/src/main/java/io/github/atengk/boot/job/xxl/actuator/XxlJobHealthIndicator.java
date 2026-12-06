@@ -43,7 +43,7 @@ public class XxlJobHealthIndicator implements HealthIndicator {
         }
 
         if (!StringUtils.hasText(properties.getAdminAddresses())) {
-            return Health.unknown()
+            return Health.up()
                     .withDetail("status", "BYPASSED")
                     .withDetail("message", "未配置调度中心地址 ('ateng.boot.job.xxl.admin-addresses')，处于静默旁路模式")
                     .build();

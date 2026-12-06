@@ -17,6 +17,7 @@
 | **声明式增强** | 方法级告警开关 | `@AtengXxlJob.alertEnabled` | `alert-enabled` | `boolean alertEnabled()`，方法级精细化静音开关，默认 true | `XxlJobAlertAggregatorTest` / `OrderReconciliationJobHandler` |
 | **声明式增强** | 方法级失败抑制阈值 | `@AtengXxlJob.alertSuppressThreshold` | `alert-suppress-threshold` | `int alertSuppressThreshold()`，方法级连续失败告警触发阈值（-1 表示继承全局配置） | `XxlJobAlertAggregatorTest` / `OrderReconciliationJobHandler` |
 | **参数防卫校验** | JSR-303 快速失败 | 方法形参声明 `@Valid` | - | 切面自动将调度 JSON 入参反序列化为形参强类型 DTO 并执行 JSR-303 防卫与 Fail-Fast 阻断 | `XxlJobContextAspectTest` / `ParamValidationJobHandler` |
+| **参数防卫校验** | 入参上下文安全防卫 | `XxlJobContextAspect.sanitizeContextValue` | `allow-context-override-from-params`<br>`allow-trace-id-from-params`<br>`allow-user-id-from-params`<br>`allow-tenant-id-from-params`<br>`allow-bare-tenant-param` | 默认禁止入参覆写 `userId` 及将裸字符串误吞为 `tenantId`，并严格过滤 `\r`/`\n` CRLF 与 `"null"`/`"undefined"` 字面量 | `XxlJobContextAspectTest` / `SampleJobXxlIntegrationTest` |
 | **切面拦截责任链** | 任务执行切面拦截器 SPI | `XxlJobInterceptor` | - | 三阶段切面扩展点：`preHandle`、`postHandle`、`afterCompletion`，支持企业级灰度与审计 | `XxlJobInterceptorIntegrationTest` / `CanaryAuditJobInterceptor` |
 | **切面拦截责任链** | 灰度跳过优雅终止 | `XxlJobInterceptor.preHandle` | - | `boolean preHandle(XxlJobExecutionContext context)`，返回 false 时优雅终止并返回 200 SUCCESS 防告警风暴 | `XxlJobInterceptorIntegrationTest` / `CanaryAuditJobInterceptor` |
 | **切面拦截责任链** | 任务执行后置处理 | `XxlJobInterceptor.postHandle` | - | `void postHandle(XxlJobExecutionContext context, Object result)`，任务成功执行后调用 | `XxlJobInterceptorIntegrationTest` / `CanaryAuditJobInterceptor` |
@@ -26,7 +27,7 @@
 | **运行时治理** | 暂停任务处理器 | `JobRuntimeGovernor.pause` | - | `void pause(String handler)`，将指定任务加入内存静默名单，被调度触发时直接旁路跳过 | `JobRuntimeGovernorTest` / `XxlJobGovernorController` |
 | **运行时治理** | 恢复任务处理器 | `JobRuntimeGovernor.resume` | - | `void resume(String handler)`，将指定任务移出静默名单，恢复正常调度执行 | `JobRuntimeGovernorTest` / `XxlJobGovernorController` |
 | **运行时治理** | 静默状态判定与列表 | `JobRuntimeGovernor.isPaused` | - | `boolean isPaused(String handler)` 与 `Set<String> getPausedHandlers()` 查询当前节点静默清单 | `JobRuntimeGovernorTest` / `XxlJobGovernorController` |
-| **超时降级补偿** | 本地硬超时守护时间轮 | `LocalWatchdog` | `default-job-timeout` | 基于 Netty `HashedWheelTimer` 与受管线程工厂，超限强行中断工作线程并广播 `JobTimeoutEvent` | `LocalWatchdogTest` / `HistoryDataArchiveJobHandler` |
+| **超时降级补偿** | 本地硬超时守护时间轮 | `LocalWatchdog` | `default-job-timeout` | 基于 Netty `HashedWheelTimer` 与受管线程工厂，透传调度 `XxlJobContext` 写入红字超时日志、强行中断工作线程并广播 `JobTimeoutEvent` | `LocalWatchdogTest` / `HistoryDataArchiveJobHandler` |
 | **超时降级补偿** | 全局超时降级处理器 SPI | `JobTimeoutFallbackHandler` | - | `void onTimeout(JobExecutionMetadata metadata, Duration elapsed)`，全局超时异步补偿回调 | `LocalWatchdogTest` / `HistoryDataArchiveJobHandler` |
 | **超时降级补偿** | 任务超时领域事件 | `JobTimeoutEvent` | - | Spring 领域事件，携带 `jobId`、`jobHandler`、`timeout`、`elapsed` 耗时元数据 | `LocalWatchdogTest` |
 | **分片流式批处理** | 无状态策略派生视图 | `XxlShardingBatchTemplate` | `batch-size`<br>`progress-log-interval` | `withFailFast(boolean)` / `withProgressLogInterval(int)` 返回不可变派生视图，零单例串扰 | `BatchFailureHandlerIntegrationTest` / `ShardingBatchJobHandler` |
@@ -45,18 +46,19 @@
 | **ORM 流式扩展** | MyBatis-Plus 游标批处理 | `XxlMyBatisStreamingTemplate` | - | `executeStreaming(...)` / `executeStreamingParallel(...)`、协变 `withFailFast`/`withProgressLogInterval` 与 `BatchFailureHandler` SPI | `BatchFailureHandlerIntegrationTest` / `XxlShardingBatchTemplateTest` |
 | **OpenAPI 门面** | 调度任务生命周期管理 | `XxlJobAdminTemplate` | `admin-addresses`<br>`access-token` | `addJob`、`updateJob`、`startJob`、`stopJob`、`removeJob`、`triggerJob`，支持集群多节点故障转移 | `XxlJobAdminTemplateTest` / `XxlJobAdminController` |
 | **脱网极速调试** | 脱网单测手动触发 | `XxlJobTestHelper` | - | `trigger(handler, paramObject, shardIndex, shardTotal, tenantId)`，支持 POJO 自动序列化与 JSR-303 防卫 | `XxlJobTestHelperTest` / `XxlJobTriggerController` |
-| **运维端点** | 全量 Handler 状态清单 | `XxlJobEndpoint` | `enabled` | `GET /actuator/xxljobs`，列出已注册的 JobHandler 概览、执行器端口、元数据及静默状态 | `XxlJobEndpointTest` / `SampleJobXxlIntegrationTest` |
-| **运维端点** | 单 Handler 详情与诊断 | `XxlJobEndpoint` | `enabled` | `GET /actuator/xxljobs/{handler}`，查询指定 Handler 的反射元数据、目标类与当前静默状态 | `XxlJobEndpointTest` / `SampleJobXxlIntegrationTest` |
-| **运维端点** | 动态节点治理操作 | `XxlJobEndpoint` | `enabled` | `POST /actuator/xxljobs/{handler}/pause` 与 `/resume`，在线一键暂停与恢复单节点任务 | `XxlJobEndpointTest` / `XxlJobGovernorController` |
-| **运维端点** | 动态脱网运维触发 | `XxlJobEndpoint` | `enabled` | `POST /actuator/xxljobs/{handler}`，请求体传入 param 与分片参数，在线手动触发 | `XxlJobEndpointTest` / `SampleJobXxlIntegrationTest` |
-| **执行器加固** | 生产增强执行器 | `AtengXxlJobSpringExecutor` | `admin-addresses`<br>`appname`<br>`port`<br>`ip`<br>`address` | 继承官方执行器，装配三阶停机排空、CIDR 防火墙与端口冲突顺延自愈 | `AtengXxlJobSpringExecutorTest` / `SampleJobXxlApplication` |
+| **运维端点** | 全量 Handler 状态清单 | `XxlJobEndpoint` | `enabled`<br>`admin-addresses`<br>`endpoint-enabled`<br>`endpoint-write-enabled` | `GET /actuator/xxljobs`，列出已注册的 JobHandler 概览、执行器端口、元数据、静默状态及 `writeEnabled` 写操作开关 | `XxlJobEndpointTest` / `SampleJobXxlIntegrationTest` |
+| **运维端点** | 单 Handler 详情与诊断 | `XxlJobEndpoint` | `enabled`<br>`admin-addresses`<br>`endpoint-enabled` | `GET /actuator/xxljobs/{handler}`，查询指定 Handler 的反射元数据、目标类与当前静默状态 | `XxlJobEndpointTest` / `SampleJobXxlIntegrationTest` |
+| **运维端点** | 动态节点治理操作 | `XxlJobEndpoint` | `endpoint-write-enabled` | `POST /actuator/xxljobs/{handler}/pause` 与 `/resume`；默认写保护拒绝，开启后支持在线暂停与恢复单节点任务 | `XxlJobEndpointTest` / `XxlJobGovernorController` |
+| **运维端点** | 动态脱网运维触发 | `XxlJobEndpoint` | `endpoint-write-enabled` | `POST /actuator/xxljobs/{handler}`；默认写保护返回 `FORBIDDEN`，开启后允许传参在线手动触发 | `XxlJobEndpointTest` / `SampleJobXxlIntegrationTest` |
+| **执行器加固** | 生产增强执行器与 GLUE 禁用 | `AtengXxlJobSpringExecutor` | `admin-addresses`<br>`appname`<br>`port`<br>`ip`<br>`address`<br>`glue-enabled` | 继承官方执行器，装配三阶停机排空、CIDR 防火墙、端口顺延自愈、默认禁用 GLUE 远程代码执行与静态反射契约自检 `getMissingReflectionBindings()` | `AtengXxlJobSpringExecutorRegistrationTest` / `SampleJobXxlApplication` |
 | **执行器加固** | 优雅停机状态机 | `AtengXxlJobSpringExecutor.stop()` | `drain-timeout` | 阶段一主动注销（`registryRemove`）-> 阶段二轮询排空 -> 阶段三物理销毁 Netty | `AtengXxlJobSpringExecutorTest` |
+| **内嵌通信服务** | 独立业务线程池定制 | `AtengEmbedServer` | `biz-thread-core-pool-size`<br>`biz-thread-max-pool-size`<br>`biz-thread-queue-capacity`<br>`biz-thread-keep-alive`<br>`biz-thread-allow-core-timeout` | 内嵌 Netty 通信服务端，默认提升业务池至 `core=16`/`max=200`/`queue=2000` 并开启核心线程回收，消除官方 `corePoolSize=0` 瓶颈 | `AtengEmbedServerTest` |
 | **安全防火墙** | 入站 CIDR 白名单 | `XxlJobFirewallInboundHandler` | `cidr-whitelist` | 支持单个 IP 与 CIDR 掩码段（如 `192.168.0.0/16`），非白名单入站连接直接阻断 | `XxlJobFirewallInboundHandlerTest` / `AtengEmbedServerTest` |
 | **安全防火墙** | 令牌防空鉴权 | `XxlJobFirewallInboundHandler` | `access-token`<br>`require-access-token` | 校验调度请求头中的 AccessToken，支持启动期未配置令牌时 Fail-Fast 快速拦截 | `AtengXxlJobSecurityE2ETest` / `AtengXxlJobAutoConfigurationTest` |
 | **告警自愈** | 告警风暴抑制器 | `XxlJobAlertAggregator` | `alert-enabled`<br>`alert-suppress-duration`<br>`alert-suppress-threshold` | 聚合失败异常，首发立即告警 -> 抑制窗口内静默聚合为富文本摘要 -> 成功时自愈恢复 | `XxlJobAlertAggregatorTest` / `OrderReconciliationJobHandler` |
 | **告警自愈** | 告警领域事件 | `XxlJobAlertEvent` | - | Spring 标准领域事件，携带 `alertType` (`INITIAL_FAILURE` / `FAILURE_SUMMARY` / `RECOVERY`)、`failureCount`、`throwable` | `XxlJobAlertAggregatorTest` / `SampleJobXxlIntegrationTest` |
-| **健康探针** | 执行器健康状态检测 | `XxlJobHealthIndicator` | `enabled` | 暴露于 `/actuator/health`，优先读取执行器运行时顺延自愈端口与 IP，上报网络连通性 | `XxlJobEndpointTest` / `SampleJobXxlIntegrationTest` |
-| **监控度量** | Micrometer 核心指标 | `XxlJobMetricsBinder` | - | 发布 `ateng.job.xxl.execution` Timer 指标（Throughput、Failures、P50/P95/P99 分位数耗时） | `XxlJobEndpointTest` / `SampleJobXxlIntegrationTest` |
+| **健康探针** | 执行器健康状态检测 | `XxlJobHealthIndicator` | `enabled`<br>`admin-addresses` | 暴露于 `/actuator/health`，`admin-addresses` 缺省时不注册或运行时返回 `UP`（`status=BYPASSED`），有配置时探测执行器端口连通性 | `XxlJobActuatorAndMetricsTest` / `SampleJobXxlIntegrationTest` |
+| **监控度量** | Micrometer 核心指标 | `XxlJobMetricsBinder` | `metrics-include-tenant-tag`<br>`metrics-max-cache-size` | 发布 `ateng.job.xxl.execution` Timer 指标；默认省略高基数 `tenant` 标签并采用 `ReentrantLock` 有界缓存与 `_overflow_` 桶防膨胀 | `XxlJobActuatorAndMetricsTest` / `SampleJobXxlIntegrationTest` |
 | **日志镜像** | SLF4J 双写动态桥接 | `XxlJobLogbackAppenderRegistrar` | `log-mirror-enabled` | 自动向 Logback Root Logger 挂载动态 Appender，在调度线程将日志镜像至调度中心 | `XxlJobLogbackAppenderRegistrarTest` / `SystemWarmupJobHandler` |
 | **日志治理** | 受管历史日志安全清理 | `AtengJobLogFileCleanHelper` | `log-path`<br>`log-retention-days` | 优先托管至外部 `TaskScheduler`/`ScheduledExecutorService`（停机仅取消自身任务不误关），缺省回退自持有 `ThreadPoolTaskScheduler` | `AtengJobLogFileCleanHelperTest` |
 | **执行器注解对齐** | 注解元信息共享解析器 | `AtengXxlJobAnnotationHelper` | - | `resolveHandlerName`、`shouldRegisterAtengHandler`、`resolveLifecycleMethod` 统一扫描、测试与切面命名 | `AtengXxlJobSpringExecutorRegistrationTest` |
@@ -64,7 +66,7 @@
 | **执行器加固** | 端口冲突顺延解析器 | `XxlJobPortResolver` | `port`<br>`port-detection-max-retry` | 绑定冲突时以步长 1 自动向上顺延探测空闲端口，防单机多实例启动冲突 | `XxlJobPortResolverTest` |
 | **执行器加固** | 网卡/容器 IP 探测器 | `ContainerIpDetector` | `ip` | 过滤虚拟/回环网卡，精准识别物理网卡或容器 POD 真实可路由 IP | `ContainerIpDetectorTest` |
 | **上下文传播** | 调度上下文异步全链路传播 | `XxlJobContextSnapshotProvider` | - | 实现 `AsyncContextSnapshotProvider` SPI，治理 `InheritableThreadLocal` 跨池浅拷贝污染 | `XxlJobContextSnapshotProviderTest` |
-| **自动装配** | 模块自动装配入口 | `AtengXxlJobAutoConfiguration` | `enabled` | Spring Boot 3 标准自动装配，透传全局 `BatchFailureHandler` 与受管 `TaskScheduler` 并标配完整缺省守卫 | `AtengXxlJobAutoConfigurationTest` |
+| **自动装配** | 模块自动装配入口与双条件守卫 | `AtengXxlJobAutoConfiguration`<br>`XxlJobConfiguredCondition`<br>`XxlJobAdminConfiguredCondition` | `enabled`<br>`admin-addresses` | 类级 `XxlJobConfiguredCondition` 实现零配置静默待命；仅显式配置 `enabled=true`（无 `admin-addresses`）时激活本地切面、模板与看门狗；`admin-addresses` 就绪后方激活执行器、Logback、探针与运维端点 | `AtengXxlJobAutoConfigurationTest` |
 
 ---
 
@@ -186,7 +188,7 @@ sequenceDiagram
     Admin-->>Executor: 注销成功，停止向本节点派发新任务
     
     Note over Executor,Tasks: 阶段二：轮询排空
-    loop 每 500ms 检查活跃任务数 (最大等待 drain-timeout=30s)
+    loop 每 200ms 检查活跃任务数 (最大等待 drain-timeout=30s)
         Executor->>Tasks: 检测当前正在执行的任务数
         alt 活跃任务清零
             Tasks-->>Executor: activeCount == 0 (排空完毕)
@@ -216,7 +218,7 @@ flowchart TD
     B --> C["注入无锁 32 位 MDC traceId"]
     B --> D{"解析 JobTenantMode"}
     D -->|IGNORE| E["标记 TenantContextHolder.setIgnoreTenant(true)"]
-    D -->|PARAM| F["从入参 JSON 提取 tenantId 注入 TenantContextHolder"]
+    D -->|PARAM| F["受控开关校验后提取并清洗 tenantId 注入 TenantContextHolder"]
     D -->|ITERATE| G["托管给 TenantJobTemplate 进行全租户沙箱遍历"]
     E & F & G --> H["挂载本地硬看门狗 LocalWatchdog 时间轮"]
     H --> I["执行业务任务方法"]
@@ -241,6 +243,11 @@ ateng:
         context-aspect-enabled: true                       # 是否启用调度任务执行切面 (默认 true)
         default-job-timeout: 1h                            # 默认任务看门狗硬超时阈值 (默认 1 小时)
         managed-pool-enabled: false                        # 是否将调度方法提交至 Core 受管异步线程池
+        allow-context-override-from-params: true           # 是否允许从入参反解析链路与租户上下文 (总开关)
+        allow-trace-id-from-params: true                   # 是否允许从入参提取 traceId
+        allow-user-id-from-params: false                   # 默认禁止入参覆写操作人 userId (防伪造身份)
+        allow-tenant-id-from-params: true                  # 是否允许从结构化 JSON/DTO 提取 tenantId
+        allow-bare-tenant-param: false                     # 默认禁止将裸纯文本入参直接当作 tenantId
 ```
 
 #### 实战业务代码 (`SystemWarmupJobHandler`)
@@ -276,8 +283,8 @@ public class SystemWarmupJobHandler {
 ```
 
 #### 核心机制与边界防御
-- **四维上下文注入**：切面在方法执行前自动生成 32 位无锁 UUID 作为 MDC `traceId`，使调度日志与下游微服务 RPC / MQ 具备全链路可观测性；
-- **异步安全与严格清理**：当配置 `managed-pool-enabled: true` 时，任务被提交至 Core 受管线程池执行；切面在 `finally` 块中无条件执行 `MDC.remove("traceId")` 与上下文清理，彻底杜绝线程复用引发的上下文串染。
+- **四维上下文注入与安全防卫**：切面在方法执行前默认生成 32 位无锁 UUID 作为 MDC `traceId`，并通过安全策略开关精细控制从调度参数反解析上下文覆盖（默认关闭 `allow-user-id-from-params` 防伪造操作人与关闭 `allow-bare-tenant-param` 防裸字符串租户越权，开启 `allow-context-override-from-params` / `allow-trace-id-from-params` / `allow-tenant-id-from-params` 并严格拦截 `\r`/`\n` CRLF 注入及 `"null"`/`"undefined"` 字面量）；
+- **异步安全与看门狗上下文透传**：当配置 `managed-pool-enabled: true` 时，任务被提交至 Core 受管线程池执行，并在启动 `LocalWatchdog` 前将捕获的四维调度上下文 `XxlJobContext` 一并透传至看门狗回调，切面在 `finally` 块中无条件执行 `MDC.remove("traceId")` 与上下文清理，彻底杜绝线程复用引发的串染。
 
 ---
 
@@ -519,7 +526,7 @@ public class HistoryDataArchiveJobHandler {
 ```
 
 #### 核心机制与边界防御
-- **时间轮强中断**：底层基于 Netty `HashedWheelTimer` 构建轻量无锁看门狗，超限时向执行线程发送 `Thread.interrupt()` 中断信号；
+- **时间轮强中断与上下文桥接**：底层基于 Netty `HashedWheelTimer` 构建轻量无锁看门狗，超限时向执行线程发送 `Thread.interrupt()` 中断信号；触发 `XxlJobHelper.handleTimeout` 前自动恢复捕获的 `XxlJobContext` 并在 `finally` 清理，确保红字超时日志准确归档至对应调度日志文件；
 - **两级降级补偿**：优先就地调用同 Bean 的 `fallback` 声明方法（支持参数自动匹配）；若未声明就地方法，则兜底调用 Spring 上下文中的 `JobTimeoutFallbackHandler` 全局 SPI，最后发布 `JobTimeoutEvent` 领域事件供监控大盘消费。
 
 ---
@@ -916,6 +923,28 @@ ateng:
 - **单机多实例端口自愈**：在本地开发或单物理机混合部署场景下，若首选端口 9999 被占用，`XxlJobPortResolver` 自动向后探测递增端口（9999 -> 10000 -> 10001），成功绑定后自动将新端口上报给调度中心；
 - **确定性排空保证**：平滑停机期间持续轮询活跃任务计数，达到 `drain-timeout` 后触发强中断释放，确保服务能平滑准出。
 
+### 6.4 `AtengEmbedServer` 业务线程池并发调优与安全开关
+
+#### 专属 YAML 配置片段
+
+```yaml
+ateng:
+  boot:
+    job:
+      xxl:
+        glue-enabled: false                                # 默认禁用 GLUE 远程代码执行，防 RCE 攻击面
+        biz-thread-core-pool-size: 16                      # 内嵌 Netty 业务处理线程池核心线程数
+        biz-thread-max-pool-size: 200                      # 内嵌 Netty 业务处理线程池最大线程数
+        biz-thread-queue-capacity: 2000                    # 内嵌 Netty 有界业务任务队列容量
+        biz-thread-keep-alive: 60s                         # 业务空闲线程存活时长
+        biz-thread-allow-core-timeout: true                # 允许空闲超时后回收核心线程内存
+```
+
+#### 核心机制与边界防御
+- **突破 `corePoolSize=0` 串行瓶颈**：官方实现采用 `corePoolSize=0` 搭配无弹性容量 `2000` 队列，队列满前退化为单线程串行执行入站 RPC；`AtengEmbedServer` 默认提升至 `core=16`/`max=200`/`queue=2000` 并开启 `allowCoreThreadTimeOut`，同时对非正数配置及 `core > max` 自动实施边界安全钳位；
+- **默认禁用 GLUE 远程脚本**：`AtengXxlJobSpringExecutor` 构造器与自动装配双路径默认注入 `glue-enabled: false`，仅受控内网场景可显式开启；
+- **行为验证**：详见单测 `AtengEmbedServerTest` 与 `AtengXxlJobAutoConfigurationTest`。
+
 ---
 
 ## 7. OpenAPI 集群编程式管控与脱网调试套件 (OpenAPI & Testing)
@@ -1116,16 +1145,30 @@ public class GlobalJobTimeoutFallbackHandler implements JobTimeoutFallbackHandle
 - 框架与 XXL-Job 调度中心协议达成共识：此时切面自动拦截并向调度中心报告 `200 SUCCESS` 并在消息中标记 `[INTERCEPTED]`，防止调度中心判定为网络或业务故障引发重试与报警风暴。
 
 ### 8.7 Actuator 运维管控端点与 Micrometer 度量
-- **Actuator 运维端点**：
-  - `GET /actuator/xxljobs`：获取所有受管 `@XxlJob` 列表、增强元数据与单节点静默状态；
+
+#### 专属 YAML 配置片段
+
+```yaml
+ateng:
+  boot:
+    job:
+      xxl:
+        endpoint-enabled: true                             # 启用 Actuator xxljobs 只读巡检端点 (需配 admin-addresses)
+        endpoint-write-enabled: false                      # 默认写保护关闭 trigger/pause/resume，按需显式开启
+        metrics-include-tenant-tag: false                  # 默认省略高基数 tenant 标签，防时间序列爆炸
+        metrics-max-cache-size: 1024                       # MeterRegistry Timer 本地缓存最大维度条目上限
+```
+
+- **Actuator 运维端点（默认只读防护）**：
+  - `GET /actuator/xxljobs`：获取所有受管 `@XxlJob` 列表、增强元数据、单节点静默状态与当前 `writeEnabled` 写状态；
   - `GET /actuator/xxljobs/{handler}`：查询指定 Handler 的反射元数据、目标 Bean、方法签名与静默状态；
-  - `POST /actuator/xxljobs/{handler}`：在线脱网运维手动触发一次执行；
-  - `POST /actuator/xxljobs/{handler}/pause`：单节点运行时动态暂停任务；
-  - `POST /actuator/xxljobs/{handler}/resume`：单节点运行时动态恢复任务；
+  - `POST /actuator/xxljobs/{handler}`：默认关闭远端脱网写触发（返回 `success=false` / `status="FORBIDDEN"`），需显式配置 `ateng.boot.job.xxl.endpoint-write-enabled=true` 方可在线手动触发一次执行；
+  - `POST /actuator/xxljobs/{handler}/pause`：单节点运行时动态暂停任务（受 `endpoint-write-enabled` 写开关守卫）；
+  - `POST /actuator/xxljobs/{handler}/resume`：单节点运行时动态恢复任务（受 `endpoint-write-enabled` 写开关守卫）；
 - **健康探针 (`/actuator/health`)**：
-  - 探针 `XxlJobHealthIndicator` 动态探测执行器运行时顺延自愈端口与 IP，上报网络监听连通性；
+  - 探针 `XxlJobHealthIndicator` 仅在配置 `admin-addresses` 时装配，运行时若调度中心地址为空则返回 `UP`（`status="BYPASSED"`）避免假红灯；有配置时动态探测执行器运行时顺延自愈端口与 IP，上报网络监听连通性；
 - **Micrometer 指标**：
-  - 发布 `ateng.job.xxl.execution` Timer 度量，携带 `handler`、`status`（success / failure）、`tenant` 标签，全真上报吞吐量与耗时分布。
+  - 发布 `ateng.job.xxl.execution` Timer 度量，默认仅携带低基数 `handler` 与 `status`（`SUCCESS` / `FAILURE`）标签（`metrics-include-tenant-tag=false` 避免多租户高基数时间序列膨胀），并通过 `ReentrantLock` 维护上限 `metrics-max-cache-size`（默认 `1024`）有界缓存，超限自动收敛至 `_overflow_` 聚合桶（见 `XxlJobActuatorAndMetricsTest`）。
 
 ---
 
@@ -1157,6 +1200,21 @@ public class GlobalJobTimeoutFallbackHandler implements JobTimeoutFallbackHandle
 | `batch-size` | `int` | `1000` | 分片流式批处理默认单批条数 | 根据单条业务实体大小合理调优，防止单批内存过大 |
 | `batch-max-concurrency` | `int` | `8` | 分片流式批处理与多租户遍历默认最大并发度 | 建议设置为 CPU 核心数或受管线程池允许并发上限 |
 | `progress-log-interval` | `int` | `5000` | 分片流式批处理实时进度打卡步长间隔条数 | 消除长耗时批处理盲盒，建议配置 1000~5000 条 |
+| `glue-enabled` | `boolean` | `false` | 是否允许执行 GLUE 远程在线脚本任务（含 Groovy/Shell 等动态模式） | **安全默认关闭**；严禁在无严格管控公网环境开启以防 RCE 风险 |
+| `allow-context-override-from-params` | `boolean` | `true` | 是否允许从调度入参提取链路/租户上下文覆盖环境上下文 | 关闭后完全屏蔽一切调度参数对当前上下文的重写 |
+| `allow-trace-id-from-params` | `boolean` | `true` | 是否允许从调度入参提取 `traceId` 作为当前任务追踪标识 | 校验严格拦截换行符与 `"null"`/`"undefined"` 字面量 |
+| `allow-user-id-from-params` | `boolean` | `false` | 是否允许从调度入参反解析 `userId` 注入当前操作人上下文 | **默认 Fail-Closed 关闭**，防止非法入参伪造管理后台操作人身份 |
+| `allow-tenant-id-from-params` | `boolean` | `true` | 是否允许从结构化 JSON 入参或参数对象提取 `tenantId` | 适用于 `JobTenantMode.PARAM` 多租户定向调度 |
+| `allow-bare-tenant-param` | `boolean` | `false` | 当参数非 JSON/键值对时，是否允许直接将纯文本入参（如裸 URL 或单字符串）整体视为 `tenantId` | **默认关闭**；防止业务入参 URL 或任意字符串被误解析并泄露至租户上下文 |
+| `biz-thread-core-pool-size` | `int` | `16` | 内嵌通信服务 `AtengEmbedServer` 业务处理线程池核心线程数 | 突破官方 `corePoolSize=0`（配合有界队列退化为单线程）瓶颈，按节点 QPS 与任务阻塞比例调优 |
+| `biz-thread-max-pool-size` | `int` | `200` | 内嵌通信服务 `AtengEmbedServer` 业务处理线程池最大线程数 | 需大于等于核心线程数（运行时自动下限校准） |
+| `biz-thread-queue-capacity` | `int` | `2000` | 内嵌通信服务 `AtengEmbedServer` 有界任务队列容量 | 防范瞬时调度突发打满队列触发拒绝策略 |
+| `biz-thread-keep-alive` | `Duration` | `60s` | 内嵌通信服务业务线程空闲存活时间 | 配合 `biz-thread-allow-core-timeout` 动态收缩空闲线程 |
+| `biz-thread-allow-core-timeout` | `boolean` | `true` | 是否允许回收空闲超时后的核心业务线程 | 闲时自动释放高水位核心线程内存占用 |
+| `metrics-include-tenant-tag` | `boolean` | `false` | Micrometer 度量是否附带 `tenant` 标签 | 大型多租户 SaaS 平台保持默认关闭，防止高基数指标引发 Prometheus OOM |
+| `metrics-max-cache-size` | `int` | `1024` | `XxlJobMetricsBinder` 内部 Timer 实例缓存最大条目数 | 超出上限的动态组合折叠计入 `_overflow_` 聚合桶，保障内存与指标基数收敛 |
+| `endpoint-enabled` | `boolean` | `true` | 是否启用 Actuator `xxljobs` 只读诊断端点（仍受 `admin-addresses` 守卫） | 配合 `admin-addresses` 缺省静默机制隔离未接入调度中心的环境 |
+| `endpoint-write-enabled` | `boolean` | `false` | 是否允许通过 Actuator `xxljobs` 执行器写端点触发任务或暂停/恢复 | **默认写保护关闭**；仅受控内网或调试沙箱可开启，防止未授权误操作 |
 
 ---
 

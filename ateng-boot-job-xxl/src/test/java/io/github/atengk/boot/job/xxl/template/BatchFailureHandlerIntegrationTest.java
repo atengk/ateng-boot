@@ -38,6 +38,7 @@ class BatchFailureHandlerIntegrationTest {
 
     private final ApplicationContextRunner contextRunner = new ApplicationContextRunner()
             .withConfiguration(AutoConfigurations.of(AtengXxlJobAutoConfiguration.class))
+            .withPropertyValues("ateng.boot.job.xxl.enabled=true")
             .withUserConfiguration(GlobalFailureHandlerConfig.class);
 
     @Test
@@ -177,6 +178,7 @@ class BatchFailureHandlerIntegrationTest {
     void testStandaloneShardingTemplateAutoConfiguredWithGlobalFailureHandler() {
         new ApplicationContextRunner()
                 .withConfiguration(AutoConfigurations.of(AtengXxlJobAutoConfiguration.class))
+                .withPropertyValues("ateng.boot.job.xxl.enabled=true")
                 .withUserConfiguration(GlobalFailureHandlerConfig.class)
                 .withClassLoader(new FilteredClassLoader(StreamingQueryTemplate.class))
                 .run(context -> {

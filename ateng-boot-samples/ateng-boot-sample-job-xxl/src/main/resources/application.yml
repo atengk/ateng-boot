@@ -20,6 +20,12 @@ ateng:
         log-retention-days: 7
         timeout: 3s
         managed-pool-enabled: true
+        # 安全加固开关（Starter 默认 glue-enabled=false、allow-user-id-from-params=false、allow-bare-tenant-param=false）
+        glue-enabled: false
+        allow-bare-tenant-param: false
+        allow-user-id-from-params: false
+        # 运维端点写操作 Starter 默认关闭（false）；样例工程显式开启以便演示动态暂停/恢复交互
+        endpoint-write-enabled: true
         alert-enabled: true
         alert-suppress-duration: 5m
         alert-suppress-threshold: 3
