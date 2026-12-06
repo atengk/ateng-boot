@@ -168,7 +168,7 @@ public class OpenApiAutoConfiguration {
     }
 
     /**
-     * 注册全局请求头自动注入定制器 (OperationCustomizer)
+     * 注册全局请求头自动注入定制器 (GlobalOperationCustomizer)
      *
      * @param properties 配置属性
      * @return 全局请求头定制器 Bean
@@ -181,7 +181,7 @@ public class OpenApiAutoConfiguration {
     }
 
     /**
-     * 注册跨模块接口治理契约零耦合内省定制器 (OperationCustomizer)
+     * 注册跨模块接口治理契约零耦合内省定制器 (GlobalOperationCustomizer)
      *
      * @param properties 配置属性
      * @return 接口治理契约定制器 Bean
@@ -194,7 +194,7 @@ public class OpenApiAutoConfiguration {
     }
 
     /**
-     * 注册 Sa-Token 锁头鉴权定制器 (OpenApiCustomizer)
+     * 注册 Sa-Token 锁头鉴权定制器 (GlobalOpenApiCustomizer)
      * <p>仅当引入 Sa-Token 依赖、OpenAPI 启用且未显式关闭 Sa-Token 锁头配置时激活</p>
      *
      * @param properties  OpenAPI 配置属性
@@ -243,7 +243,7 @@ public class OpenApiAutoConfiguration {
     }
 
     /**
-     * 注册系统通用与业务扩展状态码全景字典注入定制器 (OpenApiCustomizer)
+     * 注册系统通用与业务扩展状态码全景字典注入定制器 (GlobalOpenApiCustomizer)
      *
      * @param properties        配置属性
      * @param providersProvider 业务状态码扩展 Provider 提供者
@@ -260,7 +260,7 @@ public class OpenApiAutoConfiguration {
     }
 
     /**
-     * 注册通用标准 HTTP 响应说明定制器 (OperationCustomizer)
+     * 注册通用标准 HTTP 响应说明定制器 (GlobalOperationCustomizer)
      *
      * @param properties 配置属性
      * @return 标准响应说明定制器 Bean
@@ -273,7 +273,7 @@ public class OpenApiAutoConfiguration {
     }
 
     /**
-     * 注册通用 SecuritySchemes 配置化定制器 (OpenApiCustomizer)
+     * 注册通用 SecuritySchemes 配置化定制器 (GlobalOpenApiCustomizer)
      * <p>根据配置文件声明的 security-schemes 列表动态注册安全方案并激活锁头</p>
      *
      * @param properties 配置属性

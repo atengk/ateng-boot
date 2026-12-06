@@ -4,7 +4,7 @@ import io.github.atengk.boot.openapi.properties.OpenApiProperties;
 import io.swagger.v3.oas.models.Operation;
 import io.swagger.v3.oas.models.responses.ApiResponse;
 import io.swagger.v3.oas.models.responses.ApiResponses;
-import org.springdoc.core.customizers.OperationCustomizer;
+import org.springdoc.core.customizers.GlobalOperationCustomizer;
 import org.springframework.web.method.HandlerMethod;
 
 import java.util.Objects;
@@ -25,7 +25,7 @@ import java.util.Objects;
  * @author Ateng
  * @since 2026-10-22
  */
-public class StandardApiResponseCustomizer implements OperationCustomizer {
+public class StandardApiResponseCustomizer implements GlobalOperationCustomizer {
 
     private final OpenApiProperties properties;
 

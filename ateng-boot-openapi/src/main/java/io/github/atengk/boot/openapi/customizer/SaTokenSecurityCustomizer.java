@@ -8,7 +8,7 @@ import io.swagger.v3.oas.models.security.SecurityRequirement;
 import io.swagger.v3.oas.models.security.SecurityScheme;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-import org.springdoc.core.customizers.OpenApiCustomizer;
+import org.springdoc.core.customizers.GlobalOpenApiCustomizer;
 import org.springframework.beans.factory.ListableBeanFactory;
 import org.springframework.boot.context.properties.bind.Binder;
 import org.springframework.core.env.Environment;
@@ -30,7 +30,7 @@ import java.util.List;
  * @author Ateng
  * @since 2026-10-22
  */
-public class SaTokenSecurityCustomizer implements OpenApiCustomizer {
+public class SaTokenSecurityCustomizer implements GlobalOpenApiCustomizer {
 
     private static final Logger log = LoggerFactory.getLogger(SaTokenSecurityCustomizer.class);
 

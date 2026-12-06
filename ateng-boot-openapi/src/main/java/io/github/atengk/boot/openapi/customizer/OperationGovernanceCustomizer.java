@@ -4,7 +4,7 @@ import io.github.atengk.boot.openapi.properties.OpenApiProperties;
 import io.swagger.v3.oas.models.Operation;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-import org.springdoc.core.customizers.OperationCustomizer;
+import org.springdoc.core.customizers.GlobalOperationCustomizer;
 import org.springframework.core.annotation.AnnotatedElementUtils;
 import org.springframework.core.annotation.AnnotationUtils;
 import org.springframework.util.ClassUtils;
@@ -36,7 +36,7 @@ import java.util.concurrent.ConcurrentHashMap;
  * @author Ateng
  * @since 2026-11-16
  */
-public class OperationGovernanceCustomizer implements OperationCustomizer {
+public class OperationGovernanceCustomizer implements GlobalOperationCustomizer {
 
     private static final Logger log = LoggerFactory.getLogger(OperationGovernanceCustomizer.class);
 

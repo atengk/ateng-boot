@@ -5,7 +5,7 @@ import io.swagger.v3.oas.models.Components;
 import io.swagger.v3.oas.models.OpenAPI;
 import io.swagger.v3.oas.models.security.SecurityRequirement;
 import io.swagger.v3.oas.models.security.SecurityScheme;
-import org.springdoc.core.customizers.OpenApiCustomizer;
+import org.springdoc.core.customizers.GlobalOpenApiCustomizer;
 import org.springframework.util.CollectionUtils;
 import org.springframework.util.StringUtils;
 
@@ -28,7 +28,7 @@ import java.util.Objects;
  * @author Ateng
  * @since 2026-10-30
  */
-public class SecuritySchemesCustomizer implements OpenApiCustomizer {
+public class SecuritySchemesCustomizer implements GlobalOpenApiCustomizer {
 
     private final OpenApiProperties properties;
 

@@ -6,7 +6,7 @@ import io.github.atengk.boot.openapi.properties.OpenApiProperties;
 import io.swagger.v3.oas.models.Operation;
 import io.swagger.v3.oas.models.media.StringSchema;
 import io.swagger.v3.oas.models.parameters.Parameter;
-import org.springdoc.core.customizers.OperationCustomizer;
+import org.springdoc.core.customizers.GlobalOperationCustomizer;
 import org.springframework.core.annotation.AnnotatedElementUtils;
 import org.springframework.util.CollectionUtils;
 import org.springframework.util.StringUtils;
@@ -37,7 +37,7 @@ import java.util.stream.Collectors;
  * @author Ateng
  * @since 2026-10-22
  */
-public class GlobalHeaderCustomizer implements OperationCustomizer {
+public class GlobalHeaderCustomizer implements GlobalOperationCustomizer {
 
     private static final String PARAMETER_IN_HEADER = "header";
 
