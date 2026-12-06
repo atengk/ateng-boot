@@ -59,6 +59,14 @@ class GlobalExceptionHandlerTest {
             throw new BusinessException(403, "流式端点被前置拒绝");
         }
 
+        @GetMapping(value = "/test/sse-unauthorized", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
+        public Result<Void> triggerSseUnauthorized() {
+            throw new org.springframework.web.server.ResponseStatusException(
+                    org.springframework.http.HttpStatus.UNAUTHORIZED,
+                    "Authentication required for SSE connection"
+            );
+        }
+
         @GetMapping("/test/business-exception-remote-trace")
         public Result<Void> triggerRemoteTraceBusinessException() {
             throw new BusinessException(502, "下游订单服务异常").withTraceId("remote-trace-777");
@@ -653,5 +661,8 @@ class GlobalExceptionHandlerTest {
                 .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.content()
                         .contentTypeCompatibleWith(MediaType.APPLICATION_JSON))
                 .andExpect(jsonPath("$.code").value(403));
+
+        mockMvc.perform(get("/test/sse-unauthorized").accept(MediaType.TEXT_EVENT_STREAM))
+                .andExpect(status().isUnauthorized());
     }
 }

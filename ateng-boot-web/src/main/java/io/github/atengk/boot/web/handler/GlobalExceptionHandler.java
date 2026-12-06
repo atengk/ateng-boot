@@ -26,6 +26,7 @@ import org.springframework.web.context.request.async.AsyncRequestTimeoutExceptio
 import org.springframework.web.multipart.MaxUploadSizeExceededException;
 import org.springframework.web.multipart.MultipartException;
 import org.springframework.web.multipart.support.MissingServletRequestPartException;
+import org.springframework.web.server.ResponseStatusException;
 import org.springframework.web.servlet.resource.NoResourceFoundException;
 import org.springframework.web.util.DisconnectedClientHelper;
 
@@ -463,6 +464,23 @@ public class GlobalExceptionHandler {
         }
         log.debug("请求资源未找到: {}", e.getResourcePath());
         return finalizeErrorResult(Result.fail(CommonResultCode.NOT_FOUND));
+    }
+
+    /**
+     * 放行 Spring Web 显式声明 HTTP 状态码的 {@link ResponseStatusException}
+     * 若存在 {@link GlobalExceptionCustomizer} 定制拦截则交由其接管；否则原样重抛，
+     * 由 Spring MVC {@code ResponseStatusExceptionResolver} 输出对应 HTTP 状态码（如 SSE 鉴权 401/403）。
+     *
+     * @param e HTTP 状态码异常
+     * @return 定制响应结果（未定制时直接重抛）
+     */
+    @ExceptionHandler(ResponseStatusException.class)
+    public Result<?> handleResponseStatusException(ResponseStatusException e) {
+        Result<?> customized = tryCustomize(e);
+        if (customized != null) {
+            return finalizeErrorResult(customized);
+        }
+        throw e;
     }
 
     /**
