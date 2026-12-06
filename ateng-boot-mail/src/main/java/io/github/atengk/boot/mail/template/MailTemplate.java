@@ -256,7 +256,7 @@ public class MailTemplate implements DisposableBean {
             try {
                 requireNonEmptyRecipients(message);
                 validateMessageAddresses(null, message);
-                account = resolveAccount(message);
+                account = resolveAccountForDelivery(message);
             } catch (Throwable t) {
                 String accountLabel = resolvePreFailureMetricAccount(message);
                 if (batchMetricRef != null) {
@@ -285,6 +285,14 @@ public class MailTemplate implements DisposableBean {
     }
 
     private MailAccount resolveAccount(MailMessage message) {
+        return resolveAccount(message, false);
+    }
+
+    private MailAccount resolveAccountForDelivery(MailMessage message) {
+        return resolveAccount(message, isSandboxLogOnly(message));
+    }
+
+    private MailAccount resolveAccount(MailMessage message, boolean allowSandboxLogOnlyFallback) {
         String explicitAccountName = message.getAccount();
         if (explicitAccountName != null) {
             // 显式指定账号：三级检索（静态表 -> 动态LRU -> Provider懒加载）
@@ -307,7 +315,24 @@ public class MailTemplate implements DisposableBean {
         }
 
         // 隐式推断未命中对应账号时，平滑安全回退至全局默认发信账号
-        return accountRegistry.getDefault();
+        MailAccount defaultAccount = accountRegistry.findDefault();
+        if (defaultAccount != null) {
+            return defaultAccount;
+        }
+        // 纯日志沙箱模式下无物理连接需求，允许回退无真实传输的虚拟占位账号实现零凭据空跑
+        if (allowSandboxLogOnlyFallback) {
+            return createSandboxVirtualAccount();
+        }
+        throw new MailSendException(MailResultCode.MAIL_ACCOUNT_NOT_FOUND,
+                "未找到默认发件账号: [" + accountRegistry.getDefaultAccountName() + "]");
+    }
+
+    private MailAccount createSandboxVirtualAccount() {
+        return MailAccount.builder()
+                .name("sandbox-log-only")
+                .defaultFrom(properties.getDefaultFrom())
+                .defaultFromName(properties.getDefaultFromName())
+                .build();
     }
 
     /**
@@ -414,7 +439,9 @@ public class MailTemplate implements DisposableBean {
         validateMessageAddresses(explicitBoundAccount, message);
         sanitizeMessageHeaders(message);
 
-        MailAccount initialAccount = explicitBoundAccount != null ? explicitBoundAccount : resolveAccount(message);
+        MailAccount initialAccount = explicitBoundAccount != null
+                ? explicitBoundAccount
+                : resolveAccountForDelivery(message);
         if (explicitBoundAccount == null) {
             validateAccountAddresses(initialAccount);
         }
@@ -425,14 +452,17 @@ public class MailTemplate implements DisposableBean {
         // 发信拦截器链前置执行
         applyInterceptors(message);
 
+        boolean logOnly = isSandboxLogOnly(message);
+
         // 拦截器可能改写收件账号或收件人列表/标头，发送前重新解析最终路由账号并二次兜底校验与清洗
-        MailAccount finalAccount = explicitBoundAccount != null ? explicitBoundAccount : resolveAccount(message);
+        MailAccount finalAccount = explicitBoundAccount != null
+                ? explicitBoundAccount
+                : resolveAccount(message, logOnly);
         if (explicitBoundAccount == null && finalAccount != initialAccount) {
             validateAccountAddresses(finalAccount);
         }
 
         // 合规审计归档密送在最终路由确定后追加（沙箱仅日志模式或已重定向隔离时不额外外泄归档密送）
-        boolean logOnly = isSandboxLogOnly(message);
         boolean sandboxRedirected = message.getHeaders() != null
                 && message.getHeaders().containsKey(MailSandboxInterceptor.HEADER_SANDBOX_REDIRECTED_FROM);
         if (!logOnly && !sandboxRedirected) {
@@ -2518,7 +2548,16 @@ public class MailTemplate implements DisposableBean {
         if (properties.getSandbox() != null && properties.getSandbox().isEnabled() && properties.getSandbox().isLogOnly()) {
             return true;
         }
-        return message.getHeaders() != null && "true".equalsIgnoreCase(message.getHeaders().get(MailSandboxInterceptor.HEADER_SANDBOX_LOG_ONLY));
+        if (message.getHeaders() != null
+                && "true".equalsIgnoreCase(message.getHeaders().get(MailSandboxInterceptor.HEADER_SANDBOX_LOG_ONLY))) {
+            return true;
+        }
+        for (MailSendInterceptor interceptor : interceptors) {
+            if (interceptor instanceof MailSandboxInterceptor sandboxInterceptor && sandboxInterceptor.isLogOnlyActive()) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private Executor requireAsyncExecutor() {
@@ -2605,7 +2644,9 @@ public class MailTemplate implements DisposableBean {
         MailAccount targetAccount;
         try {
             requireNonEmptyRecipients(message);
-            targetAccount = explicitAccount != null ? explicitAccount : resolveAccount(message);
+            targetAccount = explicitAccount != null
+                    ? explicitAccount
+                    : resolveAccountForDelivery(message);
         } catch (Throwable preEx) {
             try {
                 String accountLabel = explicitAccount != null ? explicitAccount.getName() : resolvePreFailureMetricAccount(message);

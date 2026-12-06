@@ -125,18 +125,31 @@ public class MailAccountRegistry {
     }
 
     /**
-     * 获取默认发信账号
+     * 尝试获取默认发信账号（无可用账号时返回 null）
      *
-     * @return 默认账号实例
-     * @throws MailSendException 若无任何可用账号则抛出异常
+     * @return 默认账号实例，若注册表为空返回 null
      */
-    public MailAccount getDefault() {
+    public MailAccount findDefault() {
         MailAccount account = accountMap.get(defaultAccountName);
         if (account != null) {
             return account;
         }
         if (!accountMap.isEmpty()) {
             return accountMap.values().iterator().next();
+        }
+        return null;
+    }
+
+    /**
+     * 获取默认发信账号
+     *
+     * @return 默认账号实例
+     * @throws MailSendException 若无任何可用账号则抛出异常
+     */
+    public MailAccount getDefault() {
+        MailAccount account = findDefault();
+        if (account != null) {
+            return account;
         }
         throw new MailSendException(MailResultCode.MAIL_ACCOUNT_NOT_FOUND, "未找到默认发件账号: [" + defaultAccountName + "]");
     }

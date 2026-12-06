@@ -47,6 +47,15 @@ public class MailSandboxInterceptor implements MailSendInterceptor, Ordered {
         this.properties = properties != null ? properties : new MailSandboxProperties();
     }
 
+    /**
+     * 判断当前沙箱拦截器是否处于纯日志模拟发信模式
+     *
+     * @return true 表示已开启沙箱且启用 log-only 模式
+     */
+    public boolean isLogOnlyActive() {
+        return properties.isEnabled() && properties.isLogOnly();
+    }
+
     @Override
     public int getOrder() {
         return Ordered.HIGHEST_PRECEDENCE;

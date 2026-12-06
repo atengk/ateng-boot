@@ -1,6 +1,8 @@
 package io.github.atengk.boot.mail.autoconfigure;
 
 import io.github.atengk.boot.mail.event.MailAccountEvictEvent;
+import io.github.atengk.boot.mail.exception.MailResultCode;
+import io.github.atengk.boot.mail.exception.MailSendException;
 import io.github.atengk.boot.mail.guard.InMemoryMailDailyQuotaBreaker;
 import io.github.atengk.boot.mail.guard.InMemoryMailIdempotentGuard;
 import io.github.atengk.boot.mail.guard.InMemoryMailRateLimiter;
@@ -45,10 +47,12 @@ import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.scheduling.concurrent.ThreadPoolTaskExecutor;
 import org.thymeleaf.spring6.SpringTemplateEngine;
 
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.Executor;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * 邮件自动装配条件与平滑探测测试用例
@@ -783,6 +787,108 @@ class AtengMailAutoConfigurationTest {
                     assertThat(context).hasSingleBean(MailTemplate.class);
                     assertThat(context.getBean(MailTemplate.class).getMetricsRecorder()).isNotNull();
                 });
+    }
+
+    @Test
+    @DisplayName("无真实 SMTP 账号且开启 sandbox.enabled=true 与 log-only=true 时 send/sendHtml/sendTemplate/sendBatch 零连接空跑成功")
+    void testSandboxLogOnlySendWithoutAnyRealAccount() throws Exception {
+        contextRunner
+                .withBean(MeterRegistry.class, SimpleMeterRegistry::new)
+                .withPropertyValues(
+                        "ateng.boot.mail.enabled=true",
+                        "ateng.boot.mail.sandbox.enabled=true",
+                        "ateng.boot.mail.sandbox.log-only=true"
+                )
+                .run(context -> {
+                    assertThat(context).hasSingleBean(MailTemplate.class);
+                    MailTemplate template = context.getBean(MailTemplate.class);
+                    MeterRegistry registry = context.getBean(MeterRegistry.class);
+
+                    var textResult = template.sendText("dev-user@example.com", "沙箱纯文本", "Hello Sandbox");
+                    assertThat(textResult.isSuccess()).isTrue();
+                    assertThat(textResult.getMessageId()).startsWith("<sandbox-log-");
+
+                    var htmlResult = template.sendHtml("dev-user@example.com", "沙箱HTML", "<p>Hello</p>");
+                    assertThat(htmlResult.isSuccess()).isTrue();
+                    assertThat(htmlResult.getMessageId()).startsWith("<sandbox-log-");
+
+                    var templateResult = template.sendTemplate(
+                            "dev-user@example.com", "沙箱模板", "welcome",
+                            Map.of("username", "Ateng", "platform", "ateng-boot"));
+                    assertThat(templateResult.isSuccess()).isTrue();
+                    assertThat(templateResult.getMessageId()).startsWith("<sandbox-log-");
+
+                    var asyncResult = template.sendAsync(msg -> msg
+                            .to("async-user@example.com")
+                            .subject("沙箱异步")
+                            .text("Async Body")).get();
+                    assertThat(asyncResult.isSuccess()).isTrue();
+                    assertThat(asyncResult.getMessageId()).startsWith("<sandbox-log-");
+
+                    var batchResult = template.sendBatch(List.of(
+                            new MailMessage()
+                                    .to("batch1@example.com").subject("B1").text("T1"),
+                            new MailMessage()
+                                    .to("batch2@example.com").subject("B2").text("T2")
+                    ));
+                    assertThat(batchResult.isAllSuccess()).isTrue();
+                    assertThat(batchResult.getSuccessCount()).isEqualTo(2);
+
+                    // 显式指定不存在的账号时仍保持严格校验抛出 MAIL_ACCOUNT_NOT_FOUND
+                    assertThatThrownBy(() ->
+                                    template.send(new MailMessage()
+                                            .account("non-existent")
+                                            .to("dev-user@example.com")
+                                            .subject("显式缺失账号")
+                                            .text("body")))
+                            .isInstanceOf(MailSendException.class)
+                            .extracting("resultCode")
+                            .isEqualTo(MailResultCode.MAIL_ACCOUNT_NOT_FOUND);
+
+                    assertThat(registry.find("ateng.mail.send.count")
+                            .tag("outcome", "sandbox")
+                            .counter()).isNotNull();
+                    assertThat(registry.find("ateng.mail.send.count")
+                            .tag("outcome", "sandbox")
+                            .counter().count()).isEqualTo(6.0);
+                });
+    }
+
+    @Test
+    @DisplayName("未开启 log-only（含 allow-empty-accounts=true 但 log-only=false）且无可用账号时仍严格抛出 MAIL_ACCOUNT_NOT_FOUND")
+    void testSendWithoutLogOnlyAndWithoutAccountsStillThrowsAccountNotFound() {
+        contextRunner
+                .withPropertyValues(
+                        "ateng.boot.mail.enabled=true",
+                        "ateng.boot.mail.allow-empty-accounts=true",
+                        "ateng.boot.mail.sandbox.enabled=true",
+                        "ateng.boot.mail.sandbox.log-only=false",
+                        "ateng.boot.mail.sandbox.redirect-to=trap@example.com"
+                )
+                .run(context -> {
+                    assertThat(context).hasSingleBean(MailTemplate.class);
+                    MailTemplate template = context.getBean(MailTemplate.class);
+
+                    assertThatThrownBy(() ->
+                                    template.sendText("user@example.com", "无账号实发拦截", "body"))
+                            .isInstanceOf(MailSendException.class)
+                            .extracting("resultCode")
+                            .isEqualTo(MailResultCode.MAIL_ACCOUNT_NOT_FOUND);
+                });
+
+        // 未启用 sandbox 且 allow-empty-accounts=false 时手动构造空注册表同样抛出 MAIL_ACCOUNT_NOT_FOUND
+        MailProperties strictProps = new MailProperties();
+        strictProps.setAllowEmptyAccounts(false);
+        MailTemplate strictTemplate = new MailTemplate(new MailAccountRegistry("default"), strictProps);
+        try {
+            assertThatThrownBy(() ->
+                            strictTemplate.sendText("user@example.com", "严格空注册表", "body"))
+                    .isInstanceOf(MailSendException.class)
+                    .extracting("resultCode")
+                    .isEqualTo(MailResultCode.MAIL_ACCOUNT_NOT_FOUND);
+        } finally {
+            strictTemplate.destroy();
+        }
     }
 
     @Configuration(proxyBeanMethods = false)
