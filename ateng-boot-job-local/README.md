@@ -1,6 +1,6 @@
 # ateng-boot-job-local 基础设施 Starter
 
-> 面向单机定时调度与轻量分布式集群防重的生产级调度基础设施 Starter，坚持纯原生零重型臃肿依赖设计。基于 Spring `ThreadPoolTaskScheduler` 时钟调度器与受管 Worker 线程池双层物理隔离体系，提供声明式 `@LocalJob` 注解与对称操作门面 `LocalJobTemplate`、四阶重叠并发防卫策略（`OverlappingStrategy`）、三阶段切面责任链拦截器（`LocalJobInterceptor`）、硬超时强中断熔断、指数退避重试与两级降级补偿（`fallbackMethod` / `LocalJobTimeoutFallbackHandler`）、强类型 DTO 入参绑定与 JSR-303 Fail-Fast 防卫、SaaS 多租户信号量受管并发遍历（`tenantConcurrency`）与 Fail-Safe 容错、三阶防风暴告警聚合器与故障自愈通知、原生零臃肿 Redis 轻量集群互斥锁（含续期、状态探测与非阻塞最小持有防时钟漂移 `clusterLockMinHoldTime`）、32 位无锁 MDC `traceId` 全链路追踪、有界环形淘汰防堆 OOM、云原生 Micrometer 监控指标度量、三大高内聚领域体验 Controller、`SmartLifecycle` 确定性停机排空以及 `/actuator/localjobs` 生产级运维管控端点。
+> 面向单机定时调度与轻量分布式集群防重的生产级调度基础设施 Starter，坚持纯原生零重型臃肿依赖设计。基于 Spring `ThreadPoolTaskScheduler` 时钟调度器与受管 Worker 线程池双层物理隔离体系，提供声明式 `@LocalJob` 注解与对称操作门面 `LocalJobTemplate`、四阶重叠并发防卫策略（`OverlappingStrategy`）、三阶段切面责任链拦截器（`LocalJobInterceptor`）、硬超时强中断熔断、指数退避重试与两级降级补偿（`fallbackMethod` / `LocalJobTimeoutFallbackHandler`）、强类型 DTO 入参绑定与 JSR-303 Fail-Fast 防卫、入参上下文防覆写安全守卫、SaaS 多租户信号量受管并发遍历（`tenantConcurrency`）与 Fail-Safe 容错、三阶防风暴告警聚合器与故障自愈通知、原生零臃肿 Redis 轻量集群互斥锁（含启动期 Fail-Fast、`JobLockHandle.error` 与 `ClusterLockFailurePolicy` 异常治理、续期、状态探测与非阻塞最小持有防时钟漂移）、轻量 Redis Pub/Sub 集群动态同步与按需重建（`LocalJobClusterSyncProvider` / `LocalJobDynamicReloadHandler` / `RELOAD`）、32 位无锁 MDC `traceId` 全链路追踪、有界环形淘汰与写入节流防堆 OOM、两级配置全量在线调优无覆盖仲裁、云原生 Micrometer 监控指标度量、三大高内聚领域体验 Controller、`SmartLifecycle` 确定性停机排空以及 `/actuator/localjobs` 生产级运维管控端点。
 
 ---
 
@@ -37,7 +37,8 @@
 | **操作门面** | 编程式极简注册 Cron | `LocalJobTemplate` | - | `boolean registerCron(String jobName, String cron, Runnable runnable)`，快捷注册 | `LocalJobFacadeAndQueryTest`<br>`LocalJobManageController` |
 | **操作门面** | 编程式注册固定频率 | `LocalJobTemplate` | - | `boolean registerFixedRate(String jobName, Duration fixedRate, Runnable runnable)` | `LocalJobFacadeAndQueryTest` |
 | **操作门面** | 编程式注册固定延迟 | `LocalJobTemplate` | - | `boolean registerFixedDelay(String jobName, Duration fixedDelay, Runnable runnable)` | `LocalJobFacadeAndQueryTest` |
-| **操作门面** | 注销并移除任务 | `LocalJobTemplate` | - | `boolean remove(String jobName)`，停止调度并从注册表彻底注销移除任务 | `LocalJobFacadeAndQueryTest`<br>`LocalJobManageController` |
+| **操作门面** | 注销并移除任务 | `LocalJobTemplate` | `cluster-sync.*` | `boolean remove(String jobName)`，停止调度、注销移除并按需向集群广播 `REMOVE` | `LocalJobFacadeAndQueryTest`<br>`LocalJobManageController` |
+| **操作门面** | 按需重建与同步动态任务 | `LocalJobTemplate` | `cluster-sync.*` | `boolean reload(String jobName)`，回调重建（或返空下线）并显式向集群广播 `RELOAD` | `LocalJobClusterSyncTest`<br>`LocalJobManageController` |
 | **操作门面** | 查询单任务运行状态 | `LocalJobTemplate` | - | `JobInfo getJob(String jobName)`，返回含真实 `nextExecutionTime` 等全量视图状态 | `LocalJobFacadeAndQueryTest`<br>`LocalJobAuditController` |
 | **操作门面** | 巡检所有受管任务清单 | `LocalJobTemplate` | - | `List<JobInfo> listJobs()`，获取系统内全量任务运行时清单（非 null 空安全） | `LocalJobFacadeAndQueryTest`<br>`LocalJobAuditController` |
 | **操作门面** | 查询最近执行审计日志 | `LocalJobTemplate` | - | `List<JobExecutionRecord> listRecentLogs(String jobName, [int limit])` | `LocalJobStorageAndLifecycleTest`<br>`LocalJobAuditController` |
@@ -48,12 +49,12 @@
 | **操作门面** | Cron 语法合法性校验 | `LocalJobTemplate` | - | `boolean isValidCron(String cronExpression)`，校验 6 位标准 Cron 语法 | `LocalJobFacadeAndQueryTest`<br>`LocalJobAuditController` |
 | **操作门面** | Cron 未来触发时序预演 | `LocalJobTemplate` | - | `List<Instant> getNextExecutionTimes(String cron, int count, [Instant fromTime])` | `LocalJobFacadeAndQueryTest`<br>`LocalJobAuditController` |
 | **上下文句柄** | 强类型入参 DTO 绑定 | `JobContext` | - | `<T> T bind(Class<T> targetClass)`，反序列化入参并触发 JSR-303 Fail-Fast 校验 | `LocalJobParamValidationTest`<br>`TypedParamArchivingScenarioJob` |
-| **上下文句柄** | 结构化任务日志追加 | `JobContext` | - | `context.log(String message)`，在任务执行中记录结构化审计日志并持久化 | `LocalJobFacadeAndQueryTest`<br>`DailyReconciliationScenarioJob` |
+| **上下文句柄** | 结构化任务日志追加 | `JobContext` | `max-log-lines-per-execution`<br>`max-log-line-length` | `context.log(String message)`，支持最大行数有界截断与单行超长截断防堆膨胀 | `LocalJobHardeningAndSecurityTest`<br>`DailyReconciliationScenarioJob` |
 | **上下文句柄** | 获取当前任务名称 | `JobContext` | - | `String getJobName()`，返回当前正在执行的任务唯一标识 | `LocalJobFacadeAndQueryTest` |
 | **上下文句柄** | 获取链路追踪 ID | `JobContext` | - | `String getTraceId()`，返回自动生成的 32 位无锁全局链路追踪 MDC traceId | `LocalJobTimeoutRetryAndMdcTest`<br>`DailyReconciliationScenarioJob` |
 | **上下文句柄** | 获取当前租户标识 | `JobContext` | - | `String getTenantId()`，返回当前调度的租户标识（非租户或 IGNORE 模态为 null） | `LocalJobMultiTenantTest`<br>`MultiTenantBillingScenarioJob` |
 | **上下文句柄** | 获取任务启动时间 | `JobContext` | - | `Instant getFireTime()`，返回本次调度的实际触发启动时间戳 | `LocalJobFacadeAndQueryTest` |
-| **上下文句柄** | 获取调度自定义参数 | `JobContext` | - | `Map<String, Object> getParams()`，获取手动触发时传入的自定义业务参数 | `LocalJobParamValidationTest`<br>`TypedParamArchivingScenarioJob` |
+| **上下文句柄** | 获取调度自定义参数 | `JobContext` | `allow-context-override-from-params` | `Map<String, Object> getParams()`，获取触发自定义参数（默认严禁入参覆写 `traceId`/`userId` 与已有租户） | `LocalJobHardeningAndSecurityTest`<br>`TypedParamArchivingScenarioJob` |
 | **产物模型** | 成功结果快速构建 | `JobResult` | - | `JobResult.success(String message)` / `JobResult.success(String message, Object data)` | `LocalJobFacadeAndQueryTest`<br>`DailyReconciliationScenarioJob` |
 | **产物模型** | 失败结果快速构建 | `JobResult` | - | `JobResult.failure(String message)`，构建显式失败产物（记录失败状态与告警） | `LocalJobFacadeAndQueryTest`<br>`MultiTenantBillingScenarioJob` |
 | **多租户模态** | SaaS 租户隔离枚举 | `JobTenantMode` | - | `IGNORE`（忽略租户）、`PARAM`（入参指定租户）、`ITERATE`（全租户轮询遍历） | `LocalJobMultiTenantTest`<br>`MultiTenantBillingScenarioJob` |
@@ -61,19 +62,25 @@
 | **切面拦截器** | 三阶段任务拦截器 SPI | `LocalJobInterceptor` | - | 继承 `Ordered`：`preHandle` / `postHandle`（正序）、`afterCompletion`（逆序），拒绝触发 `INTERCEPTOR_REJECTED` | `LocalJobInterceptorAndFallbackTest`<br>`SampleMaintenanceInterceptor` |
 | **降级补偿** | 全局超时降级 SPI | `LocalJobTimeoutFallbackHandler` | - | `JobResult handleTimeoutFallback(JobContext context, JobTimeoutException exception)`，无 `fallbackMethod` 时兜底 | `LocalJobInterceptorAndFallbackTest`<br>`SampleGlobalTimeoutFallbackHandler` |
 | **丢弃枚举** | 调度丢弃原因枚举 | `DiscardReason` | - | `OVERLAPPING_DISCARD`、`CLUSTER_LOCKED`、`INTERCEPTOR_REJECTED`、`OTHER` | `LocalJobInterceptorAndFallbackTest`<br>`SampleJobLocalIntegrationTest` |
-| **集群互斥** | 集群互斥锁 SPI | `JobClusterLockProvider` | `cluster-lock.*` | `tryLock` / `unlock(handle, [minHoldTime])` / `renew` / `isLocked`，支持非阻塞租期收缩与续期 | `LocalJobClusterLockTest`<br>`ClusterDeduplicationScenarioJob` |
-| **集群互斥** | 锁持有句柄与时间戳 | `JobLockHandle` | - | 封装 `lockKey`、`lockOwner`、`leaseExpireAt`、`acquiredAt` 与 `isExpired()` | `LocalJobClusterLockTest`<br>`RedisJobClusterLockProviderTest` |
-| **集群互斥** | Redis 轻量互斥锁实现 | `RedisJobClusterLockProvider` | `cluster-lock.type=AUTO/REDIS`<br>`cluster-lock.key-prefix` | `SET NX PX` 抢锁 + Lua 属主删锁与 `PEXPIRE` 收缩/续期脚本，防误删防死锁 | `RedisJobClusterLockProviderTest`<br>`ClusterDeduplicationScenarioJob` |
+| **集群互斥** | 集群互斥锁 SPI | `JobClusterLockProvider` | `cluster-lock.*` | `tryLock` / `unlock(handle, [minHoldTime])` / `renew` / `isLocked`，支持非阻塞租期收缩与续期；`type=REDIS` 缺依赖启动 Fail-Fast | `LocalJobClusterLockTest`<br>`ClusterDeduplicationScenarioJob` |
+| **集群互斥** | 锁持有句柄与错误分离 | `JobLockHandle` | - | 封装 `lockKey`、`lockOwner`、`leaseExpireAt`、`acquiredAt`、`isError()`、`getError()` 与 `JobLockHandle.error(...)` | `LocalJobClusterLockTest`<br>`RedisJobClusterLockProviderTest` |
+| **集群互斥** | 锁存储异常容错策略 | `ClusterLockFailurePolicy` | `cluster-lock.failure-policy` | `FAIL_CLOSED`（默认跳过置 `CLUSTER_LOCK_ERROR` 并告警）/ `FAIL_OPEN`（记 ERROR 后放行执行） | `LocalJobHardeningAndSecurityTest` |
+| **集群互斥** | Redis 轻量互斥锁实现 | `RedisJobClusterLockProvider`<br>`ClusterLockType` | `cluster-lock.type=AUTO/REDIS/LOCAL`<br>`cluster-lock.key-prefix` | `SET NX PX` 抢锁 + Lua 属主删锁与 `PEXPIRE` 收缩/续期脚本；底层故障返回 `JobLockHandle.error` | `RedisJobClusterLockProviderTest`<br>`ClusterDeduplicationScenarioJob` |
+| **集群同步** | 轻量集群动态同步 SPI | `LocalJobClusterSyncProvider` | `cluster-sync.*` | `publish` / `subscribe` / `getNodeId` / `isEnabled` / `getProviderName` / `getTopic` | `LocalJobClusterSyncTest`<br>`LocalJobAuditController` |
+| **集群同步** | Redis Pub/Sub 同步实现 | `RedisLocalJobClusterSyncProvider` | `cluster-sync.enabled=true`<br>`cluster-sync.type=AUTO/REDIS` | 基于 `StringRedisTemplate` 与 `RedisMessageListenerContainer` 的零 Redisson 同步广播与自过滤 | `RedisLocalJobClusterSyncProviderTest` |
+| **集群同步** | 空实现集群同步保底 | `NoopLocalJobClusterSyncProvider` | `cluster-sync.enabled=false`<br>`cluster-sync.type=NONE` | 默认关闭模式或非强需求缺 Redis 时平滑降级零开销空同步提供者 | `RedisLocalJobClusterSyncProviderTest`<br>`SampleJobLocalIntegrationTest` |
+| **集群同步** | 动态任务按需重建 SPI | `LocalJobDynamicReloadHandler`<br>`LocalJobRegistration` | `cluster-sync.verify-from-repository` | `Optional<LocalJobRegistration> reload(String jobName)`，支持动态新建、热替换与返空下线 | `LocalJobClusterSyncTest`<br>`SampleDynamicReportReloadHandler` |
+| **集群同步** | 同步契约与驱动/事件枚举 | `LocalJobSyncMessage`<br>`ClusterSyncType`<br>`LocalJobSyncEventType` | `cluster-sync.type`<br>`cluster-sync.topic`<br>`cluster-sync.node-id` | 驱动：`AUTO`/`REDIS`/`NONE`；事件：`PAUSE`/`RESUME`/`UPDATE_CRON`/`UPDATE_FIXED_RATE`/`UPDATE_FIXED_DELAY`/`REMOVE`/`RELOAD` | `LocalJobClusterSyncTest`<br>`RedisLocalJobClusterSyncProviderTest` |
 | **告警防风暴** | 三阶告警聚合器 | `AntiStormJobAlertAggregator` | `alert.anti-storm.*` | 首发即送、滑动窗口累计降噪、自愈恢复绿色通知（`recovery-notice`） | `AntiStormJobAlertAggregatorTest`<br>`SampleJobLocalIntegrationTest` |
 | **告警扩展** | 异常失败告警转发 SPI | `JobAlertHandler` | `alert.enabled`<br>`alert.channel` | `void handleAlert(JobAlertContext context)`，接收告警上下文并转发通知平台 | `LocalJobActuatorAndEventTest`<br>`SampleCustomJobAlertHandler` |
-| **监控指标** | Micrometer 指标度量 | `LocalJobMetricsBinder` | `metrics.enabled` | 导出 Timer (`ateng.job.local.execution`)、Counter (`discarded`)、Gauge (`active`) | `LocalJobMetricsTest`<br>`SystemMetricsSamplingScenarioJob` |
-| **领域事件** | 任务调度生命周期事件 | `JobEvent` 族 | - | `JobStartingEvent`、`JobSuccessEvent`、`JobFailedEvent`、`JobTimeoutEvent`、`JobDiscardedEvent` | `LocalJobActuatorAndEventTest`<br>`SampleJobEventListener` |
-| **存储扩展** | 任务元数据仓储 SPI | `JobMetadataRepository` | `prefer-database-config` | `save` / `findByJobName` / `updateStatus` / `updateCron` / `updateFixedRate` / `updateFixedDelay` / `findAll` / `delete` | `LocalJobStorageAndLifecycleTest`<br>`InMemoryJobMetadataRepository` |
-| **存储扩展** | 日志存储与防 OOM SPI | `JobLogStorageProvider` | `in-memory-log-capacity`<br>`max-log-lines-per-execution`<br>`log-retention` | `saveLog` / `listLogs` / `cleanExpiredLogs(Duration)` / `cleanExpiredLogs(Instant)`，有界环形淘汰防 OOM | `LocalJobStorageAndLifecycleTest`<br>`InMemoryJobLogStorageProvider` |
-| **运维监控** | 任务管控 Actuator 端点 | `LocalJobEndpoint` | `actuator.enabled` | `/actuator/localjobs`，支持任务巡检、Cron 触发预演、即时触发、暂停与恢复 | `LocalJobActuatorAndEventTest`<br>`SampleJobLocalIntegrationTest` |
+| **监控指标** | Micrometer 指标度量 | `LocalJobMetricsBinder` | `metrics.enabled` | 导出 Timer (`execution`)、Counter (`discarded`、`cluster.lock.error`、`cluster.sync`)、Gauge (`active`) | `LocalJobMetricsTest`<br>`SystemMetricsSamplingScenarioJob` |
+| **领域事件** | 任务调度与集群观测事件 | `JobEvent` 族<br>`JobClusterSyncEvent` | - | `JobStartingEvent`、`JobSuccessEvent`、`JobFailedEvent`、`JobTimeoutEvent`、`JobDiscardedEvent`、`JobClusterLockErrorEvent`；`JobClusterSyncEvent`（独立继承 `ApplicationEvent`） | `LocalJobActuatorAndEventTest`<br>`LocalJobClusterSyncTest`<br>`LocalJobMetricsTest` |
+| **存储扩展** | 任务元数据仓储 SPI | `JobMetadataRepository` | `prefer-database-config` | `save` / `findByJobName` / `update*` / `findAll` / `delete`；命中持久化记录时全量合并且不反向覆盖仓储 | `LocalJobStorageAndLifecycleTest`<br>`LocalJobHardeningAndSecurityTest` |
+| **存储扩展** | 日志存储与防 OOM SPI | `JobLogStorageProvider` | `in-memory-log-capacity`<br>`max-log-lines-per-execution`<br>`max-log-line-length`<br>`log-retention`<br>`log-cleanup-interval`<br>`persist-cluster-locked-log` | `saveLog` / `listLogs` / `cleanExpiredLogs`，有界环形淘汰、写入清理 CAS 节流、单行截断与抢锁跳过降噪 | `LocalJobStorageAndLifecycleTest`<br>`LocalJobHardeningAndSecurityTest` |
+| **运维监控** | 任务管控 Actuator 端点 | `LocalJobEndpoint` | `actuator.enabled` | `/actuator/localjobs`，支持全量巡检（含只读 `clusterSync` 摘要）、详情、预演、触发、启停与 `reload` | `LocalJobActuatorAndEventTest`<br>`SampleJobLocalIntegrationTest` |
 | **运维体验端** | 调度触发控制器 | `LocalJobScheduleController` | - | `POST /sample/job-local/schedule/*`，支持即时触发、带参归档、多租户并发、集群锁、超时降级 | `SampleJobLocalIntegrationTest`<br>`LocalJobScheduleController` |
-| **运维体验端** | 生命周期管控控制器 | `LocalJobManageController` | - | `POST/DELETE /sample/job-local/manage/*`，支持启停、周期动态变更、注册注销与维护拦截开关 | `SampleJobLocalIntegrationTest`<br>`LocalJobManageController` |
-| **运维体验端** | 状态巡检与审计控制器 | `LocalJobAuditController` | - | `GET/POST/DELETE /sample/job-local/audit/*`，支持全量巡检、详情、锁状态探测、日志与预演 | `SampleJobLocalIntegrationTest`<br>`LocalJobAuditController` |
+| **运维体验端** | 生命周期管控控制器 | `LocalJobManageController` | - | `POST/DELETE /sample/job-local/manage/*`，支持启停、周期动态变更、注册注销、`reload` 重载与维护拦截开关 | `SampleJobLocalIntegrationTest`<br>`LocalJobManageController` |
+| **运维体验端** | 状态巡检与审计控制器 | `LocalJobAuditController` | - | `GET/POST/DELETE /sample/job-local/audit/*`，支持全量巡检、详情、锁探测、`cluster-sync` 运行态（`ClusterSyncStatusVO`）、日志与预演 | `SampleJobLocalIntegrationTest`<br>`LocalJobAuditController` |
 | **生命周期** | 延迟就绪与停机排空 | `LocalJobLifecycleManager` | `shutdown-await-termination-period` | Spring `SmartLifecycle` phase=`MAX-100`，容器就绪后激活，退出时排空 Worker | `LocalJobStorageAndLifecycleTest`<br>`SampleJobLocalIntegrationTest` |
 | **自动装配** | 模块核心自动装配入口 | `AtengJobLocalAutoConfiguration` | `enabled`<br>`pool-size`<br>`thread-name-prefix` | 标准 Spring Boot 3 自动装配，延迟收集 SPI 与 `@ConditionalOnMissingBean` 守卫 | `AtengJobLocalAutoConfigurationTest` |
 
@@ -638,9 +645,9 @@ public class MultiTenantBillingScenarioJob {
 
 ---
 
-### 5.2 原生零臃肿 Redis 轻量集群互斥防重、续期与防时钟漂移
+### 5.2 原生零臃肿 Redis 轻量集群互斥防重、故障治理与防时钟漂移
 
-无需引入重量级 Redisson 或大型分布式调度中心，仅依托 Spring Data Redis 原生原子原语实现轻量集群防重、续期、状态探测与最小持有防时钟漂移。
+无需引入重量级 Redisson 或大型分布式调度中心，仅依托 Spring Data Redis 原生原子原语实现轻量集群防重、续期、状态探测、存储故障治理与最小持有防时钟漂移。
 
 #### 本节专属 YAML 配置片段 (`application.yml` 与 `application-local.yml`)
 
@@ -652,10 +659,11 @@ ateng:
       local:
         cluster-lock:
           enabled: true
-          type: LOCAL                  # 默认单机内存锁保底，CI 零外部依赖风险
+          type: LOCAL                   # 默认单机内存锁保底，CI 零外部依赖风险
           key-prefix: "ateng:job:lock:"
           default-lease-time: 5m
-          default-min-hold-time: 0s    # 最小锁持有防时钟漂移窗口（0s 表示不开启）
+          default-min-hold-time: 0s     # 最小锁持有防时钟漂移窗口（0s 表示不开启）
+          failure-policy: FAIL_CLOSED   # 锁存储异常容错策略：FAIL_CLOSED (跳过并告警) / FAIL_OPEN (记 ERROR 后放行)
 
 # 本地联调或生产集群配置 (application-local.yml / 生产环境)
 spring:
@@ -668,8 +676,9 @@ ateng:
     job:
       local:
         cluster-lock:
-          type: AUTO                   # 自动装配 RedisJobClusterLockProvider
-          default-min-hold-time: 500ms # 全局兜底最小持有防时钟漂移窗口
+          type: REDIS                   # 显式强制装配 RedisJobClusterLockProvider（缺失 StringRedisTemplate 启动期 Fail-Fast）
+          default-min-hold-time: 500ms  # 全局兜底最小持有防时钟漂移窗口
+          failure-policy: FAIL_CLOSED
 ```
 
 #### 真实业务 Java 示例 (`ClusterDeduplicationScenarioJob.java`)
@@ -698,9 +707,91 @@ public class ClusterDeduplicationScenarioJob {
 ```
 
 #### 核心机制与边界防御说明
-1. **原子租约抢占 (SET NX PX) 与句柄时间锚点**：多节点并发触发时，首个向 Redis 执行 `SET ateng:job:lock:<jobName> <nodeId@threadId:uuid> PX <leaseMs> NX` 成功的节点获得执行权并返回携带 `acquiredAt` 的 `JobLockHandle`；抢锁失败节点安全跳过并广播 `JobDiscardedEvent(DiscardReason.CLUSTER_LOCKED)`；
-2. **零线程阻塞最小持有收缩与原子续期 (Lua `PEXPIRE`)**：释放锁时若配置了 `clusterLockMinHoldTime` 且实际持有未满窗口，**绝不调用 `Thread.sleep` 阻塞 Worker 线程**，而是计算不超过既有租约上限的剩余窗口 `remainingMs`，通过属主校验 + `PEXPIRE` 原子 Lua 脚本收缩租期（若已超时或属主不符则安全退出）；`renew(handle, leaseTime)` 复用同一属主 `PEXPIRE` 契约，并对外暴露 `localJobTemplate.isClusterLocked(jobName)` 实时探测持锁状态；
-3. **原子属主校验防误删与租约兜底**：普通释放通过 Lua 属主比对 `del`，宕机由 Redis TTL 自动释放防死锁。
+1. **显式配置防静默误降级 (`type=REDIS` Fail-Fast)**：当 `cluster-lock.enabled=true` 且 `type=REDIS` 时，若类路径缺少 Redis 依赖或容器中不存在 `StringRedisTemplate` Bean，自动装配将在启动期立即抛出 `IllegalStateException` 快速失败，绝不静默退化为单机内存锁导致多节点同时重复跑批；仅 `type=AUTO` 允许无 Redis 时平滑回落 `LocalJobClusterLockProvider`。
+2. **`JobLockHandle.error(...)` 与 `ClusterLockFailurePolicy` 故障隔离**：`RedisJobClusterLockProvider` 在遇到网络超时、Redis 宕机等存储异常时不再返回“抢锁失败 (`notAcquired`)”，而是显式返回 `JobLockHandle.error(lockKey, cause)`（`isError() == true`），并由 `ScheduledJobTask` 触发独立事件 `JobClusterLockErrorEvent`（严禁混发 `JobDiscardedEvent`）：
+   - `FAIL_CLOSED`（默认）：跳过本次执行防止无锁重入，置 `lastStatus = "CLUSTER_LOCK_ERROR"`，持久化异常记录并广播 `JobFailedEvent` 触发故障告警；
+   - `FAIL_OPEN`：记录高优 `ERROR` 日志并累加异常指标后放行本次业务执行，保障弱依赖容忍场景可用性。
+3. **原子租约抢占 (SET NX PX) 与句柄时间锚点**：多节点并发触发时，首个向 Redis 执行 `SET ateng:job:lock:<jobName> <nodeId@threadId:uuid> PX <leaseMs> NX` 成功的节点获得执行权并返回携带 `acquiredAt` 的 `JobLockHandle`；正常抢锁竞争失败（锁已被其他节点合法持有）则跳过并广播 `JobDiscardedEvent(DiscardReason.CLUSTER_LOCKED)`。
+4. **零线程阻塞最小持有收缩与原子续期 (Lua `PEXPIRE`)**：释放锁时若配置了 `clusterLockMinHoldTime` 且实际持有未满窗口，**绝不调用 `Thread.sleep` 阻塞 Worker 线程**，而是计算不超过既有租约上限的剩余窗口 `remainingMs`，通过属主校验 + `PEXPIRE` 原子 Lua 脚本收缩租期（若已超时或属主不符则安全退出）；`renew(handle, leaseTime)` 复用同一属主 `PEXPIRE` 契约，并对外暴露 `localJobTemplate.isClusterLocked(jobName)` 实时探测持锁状态。
+
+---
+
+### 5.3 轻量 Redis Pub/Sub 集群动态同步与按需重建 (`RELOAD`)
+
+在无中心多实例部署场景下，当某个 Pod 通过 `LocalJobTemplate` / `/actuator/localjobs` 动态执行 `pause`、`resume`、`updateCron`、`updateFixedRate`、`updateFixedDelay`、`remove` 或显式 `reload` 时，依托 Spring Data Redis 原生 `StringRedisTemplate` Pub/Sub 将变更轻量化广播至集群其余节点，**坚持零 Redisson 依赖哲学**。
+
+#### 本节专属 YAML 配置片段 (`application.yml` 与 `application-local.yml`)
+
+```yaml
+# 默认配置（保障单机部署与 CI 离线 100% 自洽，零主动 Redis 建连）
+ateng:
+  boot:
+    job:
+      local:
+        cluster-sync:
+          enabled: false                  # 默认显式关闭，自动装配零开销 NoopLocalJobClusterSyncProvider
+          type: AUTO                      # AUTO: 自动探测并降级 Noop / REDIS: 强制 Redis / NONE: 强制关闭
+          topic: "ateng:job:local:sync"   # Redis Pub/Sub 同步广播主题
+          verify-from-repository: true    # 非内存持久化仓储下回查权威元数据后再应用
+
+# 本地联调或生产集群配置 (application-local.yml / 生产集群显式激活)
+ateng:
+  boot:
+    job:
+      local:
+        cluster-sync:
+          enabled: true
+          type: REDIS                     # 启用即强要求 StringRedisTemplate 与 RedisConnectionFactory，缺失快速失败
+          topic: "ateng:job:local:sync"
+          node-id: ""                     # 留空时自动生成 <hostname>:<8位UUID>，防止同机多实例自过滤碰撞
+          verify-from-repository: true
+```
+
+#### 真实业务 Java 示例 (`SampleDynamicReportReloadHandler.java`)
+
+应用层只需实现 `LocalJobDynamicReloadHandler` SPI，即可通过显式 `localJobTemplate.reload(jobName)` 或 Actuator/Controller 按需从规则库、配置中心或脚本引擎拉取定义并在多节点同步上下线或热替换处理器：
+
+```java
+@Component
+public class SampleDynamicReportReloadHandler implements LocalJobDynamicReloadHandler {
+
+    private final Map<String, DynamicJobRule> ruleStore = new ConcurrentHashMap<>();
+
+    @Override
+    public Optional<LocalJobRegistration> reload(String jobName) {
+        if (jobName == null || jobName.isBlank()) {
+            return Optional.empty();
+        }
+        DynamicJobRule rule = ruleStore.get(jobName.trim());
+        if (rule == null || !rule.active()) {
+            // 返回 Optional.empty() 时，本机与所有远端节点自动注销移除该任务
+            return Optional.empty();
+        }
+
+        String currentCron = rule.cron();
+        JobDefinition definition = JobDefinition.builder()
+                .jobName(jobName.trim())
+                .triggerType(TriggerType.CRON)
+                .cron(currentCron)
+                .description("动态销售报表聚合与邮件投递任务")
+                .build();
+
+        return Optional.of(LocalJobRegistration.of(definition, ctx -> {
+            ctx.log("动态报表任务 [" + ctx.getJobName() + "] 开始生成报表，生效 Cron=" + currentCron);
+            return JobResult.success("动态销售报表生成成功（Cron=" + currentCron + "）");
+        }));
+    }
+}
+```
+
+#### 核心机制与边界防御说明
+1. **自动装配与监听容器 Fail-Open**：`cluster-sync.enabled` 默认为 `false`（装配 `NoopLocalJobClusterSyncProvider`），确保单机和 CI 无外部 Redis 时零建连零报错；开启后 `type=REDIS` 在缺少 `StringRedisTemplate`/`RedisConnectionFactory` 时启动期抛出 `IllegalStateException` Fail-Fast，`RedisMessageListenerContainer.start()` 采用匿名子类 Fail-Open 降级防止运行期 Redis 短暂抖动阻断应用启动（且绝不占用业务 `localJobWorkerExecutor` 防止单核心饿死）。
+2. **64 槽位任务级条带锁并发隔离**：`LocalJobRegistry` 维护固定 64 槽位 `ReentrantLock[]`（使用绝对值路由槽位，严禁 `synchronized` 杜绝 JDK 21+ 虚拟线程 Carrier Pinning），将同一 `jobName` 的注册、本地调优、仓储持久化和远端消费全部串行化；不同任务之间完全无锁并行。
+3. **仅同步显式运行期变更（防启动广播风暴）**：仅运行期显式调用 `pause`、`resume`、`updateCron`、`updateFixedRate`、`updateFixedDelay`、`remove` 与 `reload` 向频道广播轻量文本载荷 `LocalJobSyncMessage`（严禁序列化 `Trigger` 或 Lambda）；`@LocalJob` 注解启动扫描与 `register*` 绝不触发 `RELOAD` 广播风暴；广播发送失败采取 **Fail-Open** 仅记录 `ERROR` 并发布 `JobClusterSyncEvent(outcome=FAILED)`，绝不回滚本机和数据库已落地的修改。
+4. **自产自消与混合权威防乱序机制**：
+   - `RedisLocalJobClusterSyncProvider` 内置基于 `sourceNodeId` 的自回环过滤（发布 `PUBLISH` 与接收自过滤均触发观测事件）；
+   - 当部署了共享外部 `JobMetadataRepository` 且 `verify-from-repository=true`（默认）时，消费端在任务级锁内**先回查权威持久化仓储并全量合并生效**（若仓储记录已删则返回 empty 后本地自动 `remove`）；若仍在使用默认 `InMemoryJobMetadataRepository`，则智能切换为纯消息直接应用，并依托单调递增 `eventTimestamp` 拦截滞后乱序旧消息。
+5. **远端 `RELOAD` 一致性与下线闭环**：远端消费 `RELOAD` 同样校验回调返回 `JobDefinition.getJobName()` 必须与请求 `jobName` 严格一致（不匹配立即 Fail-Fast 并记 `FAILED` 而不污染注册表）；回调返回 `Optional.empty()` 时双端/多端一致执行注销移除。
 
 ---
 
@@ -730,9 +821,9 @@ public class SampleCustomJobAlertHandler implements JobAlertHandler {
 
 ---
 
-### 6.2 监听 Spring 领域事件总线 (`JobEvent` 族)
+### 6.2 监听 Spring 领域事件总线 (`JobEvent` 族与同步事件)
 
-调度引擎在调度各生命周期节点广播强类型领域事件：
+调度引擎在调度与集群同步各生命周期节点广播强类型事件（注意：`JobClusterSyncEvent` 直接继承 `ApplicationEvent` 与任务业务执行事件 `JobEvent` 物理隔离）：
 
 ```java
 @Component
@@ -762,6 +853,16 @@ public class SampleJobEventListener {
     public void onJobDiscarded(JobDiscardedEvent event) {
         // 捕获并发丢弃、集群抢锁失败或拦截器拒绝：event.getDiscardReason(), event.getReason()
     }
+
+    @EventListener
+    public void onJobClusterLockError(JobClusterLockErrorEvent event) {
+        // 捕获集群锁底层存储异常：event.getPolicy(), event.getCause()
+    }
+
+    @EventListener
+    public void onJobClusterSync(JobClusterSyncEvent event) {
+        // 捕获集群同步发布/消费观测事件：event.getDirection(), event.getEventType(), event.getOutcome()
+    }
 }
 ```
 
@@ -769,18 +870,42 @@ public class SampleJobEventListener {
 
 ### 6.3 云原生 Micrometer 监控指标度量 (`LocalJobMetricsBinder`)
 
-引入 `MeterRegistry` 即可自动导出云原生监控指标至 Prometheus / Grafana：
+引入 `MeterRegistry` 即可自动导出云原生低基数监控指标至 Prometheus / Grafana：
 * **`ateng.job.local.execution` (Timer)**：度量任务执行耗时分布（P95/P99）与执行频次，携带标签 `jobName`、`status`、`triggerType`；
-* **`ateng.job.local.discarded` (Counter)**：统计因并发重叠或集群抢锁失败导致的跳过次数，标签 `jobName`、`reason`、`triggerType`；
+* **`ateng.job.local.discarded` (Counter)**：统计因并发重叠、集群正常抢锁失败或拦截器拒绝导致的跳过次数，标签 `jobName`、`triggerType`、`reason`；
+* **`ateng.job.local.cluster.lock.error` (Counter)**：独立统计集群互斥锁底层存储异常次数（覆盖 `FAIL_CLOSED` 与 `FAIL_OPEN`），标签 `jobName`、`policy`；
+* **`ateng.job.local.cluster.sync` (Counter)**：低基数统计轻量集群动态同步发布、消费、自过滤忽略与异常次数，标签 `direction`（`PUBLISH`/`RECEIVE`）、`eventType`、`outcome`（`SUCCESS`/`FAILED`/`IGNORED`）；
 * **`ateng.job.local.active` (Gauge)**：实时度量当前系统正在运行中的活跃 Worker 任务数。
 
 ---
 
-### 6.4 内存有界环形淘汰防 OOM 与存储 SPI
+### 6.4 内存有界防 OOM、存储全量仲裁与入参上下文安全防卫
 
-1. **双重有界防堆 OOM**：默认实现 `InMemoryJobLogStorageProvider` 为每个任务维护有界环形历史队列（由 `in-memory-log-capacity` 控制，默认 100 条），同时单次执行中 `JobContext.log(...)` 受 `max-log-lines-per-execution`（默认 500 行）拦截截断；
-2. **滚动过期清理**：`JobLogStorageProvider` 提供 `saveLog` / `listLogs` / `cleanExpiredLogs` 对称契约，支持调用 `localJobTemplate.cleanExpiredLogs(Duration)`（及每次写入按 `log-retention` 惰性滚动清理）防历史堆积；
-3. **元数据存储 SPI**：实现 `JobMetadataRepository`（`save` / `findByJobName` / `updateStatus` / `updateCron` / `updateFixedRate` / `updateFixedDelay` / `findAll` / `delete`）可将任务配置持久化至数据库，配合 `prefer-database-config: true` 实现配置覆盖代码静态注解。
+#### 本节专属 YAML 配置片段 (`application.yml`)
+
+```yaml
+ateng:
+  boot:
+    job:
+      local:
+        prefer-database-config: true            # 命中持久化仓储记录时全量融合且不反向覆盖 DB
+        in-memory-log-capacity: 100             # 单任务环形历史队列最大容量
+        max-log-lines-per-execution: 500        # 单次执行收集日志最大行数
+        max-log-line-length: 2000               # 单行日志最大字符长度（<= 0 不限制）
+        log-retention: 7d                       # 历史执行记录保留时长
+        log-cleanup-interval: 1h                # 写入路径过期清理 CAS 最小触发间隔（0s 关闭热路径清理）
+        persist-cluster-locked-log: false       # 集群抢锁竞争跳过时默认免落盘，降噪减压
+        allow-context-override-from-params: false # 默认严禁入参覆写 traceId / userId 与已有租户上下文
+```
+
+#### 核心机制与边界防御说明
+
+1. **三重有界防堆 OOM 与写路径节流降噪**：
+   - 队列有界 + 行数截断 + 单行长度截断：`InMemoryJobLogStorageProvider` 按 `in-memory-log-capacity`（默认 `100`）环形淘汰；单次调度中 `JobContext.log(...)` 同时受 `max-log-lines-per-execution`（默认 `500` 行）和 `max-log-line-length`（默认 `2000` 字符，超出截断并附加 `... [LINE_TRUNCATED]`，`<= 0` 不限制）双重护栏保护；
+   - 全局 CAS 写路径清理节流：`ScheduledJobTask` 使用全局共享 `AtomicLong` 执行非阻塞 CAS 频控，按 `log-cleanup-interval`（默认 `1h`）间隔触发 `cleanExpiredLogs(log-retention)`，消除高并发任务每次执行全表/全队列扫描引发的写放大（设为 `0s` 可关闭写入热路径自动清理，交由独立定时巡检处理）；
+   - 集群抢锁噪声免落盘：`persist-cluster-locked-log` 默认 `false`，`SKIPPED_CLUSTER_LOCKED` 默认仅更新内存看板与发布事件/指标而不持久化海量空跑流水，按需开启。
+2. **元数据存储全量在线调优仲裁**：实现 `JobMetadataRepository` 并开启 `prefer-database-config: true`（默认）时，节点启动扫描发现持久化记录将全量融合在线调优字段（`status`/`enabled`、三态触发器互斥切换、时间间隔、`description`、`strategy`、`timeout`、`maxRetries`、`retryInterval`、`clusterLock*`、`fallbackMethod`、`tenantMode`、`tenantConcurrency`），**且命中持久化记录时严禁再反向调用 `save(...)` 覆写持久层人工调优值**。
+3. **入参上下文防覆写安全守卫 (`allow-context-override-from-params`)**：默认关闭（`false`），严禁手动或外部传入的 `params` 伪造覆盖无锁 MDC `traceId`、覆盖 `UserContextHolder` 发起人标识或篡改调用方已绑定的租户上下文；对 `JobTenantMode.PARAM` 仅在当前线程尚未绑定租户时才从合法非空白 `params.get("tenantId")` 取值，并彻底拦截 `null`/空白字符串注入污染上下文。
 
 ---
 
@@ -860,9 +985,12 @@ curl -X POST "http://localhost:8080/sample/job-local/manage/dynamic/register" \
 
 # 动态注销任务
 curl -X DELETE "http://localhost:8080/sample/job-local/manage/dynamicCleanupJob"
+
+# 显式按需重载动态受管任务并向集群广播 RELOAD（依赖 LocalJobDynamicReloadHandler）
+curl -X POST "http://localhost:8080/sample/job-local/manage/reload/dynamicSalesReportJob"
 ```
 
-#### 5. 任务状态全量巡检、锁探测与审计日志回查
+#### 5. 任务状态全量巡检、锁探测、集群同步运行态与审计日志回查
 ```bash
 # 巡检全量任务清单（包含真实下次触发时间戳 nextExecutionTime）
 curl -X GET "http://localhost:8080/sample/job-local/audit/jobs"
@@ -872,6 +1000,9 @@ curl -X GET "http://localhost:8080/sample/job-local/audit/jobs/dailyReconciliati
 
 # 实时探测指定任务集群互斥锁持有状态（最小持有窗口内返回 true）
 curl -X GET "http://localhost:8080/sample/job-local/audit/jobs/clusterDeduplicationJob/lock-status"
+
+# 查询集群动态同步运行态（enabled / provider / topic / nodeId）
+curl -X GET "http://localhost:8080/sample/job-local/audit/cluster-sync"
 
 # 回查最近 5 条执行审计日志
 curl -X GET "http://localhost:8080/sample/job-local/audit/jobs/dailyReconciliationJob/logs?limit=5"
@@ -889,7 +1020,7 @@ curl -X POST "http://localhost:8080/sample/job-local/audit/cron/preview" \
 适用于云原生监控系统（K8s 探针、自动化运维平台）直接集成：
 
 ```bash
-# 1. 全量任务巡检
+# 1. 全量任务巡检（响应中含 clusterSync 只读摘要: enabled / provider / topic / nodeId）
 curl -X GET "http://localhost:8080/actuator/localjobs"
 
 # 2. 单任务详情与最近日志
@@ -912,6 +1043,11 @@ curl -X POST "http://localhost:8080/actuator/localjobs/dailyReconciliationJob" \
 curl -X POST "http://localhost:8080/actuator/localjobs/dailyReconciliationJob" \
   -H "Content-Type: application/json" \
   -d '{"action": "resume"}'
+
+# 7. 动态按需重载任务并向集群广播 RELOAD 事件
+curl -X POST "http://localhost:8080/actuator/localjobs/dynamicSalesReportJob" \
+  -H "Content-Type: application/json" \
+  -d '{"action": "reload"}'
 ```
 
 ---
@@ -939,8 +1075,16 @@ ateng:
         in-memory-log-capacity: 100
         # 单次任务执行期间 JobContext.log(...) 允许收集的最大日志行数，默认 500 行
         max-log-lines-per-execution: 500
+        # 单条任务日志允许保留的最大字符长度，默认 2000 字符（<= 0 表示不限制）
+        max-log-line-length: 2000
         # 历史执行日志默认保留时长（强类型 Duration），默认 7d
         log-retention: 7d
+        # 执行记录写入路径触发过期日志清理的最小时间间隔（强类型 Duration），默认 1h（0s 或非正数关闭写入热路径清理）
+        log-cleanup-interval: 1h
+        # 集群抢锁竞争跳过 (SKIPPED_CLUSTER_LOCKED) 时是否持久化执行记录，默认 false（降噪减压）
+        persist-cluster-locked-log: false
+        # 是否允许触发入参 params 覆写 traceId / userId / 已绑定租户上下文，默认 false（防伪造篡改）
+        allow-context-override-from-params: false
         # Actuator 运维端点配置
         actuator:
           # 是否启用 /actuator/localjobs 运维管控端点，默认 true
@@ -967,7 +1111,7 @@ ateng:
         cluster-lock:
           # 是否全局开启集群互斥防重锁支持，默认 true
           enabled: true
-          # 集群互斥锁提供者类型: AUTO (自动探测降级) / REDIS (强制Redis) / LOCAL (强制单机内存保底)
+          # 集群互斥锁提供者类型: AUTO (自动探测降级) / REDIS (强制Redis，缺依赖Fail-Fast) / LOCAL (强制单机内存保底)
           type: AUTO
           # Redis 互斥锁键名前缀，默认 "ateng:job:lock:"
           key-prefix: "ateng:job:lock:"
@@ -975,4 +1119,18 @@ ateng:
           default-lease-time: 5m
           # 集群互斥锁最小持有防时钟漂移默认窗口，默认 0s
           default-min-hold-time: 0s
+          # 集群锁底层存储异常时的容错策略: FAIL_CLOSED (默认跳过并报警) / FAIL_OPEN (记 ERROR 后放行)
+          failure-policy: FAIL_CLOSED
+        # 轻量 Redis Pub/Sub 集群动态同步配置
+        cluster-sync:
+          # 是否启用轻量集群动态同步广播，默认 false（显式开启，避免单机与离线环境主动建连）
+          enabled: false
+          # 集群同步驱动类型: AUTO (自动探测降级 Noop) / REDIS (强制 Redis，缺依赖 Fail-Fast) / NONE (强制关闭)
+          type: AUTO
+          # Redis Pub/Sub 集群同步广播频道主题名称，默认 "ateng:job:local:sync"
+          topic: "ateng:job:local:sync"
+          # 当前节点唯一标识，留空时自动生成 <hostname>:<8位UUID>（防止同机多实例自过滤碰撞）
+          node-id: ""
+          # 同步消费端在共享非内存 JobMetadataRepository 下是否先回查权威持久化配置再应用，默认 true
+          verify-from-repository: true
 ```

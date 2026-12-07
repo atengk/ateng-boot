@@ -2,6 +2,7 @@ package io.github.atengk.boot.job.local.actuator;
 
 import io.github.atengk.boot.job.local.model.JobInfo;
 import io.github.atengk.boot.job.local.model.JobResult;
+import io.github.atengk.boot.job.local.sync.LocalJobClusterSyncProvider;
 import io.github.atengk.boot.job.local.template.LocalJobTemplate;
 import org.springframework.boot.actuate.endpoint.annotation.Endpoint;
 import org.springframework.boot.actuate.endpoint.annotation.ReadOperation;
@@ -28,9 +29,15 @@ import java.util.Map;
 public class LocalJobEndpoint {
 
     private final LocalJobTemplate jobTemplate;
+    private final LocalJobClusterSyncProvider clusterSyncProvider;
 
     public LocalJobEndpoint(LocalJobTemplate jobTemplate) {
+        this(jobTemplate, null);
+    }
+
+    public LocalJobEndpoint(LocalJobTemplate jobTemplate, @Nullable LocalJobClusterSyncProvider clusterSyncProvider) {
         this.jobTemplate = jobTemplate;
+        this.clusterSyncProvider = clusterSyncProvider;
     }
 
     /**
@@ -62,7 +69,17 @@ public class LocalJobEndpoint {
         response.put("status", "UP");
         response.put("total", jobs.size());
         response.put("jobs", jobs);
+        response.put("clusterSync", buildClusterSyncSummary());
         return response;
+    }
+
+    private Map<String, Object> buildClusterSyncSummary() {
+        Map<String, Object> summary = new LinkedHashMap<>();
+        summary.put("enabled", clusterSyncProvider != null && clusterSyncProvider.isEnabled());
+        summary.put("provider", clusterSyncProvider != null ? clusterSyncProvider.getProviderName() : "NOOP");
+        summary.put("topic", clusterSyncProvider != null ? clusterSyncProvider.getTopic() : "ateng:job:local:sync");
+        summary.put("nodeId", clusterSyncProvider != null ? clusterSyncProvider.getNodeId() : null);
+        return summary;
     }
 
     /**
@@ -130,7 +147,7 @@ public class LocalJobEndpoint {
 
         if (action == null || action.isBlank()) {
             response.put("success", false);
-            response.put("message", "Action must not be empty. Supported actions: trigger, pause, resume");
+            response.put("message", "Action must not be empty. Supported actions: trigger, pause, resume, reload");
             return response;
         }
 
@@ -161,9 +178,16 @@ public class LocalJobEndpoint {
                         : "Job [" + normalizedJobName + "] not found or failed to resume");
                 return response;
 
+            case "reload":
+                boolean reloaded = jobTemplate.reload(normalizedJobName);
+                response.put("success", reloaded);
+                response.put("message", reloaded ? "Job [" + normalizedJobName + "] reloaded successfully"
+                        : "Job [" + normalizedJobName + "] failed to reload or no LocalJobDynamicReloadHandler registered");
+                return response;
+
             default:
                 response.put("success", false);
-                response.put("message", "Unsupported action: " + action + ". Supported actions: trigger, pause, resume");
+                response.put("message", "Unsupported action: " + action + ". Supported actions: trigger, pause, resume, reload");
                 return response;
         }
     }

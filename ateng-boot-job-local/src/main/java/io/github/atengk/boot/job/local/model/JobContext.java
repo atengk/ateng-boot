@@ -43,6 +43,16 @@ public class JobContext {
     public static final String LOG_TRUNCATED_MARKER = "[LOG_TRUNCATED]";
 
     /**
+     * 单条日志默认允许保留的最大字符数（防超长异常或大载荷单行打爆堆内存）
+     */
+    public static final int DEFAULT_MAX_LOG_LINE_LENGTH = 2000;
+
+    /**
+     * 单条日志超出长度上限时追加的截断标记后缀
+     */
+    public static final String LINE_TRUNCATED_SUFFIX = "... [LINE_TRUNCATED]";
+
+    /**
      * 任务名称
      */
     private final String jobName;
@@ -80,6 +90,12 @@ public class JobContext {
     private final int maxLogLines = DEFAULT_MAX_LOG_LINES;
 
     /**
+     * 单条日志允许保留的最大字符长度（默认 2000 字符，<= 0 表示不限制）
+     */
+    @Builder.Default
+    private final int maxLogLineLength = DEFAULT_MAX_LOG_LINE_LENGTH;
+
+    /**
      * 本次调度的实时执行日志收集缓冲
      */
     @Getter(AccessLevel.NONE)
@@ -111,7 +127,7 @@ public class JobContext {
     }
 
     /**
-     * 记录本次执行的临时业务日志（受 {@link #maxLogLines} 有界保护防 OOM）
+     * 记录本次执行的临时业务日志（受 {@link #maxLogLines} 与 {@link #maxLogLineLength} 有界保护防 OOM）
      *
      * @param message 日志内容
      */
@@ -119,11 +135,12 @@ public class JobContext {
         if (message == null) {
             return;
         }
+        String sanitized = truncateLineIfNeeded(message);
         int limit = maxLogLines > 0 ? maxLogLines : DEFAULT_MAX_LOG_LINES;
         logLock.lock();
         try {
             if (logs.size() < limit) {
-                logs.add("[" + Instant.now() + "] " + message);
+                logs.add("[" + Instant.now() + "] " + sanitized);
             } else if (!logTruncated) {
                 logTruncated = true;
                 logs.add("[" + Instant.now() + "] " + LOG_TRUNCATED_MARKER
@@ -134,6 +151,13 @@ public class JobContext {
                 logLock.unlock();
             }
         }
+    }
+
+    private String truncateLineIfNeeded(String message) {
+        if (maxLogLineLength > 0 && message.length() > maxLogLineLength) {
+            return message.substring(0, maxLogLineLength) + LINE_TRUNCATED_SUFFIX;
+        }
+        return message;
     }
 
     /**

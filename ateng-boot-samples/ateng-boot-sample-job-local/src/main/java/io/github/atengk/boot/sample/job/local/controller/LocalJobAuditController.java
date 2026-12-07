@@ -6,9 +6,11 @@ import io.github.atengk.boot.core.model.Result;
 import io.github.atengk.boot.core.util.BusinessAssert;
 import io.github.atengk.boot.job.local.model.JobExecutionRecord;
 import io.github.atengk.boot.job.local.model.JobInfo;
+import io.github.atengk.boot.job.local.sync.LocalJobClusterSyncProvider;
 import io.github.atengk.boot.job.local.template.LocalJobTemplate;
 import io.github.atengk.boot.job.local.util.DurationParser;
 import io.github.atengk.boot.sample.job.local.dto.CronPreviewRequest;
+import io.github.atengk.boot.sample.job.local.vo.ClusterSyncStatusVO;
 import io.github.atengk.boot.sample.job.local.vo.CronPreviewVO;
 import io.github.atengk.boot.sample.job.local.vo.JobExecutionRecordVO;
 import io.github.atengk.boot.sample.job.local.vo.JobInfoVO;
@@ -18,6 +20,7 @@ import jakarta.validation.constraints.Min;
 import jakarta.validation.constraints.NotBlank;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.validation.annotation.Validated;
 import org.springframework.web.bind.annotation.DeleteMapping;
 import org.springframework.web.bind.annotation.GetMapping;
@@ -51,6 +54,7 @@ import java.util.List;
 public class LocalJobAuditController {
 
     private final LocalJobTemplate localJobTemplate;
+    private final ObjectProvider<LocalJobClusterSyncProvider> clusterSyncProviderHolder;
 
     /**
      * 巡检系统内所有受管定时任务运行清单
@@ -138,6 +142,20 @@ public class LocalJobAuditController {
                 .nextExecutionTimes(nextTimes)
                 .build();
         return Result.success(vo);
+    }
+
+    /**
+     * 查询当前集群动态同步运行态配置与本机节点标识
+     *
+     * @return 集群同步状态视图对象
+     */
+    @GetMapping("/cluster-sync")
+    public Result<ClusterSyncStatusVO> getClusterSyncStatus() {
+        log.info("[LocalJobAuditController] 查询集群动态同步运行态");
+        LocalJobClusterSyncProvider provider = clusterSyncProviderHolder != null
+                ? clusterSyncProviderHolder.getIfAvailable()
+                : null;
+        return Result.success(ClusterSyncStatusVO.from(provider));
     }
 
     /**

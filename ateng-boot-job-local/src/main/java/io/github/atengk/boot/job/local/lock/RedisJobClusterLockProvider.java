@@ -82,7 +82,8 @@ public class RedisJobClusterLockProvider implements JobClusterLockProvider {
 
         if (redisTemplate == null) {
             log.warn("StringRedisTemplate is null, cannot acquire Redis cluster lock for job [{}]", jobName);
-            return JobLockHandle.failed(jobName.trim());
+            return JobLockHandle.error(jobName.trim(),
+                    new IllegalStateException("StringRedisTemplate is null when acquiring Redis cluster lock"));
         }
 
         String rawJobName = jobName.trim();
@@ -106,8 +107,9 @@ public class RedisJobClusterLockProvider implements JobClusterLockProvider {
                 return JobLockHandle.failed(rawJobName);
             }
         } catch (Exception ex) {
-            log.error("Failed to acquire Redis cluster lock for job [{}] (key: [{}]): {}", rawJobName, redisKey, ex.getMessage(), ex);
-            return JobLockHandle.failed(rawJobName);
+            log.debug("Failed to acquire Redis cluster lock for job [{}] (key: [{}]): {}",
+                    rawJobName, redisKey, ex.getMessage());
+            return JobLockHandle.error(rawJobName, ex);
         }
     }
 

@@ -3,6 +3,8 @@ package io.github.atengk.boot.job.local.config;
 import io.github.atengk.boot.job.local.actuator.LocalJobEndpoint;
 import io.github.atengk.boot.job.local.alert.JobAlertHandler;
 import io.github.atengk.boot.job.local.alert.LocalJobAlertListener;
+import io.github.atengk.boot.job.local.enums.ClusterLockFailurePolicy;
+import io.github.atengk.boot.job.local.enums.ClusterLockType;
 import io.github.atengk.boot.job.local.lifecycle.LocalJobLifecycleManager;
 import io.github.atengk.boot.job.local.lock.JobClusterLockProvider;
 import io.github.atengk.boot.job.local.processor.LocalJobAnnotationBeanPostProcessor;
@@ -14,7 +16,9 @@ import io.github.atengk.boot.job.local.template.LocalJobTemplate;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.springframework.boot.autoconfigure.AutoConfigurations;
+import org.springframework.boot.test.context.FilteredClassLoader;
 import org.springframework.boot.test.context.runner.ApplicationContextRunner;
+import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.scheduling.concurrent.ThreadPoolTaskExecutor;
 import org.springframework.scheduling.concurrent.ThreadPoolTaskScheduler;
 
@@ -99,6 +103,37 @@ class AtengJobLocalAutoConfigurationTest {
         contextRunner.withPropertyValues("ateng.boot.job.local.actuator.enabled=false")
                 .run(context -> {
                     assertThat(context).doesNotHaveBean(LocalJobEndpoint.class);
+                });
+    }
+
+    @Test
+    @DisplayName("类路径缺少 StringRedisTemplate 时，cluster-lock.type=REDIS 启动期 Fail-Fast 阻断，AUTO 平滑降级本地锁")
+    void testClusterLockRedisTypeFailFastWithoutRedisOnClasspath() {
+        contextRunner
+                .withClassLoader(new FilteredClassLoader(StringRedisTemplate.class))
+                .withPropertyValues(
+                        "ateng.boot.job.local.cluster-lock.enabled=true",
+                        "ateng.boot.job.local.cluster-lock.type=REDIS"
+                )
+                .run(context -> {
+                    assertThat(context).hasFailed();
+                    assertThat(context.getStartupFailure())
+                            .hasRootCauseInstanceOf(IllegalStateException.class);
+                });
+
+        contextRunner
+                .withClassLoader(new FilteredClassLoader(StringRedisTemplate.class))
+                .withPropertyValues(
+                        "ateng.boot.job.local.cluster-lock.enabled=true",
+                        "ateng.boot.job.local.cluster-lock.type=AUTO"
+                )
+                .run(context -> {
+                    assertThat(context).hasNotFailed();
+                    assertThat(context).hasSingleBean(JobClusterLockProvider.class);
+                    assertThat(context.getBean(JobLocalProperties.class).getClusterLock().getType())
+                            .isEqualTo(ClusterLockType.AUTO);
+                    assertThat(context.getBean(JobLocalProperties.class).getClusterLock().getFailurePolicy())
+                            .isEqualTo(ClusterLockFailurePolicy.FAIL_CLOSED);
                 });
     }
 

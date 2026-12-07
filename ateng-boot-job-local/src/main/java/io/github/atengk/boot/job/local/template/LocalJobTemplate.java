@@ -133,6 +133,20 @@ public interface LocalJobTemplate {
     boolean remove(String jobName);
 
     /**
+     * 按任务名称显式触发本地动态任务重建并向集群广播 {@code RELOAD} 事件
+     * <p>
+     * 委托已注册的 {@code LocalJobDynamicReloadHandler} 重新装载定义与处理器；
+     * 若回调返回空则自动注销并移除任务；未注册回调 Bean 时返回 false。
+     * </p>
+     *
+     * @param jobName 任务名称
+     * @return 是否成功重建或同步下线
+     */
+    default boolean reload(String jobName) {
+        return false;
+    }
+
+    /**
      * 获取单个任务的运行时状态详情
      *
      * @param jobName 任务名称

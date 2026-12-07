@@ -4,6 +4,7 @@ import io.github.atengk.boot.core.context.ContextCopyingTaskDecorator;
 import io.github.atengk.boot.job.local.actuator.LocalJobEndpoint;
 import io.github.atengk.boot.job.local.alert.AntiStormJobAlertAggregator;
 import io.github.atengk.boot.job.local.enums.ClusterLockType;
+import io.github.atengk.boot.job.local.enums.ClusterSyncType;
 import io.github.atengk.boot.job.local.alert.JobAlertHandler;
 import io.github.atengk.boot.job.local.alert.LocalJobAlertListener;
 import io.github.atengk.boot.job.local.alert.LoggingJobAlertHandler;
@@ -23,6 +24,10 @@ import io.github.atengk.boot.job.local.storage.InMemoryJobLogStorageProvider;
 import io.github.atengk.boot.job.local.storage.InMemoryJobMetadataRepository;
 import io.github.atengk.boot.job.local.storage.JobLogStorageProvider;
 import io.github.atengk.boot.job.local.storage.JobMetadataRepository;
+import io.github.atengk.boot.job.local.sync.LocalJobClusterSyncProvider;
+import io.github.atengk.boot.job.local.sync.LocalJobDynamicReloadHandler;
+import io.github.atengk.boot.job.local.sync.NoopLocalJobClusterSyncProvider;
+import io.github.atengk.boot.job.local.sync.RedisLocalJobClusterSyncProvider;
 import io.github.atengk.boot.job.local.template.DefaultLocalJobTemplate;
 import io.github.atengk.boot.job.local.template.LocalJobTemplate;
 import io.github.atengk.boot.notification.template.NotificationTemplate;
@@ -30,7 +35,16 @@ import io.github.atengk.boot.job.local.tenant.DefaultTenantProvider;
 import io.github.atengk.boot.job.local.tenant.TenantProvider;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.boot.autoconfigure.condition.ConditionOutcome;
+import org.springframework.boot.autoconfigure.condition.SpringBootCondition;
+import org.springframework.context.ApplicationEventPublisher;
+import org.springframework.context.annotation.ConditionContext;
+import org.springframework.context.annotation.Conditional;
+import org.springframework.core.type.AnnotatedTypeMetadata;
+import org.springframework.data.redis.connection.RedisConnectionFactory;
 import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.data.redis.listener.ChannelTopic;
+import org.springframework.data.redis.listener.RedisMessageListenerContainer;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.boot.actuate.endpoint.annotation.Endpoint;
@@ -134,7 +148,7 @@ public class AtengJobLocalAutoConfiguration {
     }
 
     /**
-     * Redis 轻量集群互斥锁自动装配（当类路径存在 StringRedisTemplate 且容器存在该 Bean，且 cluster-lock.enabled=true 时装配）
+     * Redis 轻量集群互斥锁自动装配（当类路径存在 StringRedisTemplate 且 cluster-lock.enabled=true 时装配；type=REDIS 缺失 Bean 启动期 Fail-Fast）
      */
     @Configuration(proxyBeanMethods = false)
     @ConditionalOnClass(StringRedisTemplate.class)
@@ -142,14 +156,21 @@ public class AtengJobLocalAutoConfiguration {
     static class RedisJobClusterLockAutoConfiguration {
 
         @Bean
-        @ConditionalOnBean(StringRedisTemplate.class)
         @ConditionalOnMissingBean(JobClusterLockProvider.class)
-        public JobClusterLockProvider redisJobClusterLockProvider(StringRedisTemplate redisTemplate,
+        public JobClusterLockProvider redisJobClusterLockProvider(ObjectProvider<StringRedisTemplate> redisTemplateProvider,
                                                                    JobLocalProperties properties) {
             JobLocalProperties.ClusterLockProperties clusterLock = properties.getClusterLock() != null
                     ? properties.getClusterLock()
                     : new JobLocalProperties.ClusterLockProperties();
             if (ClusterLockType.LOCAL == clusterLock.getType()) {
+                return new LocalJobClusterLockProvider();
+            }
+            StringRedisTemplate redisTemplate = redisTemplateProvider.getIfAvailable();
+            if (redisTemplate == null) {
+                if (ClusterLockType.REDIS == clusterLock.getType()) {
+                    throw new IllegalStateException(
+                            "ateng.boot.job.local.cluster-lock.type=REDIS requires a StringRedisTemplate bean, but none was found");
+                }
                 return new LocalJobClusterLockProvider();
             }
             return new RedisJobClusterLockProvider(
@@ -164,12 +185,106 @@ public class AtengJobLocalAutoConfiguration {
     /**
      * 单机定时任务集群互斥锁 SPI 默认本地兜底实现 Bean
      *
+     * @param properties 配置属性
      * @return JobClusterLockProvider
      */
     @Bean
     @ConditionalOnMissingBean(JobClusterLockProvider.class)
-    public JobClusterLockProvider jobClusterLockProvider() {
+    public JobClusterLockProvider jobClusterLockProvider(JobLocalProperties properties) {
+        JobLocalProperties.ClusterLockProperties clusterLock = properties != null && properties.getClusterLock() != null
+                ? properties.getClusterLock()
+                : new JobLocalProperties.ClusterLockProperties();
+        if (clusterLock.isEnabled() && ClusterLockType.REDIS == clusterLock.getType()) {
+            throw new IllegalStateException(
+                    "ateng.boot.job.local.cluster-lock.type=REDIS requires spring-boot-starter-data-redis and StringRedisTemplate bean");
+        }
         return new LocalJobClusterLockProvider();
+    }
+
+    /**
+     * 轻量 Redis Pub/Sub 集群动态同步自动装配（默认关闭，仅当 cluster-sync.enabled=true 时激活；隔离 Redis 依赖反射边界）
+     */
+    @Configuration(proxyBeanMethods = false)
+    @ConditionalOnClass(name = {
+            "org.springframework.data.redis.core.StringRedisTemplate",
+            "org.springframework.data.redis.connection.RedisConnectionFactory",
+            "org.springframework.data.redis.listener.RedisMessageListenerContainer"
+    })
+    @ConditionalOnProperty(prefix = "ateng.boot.job.local.cluster-sync", name = "enabled", havingValue = "true")
+    @ConditionalOnBean(type = {
+            "org.springframework.data.redis.core.StringRedisTemplate",
+            "org.springframework.data.redis.connection.RedisConnectionFactory"
+    })
+    @Conditional(NotNoneClusterSyncCondition.class)
+    static class RedisLocalJobClusterSyncAutoConfiguration {
+
+        @Bean
+        @ConditionalOnMissingBean(LocalJobClusterSyncProvider.class)
+        public RedisLocalJobClusterSyncProvider redisLocalJobClusterSyncProvider(
+                StringRedisTemplate redisTemplate,
+                JobLocalProperties properties,
+                ApplicationEventPublisher eventPublisher) {
+            return new RedisLocalJobClusterSyncProvider(redisTemplate, properties.getClusterSync(), eventPublisher);
+        }
+
+        @Bean(name = "localJobClusterSyncRedisMessageListenerContainer")
+        @ConditionalOnMissingBean(name = "localJobClusterSyncRedisMessageListenerContainer")
+        @ConditionalOnBean(type = {
+                "org.springframework.data.redis.connection.RedisConnectionFactory",
+                "io.github.atengk.boot.job.local.sync.RedisLocalJobClusterSyncProvider"
+        })
+        public RedisMessageListenerContainer localJobClusterSyncRedisMessageListenerContainer(
+                RedisConnectionFactory connectionFactory,
+                RedisLocalJobClusterSyncProvider syncProvider) {
+            RedisMessageListenerContainer container = new RedisMessageListenerContainer() {
+                @Override
+                public void start() {
+                    try {
+                        super.start();
+                    } catch (Throwable ex) {
+                        log.warn("LocalJob cluster sync RedisMessageListenerContainer failed to start (Fail-Open degraded): {}",
+                                ex.getMessage());
+                    }
+                }
+            };
+            container.setConnectionFactory(connectionFactory);
+            container.addMessageListener(syncProvider, new ChannelTopic(syncProvider.getTopic()));
+            return container;
+        }
+    }
+
+    static class NotNoneClusterSyncCondition extends SpringBootCondition {
+
+        @Override
+        public ConditionOutcome getMatchOutcome(ConditionContext context, AnnotatedTypeMetadata metadata) {
+            String rawType = context.getEnvironment().getProperty("ateng.boot.job.local.cluster-sync.type");
+            if (rawType != null && ClusterSyncType.NONE.name().equalsIgnoreCase(rawType.trim())) {
+                return ConditionOutcome.noMatch("cluster-sync.type is NONE");
+            }
+            return ConditionOutcome.match("cluster-sync.type is active");
+        }
+    }
+
+    /**
+     * 轻量集群动态同步 SPI 默认保底或 Fail-Fast 装配 Bean
+     *
+     * @param properties 配置属性
+     * @return LocalJobClusterSyncProvider
+     */
+    @Bean
+    @ConditionalOnMissingBean(LocalJobClusterSyncProvider.class)
+    public LocalJobClusterSyncProvider localJobClusterSyncProvider(JobLocalProperties properties) {
+        JobLocalProperties.ClusterSyncProperties syncProps = properties != null && properties.getClusterSync() != null
+                ? properties.getClusterSync()
+                : new JobLocalProperties.ClusterSyncProperties();
+        if (syncProps.isEnabled() && ClusterSyncType.REDIS == syncProps.getType()) {
+            throw new IllegalStateException(
+                    "ateng.boot.job.local.cluster-sync.enabled=true and type=REDIS requires StringRedisTemplate and RedisConnectionFactory beans");
+        }
+        if (syncProps.isEnabled() && ClusterSyncType.AUTO == syncProps.getType()) {
+            log.warn("ateng.boot.job.local.cluster-sync.enabled=true (type=AUTO) but StringRedisTemplate or RedisConnectionFactory is unavailable; falling back to NoopLocalJobClusterSyncProvider");
+        }
+        return new NoopLocalJobClusterSyncProvider(syncProps.getNodeId(), syncProps.getTopic());
     }
 
     /**
@@ -208,7 +323,9 @@ public class AtengJobLocalAutoConfiguration {
             JobLocalProperties properties,
             ObjectProvider<TenantProvider> tenantProviderProvider,
             ObjectProvider<LocalJobInterceptor> interceptorsProvider,
-            ObjectProvider<LocalJobTimeoutFallbackHandler> timeoutFallbackHandlerProvider) {
+            ObjectProvider<LocalJobTimeoutFallbackHandler> timeoutFallbackHandlerProvider,
+            ObjectProvider<LocalJobClusterSyncProvider> clusterSyncProviderHolder,
+            ObjectProvider<LocalJobDynamicReloadHandler> dynamicReloadHandlerProvider) {
         TenantProvider tenantProvider = tenantProviderProvider.orderedStream()
                 .filter(tp -> !(tp instanceof DefaultTenantProvider))
                 .findFirst()
@@ -219,6 +336,10 @@ public class AtengJobLocalAutoConfiguration {
                 () -> interceptorsProvider != null ? interceptorsProvider.orderedStream().toList() : Collections.emptyList(),
                 () -> timeoutFallbackHandlerProvider != null
                         ? timeoutFallbackHandlerProvider.orderedStream().findFirst().orElse(null)
+                        : null,
+                clusterSyncProviderHolder != null ? clusterSyncProviderHolder.getIfAvailable() : null,
+                () -> dynamicReloadHandlerProvider != null
+                        ? dynamicReloadHandlerProvider.orderedStream().findFirst().orElse(null)
                         : null);
     }
 
@@ -273,8 +394,10 @@ public class AtengJobLocalAutoConfiguration {
 
         @Bean
         @ConditionalOnMissingBean
-        public LocalJobEndpoint localJobEndpoint(LocalJobTemplate localJobTemplate) {
-            return new LocalJobEndpoint(localJobTemplate);
+        public LocalJobEndpoint localJobEndpoint(LocalJobTemplate localJobTemplate,
+                                                 ObjectProvider<LocalJobClusterSyncProvider> clusterSyncProviderHolder) {
+            return new LocalJobEndpoint(localJobTemplate,
+                    clusterSyncProviderHolder != null ? clusterSyncProviderHolder.getIfAvailable() : null);
         }
     }
 

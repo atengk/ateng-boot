@@ -1,7 +1,11 @@
 package io.github.atengk.boot.job.local.metrics;
 
+import io.github.atengk.boot.job.local.enums.ClusterLockFailurePolicy;
 import io.github.atengk.boot.job.local.enums.DiscardReason;
+import io.github.atengk.boot.job.local.enums.LocalJobSyncEventType;
 import io.github.atengk.boot.job.local.enums.TriggerType;
+import io.github.atengk.boot.job.local.event.JobClusterLockErrorEvent;
+import io.github.atengk.boot.job.local.event.JobClusterSyncEvent;
 import io.github.atengk.boot.job.local.event.JobDiscardedEvent;
 import io.github.atengk.boot.job.local.event.JobFailedEvent;
 import io.github.atengk.boot.job.local.event.JobSuccessEvent;
@@ -35,6 +39,8 @@ public class LocalJobMetricsBinder implements MeterBinder {
     public static final String METRIC_EXECUTION = "ateng.job.local.execution";
     public static final String METRIC_DISCARDED = "ateng.job.local.discarded";
     public static final String METRIC_ACTIVE = "ateng.job.local.active";
+    public static final String METRIC_CLUSTER_LOCK_ERROR = "ateng.job.local.cluster.lock.error";
+    public static final String METRIC_CLUSTER_SYNC = "ateng.job.local.cluster.sync";
 
     public static final String STATUS_SUCCESS = "SUCCESS";
     public static final String STATUS_FAILED = "FAILED";
@@ -128,6 +134,52 @@ public class LocalJobMetricsBinder implements MeterBinder {
                 .tag("triggerType", triggerType)
                 .tag("reason", reason)
                 .description("Count of discarded or skipped local job executions")
+                .register(meterRegistry)
+                .increment();
+    }
+
+    /**
+     * 监听集群互斥锁存储异常事件并累加低基数故障计数器（覆盖 FAIL_CLOSED 与 FAIL_OPEN）
+     *
+     * @param event 集群锁存储异常事件
+     */
+    @EventListener
+    public void onJobClusterLockError(JobClusterLockErrorEvent event) {
+        if (meterRegistry == null || event == null) {
+            return;
+        }
+        String jobName = event.getJobName() != null ? event.getJobName() : "UNKNOWN";
+        String policy = event.getPolicy() != null
+                ? event.getPolicy().name()
+                : ClusterLockFailurePolicy.FAIL_CLOSED.name();
+
+        Counter.builder(METRIC_CLUSTER_LOCK_ERROR)
+                .tag("jobName", jobName)
+                .tag("policy", policy)
+                .description("Count of cluster lock storage errors")
+                .register(meterRegistry)
+                .increment();
+    }
+
+    /**
+     * 监听轻量集群动态同步事件并累加低基数同步计数器
+     *
+     * @param event 集群同步观测事件
+     */
+    @EventListener
+    public void onJobClusterSync(JobClusterSyncEvent event) {
+        if (meterRegistry == null || event == null) {
+            return;
+        }
+        String direction = event.getDirection() != null ? event.getDirection() : "UNKNOWN";
+        String eventType = event.getEventType() != null ? event.getEventType().name() : "UNKNOWN";
+        String outcome = event.getOutcome() != null ? event.getOutcome() : "UNKNOWN";
+
+        Counter.builder(METRIC_CLUSTER_SYNC)
+                .tag("direction", direction)
+                .tag("eventType", eventType)
+                .tag("outcome", outcome)
+                .description("Count of lightweight cluster job sync events")
                 .register(meterRegistry)
                 .increment();
     }

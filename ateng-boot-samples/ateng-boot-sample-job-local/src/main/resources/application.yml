@@ -26,10 +26,20 @@ ateng:
         enabled: true
         pool-size: 5
         in-memory-log-capacity: 50
+        max-log-line-length: 2000
         log-retention: 7d
+        log-cleanup-interval: 1h
+        persist-cluster-locked-log: false
+        allow-context-override-from-params: false
         shutdown-await-termination-period: 30s
         cluster-lock:
           type: LOCAL # 默认使用本地单机内存锁保底，CI 与离线模式 100% 自洽
+          failure-policy: FAIL_CLOSED
+        cluster-sync:
+          enabled: false # 默认显式关闭，离线模式装配 Noop 零外部连接；需跨实例实时同步时开启 Redis Pub/Sub
+          type: AUTO
+          topic: "ateng:job:local:sync"
+          verify-from-repository: true
         actuator:
           enabled: true
         alert:

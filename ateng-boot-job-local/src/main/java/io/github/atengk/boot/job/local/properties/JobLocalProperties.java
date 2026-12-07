@@ -1,6 +1,8 @@
 package io.github.atengk.boot.job.local.properties;
 
+import io.github.atengk.boot.job.local.enums.ClusterLockFailurePolicy;
 import io.github.atengk.boot.job.local.enums.ClusterLockType;
+import io.github.atengk.boot.job.local.enums.ClusterSyncType;
 import lombok.Getter;
 import lombok.Setter;
 import org.springframework.boot.context.properties.ConfigurationProperties;
@@ -58,9 +60,33 @@ public class JobLocalProperties {
     private int maxLogLinesPerExecution = 500;
 
     /**
-     * 历史执行日志的最大保留时长（默认 7 天，保存新执行记录时自动触发惰性清理）
+     * 单条任务日志允许保留的最大字符长度（默认 2000 字符，{@code <= 0} 表示不限制）
+     */
+    private int maxLogLineLength = 2000;
+
+    /**
+     * 历史执行日志的最大保留时长（默认 7 天）
      */
     private Duration logRetention = Duration.ofDays(7);
+
+    /**
+     * 执行记录写入路径触发过期日志清理的最小时间间隔（默认 1 小时；设为 {@code 0s} 或非正数则关闭写入热路径自动清理）
+     */
+    private Duration logCleanupInterval = Duration.ofHours(1);
+
+    /**
+     * 集群抢锁竞争跳过（{@code SKIPPED_CLUSTER_LOCKED}）时是否持久化执行记录（默认 false，降噪减压）
+     */
+    private boolean persistClusterLockedLog = false;
+
+    /**
+     * 是否允许从触发入参 {@code params} 显式覆写 {@code traceId}/{@code userId}/{@code tenantId} 上下文（默认 false）
+     * <p>
+     * 关闭时严禁外部入参覆写 {@code traceId}、{@code userId} 及调用方已绑定的租户上下文；
+     * 对于 {@code JobTenantMode.PARAM} 仅在当前线程无租户上下文时采纳入参 {@code tenantId}。
+     * </p>
+     */
+    private boolean allowContextOverrideFromParams = false;
 
     /**
      * Actuator 运维端点配置
@@ -79,6 +105,12 @@ public class JobLocalProperties {
      */
     @NestedConfigurationProperty
     private ClusterLockProperties clusterLock = new ClusterLockProperties();
+
+    /**
+     * 轻量集群动态同步配置
+     */
+    @NestedConfigurationProperty
+    private ClusterSyncProperties clusterSync = new ClusterSyncProperties();
 
     /**
      * Micrometer 监控指标度量配置
@@ -177,6 +209,44 @@ public class JobLocalProperties {
          * 默认集群互斥锁最小持有时长（默认 0s，用于防御多节点毫秒级时钟漂移引发的重复调度）
          */
         private Duration defaultMinHoldTime = Duration.ZERO;
+
+        /**
+         * 集群互斥锁底层存储异常时的容错策略（默认 FAIL_CLOSED 跳过并触发失败告警）
+         */
+        private ClusterLockFailurePolicy failurePolicy = ClusterLockFailurePolicy.FAIL_CLOSED;
+    }
+
+    /**
+     * 轻量集群动态同步嵌套配置类
+     */
+    @Getter
+    @Setter
+    public static class ClusterSyncProperties {
+
+        /**
+         * 是否启用轻量集群动态同步广播（默认 false，显式开启避免单机与离线环境主动订阅建连）
+         */
+        private boolean enabled = false;
+
+        /**
+         * 集群同步驱动类型（AUTO: 自动探测 Redis 并降级 Noop；REDIS: 强制 Redis 缺失依赖启动期快速失败；NONE: 强制关闭）
+         */
+        private ClusterSyncType type = ClusterSyncType.AUTO;
+
+        /**
+         * Redis Pub/Sub 集群同步广播频道主题名称（默认 ateng:job:local:sync）
+         */
+        private String topic = "ateng:job:local:sync";
+
+        /**
+         * 当前节点唯一标识（留空时自动生成 hostname + 随机后缀，避免同机多实例自过滤碰撞）
+         */
+        private String nodeId;
+
+        /**
+         * 同步消费端是否回查持久化仓储权威元数据后再应用（默认 true，对共享非内存仓储生效）
+         */
+        private boolean verifyFromRepository = true;
     }
 
     /**

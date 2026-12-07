@@ -152,6 +152,12 @@ public class DefaultLocalJobTemplate implements LocalJobTemplate {
     }
 
     @Override
+    public boolean reload(String jobName) {
+        Assert.hasText(jobName, "jobName must not be empty");
+        return registry.reload(jobName);
+    }
+
+    @Override
     public JobInfo getJob(String jobName) {
         Assert.hasText(jobName, "jobName must not be empty");
         return registry.getJobInfo(jobName);

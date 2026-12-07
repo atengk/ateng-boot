@@ -2,7 +2,7 @@
 # 本地真实中间件联调模板 (Local Profile Example Template)
 # 使用说明：
 # 1. 复制本文件为 application-local.yml 并填入真实的中间件连接信息（已被 .gitignore 忽略）
-# 2. 激活 local Profile 或直接启动应用即可直连真实 Redis 验证轻量集群互斥锁与原子 Lua 释放
+# 2. 激活 local Profile 或直接启动应用即可直连真实 Redis 验证轻量集群互斥锁与 Pub/Sub 集群动态同步
 # ==============================================================================
 
 spring:
@@ -23,3 +23,10 @@ ateng:
           key-prefix: "ateng:job:lock:"
           default-lease-time: 5m
           default-min-hold-time: 0s
+          failure-policy: FAIL_CLOSED
+        cluster-sync:
+          enabled: true # 开启轻量 Redis Pub/Sub 集群动态同步
+          type: REDIS   # 强制校验 Redis 基础设施就绪，缺失则启动期 Fail-Fast
+          topic: "ateng:job:local:sync"
+          node-id: "SAMPLE_NODE_01"
+          verify-from-repository: true

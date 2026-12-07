@@ -151,6 +151,19 @@ public class LocalJobManageController {
     }
 
     /**
+     * 显式按需重载动态受管任务并向集群广播 {@code RELOAD} 事件
+     *
+     * @param jobName 任务标识名称
+     * @return 重载或同步下线是否成功
+     */
+    @PostMapping("/reload/{jobName}")
+    public Result<Boolean> reloadJob(@PathVariable @NotBlank(message = "任务标识不能为空") String jobName) {
+        log.info("[LocalJobManageController] 按需重载动态受管任务并同步集群: jobName={}", jobName);
+        boolean success = localJobTemplate.reload(jobName);
+        return Result.success(success);
+    }
+
+    /**
      * 动态注销并彻底移除受管定时任务
      *
      * @param jobName 任务标识名称

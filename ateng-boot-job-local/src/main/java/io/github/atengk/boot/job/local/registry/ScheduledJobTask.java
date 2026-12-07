@@ -7,11 +7,13 @@ import io.github.atengk.boot.core.exception.BusinessException;
 import io.github.atengk.boot.core.util.IdUtil;
 import io.github.atengk.boot.core.util.RetryUtil;
 import io.github.atengk.boot.core.util.RetryUtil.RetryConfig;
+import io.github.atengk.boot.job.local.enums.ClusterLockFailurePolicy;
 import io.github.atengk.boot.job.local.enums.DiscardReason;
 import io.github.atengk.boot.job.local.enums.JobStatus;
 import io.github.atengk.boot.job.local.enums.JobTenantMode;
 import io.github.atengk.boot.job.local.enums.OverlappingStrategy;
 import io.github.atengk.boot.job.local.enums.TriggerType;
+import io.github.atengk.boot.job.local.event.JobClusterLockErrorEvent;
 import io.github.atengk.boot.job.local.event.JobDiscardedEvent;
 import io.github.atengk.boot.job.local.event.JobFailedEvent;
 import io.github.atengk.boot.job.local.event.JobStartingEvent;
@@ -66,6 +68,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Supplier;
@@ -98,6 +101,7 @@ public class ScheduledJobTask implements Runnable {
     private final JobLocalProperties properties;
     private final Supplier<List<LocalJobInterceptor>> interceptorsProvider;
     private final Supplier<LocalJobTimeoutFallbackHandler> timeoutFallbackHandlerProvider;
+    private final AtomicLong lastLogCleanupEpochMs;
     private final AtomicInteger activeExecutions = new AtomicInteger(0);
 
     @Getter
@@ -214,6 +218,22 @@ public class ScheduledJobTask implements Runnable {
                             JobLocalProperties properties,
                             Supplier<List<LocalJobInterceptor>> interceptorsProvider,
                             Supplier<LocalJobTimeoutFallbackHandler> timeoutFallbackHandlerProvider) {
+        this(definition, handler, taskScheduler, workerExecutor, logStorageProvider, clusterLockProvider,
+                eventPublisher, tenantProvider, properties, interceptorsProvider, timeoutFallbackHandlerProvider,
+                new AtomicLong(0L));
+    }
+
+    public ScheduledJobTask(JobDefinition definition, JobHandler handler,
+                            ThreadPoolTaskScheduler taskScheduler,
+                            AsyncTaskExecutor workerExecutor,
+                            JobLogStorageProvider logStorageProvider,
+                            JobClusterLockProvider clusterLockProvider,
+                            ApplicationEventPublisher eventPublisher,
+                            TenantProvider tenantProvider,
+                            JobLocalProperties properties,
+                            Supplier<List<LocalJobInterceptor>> interceptorsProvider,
+                            Supplier<LocalJobTimeoutFallbackHandler> timeoutFallbackHandlerProvider,
+                            AtomicLong lastLogCleanupEpochMs) {
         this.definition = definition;
         this.handler = handler;
         this.taskScheduler = taskScheduler;
@@ -225,6 +245,7 @@ public class ScheduledJobTask implements Runnable {
         this.properties = properties;
         this.interceptorsProvider = interceptorsProvider;
         this.timeoutFallbackHandlerProvider = timeoutFallbackHandlerProvider;
+        this.lastLogCleanupEpochMs = lastLogCleanupEpochMs != null ? lastLogCleanupEpochMs : new AtomicLong(0L);
         this.status = definition.getStatus() != null ? definition.getStatus()
                 : (definition.isEnabled() ? JobStatus.RUNNING : JobStatus.PAUSED);
         this.trigger = buildTrigger(definition);
@@ -295,26 +316,38 @@ public class ScheduledJobTask implements Runnable {
         String previousUser = UserContextHolder.getExplicit();
         TenantContextHolder.TenantSnapshot previousTenant = TenantContextHolder.capturePrevious();
 
-        // 2. 生成无锁 32 位 UUID 注入 MDC，挂载租户与系统用户
-        String traceId = null;
-        if (params != null && params.containsKey("traceId")) {
-            traceId = String.valueOf(params.get("traceId"));
-        }
-        if (traceId == null || traceId.isBlank()) {
+        // 2. 生成无锁 32 位 UUID 注入 MDC，按安全开关受控挂载用户与租户上下文（彻底拦截 null/空白注入）
+        boolean allowOverride = properties != null && properties.isAllowContextOverrideFromParams();
+        String traceId = allowOverride ? extractNonBlankParam(params, "traceId") : null;
+        if (traceId == null) {
             traceId = IdUtil.fastSimpleUUID();
         }
         MDC.put("traceId", traceId);
 
-        if (params != null && params.containsKey("userId")) {
-            UserContextHolder.set(String.valueOf(params.get("userId")));
-        } else if (UserContextHolder.get() == null) {
-            UserContextHolder.set("SYSTEM");
+        String paramUserId = allowOverride ? extractNonBlankParam(params, "userId") : null;
+        if (paramUserId != null) {
+            UserContextHolder.set(paramUserId);
+        } else {
+            String currentUser = UserContextHolder.get();
+            if (currentUser == null || currentUser.isBlank()) {
+                UserContextHolder.set("SYSTEM");
+            }
         }
 
         if (definition.getTenantMode() == JobTenantMode.IGNORE) {
             TenantContextHolder.setIgnoreTenant(true);
-        } else if (params != null && params.containsKey("tenantId") && params.get("tenantId") != null) {
-            TenantContextHolder.setTenantId(String.valueOf(params.get("tenantId")));
+        } else {
+            String paramTenantId = extractNonBlankParam(params, "tenantId");
+            if (paramTenantId != null) {
+                if (definition.getTenantMode() == JobTenantMode.PARAM) {
+                    String currentTenant = TenantContextHolder.getTenantId();
+                    if (allowOverride || currentTenant == null || currentTenant.isBlank()) {
+                        TenantContextHolder.setTenantId(paramTenantId);
+                    }
+                } else if (allowOverride) {
+                    TenantContextHolder.setTenantId(paramTenantId);
+                }
+            }
         }
 
         publishEvent(new JobStartingEvent(this, jobName, triggerType, traceId, params));
@@ -404,13 +437,48 @@ public class ScheduledJobTask implements Runnable {
             Duration leaseTime = resolveClusterLockLeaseTime();
             Duration minHoldTime = resolveClusterLockMinHoldTime();
             String jobName = definition.getJobName();
-            JobLockHandle lockHandle = clusterLockProvider.tryLock(jobName, leaseTime);
+            JobLockHandle lockHandle;
+            try {
+                lockHandle = clusterLockProvider.tryLock(jobName, leaseTime);
+            } catch (Throwable ex) {
+                log.debug("Cluster lock provider threw exception for job [{}]: {}", jobName, ex.getMessage());
+                lockHandle = JobLockHandle.error(jobName, ex);
+            }
+
+            if (lockHandle != null && lockHandle.isError()) {
+                ClusterLockFailurePolicy policy = resolveClusterLockFailurePolicy();
+                Throwable errorCause = lockHandle.getError();
+                String causeMsg = (errorCause != null && errorCause.getMessage() != null && !errorCause.getMessage().isBlank())
+                        ? errorCause.getMessage()
+                        : "Cluster lock storage error";
+                String errorMsg = "Cluster lock error for job [" + jobName + "]: " + causeMsg;
+                log.error("Cluster lock error for job [{}] (policy={}): {}", jobName, policy, causeMsg, errorCause);
+                publishEvent(new JobClusterLockErrorEvent(this, jobName, triggerType, traceId, policy, errorCause, errorMsg));
+
+                if (policy == ClusterLockFailurePolicy.FAIL_OPEN) {
+                    return doExecute(triggerType, params, traceId);
+                }
+
+                Instant now = Instant.now();
+                this.lastExecutionTime = now;
+                this.lastDurationMs = 0L;
+                this.lastStatus = "CLUSTER_LOCK_ERROR";
+                this.lastResultMsg = errorMsg;
+                this.lastTraceId = traceId;
+                saveExecutionRecord(traceId, triggerType, now, now, 0L, "CLUSTER_LOCK_ERROR",
+                        errorMsg, errorMsg, getStackTraceString(errorCause), 0, Collections.emptyList());
+                publishEvent(new JobFailedEvent(this, jobName, triggerType, traceId, 0L, 0, errorCause, errorMsg));
+                return JobResult.failure(errorMsg);
+            }
+
             if (lockHandle == null || !lockHandle.isAcquired()) {
                 log.info("Job [{}] skipped execution because cluster lock is currently held by another node", jobName);
                 this.lastStatus = "SKIPPED_CLUSTER_LOCKED";
                 this.lastResultMsg = "Skipped: cluster lock held by another node";
-                saveExecutionRecord(traceId, triggerType, Instant.now(), Instant.now(), 0L, "SKIPPED_CLUSTER_LOCKED",
-                        "Skipped: cluster lock held by another node", null, null, 0, Collections.emptyList());
+                if (properties != null && properties.isPersistClusterLockedLog()) {
+                    saveExecutionRecord(traceId, triggerType, Instant.now(), Instant.now(), 0L, "SKIPPED_CLUSTER_LOCKED",
+                            "Skipped: cluster lock held by another node", null, null, 0, Collections.emptyList());
+                }
                 publishEvent(new JobDiscardedEvent(this, jobName, triggerType, traceId,
                         DiscardReason.CLUSTER_LOCKED, "Skipped: cluster lock held by another node"));
                 return JobResult.builder().success(true).message("Skipped: cluster lock held by another node").build();
@@ -448,6 +516,14 @@ public class ScheduledJobTask implements Runnable {
             return properties.getClusterLock().getDefaultMinHoldTime();
         }
         return Duration.ZERO;
+    }
+
+    private ClusterLockFailurePolicy resolveClusterLockFailurePolicy() {
+        if (properties != null && properties.getClusterLock() != null
+                && properties.getClusterLock().getFailurePolicy() != null) {
+            return properties.getClusterLock().getFailurePolicy();
+        }
+        return ClusterLockFailurePolicy.FAIL_CLOSED;
     }
 
     /**
@@ -801,6 +877,7 @@ public class ScheduledJobTask implements Runnable {
                 .params(params != null ? params : Collections.emptyMap())
                 .traceId(traceId)
                 .maxLogLines(resolveMaxLogLines())
+                .maxLogLineLength(resolveMaxLogLineLength())
                 .build();
     }
 
@@ -808,11 +885,19 @@ public class ScheduledJobTask implements Runnable {
         if (definition.getTenantMode() == JobTenantMode.ITERATE || definition.getTenantMode() == JobTenantMode.IGNORE) {
             return null;
         }
-        if (definition.getTenantMode() == JobTenantMode.PARAM && params != null && params.containsKey("tenantId")
-                && params.get("tenantId") != null) {
-            return String.valueOf(params.get("tenantId"));
-        }
         return TenantContextHolder.getTenantId();
+    }
+
+    private static String extractNonBlankParam(Map<String, Object> params, String key) {
+        if (params == null || key == null) {
+            return null;
+        }
+        Object raw = params.get(key);
+        if (raw == null) {
+            return null;
+        }
+        String value = String.valueOf(raw).trim();
+        return value.isEmpty() ? null : value;
     }
 
     private int resolveTenantConcurrency() {
@@ -1177,13 +1262,41 @@ public class ScheduledJobTask implements Runnable {
                     .logs(logs != null ? new ArrayList<>(logs) : Collections.emptyList())
                     .build();
             logStorageProvider.saveLog(record);
-            Duration logRetention = resolveLogRetention();
-            if (logRetention != null && !logRetention.isZero() && !logRetention.isNegative()) {
-                logStorageProvider.cleanExpiredLogs(logRetention);
-            }
+            maybeCleanExpiredLogs();
         } catch (Throwable t) {
             log.warn("Failed to persist execution log for job [{}]: {}", definition.getJobName(), t.getMessage());
         }
+    }
+
+    private void maybeCleanExpiredLogs() {
+        Duration logRetention = resolveLogRetention();
+        Duration cleanupInterval = resolveLogCleanupInterval();
+        if (logRetention == null || logRetention.isZero() || logRetention.isNegative()
+                || cleanupInterval == null || cleanupInterval.isZero() || cleanupInterval.isNegative()) {
+            return;
+        }
+        long intervalMs = cleanupInterval.toMillis();
+        if (intervalMs <= 0) {
+            return;
+        }
+        long nowMs = System.currentTimeMillis();
+        while (true) {
+            long lastMs = lastLogCleanupEpochMs.get();
+            if (lastMs > 0L && (nowMs - lastMs) < intervalMs) {
+                return;
+            }
+            if (lastLogCleanupEpochMs.compareAndSet(lastMs, nowMs)) {
+                logStorageProvider.cleanExpiredLogs(logRetention);
+                return;
+            }
+        }
+    }
+
+    private Duration resolveLogCleanupInterval() {
+        if (properties != null) {
+            return properties.getLogCleanupInterval();
+        }
+        return Duration.ofHours(1);
     }
 
     private int resolveMaxLogLines() {
@@ -1191,6 +1304,13 @@ public class ScheduledJobTask implements Runnable {
             return properties.getMaxLogLinesPerExecution();
         }
         return JobContext.DEFAULT_MAX_LOG_LINES;
+    }
+
+    private int resolveMaxLogLineLength() {
+        if (properties != null) {
+            return properties.getMaxLogLineLength();
+        }
+        return JobContext.DEFAULT_MAX_LOG_LINE_LENGTH;
     }
 
     private Duration resolveLogRetention() {
