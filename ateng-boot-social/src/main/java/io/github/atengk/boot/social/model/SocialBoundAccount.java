@@ -9,10 +9,7 @@ import java.io.Serializable;
 import java.time.Instant;
 
 /**
- * 已绑定第三方社交账号视图模型
- * <p>
- * 支撑个人中心展示已绑定的第三方社交账号详情（如应用标识、平台来源、跨端 openId/unionId、第三方账号画像及绑定时间戳）。
- * </p>
+ * 已绑定第三方社交账号标准化视图模型
  *
  * @author Ateng
  * @since 2026-11-07
@@ -26,22 +23,32 @@ public class SocialBoundAccount implements Serializable {
     private static final long serialVersionUID = 1L;
 
     /**
-     * 社交应用唯一标识（如 wechat-mp, github-main 等）
+     * 社交应用唯一标识
      */
     private String appKey;
 
     /**
-     * 社交平台来源（如 GITHUB, WECHAT_OPEN, WECHAT_MP, QQ 等）
+     * 社交平台类型标识（如 GITHUB、GITEE、WECOM、OIDC 等）
      */
-    private String source;
+    private String provider;
 
     /**
-     * 第三方应用级用户唯一标识（如微信 openid、GitHub user id 等）
+     * 平台侧租户或发行方作用域标识
+     */
+    private String tenantScopeId;
+
+    /**
+     * 平台侧不可变主用户标识
+     */
+    private String providerUserId;
+
+    /**
+     * 第三方应用级用户唯一标识
      */
     private String openId;
 
     /**
-     * 第三方开发者平台级用户唯一标识（如微信 unionid）
+     * 第三方开发者平台级用户唯一标识
      */
     private String unionId;
 

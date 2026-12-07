@@ -1,9 +1,8 @@
-package io.github.atengk.boot.social.cache;
+package io.github.atengk.boot.social.state;
 
 import io.github.atengk.boot.core.util.JsonUtil;
 import io.github.atengk.boot.social.model.StateContext;
 import io.github.atengk.boot.social.support.RedisLuaScripts;
-import lombok.extern.slf4j.Slf4j;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.script.DefaultRedisScript;
 
@@ -11,17 +10,12 @@ import java.time.Duration;
 import java.util.Collections;
 
 /**
- * 基于 Redis 分布式集群驱动的防伪 State 状态缓存实现
- * <p>
- * 依托 Redis 键空间与原生过期机制实现多实例共享与水平扩展；
- * 采用标准 Lua 原子脚本实现消费并删除（GETDEL 语义），保障跨微服务高并发下的绝对原子性与“阅后即焚”防重放。
- * </p>
+ * 基于 Redis 与原子 Lua GETDEL 脚本的分布式防伪 State 存储实现
  *
  * @author Ateng
- * @since 2026-11-03
+ * @since 2026-12-07
  */
-@Slf4j
-public class RedisSocialAuthStateCache implements SocialAuthStateCache {
+public class RedisSocialStateStore implements SocialStateStore {
 
     private static final String DEFAULT_KEY_PREFIX = "social:state:";
 
@@ -30,15 +24,15 @@ public class RedisSocialAuthStateCache implements SocialAuthStateCache {
     private final Duration defaultTimeout;
     private final DefaultRedisScript<String> getAndDeleteScript;
 
-    public RedisSocialAuthStateCache(StringRedisTemplate redisTemplate) {
+    public RedisSocialStateStore(StringRedisTemplate redisTemplate) {
         this(redisTemplate, DEFAULT_KEY_PREFIX, DEFAULT_STATE_TIMEOUT);
     }
 
-    public RedisSocialAuthStateCache(StringRedisTemplate redisTemplate, String keyPrefix) {
+    public RedisSocialStateStore(StringRedisTemplate redisTemplate, String keyPrefix) {
         this(redisTemplate, keyPrefix, DEFAULT_STATE_TIMEOUT);
     }
 
-    public RedisSocialAuthStateCache(StringRedisTemplate redisTemplate, String keyPrefix, Duration defaultTimeout) {
+    public RedisSocialStateStore(StringRedisTemplate redisTemplate, String keyPrefix, Duration defaultTimeout) {
         this.redisTemplate = redisTemplate;
         this.keyPrefix = keyPrefix != null ? keyPrefix : DEFAULT_KEY_PREFIX;
         this.defaultTimeout = defaultTimeout != null ? defaultTimeout : DEFAULT_STATE_TIMEOUT;
@@ -51,7 +45,7 @@ public class RedisSocialAuthStateCache implements SocialAuthStateCache {
     }
 
     @Override
-    public void set(String state, StateContext context, Duration timeout) {
+    public void save(String state, StateContext context, Duration timeout) {
         if (state == null || state.isBlank() || context == null) {
             return;
         }
@@ -62,20 +56,7 @@ public class RedisSocialAuthStateCache implements SocialAuthStateCache {
     }
 
     @Override
-    public StateContext getContext(String state) {
-        if (state == null || state.isBlank()) {
-            return null;
-        }
-        String key = buildKey(state);
-        String json = redisTemplate.opsForValue().get(key);
-        if (json == null || json.isBlank()) {
-            return null;
-        }
-        return JsonUtil.parseObject(json, StateContext.class);
-    }
-
-    @Override
-    public StateContext removeContext(String state) {
+    public StateContext consume(String state) {
         if (state == null || state.isBlank()) {
             return null;
         }
@@ -88,12 +69,24 @@ public class RedisSocialAuthStateCache implements SocialAuthStateCache {
     }
 
     @Override
+    public StateContext get(String state) {
+        if (state == null || state.isBlank()) {
+            return null;
+        }
+        String key = buildKey(state);
+        String json = redisTemplate.opsForValue().get(key);
+        if (json == null || json.isBlank()) {
+            return null;
+        }
+        return JsonUtil.parseObject(json, StateContext.class);
+    }
+
+    @Override
     public boolean contains(String state) {
         if (state == null || state.isBlank()) {
             return false;
         }
-        String key = buildKey(state);
-        return Boolean.TRUE.equals(redisTemplate.hasKey(key));
+        return Boolean.TRUE.equals(redisTemplate.hasKey(buildKey(state)));
     }
 
     private String buildKey(String state) {

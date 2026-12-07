@@ -1,7 +1,6 @@
 package io.github.atengk.boot.social.session;
 
 import cn.dev33.satoken.stp.StpLogic;
-import cn.dev33.satoken.stp.StpUtil;
 import cn.dev33.satoken.stp.parameter.SaLoginParameter;
 import io.github.atengk.boot.satoken.model.LoginUser;
 import io.github.atengk.boot.satoken.util.LoginHelper;
@@ -10,10 +9,10 @@ import io.github.atengk.boot.social.model.SocialUser;
 import lombok.extern.slf4j.Slf4j;
 
 /**
- * 基于 ateng-boot-satoken 基础设施的社交登录会话管理实现
+ * 基于 ateng-boot-satoken 基础设施的多账号体系社交登录会话管理实现
  * <p>
- * 联动 {@link LoginHelper} 完成 Sa-Token 登录会话与 Token-Session 强类型封包，
- * 原生支持 deviceType 多端治理、loginType 独立账号体系隔离与自定义会话超时控制。
+ * 全面联动 {@link LoginHelper#getStpLogic(String)} 完成多账号体系 {@code loginType} 路由与
+ * {@code deviceType} 多端治理，彻底消除对静态默认 {@code StpUtil} 的硬编码依赖。
  * </p>
  *
  * @author Ateng
@@ -22,6 +21,17 @@ import lombok.extern.slf4j.Slf4j;
 @Slf4j
 public class SaTokenSocialSessionManager implements SocialSessionManager {
 
+    private final String defaultLoginType;
+
+    public SaTokenSocialSessionManager() {
+        this(null);
+    }
+
+    public SaTokenSocialSessionManager(String defaultLoginType) {
+        this.defaultLoginType = (defaultLoginType != null && !defaultLoginType.isBlank())
+                ? defaultLoginType.trim() : null;
+    }
+
     @Override
     public Object createSession(String userId, SocialLoginOptions options, SocialUser socialUser) {
         if (userId == null || userId.isBlank()) {
@@ -29,7 +39,7 @@ public class SaTokenSocialSessionManager implements SocialSessionManager {
         }
 
         SaLoginParameter parameter = new SaLoginParameter();
-        String loginType = null;
+        String requestedLoginType = null;
 
         if (options != null) {
             if (options.getDeviceType() != null && !options.getDeviceType().isBlank()) {
@@ -44,25 +54,40 @@ public class SaTokenSocialSessionManager implements SocialSessionManager {
             if (options.getExtraData() != null && !options.getExtraData().isEmpty()) {
                 options.getExtraData().forEach(parameter::setExtra);
             }
-            loginType = options.getLoginType();
+            requestedLoginType = options.getLoginType();
         }
+
+        String effectiveLoginType = resolveEffectiveLoginType(requestedLoginType);
 
         LoginUser loginUser = LoginUser.builder()
                 .userId(userId)
-                .userName(socialUser != null ? (socialUser.getNickname() != null ? socialUser.getNickname() : socialUser.getUsername()) : null)
+                .userName(resolveDisplayName(socialUser))
                 .build();
 
-        if (loginType != null && !loginType.isBlank()) {
-            LoginHelper.login(loginType, loginUser, parameter);
-            StpLogic stpLogic = LoginHelper.getStpLogic(loginType);
-            log.info("Social login session issued for userId: [{}], loginType: [{}], deviceType: [{}]",
-                    userId, loginType, parameter.getDeviceType());
-            return stpLogic.getTokenInfo();
-        } else {
-            LoginHelper.login(loginUser, parameter);
-            log.info("Social login session issued for userId: [{}], default loginType, deviceType: [{}]",
-                    userId, parameter.getDeviceType());
-            return StpUtil.getTokenInfo();
+        LoginHelper.login(effectiveLoginType, loginUser, parameter);
+        StpLogic stpLogic = LoginHelper.getStpLogic(effectiveLoginType);
+        log.info("Social login session issued for userId: [{}], loginType: [{}], deviceType: [{}]",
+                userId, effectiveLoginType, parameter.getDeviceType());
+        return stpLogic.getTokenInfo();
+    }
+
+    private String resolveEffectiveLoginType(String requestedLoginType) {
+        if (requestedLoginType != null && !requestedLoginType.isBlank()) {
+            return requestedLoginType.trim();
         }
+        if (defaultLoginType != null && !defaultLoginType.isBlank()) {
+            return defaultLoginType;
+        }
+        return LoginHelper.getPrimaryLoginType();
+    }
+
+    private static String resolveDisplayName(SocialUser socialUser) {
+        if (socialUser == null) {
+            return null;
+        }
+        if (socialUser.getNickname() != null && !socialUser.getNickname().isBlank()) {
+            return socialUser.getNickname();
+        }
+        return socialUser.getUsername();
     }
 }

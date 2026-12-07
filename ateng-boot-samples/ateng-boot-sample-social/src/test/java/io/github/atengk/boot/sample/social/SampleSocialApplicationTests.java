@@ -1,6 +1,6 @@
 package io.github.atengk.boot.sample.social;
 
-import org.dromara.anduin.http.HttpClientAdapter;
+import io.github.atengk.boot.social.http.SocialHttpClient;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -18,11 +18,11 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 class SampleSocialApplicationTests {
 
     @Autowired(required = false)
-    private HttpClientAdapter httpClientAdapter;
+    private SocialHttpClient socialHttpClient;
 
     @Test
-    @DisplayName("上下文平滑加载与 HttpClientAdapter 自动装配断言")
+    @DisplayName("上下文平滑加载与 SocialHttpClient 自动装配断言")
     void contextLoads() {
-        assertNotNull(httpClientAdapter, "HttpClientAdapter should be auto-configured by AtengSocialAutoConfiguration");
+        assertNotNull(socialHttpClient, "SocialHttpClient should be auto-configured by AtengSocialAutoConfiguration");
     }
 }

@@ -5,8 +5,10 @@ import io.github.atengk.boot.core.model.Result;
 import io.github.atengk.boot.social.model.SocialAuthResult;
 import io.github.atengk.boot.social.model.SocialBindRequest;
 import io.github.atengk.boot.social.model.SocialBoundAccount;
+import io.github.atengk.boot.social.model.SocialCallback;
 import io.github.atengk.boot.social.model.SocialDirectBindRequest;
 import io.github.atengk.boot.social.model.SocialDirectLoginRequest;
+import io.github.atengk.boot.social.model.SocialExchangeResult;
 import io.github.atengk.boot.social.model.SocialLoginOptions;
 import io.github.atengk.boot.social.model.SocialToken;
 import io.github.atengk.boot.social.model.SocialTokenRefreshRequest;
@@ -18,7 +20,6 @@ import io.github.atengk.boot.social.template.SocialAuthTemplate;
 import jakarta.validation.Valid;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
-import org.dromara.anduin.model.AuthCallback;
 import org.springframework.util.ClassUtils;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
@@ -32,10 +33,10 @@ import org.springframework.web.bind.annotation.RestController;
 import java.util.List;
 
 /**
- * 社交登录与 OAuth2 统一 REST 接入端点控制器
+ * 社交登录与 OAuth2 / OIDC 统一 REST 接入端点控制器
  * <p>
- * 默认不开启，可通过配置 {@code ateng.boot.social.controller.enabled=true} 激活自动装配。
- * 遵循 ADR-0002 显式强类型契约设计，所有接口显式返回 {@link Result}。
+ * 默认不开启（{@code ateng.boot.social.controller.enabled=false}），按需激活后显式返回强类型 {@link Result}；
+ * 全链路支持纯协议换码 {@code /exchange/{appKey}} 与多账号体系 {@code loginType} 动态路由（零静态 {@code StpUtil} 硬编码）。
  * </p>
  *
  * @author Ateng
@@ -50,12 +51,12 @@ public class SocialAuthController {
     private final SocialAuthTemplate socialAuthTemplate;
 
     /**
-     * 生成第三方 OAuth2 平台授权跳转 URL
+     * 生成第三方平台授权跳转 URL
      *
      * @param appKey      社交应用唯一标识
-     * @param redirectUrl 认证成功后最终重定向业务地址
+     * @param redirectUrl 认证成功后最终重定向地址
      * @param tenantId    租户标识
-     * @return 携带高熵防伪 State 的第三方平台授权地址
+     * @return 授权跳转 URL
      */
     @GetMapping("/render/{appKey}")
     public Result<String> renderAuthorizeUrl(
@@ -66,31 +67,50 @@ public class SocialAuthController {
                 .redirectUrl(redirectUrl)
                 .tenantId(tenantId)
                 .build();
-        String authorizeUrl = socialAuthTemplate.getAuthorizeUrl(appKey, context);
-        return Result.success(authorizeUrl);
+        return Result.success(socialAuthTemplate.getAuthorizeUrl(appKey, context));
     }
 
     /**
-     * 处理标准 Web 浏览器端 OAuth2 回调换码认证（同时支持 GET 重定向回调与 Apple Sign In 等 POST form_post 回调）
+     * 纯协议回调换码端点（返回标准化用户画像与消费还原后的 StateContext，绝不签发会话）
      *
      * @param appKey   社交应用唯一标识
-     * @param callback 接收包含 code、auth_code、state、oauth_token、oauth_verifier、user 等平台回调参数
-     * @return 认证结果（已绑定签发会话或未绑定引导两阶段绑定）
+     * @param callback 平台回调载体
+     * @return 纯换码结果
+     */
+    @RequestMapping(value = "/exchange/{appKey}", method = {RequestMethod.GET, RequestMethod.POST})
+    public Result<SocialExchangeResult> exchange(
+            @PathVariable("appKey") String appKey,
+            SocialCallback callback) {
+        return Result.success(socialAuthTemplate.exchangeUser(appKey, callback));
+    }
+
+    /**
+     * 标准 Web OAuth2 / OIDC 回调换码编排登录端点（支持可选 loginType 与 deviceType）
+     *
+     * @param appKey     社交应用唯一标识
+     * @param callback   平台回调载体
+     * @param loginType  可选 Sa-Token 账号体系标识
+     * @param deviceType 可选终端设备类型
+     * @return 编排认证结果
      */
     @RequestMapping(value = "/callback/{appKey}", method = {RequestMethod.GET, RequestMethod.POST})
     public Result<SocialAuthResult> callback(
             @PathVariable("appKey") String appKey,
-            AuthCallback callback) {
-        SocialAuthResult result = socialAuthTemplate.login(appKey, callback);
-        return Result.success(result);
+            SocialCallback callback,
+            @RequestParam(value = "loginType", required = false) String loginType,
+            @RequestParam(value = "deviceType", required = false) String deviceType) {
+        SocialLoginOptions options = (hasText(loginType) || hasText(deviceType))
+                ? SocialLoginOptions.builder().loginType(loginType).deviceType(deviceType).build()
+                : null;
+        return Result.success(socialAuthTemplate.login(appKey, callback, options));
     }
 
     /**
-     * 小程序 (wx.login code2Session) 或 App 原生授权直传凭证登录
+     * 小程序或 App 原生授权直传凭证登录
      *
      * @param appKey  社交应用唯一标识
-     * @param request 直传登录请求对象
-     * @return 认证结果
+     * @param request 直传登录请求
+     * @return 编排认证结果
      */
     @PostMapping("/direct-login/{appKey}")
     public Result<SocialAuthResult> directLogin(
@@ -100,21 +120,18 @@ public class SocialAuthController {
                 .deviceType(request.getDeviceType())
                 .loginType(request.getLoginType())
                 .build();
-        SocialAuthResult result;
-        if (request.hasExtendedCallbackFields()) {
-            result = socialAuthTemplate.directLogin(appKey, request.toAuthCallback(), options);
-        } else {
-            result = socialAuthTemplate.directLogin(appKey, request.getCode(), options);
-        }
+        SocialAuthResult result = request.hasExtendedCallbackFields()
+                ? socialAuthTemplate.directLogin(appKey, request.toSocialCallback(), options)
+                : socialAuthTemplate.directLogin(appKey, request.getCode(), options);
         return Result.success(result);
     }
 
     /**
-     * 消费两阶段绑定票据 BindTicket 完成本地账号绑定与登录
+     * 消费两阶段绑定票据 BindTicket 完成本地账号绑定
      *
      * @param appKey  社交应用唯一标识
-     * @param request 绑定请求对象
-     * @return 认证结果
+     * @param request 绑定请求
+     * @return 编排认证结果
      */
     @PostMapping("/bind/{appKey}")
     public Result<SocialAuthResult> bind(
@@ -124,16 +141,15 @@ public class SocialAuthController {
                 .deviceType(request.getDeviceType())
                 .loginType(request.getLoginType())
                 .build();
-        SocialAuthResult result = socialAuthTemplate.bind(appKey, request.getBindTicket(), request.getUserId(), options);
-        return Result.success(result);
+        return Result.success(socialAuthTemplate.bind(appKey, request.getBindTicket(), request.getUserId(), options));
     }
 
     /**
      * 解除本地用户与第三方账号的绑定关系
      *
      * @param appKey  社交应用唯一标识
-     * @param request 解绑请求对象
-     * @return 操作成功响应
+     * @param request 解绑请求
+     * @return 空成功响应
      */
     @PostMapping("/unbind/{appKey}")
     public Result<Void> unbind(
@@ -144,32 +160,31 @@ public class SocialAuthController {
     }
 
     /**
-     * 刷新第三方 OAuth2 访问令牌（主路径 /refresh-token/{appKey}，向下兼容 /refresh/{appKey}）
+     * 刷新第三方 OAuth2 / OIDC 访问令牌
      *
      * @param appKey  社交应用唯一标识
-     * @param request 刷新令牌请求对象
-     * @return 刷新后的最新令牌领域模型
+     * @param request 刷新令牌请求
+     * @return 续期后的令牌模型
      */
     @PostMapping({"/refresh-token/{appKey}", "/refresh/{appKey}"})
     public Result<SocialToken> refresh(
             @PathVariable("appKey") String appKey,
             @Valid @RequestBody SocialTokenRefreshRequest request) {
-        SocialToken socialToken = socialAuthTemplate.refreshToken(appKey, request.getRefreshToken());
-        return Result.success(socialToken);
+        return Result.success(socialAuthTemplate.refreshToken(appKey, request.getRefreshToken()));
     }
 
     /**
-     * 吊销第三方 OAuth2 授权凭证（主路径 /revoke-token/{appKey}，向下兼容 /revoke/{appKey}）
+     * 吊销第三方 OAuth2 / OIDC 授权凭据
      *
      * @param appKey  社交应用唯一标识
-     * @param request 吊销令牌请求对象
-     * @return 操作成功响应
+     * @param request 吊销令牌请求
+     * @return 空成功响应
      */
     @PostMapping({"/revoke-token/{appKey}", "/revoke/{appKey}"})
     public Result<Void> revoke(
             @PathVariable("appKey") String appKey,
             @Valid @RequestBody SocialTokenRevokeRequest request) {
-        socialAuthTemplate.revokeAuth(appKey, request.getAccessToken());
+        socialAuthTemplate.revokeToken(appKey, request.getAccessToken());
         return Result.success();
     }
 
@@ -177,19 +192,18 @@ public class SocialAuthController {
      * 个人中心已登录态直接绑定第三方社交账号
      *
      * @param appKey  社交应用唯一标识
-     * @param request 直接绑定请求对象
-     * @return 绑定的第三方标准化用户画像
+     * @param request 直接绑定请求
+     * @return 绑定的标准化用户画像
      */
     @PostMapping("/bind-direct/{appKey}")
     public Result<SocialUser> bindDirect(
             @PathVariable("appKey") String appKey,
             @Valid @RequestBody SocialDirectBindRequest request) {
         SocialUser socialUser;
-        boolean hasState = request.getState() != null && !request.getState().isBlank();
-        if (hasState) {
-            socialUser = socialAuthTemplate.bindDirect(request.getUserId(), appKey, request.toAuthCallback());
+        if (hasText(request.getState())) {
+            socialUser = socialAuthTemplate.bindDirect(request.getUserId(), appKey, request.toSocialCallback());
         } else if (request.hasExtendedCallbackFields()) {
-            socialUser = socialAuthTemplate.bindDirect(request.getUserId(), appKey, request.toAuthCallback(), false);
+            socialUser = socialAuthTemplate.bindDirect(request.getUserId(), appKey, request.toSocialCallback(), false);
         } else {
             socialUser = socialAuthTemplate.bindDirect(request.getUserId(), appKey, request.getCode());
         }
@@ -197,42 +211,48 @@ public class SocialAuthController {
     }
 
     /**
-     * 查询指定本地用户已绑定的第三方社交账号列表
-     * <p>
-     * 支持显式传入 userId 查询，或默认自动从当前 Sa-Token 登录态中获取 userId。
-     * </p>
+     * 查询指定本地用户已绑定的第三方社交账号列表（支持通过 loginType 从指定 Sa-Token 账号体系提取登录态）
      *
-     * @param userId 本地用户标识（可选，若为空则自动探测登录会话）
-     * @return 已绑定的第三方社交账号视图列表
+     * @param userId    本地用户标识（可选，为空时自动按多账号体系解析当前登录态）
+     * @param loginType Sa-Token 账号体系标识（可选）
+     * @return 已绑定社交账号列表
      */
     @GetMapping("/bindings")
     public Result<List<SocialBoundAccount>> listBindings(
-            @RequestParam(value = "userId", required = false) String userId) {
-        String targetUserId = resolveCurrentUserId(userId);
-        if (targetUserId == null || targetUserId.isBlank()) {
+            @RequestParam(value = "userId", required = false) String userId,
+            @RequestParam(value = "loginType", required = false) String loginType) {
+        String targetUserId = resolveCurrentUserId(userId, loginType);
+        if (!hasText(targetUserId)) {
             throw new IllegalArgumentException("本地用户标识 [userId] 不能为空");
         }
-        List<SocialBoundAccount> accounts = socialAuthTemplate.listBoundAccounts(targetUserId);
-        return Result.success(accounts);
+        return Result.success(socialAuthTemplate.listBoundAccounts(targetUserId));
     }
 
-    private String resolveCurrentUserId(String userId) {
-        if (userId != null && !userId.isBlank()) {
+    private String resolveCurrentUserId(String userId, String loginType) {
+        if (hasText(userId)) {
             return userId;
         }
         String currentUserId = UserContextHolder.get();
-        if (currentUserId != null && !currentUserId.isBlank()) {
+        if (hasText(currentUserId)) {
             return currentUserId;
         }
         if (SaTokenBridge.isAvailable()) {
-            return SaTokenBridge.getLoginId();
+            SocialLoginOptions options = hasText(loginType)
+                    ? SocialLoginOptions.builder().loginType(loginType).build()
+                    : null;
+            String effectiveLoginType = socialAuthTemplate.resolveEffectiveLoginType(null, options);
+            return SaTokenBridge.getLoginId(effectiveLoginType);
         }
         return null;
     }
 
+    private static boolean hasText(String str) {
+        return str != null && !str.isBlank();
+    }
+
     private static final class SaTokenBridge {
         private static final boolean AVAILABLE = ClassUtils.isPresent(
-                "cn.dev33.satoken.stp.StpUtil",
+                "io.github.atengk.boot.satoken.util.LoginHelper",
                 SocialAuthController.class.getClassLoader()
         );
 
@@ -240,17 +260,22 @@ public class SocialAuthController {
             return AVAILABLE;
         }
 
-        static String getLoginId() {
-            if (AVAILABLE) {
-                return SaTokenAccessor.getLoginId();
+        static String getLoginId(String loginType) {
+            if (!AVAILABLE) {
+                return null;
             }
-            return null;
+            return SaTokenAccessor.getLoginId(loginType);
         }
 
         private static final class SaTokenAccessor {
-            static String getLoginId() {
+            static String getLoginId(String loginType) {
                 try {
-                    return cn.dev33.satoken.stp.StpUtil.isLogin() ? cn.dev33.satoken.stp.StpUtil.getLoginIdAsString() : null;
+                    String resolvedType = hasText(loginType)
+                            ? loginType
+                            : io.github.atengk.boot.satoken.util.LoginHelper.getPrimaryLoginType();
+                    cn.dev33.satoken.stp.StpLogic stpLogic =
+                            io.github.atengk.boot.satoken.util.LoginHelper.getStpLogic(resolvedType);
+                    return stpLogic != null && stpLogic.isLogin() ? stpLogic.getLoginIdAsString() : null;
                 } catch (Throwable ex) {
                     return null;
                 }

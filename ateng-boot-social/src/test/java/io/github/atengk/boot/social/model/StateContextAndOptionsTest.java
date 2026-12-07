@@ -22,12 +22,18 @@ class StateContextAndOptionsTest {
     @DisplayName("验证 StateContext 装载多租户、深链跳转与业务扩展参数")
     void testStateContext() {
         StateContext context = StateContext.builder()
+                .appKey("github_app")
                 .tenantId("tenant-10086")
                 .redirectUrl("https://app.example.com/oauth/callback")
+                .codeVerifier("verifier_123")
+                .nonce("nonce_456")
                 .extraParams(Map.of("channel", "invite", "code", 999))
                 .build();
 
+        assertThat(context.getAppKey()).isEqualTo("github_app");
         assertThat(context.getTenantId()).isEqualTo("tenant-10086");
+        assertThat(context.getCodeVerifier()).isEqualTo("verifier_123");
+        assertThat(context.getNonce()).isEqualTo("nonce_456");
         assertThat(context.getRedirectUrl()).isEqualTo("https://app.example.com/oauth/callback");
         assertThat(context.getExtraParams()).containsEntry("channel", "invite");
         assertThat(context.getCreatedAt()).isPositive();
@@ -60,7 +66,9 @@ class StateContextAndOptionsTest {
         assertThat(SocialAuthState.LOGGED_IN.getLabel()).isNotBlank();
         assertThat(SocialAuthState.LOGGED_IN.getDescription()).isEqualTo(SocialAuthState.LOGGED_IN.getLabel());
         assertThat(SocialAuthState.REQUIRE_BIND.getCode()).isEqualTo("REQUIRE_BIND");
+        assertThat(SocialAuthState.AUTHENTICATED.getCode()).isEqualTo("AUTHENTICATED");
         assertThat(EnumUtil.fromCode(SocialAuthState.class, "LOGGED_IN")).contains(SocialAuthState.LOGGED_IN);
+        assertThat(EnumUtil.isValidCode(SocialAuthState.class, "AUTHENTICATED")).isTrue();
         assertThat(EnumUtil.isValidCode(SocialAuthState.class, "REQUIRE_BIND")).isTrue();
     }
 }

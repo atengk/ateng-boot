@@ -11,9 +11,8 @@ import java.time.Instant;
 /**
  * 社交登录认证成功领域事件
  * <p>
- * 当本地用户通过第三方平台成功完成身份认证并签发登录会话时发布
- * （覆盖 Web OAuth2 回调登录、小程序凭据直传登录、两阶段绑定登录及静默自动开户登录），
- * 支撑下游系统进行登录审计、设备统计与积分激励。
+ * 当本地用户通过第三方平台成功完成身份认证时发布，并通过 {@link #sessionIssued}
+ * 区分是否已自动签发登录会话，便于下游审计区分“直接登录签发”与“纯身份校验待宿主签发”。
  * </p>
  *
  * @author Ateng
@@ -50,6 +49,11 @@ public class SocialAuthenticatedEvent extends ApplicationEvent {
     private final StateContext stateContext;
 
     /**
+     * 本次认证流程是否已由底座自动签发登录会话
+     */
+    private final boolean sessionIssued;
+
+    /**
      * 认证通过时间戳
      */
     private final Instant authenticatedTime;
@@ -60,7 +64,17 @@ public class SocialAuthenticatedEvent extends ApplicationEvent {
                                     SocialUser socialUser,
                                     SocialLoginOptions options,
                                     StateContext stateContext) {
-        this(source, userId, appKey, socialUser, options, stateContext, Instant.now());
+        this(source, userId, appKey, socialUser, options, stateContext, true, Instant.now());
+    }
+
+    public SocialAuthenticatedEvent(Object source,
+                                    String userId,
+                                    String appKey,
+                                    SocialUser socialUser,
+                                    SocialLoginOptions options,
+                                    StateContext stateContext,
+                                    boolean sessionIssued) {
+        this(source, userId, appKey, socialUser, options, stateContext, sessionIssued, Instant.now());
     }
 
     public SocialAuthenticatedEvent(Object source,
@@ -70,12 +84,24 @@ public class SocialAuthenticatedEvent extends ApplicationEvent {
                                     SocialLoginOptions options,
                                     StateContext stateContext,
                                     Instant authenticatedTime) {
+        this(source, userId, appKey, socialUser, options, stateContext, true, authenticatedTime);
+    }
+
+    public SocialAuthenticatedEvent(Object source,
+                                    String userId,
+                                    String appKey,
+                                    SocialUser socialUser,
+                                    SocialLoginOptions options,
+                                    StateContext stateContext,
+                                    boolean sessionIssued,
+                                    Instant authenticatedTime) {
         super(source);
         this.userId = userId;
         this.appKey = appKey;
         this.socialUser = socialUser;
         this.options = options;
         this.stateContext = stateContext;
+        this.sessionIssued = sessionIssued;
         this.authenticatedTime = authenticatedTime != null ? authenticatedTime : Instant.now();
     }
 }

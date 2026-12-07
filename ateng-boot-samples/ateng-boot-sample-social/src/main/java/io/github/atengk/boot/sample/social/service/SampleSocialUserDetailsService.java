@@ -197,7 +197,8 @@ public class SampleSocialUserDetailsService implements SocialUserDetailsService 
             }
             list.add(SocialBoundAccount.builder()
                     .appKey(appKey)
-                    .source(appKey.contains("github") ? "GITHUB" : "WECHAT_MP")
+                    .provider(appKey.contains("github") ? "GITHUB" : "WECHAT_MINI_PROGRAM")
+                    .providerUserId(openId != null ? openId : "mock_openid")
                     .openId(openId != null ? openId : "mock_openid")
                     .username(user.getUsername())
                     .nickname(user.getUsername())

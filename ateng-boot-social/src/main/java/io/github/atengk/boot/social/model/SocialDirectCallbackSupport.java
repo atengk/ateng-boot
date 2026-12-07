@@ -1,6 +1,7 @@
 package io.github.atengk.boot.social.model;
 
-import org.dromara.anduin.model.AuthCallback;
+import java.util.LinkedHashMap;
+import java.util.Map;
 
 /**
  * 直传登录与直绑请求通用回调转换辅助工具
@@ -13,27 +14,23 @@ final class SocialDirectCallbackSupport {
     private SocialDirectCallbackSupport() {
     }
 
-    static boolean isCredentialPresent(String code, String authCode, String oauthToken) {
-        return hasText(code) || hasText(authCode) || hasText(oauthToken);
+    static boolean isCredentialPresent(String code, String authCode) {
+        return hasText(code) || hasText(authCode);
     }
 
-    static boolean hasExtendedCallbackFields(String authCode, String oauthToken, String oauthVerifier, String user) {
-        return hasText(authCode) || hasText(oauthToken) || hasText(oauthVerifier) || hasText(user);
+    static boolean hasExtendedCallbackFields(String authCode, Map<String, String> extraParams) {
+        return hasText(authCode) || (extraParams != null && !extraParams.isEmpty());
     }
 
-    static AuthCallback toAuthCallback(String code,
-                                       String state,
-                                       String authCode,
-                                       String oauthToken,
-                                       String oauthVerifier,
-                                       String user) {
-        return AuthCallback.builder()
+    static SocialCallback toSocialCallback(String code,
+                                           String state,
+                                           String authCode,
+                                           Map<String, String> extraParams) {
+        return SocialCallback.builder()
                 .code(code)
                 .state(state)
-                .auth_code(authCode)
-                .oauth_token(oauthToken)
-                .oauth_verifier(oauthVerifier)
-                .user(user)
+                .authCode(authCode)
+                .extraParams(extraParams != null ? new LinkedHashMap<>(extraParams) : new LinkedHashMap<>())
                 .build();
     }
 

@@ -60,6 +60,26 @@ public enum SocialResultCode implements IResultCode {
     SOCIAL_SNAPSHOT_USER_REJECTED(7009, "当前为第三方平台快照虚拟账号，请完成完整授权后再试"),
 
     /**
+     * 未知或未注册的第三方社交平台类型
+     */
+    SOCIAL_PROVIDER_NOT_FOUND(7010, "未知或未注册的第三方社交平台类型"),
+
+    /**
+     * 当前社交平台不支持该操作
+     */
+    SOCIAL_OPERATION_UNSUPPORTED(7011, "当前社交平台不支持该操作"),
+
+    /**
+     * OIDC 身份令牌校验失败
+     */
+    SOCIAL_OIDC_TOKEN_INVALID(7012, "OIDC 身份令牌校验失败"),
+
+    /**
+     * 第三方社交平台 HTTP 通信异常
+     */
+    SOCIAL_HTTP_ERROR(7013, "第三方社交平台 HTTP 通信异常"),
+
+    /**
      * 社交登录内部异常
      */
     SOCIAL_ERROR(7000, "第三方社交登录异常");

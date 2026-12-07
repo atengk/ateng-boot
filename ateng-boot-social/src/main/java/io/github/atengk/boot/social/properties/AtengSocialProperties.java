@@ -12,7 +12,7 @@ import java.util.List;
 import java.util.Map;
 
 /**
- * 社交登录与 OAuth2 自动装配配置属性
+ * 社交登录与 OAuth2 / OIDC 自动装配配置属性
  *
  * @author Ateng
  * @since 2026-11-03
@@ -37,7 +37,7 @@ public class AtengSocialProperties {
     private Duration readTimeout = Duration.ofSeconds(15);
 
     /**
-     * OAuth2 防伪 State 缓存默认过期时长，默认 5 分钟
+     * OAuth2 / OIDC 防伪 State 缓存默认过期时长，默认 5 分钟
      */
     private Duration stateTimeout = Duration.ofMinutes(5);
 
@@ -49,7 +49,7 @@ public class AtengSocialProperties {
     /**
      * Redis 防伪 State 缓存键前缀，默认 social:state:
      */
-    private String stateCacheKeyPrefix = "social:state:";
+    private String stateKeyPrefix = "social:state:";
 
     /**
      * Redis 绑定票据缓存键前缀，默认 social:bind_ticket:
@@ -57,7 +57,7 @@ public class AtengSocialProperties {
     private String bindTicketKeyPrefix = "social:bind_ticket:";
 
     /**
-     * 单机本地 Caffeine 缓存最大条目数上限，默认 10000
+     * 单机本地有界缓存最大条目数上限，默认 10000
      */
     private long maxInMemoryCacheSize = 10_000L;
 
@@ -72,7 +72,7 @@ public class AtengSocialProperties {
     private boolean autoSignUp = false;
 
     /**
-     * 全局默认是否拒绝第三方平台快照虚拟账号（如微信公众号未关注快照页虚拟号或钉钉访客），默认 false
+     * 全局默认是否拒绝第三方平台快照虚拟账号，默认 false
      */
     private boolean rejectSnapshotUser = false;
 
@@ -83,7 +83,19 @@ public class AtengSocialProperties {
     private SocialProxyConfig proxy;
 
     /**
-     * 命名社交应用配置字典，Key 为自定义 appKey (如 wechat-pc, github, dingtalk-corp)
+     * 会话签发与多账号体系治理配置
+     */
+    @NestedConfigurationProperty
+    private SessionConfig session = new SessionConfig();
+
+    /**
+     * 标准通用 OIDC 全局默认安全与缓存配置
+     */
+    @NestedConfigurationProperty
+    private OidcGlobalConfig oidc = new OidcGlobalConfig();
+
+    /**
+     * 命名社交应用配置字典，Key 为自定义 appKey
      */
     private Map<String, SocialAppItemProperties> apps = new LinkedHashMap<>();
 
@@ -92,6 +104,55 @@ public class AtengSocialProperties {
      */
     @NestedConfigurationProperty
     private ControllerConfig controller = new ControllerConfig();
+
+    /**
+     * 会话签发治理配置参数
+     */
+    @Data
+    public static class SessionConfig {
+
+        /**
+         * 是否在换码或绑定后自动签发 Sa-Token 会话，默认 false（非直签纯换码模式）
+         */
+        private boolean autoIssue = false;
+
+        /**
+         * 全局默认 Sa-Token 账号体系标识（为空时回退 LoginHelper.getPrimaryLoginType()）
+         */
+        private String defaultLoginType;
+    }
+
+    /**
+     * 标准通用 OIDC 全局安全与缓存配置参数
+     */
+    @Data
+    public static class OidcGlobalConfig {
+
+        /**
+         * Discovery 文档缓存有效时长，默认 1 小时
+         */
+        private Duration discoveryCacheTtl = Duration.ofHours(1);
+
+        /**
+         * JWKS 公钥集缓存有效时长，默认 10 分钟
+         */
+        private Duration jwksCacheTtl = Duration.ofMinutes(10);
+
+        /**
+         * 遇到未知 kid 触发 JWKS 强制刷新的单 issuer 冷却时间，默认 30 秒
+         */
+        private Duration jwksRefreshCooldown = Duration.ofSeconds(30);
+
+        /**
+         * id_token exp/nbf 时间校验允许的时钟偏移量，默认 60 秒
+         */
+        private Duration clockSkew = Duration.ofSeconds(60);
+
+        /**
+         * 是否允许 OIDC 端点使用明文 http:// 协议，默认 false（生产强制 https://）
+         */
+        private boolean allowInsecureHttp = false;
+    }
 
     /**
      * 内置社交登录 REST 控制器端点配置参数

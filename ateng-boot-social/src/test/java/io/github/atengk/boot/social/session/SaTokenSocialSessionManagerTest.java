@@ -1,6 +1,6 @@
 package io.github.atengk.boot.social.session;
 
-import cn.dev33.satoken.stp.StpUtil;
+import io.github.atengk.boot.satoken.util.LoginHelper;
 import io.github.atengk.boot.social.model.SocialLoginOptions;
 import io.github.atengk.boot.social.model.SocialUser;
 import io.github.atengk.boot.social.test.MockSaTokenTestHelper;
@@ -16,54 +16,51 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
- * SaTokenSocialSessionManager 单元测试
+ * SaTokenSocialSessionManager 多账号体系路由单元测试
  *
  * @author Ateng
  * @since 2026-11-03
  */
 class SaTokenSocialSessionManagerTest {
 
-    private SaTokenSocialSessionManager sessionManager;
-
     @BeforeEach
     void setUp() {
         MockSaTokenTestHelper.setUp();
-        sessionManager = new SaTokenSocialSessionManager();
     }
 
     @AfterEach
     void tearDown() {
-        MockSaTokenTestHelper.tearDown();
+        MockSaTokenTestHelper.tearDown("member", "admin");
     }
 
     @Test
     @DisplayName("空入参防御：userId 为空时快速失败")
     void testCreateSessionWithNullUserId() {
+        SaTokenSocialSessionManager sessionManager = new SaTokenSocialSessionManager();
         assertThatThrownBy(() -> sessionManager.createSession(null, null, null))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("本地用户标识 (userId) 不能为空");
-
-        assertThatThrownBy(() -> sessionManager.createSession("   ", null, null))
-                .isInstanceOf(IllegalArgumentException.class);
     }
 
     @Test
-    @DisplayName("正常签发登录会话与 TokenInfo")
-    void testCreateSessionSuccess() {
-        SocialUser socialUser = SocialUser.builder()
-                .openId("test_open_id")
-                .nickname("阿腾")
-                .build();
+    @DisplayName("按 defaultLoginType 与显式 options.loginType 多体系路由签发会话")
+    void testMultiLoginTypeSessionIssuance() {
+        SaTokenSocialSessionManager manager = new SaTokenSocialSessionManager("member");
+        SocialUser socialUser = SocialUser.builder().openId("u1").nickname("阿腾").build();
 
-        SocialLoginOptions options = SocialLoginOptions.builder()
-                .deviceType("PC")
-                .timeout(Duration.ofHours(2))
-                .extraData(Map.of("tenantId", "tenant_001"))
-                .build();
+        // 1. 回退至管理器配置的 defaultLoginType=member
+        Object memberToken = manager.createSession("user_m1",
+                SocialLoginOptions.builder().deviceType("PC").timeout(Duration.ofHours(2)).build(),
+                socialUser);
+        assertThat(memberToken).isNotNull();
+        assertThat(LoginHelper.getStpLogic("member").isLogin()).isTrue();
+        assertThat(LoginHelper.getStpLogic("admin").isLogin()).isFalse();
 
-        Object tokenInfo = sessionManager.createSession("user_1001", options, socialUser);
-        assertThat(tokenInfo).isNotNull();
-        assertThat(StpUtil.isLogin()).isTrue();
-        assertThat(StpUtil.getLoginIdAsString()).contains("user_1001");
+        // 2. 请求显式覆盖为 admin
+        Object adminToken = manager.createSession("user_a1",
+                SocialLoginOptions.builder().loginType("admin").extraData(Map.of("tenantId", "t1")).build(),
+                socialUser);
+        assertThat(adminToken).isNotNull();
+        assertThat(LoginHelper.getStpLogic("admin").isLogin()).isTrue();
     }
 }

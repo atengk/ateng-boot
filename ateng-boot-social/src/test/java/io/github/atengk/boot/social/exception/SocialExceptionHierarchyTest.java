@@ -102,4 +102,16 @@ class SocialExceptionHierarchyTest {
         assertThat(exWithCause.getResultCode()).isEqualTo(SocialResultCode.SOCIAL_SNAPSHOT_USER_REJECTED);
         assertThat(exWithCause.getCause()).isSameAs(cause);
     }
+
+    @Test
+    @DisplayName("7. 新增错误码 7010~7013 受控异常继承结构与因果链验证")
+    void testExtendedExceptions7010To7013() {
+        assertThat(new SocialProviderNotFoundException("UNKNOWN").getResultCode().getCode()).isEqualTo(7010);
+        assertThat(new SocialUnsupportedOperationException("GITHUB", "refreshToken").getResultCode().getCode()).isEqualTo(7011);
+        assertThat(new SocialOidcTokenException("bad alg").getResultCode().getCode()).isEqualTo(7012);
+        RuntimeException root = new RuntimeException("socket timeout");
+        SocialHttpException httpEx = new SocialHttpException("http error", root);
+        assertThat(httpEx.getResultCode().getCode()).isEqualTo(7013);
+        assertThat(httpEx.getCause()).isSameAs(root);
+    }
 }
