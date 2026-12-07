@@ -1,6 +1,6 @@
 # ADR-0085: 企业级第三方社会化登录、OAuth2 协议与 Sa-Token 会话治理架构决策
 
-- **状态**：`Accepted`
+- **状态**：`Superseded by ADR-0114`
 - **日期**：2026-11-03
 - **作者**：Ateng
 - **归属模块**：`ateng-boot-social` / `ateng-boot-satoken` / `core` / `samples`
@@ -12,8 +12,12 @@
   - [ADR-0024: 企业级 Sa-Token 鉴权生态与安全防御/分布式会话一体化架构决策](./0024-enterprise-satoken-authentication-and-security-architecture.md)
   - [ADR-0026: 生产级基线加固与底层设施大一统架构决策](./0026-production-hardening-and-foundations-unification.md)
   - [ADR-0028: 示例工程多模块解耦与精准增量集成测试架构决策](./0028-samples-modularization-and-incremental-integration-testing.md)
+- **替代决策**：[ADR-0114: Social 底座去 Anduin/BOM 净化、纯 Spring 6 RestClient 七平台深 SPI 与默认非直签多 loginType 架构](./0114-social-native-restclient-providers-and-non-auto-issue-architecture.md)
 
 ---
+
+> [!WARNING]
+> **演进替代注记 (Superseded Note)**：本文档中关于基于 Dromara Anduin 2.x 协议引擎、Caffeine 本地缓存、默认自动直签 Sa-Token 会话及旧领域词汇表（`SocialAuthStateCache`、`source`、`rawUserInfo`、`rawToken`）的架构约定，已由 [ADR-0114](./0114-social-native-restclient-providers-and-non-auto-issue-architecture.md)（Issue [`#1207`](https://github.com/atengk/ateng-boot/issues/1207)）正式取代；下方历史正文仅作为架构演进溯源保留。
 
 ## 1. 背景与业务痛点 (Context & Problem Statement)
 
