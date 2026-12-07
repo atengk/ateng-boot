@@ -47,14 +47,17 @@ public class SampleSocialEventListener {
      */
     @EventListener
     public void onAuthenticated(SocialAuthenticatedEvent event) {
-        log.info("[领域事件] 社交认证成功: userId=[{}], appKey=[{}], openId=[{}]",
-                event.getUserId(), event.getAppKey(), event.getSocialUser() != null ? event.getSocialUser().getOpenId() : null);
+        log.info("[领域事件] 社交认证成功: userId=[{}], appKey=[{}], openId=[{}], sessionIssued=[{}]",
+                event.getUserId(), event.getAppKey(),
+                event.getSocialUser() != null ? event.getSocialUser().getOpenId() : null,
+                event.isSessionIssued());
         auditEvents.add(AuditEventRecord.builder()
                 .eventType("AUTHENTICATED")
                 .userId(event.getUserId())
                 .appKey(event.getAppKey())
                 .timestamp(Instant.ofEpochMilli(event.getTimestamp()))
-                .details("openId=" + (event.getSocialUser() != null ? event.getSocialUser().getOpenId() : null))
+                .details("openId=" + (event.getSocialUser() != null ? event.getSocialUser().getOpenId() : null)
+                        + ", sessionIssued=" + event.isSessionIssued())
                 .build());
     }
 

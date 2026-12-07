@@ -20,8 +20,15 @@ ateng:
         - "*.example.com"
         - "localhost"
       session:
+        # 样例工程为验证编排登录与多 loginType 切换设为 true；生产推荐保持默认 false 纯换码接入
         auto-issue: true
         default-login-type: USER
+      oidc:
+        discovery-cache-ttl: 1h
+        jwks-cache-ttl: 10m
+        jwks-refresh-cooldown: 30s
+        clock-skew: 60s
+        allow-insecure-http: false
       controller:
         enabled: true
         prefix: /auth/social
@@ -30,12 +37,55 @@ ateng:
           provider: GITHUB
           client-id: sample_github_client_id
           client-secret: sample_github_client_secret
-          redirect-uri: http://localhost:8080/auth/social/callback/github_app
+          redirect-uri: http://localhost:8080/sample/social/exchange/callback/github_app
+          github:
+            fetch-emails: true
         gitee_app:
           provider: GITEE
           client-id: sample_gitee_client_id
           client-secret: sample_gitee_client_secret
-          redirect-uri: http://localhost:8080/auth/social/callback/gitee_app
+          redirect-uri: http://localhost:8080/sample/social/exchange/callback/gitee_app
+          gitee:
+            fetch-emails: true
+        wecom_app:
+          provider: WECOM
+          client-id: sample_wecom_corpid
+          client-secret: sample_wecom_corpsecret
+          redirect-uri: http://localhost:8080/sample/social/exchange/callback/wecom_app
+          wecom:
+            agent-id: "1000001"
+            login-mode: WWLOGIN
+            wecom-login-type: CorpApp
+            lang: zh
+            fetch-user-detail: true
+        dingtalk_app:
+          provider: DINGTALK
+          client-id: sample_dingtalk_client_id
+          client-secret: sample_dingtalk_client_secret
+          redirect-uri: http://localhost:8080/sample/social/login/callback/dingtalk_app
+          login-type: ADMIN
+          dingtalk:
+            corp-id: dt_corp_01
+            exclusive-login: false
+        feishu_app:
+          provider: FEISHU
+          client-id: sample_feishu_app_id
+          client-secret: sample_feishu_app_secret
+          redirect-uri: http://localhost:8080/sample/social/exchange/callback/feishu_app
+        wechat_open_app:
+          provider: WECHAT_OPEN
+          client-id: sample_wechat_open_appid
+          client-secret: sample_wechat_open_secret
+          redirect-uri: http://localhost:8080/sample/social/exchange/callback/wechat_open_app
+          reject-snapshot-user: true
+        oidc_keycloak_app:
+          provider: OIDC
+          client-id: sample_oidc_client_id
+          client-secret: sample_oidc_client_secret
+          redirect-uri: http://localhost:8080/sample/social/exchange/callback/oidc_keycloak_app
+          oidc:
+            issuer-uri: https://idp.ateng.example.com/realms/enterprise
+            fetch-user-info: true
         wechat_mp_app:
           provider: WECHAT_MINI_PROGRAM
           client-id: sample_wx_appid
