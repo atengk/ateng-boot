@@ -105,7 +105,7 @@ _Avoid_: QuotaAlertEvent, MailLimitWarningEvent
 _Avoid_: IdempotentLock, MailDeduplicator, DuplicateMailFilter
 
 **MailResultCode**:
-邮件模块统一语义化业务错误码枚举（实现 `IResultCode`），涵盖 `40001~40009`（收件人为空、账号未找到、附件超限、模板渲染失败、总容量超限、地址格式非法、频控拦截、日配额耗尽、幂等拒绝）与 `50001~50003`（发送失败、连接超时、认证失败）。
+邮件模块统一语义化业务错误码枚举（实现 `IResultCode`），采用独立号段 `52001~52012`，涵盖 `52001~52003`（发送失败、连接超时、认证失败）与 `52004~52012`（收件人为空、账号未找到、附件超限、模板渲染失败、总容量超限、地址格式非法、频控拦截、日配额耗尽、幂等拒绝）。
 _Avoid_: MailErrorCode, EmailStatusCode, MailFailureEnum
 
 **AuthMode**:

@@ -417,7 +417,7 @@ class SampleMailIntegrationTest {
                 .content("敏感数据严禁外泄")
                 .build();
 
-        // 显式指定账号不存在时，必须抛出受控业务异常并在响应中返回 40002 错误码快速失败，严禁静默降级到默认邮箱
+        // 显式指定账号不存在时，必须抛出受控业务异常并在响应中返回 52005 错误码快速失败，严禁静默降级到默认邮箱
         mockMvc.perform(post("/sample/mail/account/dynamic-send")
                         .contentType(MediaType.APPLICATION_JSON)
                         .content(objectMapper.writeValueAsString(req)))
@@ -562,11 +562,11 @@ class SampleMailIntegrationTest {
                 .andExpect(jsonPath("$.code").value(200))
                 .andExpect(jsonPath("$.data").value(true));
 
-        // 3. 不存在的账号探测触发语义化异常拦截 (40002)
+        // 3. 不存在的账号探测触发语义化异常拦截 (52005)
         mockMvc.perform(post("/sample/mail/account/test-connection")
                         .param("accountName", "non-existent-probe-acc"))
                 .andExpect(status().isOk())
-                .andExpect(jsonPath("$.code").value(40002));
+                .andExpect(jsonPath("$.code").value(MailResultCode.MAIL_ACCOUNT_NOT_FOUND.getCode()));
     }
 
     // ==========================================
@@ -782,7 +782,7 @@ class SampleMailIntegrationTest {
     // ==========================================
 
     @Test
-    @DisplayName("22. GovernanceController 频控演示触发 MAIL_RATE_LIMITED(40007) 并验证窗口重置恢复")
+    @DisplayName("22. GovernanceController 频控演示触发 MAIL_RATE_LIMITED(52010) 并验证窗口重置恢复")
     void shouldTriggerRateLimitAndRecoverInGovernanceController() throws Exception {
         OutboundGuardDemoRequest req = OutboundGuardDemoRequest.builder()
                 .to("rate-demo@example.com")
@@ -805,7 +805,7 @@ class SampleMailIntegrationTest {
     }
 
     @Test
-    @DisplayName("23. GovernanceController 日配额硬熔断触发 MAIL_QUOTA_EXCEEDED(40008) 并捕获领域事件")
+    @DisplayName("23. GovernanceController 日配额硬熔断触发 MAIL_QUOTA_EXCEEDED(52011) 并捕获领域事件")
     void shouldTriggerQuotaBreakerAndCaptureEvent() throws Exception {
         OutboundGuardDemoRequest req = OutboundGuardDemoRequest.builder()
                 .to("quota-demo@example.com")
@@ -829,7 +829,7 @@ class SampleMailIntegrationTest {
     }
 
     @Test
-    @DisplayName("24. GovernanceController bizId 幂等防重触发 MAIL_IDEMPOTENT_REJECTED(40009) 且失败放锁可重试")
+    @DisplayName("24. GovernanceController bizId 幂等防重触发 MAIL_IDEMPOTENT_REJECTED(52012) 且失败放锁可重试")
     void shouldEnforceIdempotentGuardAndReleaseOnFailure() throws Exception {
         OutboundGuardDemoRequest req = OutboundGuardDemoRequest.builder()
                 .to("idem-demo@example.com")
