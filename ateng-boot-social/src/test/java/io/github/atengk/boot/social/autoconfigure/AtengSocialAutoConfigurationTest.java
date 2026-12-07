@@ -49,7 +49,7 @@ class AtengSocialAutoConfigurationTest {
             assertThat(context.getBean(SocialSessionManager.class)).isInstanceOf(NoopSocialSessionManager.class);
             assertThat(context).doesNotHaveBean(SocialAuthController.class);
             assertThat(context.getBean(SocialProviderRegistry.class).getRegisteredProviderTypes())
-                    .containsExactlyInAnyOrder("GITHUB", "GITEE", "WECOM", "DINGTALK", "FEISHU", "WECHAT_OPEN");
+                    .containsExactlyInAnyOrder("GITHUB", "GITEE", "WECOM", "DINGTALK", "FEISHU", "WECHAT_OPEN", "OIDC");
         });
     }
 

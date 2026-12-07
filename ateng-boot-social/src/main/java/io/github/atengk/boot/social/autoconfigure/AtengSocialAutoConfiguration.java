@@ -10,6 +10,7 @@ import io.github.atengk.boot.social.provider.FeishuOAuthProvider;
 import io.github.atengk.boot.social.provider.GiteeOAuthProvider;
 import io.github.atengk.boot.social.provider.GithubOAuthProvider;
 import io.github.atengk.boot.social.provider.InMemoryWecomAccessTokenStore;
+import io.github.atengk.boot.social.provider.OidcOAuthProvider;
 import io.github.atengk.boot.social.provider.SocialOAuthProvider;
 import io.github.atengk.boot.social.provider.SocialProviderRegistry;
 import io.github.atengk.boot.social.provider.WechatOpenOAuthProvider;
@@ -160,6 +161,18 @@ public class AtengSocialAutoConfiguration {
     @ConditionalOnMissingBean(WechatOpenOAuthProvider.class)
     public WechatOpenOAuthProvider wechatOpenOAuthProvider(SocialHttpClient httpClient) {
         return new WechatOpenOAuthProvider(httpClient);
+    }
+
+    /**
+     * 注册内置标准通用 OIDC (OpenID Connect) 适配器
+     *
+     * @param httpClient 受管 HTTP 客户端
+     * @return OidcOAuthProvider 实例
+     */
+    @Bean
+    @ConditionalOnMissingBean(OidcOAuthProvider.class)
+    public OidcOAuthProvider oidcOAuthProvider(SocialHttpClient httpClient) {
+        return new OidcOAuthProvider(httpClient, properties.getOidc(), properties.getMaxInMemoryCacheSize());
     }
 
     /**
