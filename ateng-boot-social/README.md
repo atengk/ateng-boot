@@ -1,44 +1,44 @@
-# ateng-boot-social 第三方社会化登录与 OAuth2 Starter
+# ateng-boot-social 第三方社会化登录与 OAuth2 / OIDC Starter
 
-> 基于 Spring Boot 3 与 Dromara Anduin 2.3.0（JustAuth 现代演进版）协议引擎打造的企业级生产就绪第三方社会化登录与 OAuth2 基础设施 Starter。提供涵盖微信开放平台/公众号/小程序/企业微信 V2、钉钉 V2、华为 V3、微软 Entra ID、Apple Sign In、Okta、GitHub、Gitee、百度、QQ/QQ 小程序及企业自建 SSO（`AuthSource` 扩展）的全生态平台统一登录抽象、OAuth 2.1 PKCE 状态解耦与阅后即焚、OIDC `idToken` 透传、微信快照页虚拟号刚性阻断、多端独立设备治理、动态防伪 State 状态机、阅后即焚 BindTicket 两阶段绑定、首次登录静默自动开户、开放重定向白名单校验、个人中心已登录直绑与跨号抢占防卫、第三方令牌续期与吊销、孤儿死号防卫及 Spring 领域事件驱动体系。
+> 基于 **Spring Boot `3.3.13` + Spring 6 `RestClient` + JDK 17** 纯原生构建的企业级第三方社会化登录与 OAuth2 / OIDC 基础设施底座（零第三方 HTTP/JOSE 重型依赖）。内置企业微信（`WECOM`）、钉钉（`DINGTALK`）、飞书（`FEISHU`）、微信开放平台（`WECHAT_OPEN`）、`GITHUB`、`GITEE` 与标准通用 `OIDC` 七大主流平台适配器并支持 `SocialOAuthProvider` 深 SPI；默认以**非直签纯换码模式（`session.auto-issue=false`）**运行，亦支持按需开启多 `loginType` Sa-Token 会话签发与全生命周期账号绑定闭环。
 
 ---
 
 ## 0. 特性与公共 API 全景速查矩阵
 
-| 特性分类 | 特性名称 | 核心门面 / 注解 / SPI | 关键配置项 (`ateng.boot.social.*`) | 关键 API 签名 / 核心行为 | 锚定验证源头 (*Test / Sample) |
+| 特性分类 | 特性名称 | 核心门面 / SPI / 模型 | 关键配置项 (`ateng.boot.social.*`) | 关键 API 签名 / 核心行为 | 锚定验证源头 (`*Test` / Sample) |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **核心门面** | 生成授权跳转地址 (含 PKCE) | `SocialAuthTemplate` | `allowed-redirect-domains`, `apps.<appKey>.pkce` | `getAuthorizeUrl(appKey)` / `getAuthorizeUrl(appKey, context)` | `SocialAuthTemplateTest` / `SocialWebOAuthController` |
-| **核心门面** | Web 回调换码认证 (GET/POST) | `SocialAuthTemplate` | `state-timeout`, `apps.<appKey>.reject-snapshot-user` | `login(appKey, callback)` / `login(appKey, callback, options)`（含 PKCE `code_verifier` 阅后即焚） | `SocialAuthTemplateTest` / `SocialWebOAuthController` |
-| **核心门面** | 凭证直传换码认证 | `SocialAuthTemplate` | `apps.<appKey>.ignore-check-*`, `auto-sign-up`, `reject-snapshot-user` | `directLogin(appKey, code)` / `directLogin(appKey, code, options)` / `directLogin(appKey, callback, options)` | `SocialAuthTemplateTest` / `SocialMiniProgramAuthController` |
-| **核心门面** | 两阶段凭据绑定 | `SocialAuthTemplate` | `bind-ticket-timeout` | `bind(bindTicket, userId)` / `bind(bindTicket, userId, options)` / `bind(appKey, bindTicket, userId, options)` | `SocialAuthTemplateTest` / `SocialAccountBindController` |
-| **核心门面** | 已登录直接绑定 | `SocialAuthTemplate` | `apps.<appKey>.reject-snapshot-user` | `bindDirect(userId, appKey, code)` / `bindDirect(userId, appKey, callback)` / `bindDirect(userId, appKey, callback, checkState)` | `SocialAuthTemplateTest` / `SocialAccountBindController` |
-| **核心门面** | 孤儿账号防卫解绑 | `SocialAuthTemplate` | `enabled` | `unbind(userId, appKey)` | `SocialAuthTemplateTest` / `SocialAccountBindController` |
-| **核心门面** | 第三方令牌续期 | `SocialAuthTemplate` | `apps.<appKey>.*` | `refreshToken(appKey, refreshToken)` / `refreshToken(appKey, authToken)` | `SocialAuthTemplateTest` / `SocialWebOAuthController` |
-| **核心门面** | 第三方授权吊销 | `SocialAuthTemplate` | `apps.<appKey>.*` | `revokeAuth(appKey, accessToken)` / `revokeAuth(appKey, authToken)` | `SocialAuthTemplateTest` / `SocialWebOAuthController` |
-| **核心门面** | 已绑定账号列表查询 | `SocialAuthTemplate` | 无 (空安全保底) | `listBoundAccounts(userId)`（保底返回空列表，严禁返回 null） | `SocialAuthTemplateTest` / `SocialAccountBindController` |
-| **核心门面** | 独立用户画像获取 | `SocialAuthTemplate` | `apps.<appKey>.reject-snapshot-user` | `getSocialUser(appKey, callback)` / `getDirectSocialUser(appKey, code)` | `SocialAuthTemplateTest` |
-| **核心门面** | 应用配置与扩展源治理 | `SocialAuthTemplate` | 无 (动静双轨解析) | `getAppConfig(appKey)`, `getRegisteredAppKeys()`, `registerExtendSource(sources)`, `unregisterExtendSource(sourceName)`, `getExtendSourceNames()` | `SocialAuthTemplateTest` / `SocialMultiTenantConfigController` |
-| **应用工厂** | 多应用路由与热更新治理 | `SocialAppFactory` | `apps.<appKey>.proxy.*`, `connect-timeout`, `read-timeout` | `createAuthRequest(appKey)`, `getAppConfig(appKey)`, `getRegisteredAppKeys()`, `registerExtendSource(source)`, `unregisterExtendSource(name)`, `getExtendSourceNames()`, `unregisterAppRestClient(appKey)`, `clearAppRestClients()` | `SocialAppFactoryTest` / `SocialMultiTenantConfigController` |
-| **企业级配置** | 平台专有属性矩阵 | `SocialAppItemProperties` / `SocialAppConfig` | `pkce`, `reject-snapshot-user`, `microsoft-tenant-id`, `kid`, `team-id`, `login-type`, `lang`, `usertype`, `ding-talk-org-type`, `ding-talk-corp-id`, `ding-talk-exclusive-login`, `ding-talk-exclusive-corp-id`, `domain-prefix`, `auth-server-id`, `device-id`, `client-os-type`, `pack-id`, `stack-overflow-key` | `toAppConfig(appKey)` / `toAuthConfig()` 100% 映射底层 `AuthConfig` | `SocialAppFactoryTest` |
-| **REST 控制器** | 开箱即用统一端点 | `SocialAuthController` | `controller.enabled=true`, `controller.prefix` | 暴露 `/render/{appKey}`, `GET/POST /callback/{appKey}`, `/direct-login/{appKey}`, `/bind/{appKey}`, `/bind-direct/{appKey}`, `/unbind/{appKey}`, `/refresh-token/{appKey}` (兼容 `/refresh/{appKey}`), `/revoke-token/{appKey}` (兼容 `/revoke/{appKey}`), `/bindings` | `SocialAuthControllerTest` / `SampleSocialIntegrationTest` |
-| **扩展 SPI** | 自定义 OAuth2 平台接入 | `AuthSource` | `apps.<appKey>.source=<CUSTOM_NAME>` | 实现 `AuthSource` 注册为 Spring Bean 或调用 `SocialAppFactory.registerExtendSource`，优先级高于内置枚举 | `SocialAppFactoryTest` / `SampleEnterpriseSsoAuthSource` |
-| **扩展 SPI** | 用户身份与持久化映射 | `SocialUserDetailsService` | 无 (Spring 容器注册接管) | `loadUserIdBySocialUser`, `canUnbind`, `bind`, `bindSocialUser`, `unbind`, `autoRegisterUser`, `listBoundAccounts` | `SampleSocialUserDetailsService` |
-| **扩展 SPI** | 登录会话与凭据签发 | `SocialSessionManager` | 无 (默认装配 `SaTokenSocialSessionManager`) | `createSession(userId, options, socialUser)` | `SaTokenSocialSessionManagerTest` |
-| **扩展 SPI** | 防伪状态与 PKCE 缓存 | `SocialAuthStateCache` | `state-timeout`, `state-cache-key-prefix`, `max-in-memory-cache-size` | `generateState`, `cache`, `containsKey`, `get`, `getContext`, `removeContext`（通过 `StateContext.rawStateValue` 隔离非深链原生键值） | `InMemorySocialAuthStateCacheTest` / `RedisSocialAuthStateCacheTest` |
-| **扩展 SPI** | 两阶段绑定票据存储 | `BindTicketStore` | `bind-ticket-timeout`, `bind-ticket-key-prefix` | `createTicket`, `contains`, `get`, `remove` | `InMemoryBindTicketStoreTest` / `RedisBindTicketStoreTest` |
-| **扩展 SPI** | SaaS 多租户动态应用配置 | `SocialAppConfigProvider` | 无 (Spring 容器注入) | `getAppConfig(appKey)`（配合配置指纹自动热更新专有 `RestClient`） | `SocialAppFactoryTest` / `SampleSocialAppConfigProvider` |
-| **安全防卫** | 微信快照页虚拟号阻断 | `SocialSnapshotUserException` | `reject-snapshot-user`, `apps.<appKey>.reject-snapshot-user` | 命中 `snapshotUser=true` (`is_snapshotuser=1`) 时刚性抛出错误码 `7009` | `SocialAuthTemplateTest` / `SocialMiniProgramAuthController` |
-| **领域事件** | 社交认证成功事件 | `SocialAuthenticatedEvent` | 无 (Spring ApplicationEvent) | `getUserId()`, `getAppKey()`, `getSocialUser()`, `getOptions()`, `getStateContext()` | `SampleSocialEventListener` |
-| **领域事件** | 账号绑定完成事件 | `SocialBoundEvent` | 无 (Spring ApplicationEvent) | `getUserId()`, `getAppKey()`, `getSocialUser()` | `SampleSocialEventListener` |
-| **领域事件** | 账号解除绑定事件 | `SocialUnboundEvent` | 无 (Spring ApplicationEvent) | `getUserId()`, `getAppKey()`, `getUnbindTime()` | `SampleSocialEventListener` |
-| **领域事件** | 绑定票据签发事件 | `SocialBindTicketIssuedEvent` | 无 (Spring ApplicationEvent) | `getAppKey()`, `getMaskedTicket()`, `getSocialUser()`, `getIssuedTime()` | `SampleSocialEventListener` |
+| **核心门面** | 生成授权跳转 URL (含 PKCE / nonce) | `SocialAuthTemplate` | `allowed-redirect-domains`, `state-timeout`, `apps.<key>.pkce` | `getAuthorizeUrl(appKey)` / `getAuthorizeUrl(appKey, context)` / `getAuthorizeUrl(appKey, context, stateTimeout)` | `SocialAuthTemplateTest` / `SocialExchangeController` |
+| **核心门面** | 默认非直签纯协议换码 (Web 回调) | `SocialAuthTemplate` | `state-timeout`, `apps.<key>.ignore-check-state`, `reject-snapshot-user` | `exchangeUser(appKey, callback)` 返回 `SocialExchangeResult`（含 `socialUser` 与消费还原后的 `stateContext`） | `SocialAuthTemplateTest` / `SocialExchangeController` |
+| **核心门面** | 纯协议凭证直传换码 | `SocialAuthTemplate` | `apps.<key>.reject-snapshot-user` | `directExchangeUser(appKey, code)` / `directExchangeUser(appKey, callback)` | `SocialCustomProviderController` |
+| **核心门面** | Web 回调编排认证登录 | `SocialAuthTemplate` | `session.auto-issue`, `session.default-login-type`, `apps.<key>.auto-sign-up` | `login(appKey, callback)` / `login(appKey, callback, options)` 返回 `LOGGED_IN` / `AUTHENTICATED` / `REQUIRE_BIND` | `SocialAuthTemplateTest` / `SocialOAuthLoginController` |
+| **核心门面** | 凭据直传编排登录 | `SocialAuthTemplate` | `apps.<key>.auto-sign-up`, `reject-snapshot-user` | `directLogin(appKey, code)` / `directLogin(appKey, code, options)` / `directLogin(appKey, callback, options)` | `SocialCustomProviderController` |
+| **核心门面** | 两阶段 BindTicket 绑定 | `SocialAuthTemplate` | `bind-ticket-timeout`, `session.auto-issue` | `bind(bindTicket, userId)` / `bind(bindTicket, userId, options)` / `bind(appKey, bindTicket, userId)` / `bind(appKey, bindTicket, userId, options)` | `SocialAccountBindController` |
+| **核心门面** | 个人中心已登录直绑 | `SocialAuthTemplate` | `apps.<key>.reject-snapshot-user` | `bindDirect(userId, appKey, code)` / `bindDirect(userId, appKey, callback)` / `bindDirect(userId, appKey, callback, checkState)` | `SocialAccountBindController` |
+| **核心门面** | 孤儿账号防卫安全解绑 | `SocialAuthTemplate` | 无 (`SocialUserDetailsService#canUnbind`) | `unbind(userId, appKey)`（阻断无密码无手机号唯一账号解绑并抛出 `7002`） | `SocialAccountBindController` |
+| **核心门面** | 已绑定账号列表查询 | `SocialAuthTemplate` | 无 (保底返回空列表) | `listBoundAccounts(userId)` 返回 `List<SocialBoundAccount>`（严禁返回 `null`） | `SocialAccountBindController` |
+| **核心门面** | 第三方令牌续期与吊销 | `SocialAuthTemplate` | `apps.<key>.*`, `oidc.*` | `refreshToken(appKey, refreshToken)` / `revokeToken(appKey, token)`（不支持抛出 `7011`） | `SocialOAuthLoginController` |
+| **核心门面** | 平台、应用与会话路由治理 | `SocialAuthTemplate` | `session.default-login-type`, `apps.<key>.login-type` | `getAppConfig(appKey)`, `getRegisteredAppKeys()`, `registerProvider(...)`, `unregisterProvider(...)`, `getRegisteredProviderTypes()`, `resolveEffectiveLoginType(...)`, `isAutoIssueEnabled()` | `SocialOAuthLoginController` / `SocialExchangeController` |
+| **内置平台** | 企业微信扫码（自建应用） | `WecomOAuthProvider` / `WecomAccessTokenStore` | `apps.<key>.wecom.*`, `wecom-token-key-prefix` | `WECOM`：默认 `wwlogin`（回退 `QRCONNECT`）、按 `(appKey, corpid, agentId)` 隔离提前 300s 刷新缓存、`user_ticket` 敏感详情 | `WecomOAuthProviderTest` / `SocialExchangeController` |
+| **内置平台** | 钉钉新版 OAuth2 v1.0 | `DingtalkOAuthProvider` | `apps.<key>.dingtalk.*` | `DINGTALK`：`authCode`/`code` 换码、可选组织参数、`unionId` 回退 `openId`、`refreshToken` | `DingtalkFeishuWechatProviderTest` / `SocialOAuthLoginController` |
+| **内置平台** | 飞书网页应用 | `FeishuOAuthProvider` | `apps.<key>.pkce` (默认启用 `S256`) | `FEISHU`：默认 `S256` PKCE、v2 令牌接口、`tenant_key` 作用域与 `refreshToken` | `DingtalkFeishuWechatProviderTest` / `SocialExchangeController` |
+| **内置平台** | 微信开放平台网站扫码 | `WechatOpenOAuthProvider` | `apps.<key>.reject-snapshot-user` | `WECHAT_OPEN`：`snsapi_login` 扫码、`unionid`+`openid` 提取、`refreshToken` 与 `is_snapshotuser` 防卫 | `DingtalkFeishuWechatProviderTest` / `SocialExchangeController` |
+| **内置平台** | GitHub 与 Gitee 适配器 | `GithubOAuthProvider` / `GiteeOAuthProvider` | `apps.<key>.github.fetch-emails`, `gitee.fetch-emails` | `GITHUB`（默认 `S256` PKCE、数字 `id`、已验证主邮箱）与 `GITEE`（v5 数字 `id`、`confirmed` 邮箱、`refreshToken`） | `GithubAndGiteeProviderTest` / `SocialExchangeController` |
+| **内置平台** | 纯 JDK 17 标准通用 OIDC | `OidcOAuthProvider` / `OidcJwsVerifier` / `OidcMetadataManager` | `oidc.*`, `apps.<key>.oidc.*` | `OIDC`：Discovery/静态端点、9 算法白名单拒 `none`/`HS*`、Claims/`nonce`、30s 冷却、`userinfo.sub` 校对、HTTPS 强制 | `OidcJwsVerifierTest` / `OidcOAuthProviderTest` |
+| **HTTP 与工厂** | 显式应用客户端与配置工厂 | `SocialHttpClient` (`RestClientSocialHttpClient`) / `SocialAppFactory` | `connect-timeout`, `read-timeout`, `proxy.*`, `apps.<key>.proxy.*` | `get`, `postForm`, `postJson`, `registerAppRestClient`, `unregisterAppRestClient`, `clearAppRestClients`, `setUrlRewriter`, `ensureAppClientConfigured` | `RestClientSocialHttpClientTest` / `SocialAppFactoryTest` |
+| **扩展 SPI** | 平台协议扩展深 SPI | `SocialOAuthProvider` / `SocialProviderRegistry` | `apps.<key>.provider` | `providerType()`, `buildAuthorizeUrl(...)`, `exchangeUser(...)`, `supportsPkce()`, `isPkceEnabled(...)`, `supportsNonce()`, `directExchangeUser(...)`, `refreshToken(...)`, `revokeToken(...)` | `SampleWechatMiniProgramProvider` / `SampleEnterpriseSsoProvider` |
+| **扩展 SPI** | 持久映射、动态切源与令牌存储 | `SocialUserDetailsService` / `SocialAppConfigProvider` / `WecomAccessTokenStore` | `wecom-token-key-prefix` | 本地用户反查/自动开户/绑定/解绑/列表查询；多租户动态配置热更新；企微令牌内存与 Redis 持久化 | `SampleSocialUserDetailsService` / `SampleSocialAppConfigProvider` |
+| **扩展 SPI** | 会话、State 与 Ticket 存储 | `SocialSessionManager` / `SocialStateStore` / `BindTicketStore` | `session.*`, `state-*`, `bind-ticket-*`, `max-in-memory-cache-size` | 默认 `NoopSocialSessionManager` 绝不直签；`generateState`/`consume`；`createTicket`/`remove`（Redis 使用 Lua `GETDEL`） | `InMemorySocialStateStoreTest` / `RedisSocialStateStoreTest` / `SaTokenSocialSessionManagerTest` |
+| **REST 控制器** | 可选内置统一端点 | `SocialAuthController` | `controller.enabled` (默认 `false`), `controller.prefix` | `/render/{appKey}`, `/exchange/{appKey}`, `/callback/{appKey}`, `/direct-login/{appKey}`, `/bind/{appKey}`, `/bind-direct/{appKey}`, `/unbind/{appKey}`, `/refresh-token/{appKey}`, `/revoke-token/{appKey}`, `/bindings` | `SocialAuthControllerTest` / `SampleSocialIntegrationTest` |
+| **领域模型** | 用户画像、令牌、结果与上下文 | `SocialUser`, `SocialToken`, `SocialCallback`, `SocialExchangeResult`, `SocialAuthResult`, `SocialAuthState`, `SocialBoundAccount`, `StateContext`, `SocialLoginOptions` | 无 | `SocialUser#getScopedUserId()` 防多企/多Issuer撞车、三态 `emailVerified`/`phoneVerified`、`SocialToken#getExpireDuration()`、三态 `SocialAuthState` | `SocialUserTest` / `SocialTokenTest` / `StateContextAndOptionsTest` |
+| **安全与异常** | 错误码 `7000`–`7013` 与校验器 | `SocialResultCode`, `SocialRedirectUriValidator` 与 10 个受控 `SocialException` 子类 | `allowed-redirect-domains`, `reject-snapshot-user` | `7001`~`7013` 精准错误码转译与原始 `cause` 链保留、`SocialRandomUtil#maskSensitive` 凭据遮蔽 | `SocialExceptionHierarchyTest` / `SampleSocialIntegrationTest` |
+| **领域事件** | 认证、绑定、解绑与票据审计 | `SocialAuthenticatedEvent`, `SocialBoundEvent`, `SocialUnboundEvent`, `SocialBindTicketIssuedEvent` | 无 (Spring `ApplicationEvent`) | `isSessionIssued()` 区分已直签与待宿主签发；`getMaskedTicket()` 票据脱敏广播 | `SampleSocialEventListener` |
 
 ---
 
-## 1. 模块定位与 Maven 坐标
+## 1. 模块定位与快速起步
 
-`ateng-boot-social` 针对多平台第三方 OAuth2 接入中普遍存在的“平台 API 碎片化、企业私有 SSO 难以接入、OAuth 2.1 PKCE 状态污染、微信快照虚拟号污染用户表、State 伪造穿透、未绑定流程复杂、跨号抢占冲突、开放重定向钓鱼、孤儿死号失控”等痛点，提供纯原生、零第三方臃肿依赖（Zero-Bloat）的工业级基础设施解决方案。
+`ateng-boot-social` 专注解决企业级第三方社会化登录与 OIDC 接入中的三方重型依赖污染（Jackson 2.x/3.x 冲突、Guava 传递绑定）、会话强制直签旁路风控、多账号体系 `loginType` 冲突、并发 `state` TOCTOU 重放及自建协议扩展困难等核心痛点。
 
 ### Maven 依赖引入
 
@@ -61,624 +61,338 @@
 </dependency>
 ```
 
+> 若需启用分布式集群缓存与可选内置 Sa-Token 多账号体系会话签发，可按需引入 `ateng-boot-redis`（提供 `StringRedisTemplate`）与 `ateng-boot-satoken`（提供 `LoginHelper`）；二者缺省时自动降级为纯 JDK 17 有界内存缓存与 `NoopSocialSessionManager`。
+
+### 60 秒默认非直签纯换码起步（1:1 提取自 Sample）
+
+```yaml
+ateng:
+  boot:
+    social:
+      enabled: true
+      allowed-redirect-domains:
+        - "ateng.example.com"
+        - "*.example.com"
+      session:
+        # 生产安全默认值：绝不旁路宿主登录风控自动直签会话
+        auto-issue: false
+      apps:
+        github_app:
+          provider: GITHUB
+          client-id: YOUR_GITHUB_CLIENT_ID
+          client-secret: YOUR_GITHUB_CLIENT_SECRET
+          redirect-uri: https://ateng.example.com/sample/social/exchange/callback/github_app
+```
+
+```java
+@RestController
+@RequestMapping("/sample/social/exchange")
+@RequiredArgsConstructor
+public class SocialExchangeController {
+
+    private final SampleSocialScenarioService scenarioService;
+
+    @GetMapping("/render/{appKey}")
+    public Result<String> renderAuthorizeUrl(
+            @PathVariable("appKey") String appKey,
+            @RequestParam(value = "redirectUrl", required = false) String redirectUrl,
+            @RequestParam(value = "tenantId", required = false) String tenantId) {
+        return Result.success(scenarioService.generateAuthorizeUrl(appKey, redirectUrl, tenantId));
+    }
+
+    @RequestMapping(value = "/callback/{appKey}", method = {RequestMethod.GET, RequestMethod.POST})
+    public Result<SocialExchangeResult> callbackExchange(
+            @PathVariable("appKey") String appKey,
+            SocialCallback callback) {
+        return Result.success(scenarioService.exchangeUser(appKey, callback));
+    }
+}
+```
+
 ---
 
 ## 2. 核心架构与设计不变量
 
 ```mermaid
-flowchart TD
-    subgraph Client["客户端交互 (Web / 小程序 / App / 个人中心)"]
-        A1["1. 请求授权地址: GET /auth/social/render/{appKey}"]
-        A2["2. 第三方平台回跳: GET /auth/social/callback/{appKey}"]
-        A3["3. 小程序/App直传换码: POST /auth/social/direct-login/{appKey}"]
-        A4["4. 提交两阶段绑定: POST /auth/social/bind/{appKey}"]
-        A5["5. 个人中心已登录直绑: POST /auth/social/bind-direct/{appKey}"]
+flowchart TB
+    subgraph Client["宿主认证中心与接入入口"]
+        HOST["宿主业务 Service / 认证中心"]
+        CTRL["内置 SocialAuthController（默认关闭, 支持多 loginType）"]
     end
 
-    subgraph Starter["ateng-boot-social 核心底座"]
-        B1["SocialAuthController / SocialAuthTemplate"]
-        B2{"防伪 State 校验与白名单防御<br/>(SocialAuthStateCache / allowedRedirectDomains)"}
-        B3["Spring 6 RestClient HTTP 适配层<br/>(隔离专用代理池与网络超时)"]
-        B4{"身份映射探测<br/>(SocialUserDetailsService)"}
-        B5{"自动注册判定<br/>(autoSignUp)"}
-        B6["阅后即焚 BindTicket 签发<br/>(BindTicketStore)"]
-        B7{"跨号抢占冲突防卫<br/>(SocialAlreadyBoundException)"}
-        B8["受管会话签发<br/>(SaTokenSocialSessionManager)"]
-        B9["Spring 领域事件发布<br/>(四大领域事件)"]
+    subgraph Facade["SocialAuthTemplate 双层核心门面"]
+        EXCHANGE["纯协议换码层: getAuthorizeUrl / exchangeUser / directExchangeUser"]
+        ORCH["可选编排层: login / directLogin / bind / bindDirect / unbind"]
     end
 
-    subgraph Security["安全防护与外部系统"]
-        C1["第三方 OAuth2 开放平台<br/>(WeChat / GitHub / Baidu / QQ ...)"]
-        C2["本地业务数据库 / 孤儿死号防卫"]
-        C3["Sa-Token 分布式多端会话体系"]
+    subgraph Security["CSPRNG 防伪与有界 TTL 双模存储"]
+        STATE["SocialStateStore（256-bit SecureRandom + 原子 consume + appKey 校验）"]
+        TICKET["BindTicketStore（256-bit SecureRandom + 原子即焚）"]
+        STORE["Redis Lua GETDEL / 纯 JDK ReentrantLock 有界缓存"]
     end
 
-    A1 --> B1 --> B2 --> C1
-    A2 --> B1 --> B2 --> B3 --> C1
-    A3 --> B1 --> B3 --> C1
-    C1 --> B4
-    B4 -- "已绑定本地用户" --> B8 --> C3
-    B4 -- "已绑定本地用户" --> B9
-    B4 -- "未绑定本地用户" --> B5
-    B5 -- "开启 autoSignUp" --> C2 --> B8 --> C3
-    B5 -- "未开启 autoSignUp" --> B6 --> A4
-    A4 --> B1 --> B7 --> C2 --> B8 --> C3
-    A5 --> B1 --> B7 --> C2 --> B9
+    subgraph SPI["深 SPI 与纯 Spring 6 RestClient"]
+        REG["SocialProviderRegistry（7 大内置适配器 + 自定义 SocialOAuthProvider）"]
+        FACTORY["SocialAppFactory（SocialAppConfigProvider 动态切源 + 指纹热更新）"]
+        HTTP["SocialHttpClient / RestClientSocialHttpClient（显式 appKey 路由 + X-Trace-Id）"]
+    end
+
+    subgraph SessionSPI["可选持久化与会话管理"]
+        USER["SocialUserDetailsService（跨号防卫 / 孤儿账号防卫）"]
+        SESS["SocialSessionManager（默认 Noop -> AUTHENTICATED; 开启 auto-issue -> Sa-Token）"]
+    end
+
+    HOST --> EXCHANGE
+    HOST --> ORCH
+    CTRL --> EXCHANGE
+    CTRL --> ORCH
+    EXCHANGE --> STATE
+    EXCHANGE --> REG
+    ORCH --> STATE
+    ORCH --> TICKET
+    ORCH --> USER
+    ORCH --> SESS
+    STATE --> STORE
+    TICKET --> STORE
+    REG --> FACTORY
+    REG --> HTTP
 ```
 
-### 核心设计不变量
+### 八项核心设计不变量
 
-1. **显式强类型契约自洽 (ADR-0002)**：所有对外暴露的 REST 控制器统配返回强类型 `Result<T>`，彻底杜绝全局 `@ResponseBodyAdvice` 隐式劫持；
-2. **传输契约与持久层绝对解耦 (ADR-0010)**：Controller 严禁直接接收或返回持久化实体，统一使用专用 Request/DTO 与标准化视图对象 `SocialBoundAccount`、`SocialAuthResult`；
-3. **内存真明文与数据零泄露 (ADR-0012)**：第三方用户画像 `SocialUser` 在业务层与内存中保持真实明文，脱敏收敛于展示视图与审计日志；
-4. **两阶段阅后即焚防重放 (Zero-Leakage Replay Defense)**：第三方换码成功而本地未绑定时，签发高熵 `BindTicket`（默认 TTL 5 分钟），一次读取物理核销，重复请求立即拦截；
-5. **跨号抢占冲突刚性防卫 (Anti-Hijack Defense)**：在两阶段绑定与已登录直绑流程中，若第三方账号已绑定至其他本地用户，刚性抛出 `SocialAlreadyBoundException`（错误码 `7007`），阻断账号覆盖与越权串号；同用户重复绑定幂等放行；
-6. **开放重定向白名单校验 (Open Redirect Defense)**：严格基于 `ateng.boot.social.allowed-redirect-domains` 校验回调跳转目标地址，域名非法时抛出 `SocialRedirectUriInvalidException`（错误码 `7008`），防御网络钓鱼；
-7. **孤儿账号死号防卫 (Orphan Account Defense)**：解绑操作前置强制触发 `canUnbind` 校验；若用户未设独立密码且未绑手机号，严禁解绑唯一社交凭据（错误码 `7002`），防止账号沦为不可登入的孤儿死号；
-8. **双模自洽与零臃肿 (ADR-0011, ADR-0021)**：纯原生标准库与 Spring 6 原生能力驱动，支持原生 JVM 内存状态机与 Redis 分布式集群存储无缝切换。
+1. **默认非直签纯换码首选**：默认 `ateng.boot.social.session.auto-issue=false` 装配 `NoopSocialSessionManager`，推荐使用 `exchangeUser(...)` 仅返回标准化 `SocialUser` 与还原后 `StateContext`，确保宿主风控、二次核验与防爆破审计不被旁路。
+2. **显式响应与持久层绝对隔离**：控制器统一显式返回强类型 `Result<T>`；传输边界严禁暴露持久层实体或明文 `clientSecret`（参考样例 `SocialAppConfigView`）。
+3. **256-bit CSPRNG 与原子防重放**：`state`、PKCE `code_verifier`、OIDC `nonce` 与 `bindTicket` 全量使用 `SecureRandom` 生成 32 字节（43 位 Base64URL）高熵令牌；换码前置原子 `consume(state)` 并强制比对 `StateContext.appKey`，根除 TOCTOU 与跨应用串用。
+4. **`SocialUser` 身份四元组与防撞车复合键**：通过 `provider`、`appKey`、`tenantScopeId`、`providerUserId` 及 `getScopedUserId()`（非空时输出 `tenantScopeId + "#" + providerUserId`）杜绝多企业或不同 OIDC 发行方同号撞车；`emailVerified`/`phoneVerified` 采用三态 `Boolean`（`true`/`false`/`null`），阻止未验证邮箱自动合并导致账号接管。
+5. **纯 JDK 17 虚拟线程友好缓存**：单机内存缓存（`BoundedTtlStore`）与分片并发锁统一使用 `ReentrantLock`（零 `synchronized`），避免 JDK 21+ 虚拟线程 Carrier Pinning，且全量支持可变 `Clock` 与容量上限淘汰。
+6. **四级多 `loginType` 严格隔离路由**：彻底消除静态 `StpUtil` 硬编码，通过 `LoginHelper.getStpLogic(resolvedLoginType)` 按“请求参数 > `apps.<key>.login-type` > `session.default-login-type` > `LoginHelper.getPrimaryLoginType()`”四级优先级路由会话。
+7. **因果异常链与全链路凭据脱敏**：所有外部通信异常均转译为对应 `SocialResultCode` 受控异常并 100% 保留原始 `cause` 链，经 `SocialRandomUtil.maskSensitive` 遮蔽 `clientSecret`、`corpsecret`、`access_token`、`refresh_token` 与 `id_token`。
+8. **双模自动升级平滑降级**：存在 `StringRedisTemplate` 时 `SocialStateStore`、`BindTicketStore` 与 `WecomAccessTokenStore` 自动激活 Redis 分布式存储（State/Ticket 基于 Lua `GETDEL` 原子销毁）；无 Redis 时自动降级纯 JDK 内存有界缓存。
 
 ---
 
-## 3. 多平台接入与声明式配置
+## 3. 能力领域一：默认非直签纯换码与七大内置平台实战
 
-### 3.1 多平台声明式配置与独立网络代理池
-
-#### 专属 YAML 配置片段
+### 3.1 默认非直签纯协议换码与 `StateContext` 还原
 
 ```yaml
 ateng:
   boot:
     social:
-      enabled: true
-      connect-timeout: 5s
-      read-timeout: 5s
-      state-timeout: 5m
-      bind-ticket-timeout: 5m
+      session:
+        auto-issue: false
       allowed-redirect-domains:
         - "ateng.example.com"
         - "*.example.com"
-        - "localhost"
-      apps:
-        # GitHub 平台配置（支持挂载独立 HTTP 代理）
-        github_app:
-          source: GITHUB
-          client-id: "YOUR_GITHUB_CLIENT_ID"
-          client-secret: "YOUR_GITHUB_CLIENT_SECRET"
-          redirect-uri: "https://ateng.example.com/sample/social/oauth/callback/github_app"
-          proxy:
-            type: HTTP
-            hostname: "127.0.0.1"
-            port: 7890
-        # 微信小程序配置（直传 code 模式免除 State 与 RedirectUri 校验，开启自动开户）
-        wechat_mp_app:
-          source: WECHAT_MINI_PROGRAM
-          client-id: "YOUR_WX_APPID"
-          client-secret: "YOUR_WX_SECRET"
-          ignore-check-state: true
-          ignore-check-redirect-uri: true
-          auto-sign-up: true
-        # 百度开放平台配置（支持令牌续期与授权吊销）
-        baidu_app:
-          source: BAIDU
-          client-id: "YOUR_BAIDU_CLIENT_ID"
-          client-secret: "YOUR_BAIDU_CLIENT_SECRET"
-          redirect-uri: "https://ateng.example.com/sample/social/oauth/callback/baidu_app"
 ```
 
-#### 业务 Java 示例（逆向提取自 `SocialWebOAuthController`）
+```java
+// 1. 生成携带多租户与深链上下文的高熵授权 URL（支持自动拼接 S256 PKCE 与 OIDC nonce）
+StateContext context = StateContext.builder()
+        .redirectUrl("https://ateng.example.com/home")
+        .tenantId("t_github")
+        .build();
+String authorizeUrl = socialAuthTemplate.getAuthorizeUrl("github_app", context);
+
+// 2. 回调执行纯协议换码：零依赖 SocialUserDetailsService 与 SocialSessionManager
+SocialExchangeResult exchangeResult = socialAuthTemplate.exchangeUser(
+        "github_app",
+        SocialCallback.builder().code(code).state(state).build()
+);
+SocialUser socialUser = exchangeResult.getSocialUser();
+String restoredTenantId = exchangeResult.getStateContext().getTenantId();
+```
+
+- **机制与边界**：`exchangeUser` 在向第三方发起任何 HTTP 请求之前，已通过 `stateStore.consume(state)` 原子销毁 `state` 并校对 `StateContext.appKey.equals(appKey)`；多租户 `tenantId` 随服务端 `StateContext` 原样还原，严禁通过浏览器 URL 明文透传信任参数。
+
+### 3.2 标准通用 `OIDC` 适配器与五道安全红线
+
+```yaml
+ateng:
+  boot:
+    social:
+      oidc:
+        discovery-cache-ttl: 1h
+        jwks-cache-ttl: 10m
+        jwks-refresh-cooldown: 30s
+        clock-skew: 60s
+        allow-insecure-http: false
+      apps:
+        oidc_keycloak_app:
+          provider: OIDC
+          client-id: YOUR_OIDC_CLIENT_ID
+          client-secret: YOUR_OIDC_CLIENT_SECRET
+          redirect-uri: https://ateng.example.com/sample/social/exchange/callback/oidc_keycloak_app
+          oidc:
+            issuer-uri: https://idp.ateng.example.com/realms/enterprise
+            fetch-user-info: true
+```
 
 ```java
-@GetMapping("/render/{appKey}")
-public Result<String> renderAuthorizeUrl(
+// 与所有平台保持统一编程契约：框架自动完成 Discovery、PKCE/nonce 生成与五道防线校验
+String authUrl = scenarioService.generateAuthorizeUrl("oidc_keycloak_app", null, "ent_01");
+SocialExchangeResult result = scenarioService.exchangeUser("oidc_keycloak_app",
+        SocialCallback.builder().code(code).state(state).build());
+
+SocialUser oidcUser = result.getSocialUser();
+// tenantScopeId 映射自 verified iss，scopedUserId 自动输出 iss#sub 防跨发行方撞车
+String scopedUserId = oidcUser.getScopedUserId();
+Boolean emailVerified = oidcUser.getEmailVerified();
+```
+
+- **机制与边界（五道红线）**：
+  1. **非对称算法白名单**：纯 JDK `KeyFactory` 与 `Signature` 仅放行 `RS256/384/512`、`PS256/384/512`（`RSASSA-PSS`）与 `ES256/384/512`（P1363 格式）；无条件拒绝 `alg=none` 与任何 `HS*` 对称算法（抛出 `7012 SOCIAL_OIDC_TOKEN_INVALID`）。
+  2. **必校 Claims 与恒定时间 `nonce`**：核验 `iss`、`sub`、`aud`（多值 `aud` 强制校对 `azp == clientId`）、`exp`/`nbf`（支持实例或全局 `clockSkew`）及 `CryptoUtil.constantTimeEquals` 比对 `nonce`。
+  3. **有界缓存与 30s 防 DoS 冷却**：Discovery 与 JWKS 均采用纯 JDK `BoundedTtlStore`；遇到未知 `kid` 最多触发 1 次强制刷新 JWKS 完成密钥轮换，并按单 `issuer` 施加 `30s` 冷却窗口防恶意伪造随机 `kid` 穿透上游。
+  4. **`userinfo` 强一致校对**：启用 `fetchUserInfo` 且存在端点时强校 `userinfo.sub == id_token.sub`（不等立即抛出 `7012`）；缺失端点或关闭时安全回退 `id_token`。
+  5. **HTTPS 强制防卫**：所有 OIDC 端点默认强制 `https://`，仅在显式设置 `allow-insecure-http: true` 时放行内网或本地开发 `http://`；若为内网未暴露 Discovery 的 IdP，可同步配置静态 `authorization-uri`、`token-uri`、`jwks-uri` 跳过 Discovery 拉取。
+
+### 3.3 企业微信扫码（`WECOM`）
+
+```yaml
+ateng:
+  boot:
+    social:
+      wecom-token-key-prefix: "social:wecom:access_token:"
+      apps:
+        wecom_app:
+          provider: WECOM
+          client-id: YOUR_WECOM_CORPID
+          client-secret: YOUR_WECOM_CORPSECRET
+          redirect-uri: https://ateng.example.com/sample/social/exchange/callback/wecom_app
+          wecom:
+            agent-id: "YOUR_WECOM_AGENT_ID"
+            login-mode: WWLOGIN
+            wecom-login-type: CorpApp
+            lang: zh
+            fetch-user-detail: true
+```
+
+```java
+SocialExchangeResult wecomResult = scenarioService.exchangeUser("wecom_app",
+        SocialCallback.builder().code(code).state(state).build());
+SocialUser wecomUser = wecomResult.getSocialUser();
+// tenantScopeId = corpid，providerUserId = userid（无则回退 open_userid），scopedUserId = corpid#userid
+String scopedId = wecomUser.getScopedUserId();
+String mobile = wecomUser.getPhone();
+```
+
+- **机制与边界**：默认对接 `login.work.weixin.qq.com/wwlogin/sso/login`（可配置 `login-mode: QRCONNECT` 回退旧版入口）；企业 `access_token` 严格按 `(appKey, corpid, agentId)` 隔离存储并采用 64 分片 `ReentrantLock` 防并发击穿、提前 `300s` 过期刷新，遇到 `40014`/`42001` 自动驱逐重试 1 次；敏感详情换取异常时自动降级保留基础 `userid`。
+
+### 3.4 钉钉新版 OAuth2（`DINGTALK`）、飞书（`FEISHU`）与微信开放平台（`WECHAT_OPEN`）
+
+```yaml
+ateng:
+  boot:
+    social:
+      apps:
+        dingtalk_app:
+          provider: DINGTALK
+          client-id: YOUR_DINGTALK_CLIENT_ID
+          client-secret: YOUR_DINGTALK_CLIENT_SECRET
+          redirect-uri: https://ateng.example.com/sample/social/login/callback/dingtalk_app
+          login-type: ADMIN
+          dingtalk:
+            corp-id: dt_corp_01
+            exclusive-login: false
+        feishu_app:
+          provider: FEISHU
+          client-id: YOUR_FEISHU_APP_ID
+          client-secret: YOUR_FEISHU_APP_SECRET
+          redirect-uri: https://ateng.example.com/sample/social/exchange/callback/feishu_app
+        wechat_open_app:
+          provider: WECHAT_OPEN
+          client-id: YOUR_WECHAT_OPEN_APPID
+          client-secret: YOUR_WECHAT_OPEN_APPSECRET
+          redirect-uri: https://ateng.example.com/sample/social/exchange/callback/wechat_open_app
+          reject-snapshot-user: true
+```
+
+```java
+// 飞书（默认 S256 PKCE + tenant_key）与微信开放平台（提取 unionid/openid + 快照虚拟号防卫）
+SocialExchangeResult feishuResult = scenarioService.exchangeUser("feishu_app",
+        SocialCallback.builder().code(code).state(state).build());
+SocialExchangeResult wxOpenResult = scenarioService.exchangeUser("wechat_open_app",
+        SocialCallback.builder().code(code).state(state).build());
+```
+
+- **机制与边界**：
+  - `DINGTALK` 对接新版 `v1.0/oauth2/userAccessToken` 与 `v1.0/contact/users/me`（支持 `authCode` 与 `code` 回调字段），`providerUserId` 优先 `unionId` 回退 `openId`；
+  - `FEISHU` 默认开启 `S256` PKCE（可设 `pkce: false` 关闭），提取 `tenant_key` 至 `tenantScopeId`；
+  - `WECHAT_OPEN` 基于 `snsapi_login` 扫码拉取 `unionid` 与 `openid`（`providerUserId=openid`），若上游返回 `is_snapshotuser=1` 且开启 `reject-snapshot-user=true` 则立即抛出 `7009 SocialSnapshotUserException`。
+
+### 3.5 GitHub（`GITHUB`）与 Gitee（`GITEE`）
+
+```yaml
+ateng:
+  boot:
+    social:
+      apps:
+        github_app:
+          provider: GITHUB
+          client-id: YOUR_GITHUB_CLIENT_ID
+          client-secret: YOUR_GITHUB_CLIENT_SECRET
+          redirect-uri: https://ateng.example.com/sample/social/exchange/callback/github_app
+          github:
+            fetch-emails: true
+        gitee_app:
+          provider: GITEE
+          client-id: YOUR_GITEE_CLIENT_ID
+          client-secret: YOUR_GITEE_CLIENT_SECRET
+          redirect-uri: https://ateng.example.com/sample/social/exchange/callback/gitee_app
+          gitee:
+            fetch-emails: true
+```
+
+```java
+SocialExchangeResult githubResult = scenarioService.exchangeUser("github_app",
+        SocialCallback.builder().code(code).state(state).build());
+// 仅当 /user/emails 返回 primary && verified 邮箱时置 emailVerified=true，绝不信任未验证主邮箱
+Boolean trustedEmail = githubResult.getSocialUser().getEmailVerified();
+```
+
+- **机制与边界**：`GITHUB` 与 `GITEE` 均采用平台不可变数字 `id` 字符串作为 `providerUserId`（避免用户改 `login` 登录名引发漂移）；`GITHUB` 默认开启 `S256` PKCE 且不支持刷新与吊销（调用 `refreshToken`/`revokeToken` 抛出 `7011`），`GITEE` 支持 `refreshToken` 续期。
+
+---
+
+## 4. 能力领域二：显式会话直签、四级多 `loginType` 治理与令牌生命周期
+
+### 4.1 显式开启 `session.auto-issue=true` 与四级多 `loginType` 隔离
+
+```yaml
+ateng:
+  boot:
+    social:
+      session:
+        auto-issue: true
+        default-login-type: USER
+      apps:
+        dingtalk_app:
+          provider: DINGTALK
+          client-id: YOUR_DINGTALK_CLIENT_ID
+          client-secret: YOUR_DINGTALK_CLIENT_SECRET
+          login-type: ADMIN
+```
+
+```java
+// 控制器路由示例（提取自 SocialOAuthLoginController）：支持可选 loginType 覆盖应用级与全局默认配置
+@RequestMapping(value = "/callback/{appKey}", method = {RequestMethod.GET, RequestMethod.POST})
+public Result<SocialAuthResult> loginCallback(
         @PathVariable("appKey") String appKey,
-        @RequestParam(value = "redirectUrl", required = false) String redirectUrl,
-        @RequestParam(value = "tenantId", required = false) String tenantId) {
-    String url = scenarioService.generateWebAuthorizeUrl(appKey, redirectUrl, tenantId);
-    return Result.success(url);
-}
-```
-
-#### 机制与边界说明
-
-- **独立代理隔离**：支持全局默认代理（`ateng.boot.social.proxy`）与各应用独立代理（`apps.<appKey>.proxy`）；国际化平台（如 GitHub）可定向配置内网代理穿透，国内平台走直连；
-- **强类型超时控制**：连接超时与读取超时均采用 `java.time.Duration` 强类型约束，消除无量纲配置歧义，防止底层网络握手无限挂起消耗容器线程池。
-
----
-
-### 3.2 动态多租户与平台路由扩展 (SocialAppConfigProvider SPI)
-
-#### 专属 YAML 配置片段
-
-```yaml
-ateng:
-  boot:
-    social:
-      enabled: true
-      # 静态配置作为回退兜底，动态租户应用由 SocialAppConfigProvider SPI 优先接管
-      connect-timeout: 3s
-      read-timeout: 3s
-```
-
-#### 业务 Java 示例（逆向提取自 `SampleSocialAppConfigProvider`）
-
-当企业需要从数据库、配置中心或 SaaS 多租户元数据中动态装配第三方平台凭据时，实现 `SocialAppConfigProvider` 并注入 Spring 容器即可自动优先接管：
-
-```java
-package io.github.atengk.boot.sample.social.provider;
-
-import io.github.atengk.boot.core.context.TenantContextHolder;
-import io.github.atengk.boot.social.config.SocialAppConfig;
-import io.github.atengk.boot.social.spi.SocialAppConfigProvider;
-import org.springframework.stereotype.Component;
-
-/**
- * 动态多租户应用配置提供者样例
- *
- * @author Ateng
- * @since 2026-11-07
- */
-@Component
-public class CustomDynamicSocialAppProvider implements SocialAppConfigProvider {
-
-    @Override
-    public SocialAppConfig getAppConfig(String appKey) {
-        String tenantId = TenantContextHolder.getTenantId();
-        // 1. 动态根据租户上下文加载对应应用配置
-        if ("tenant_saas_01".equals(tenantId) && "saas_github".equals(appKey)) {
-            return SocialAppConfig.builder()
-                    .appKey(appKey)
-                    .source("GITHUB")
-                    .clientId("dynamic_saas_client_id")
-                    .clientSecret("dynamic_saas_client_secret")
-                    .redirectUri("https://tenant01.example.com/callback")
-                    .build();
-        }
-        // 2. 未匹配时返回 null，框架自动平滑回退查找 YAML 静态配置
-        return null;
-    }
-}
-```
-
-#### 机制与边界说明
-
-- **多租户客户端配置指纹热更新**：当 `SocialAppConfigProvider` 动态返回的应用包含专有 `connectTimeout`、`readTimeout` 或 `proxy` 时，`SocialAppFactory` 基于 `(connectTimeout, readTimeout, proxy)` 构建不可变配置指纹 `AppClientFingerprint` 并原子比对；仅在租户后台热修改网络配置导致指纹变更时才重建并替换 `SpringRestClientHttpImpl` 中的专有 `RestClient`，若租户移除专有网络配置则自动卸载并回退至全局默认客户端；
-- **对称驱逐 API**：`SocialAppFactory` 暴露 `unregisterAppRestClient(appKey)` 与 `clearAppRestClients()`，支持租户下线时主动释放专有 HTTP 客户端。
-
----
-
-### 3.3 企业自建 SSO 与自定义平台扩展 (AuthSource SPI)
-
-#### 专属 YAML 配置片段
-
-```yaml
-ateng:
-  boot:
-    social:
-      apps:
-        enterprise_sso_app:
-          source: ENTERPRISE_SSO
-          client-id: "enterprise_sso_client_id"
-          client-secret: "enterprise_sso_client_secret"
-          redirect-uri: "http://localhost:8080/sample/social/oauth/callback/enterprise_sso_app"
-          auto-sign-up: true
-```
-
-#### 业务 Java 示例（逆向提取自 `SampleEnterpriseSsoAuthSource`）
-
-```java
-package io.github.atengk.boot.sample.social.provider;
-
-import org.dromara.anduin.cache.AuthStateCache;
-import org.dromara.anduin.config.AuthConfig;
-import org.dromara.anduin.config.AuthSource;
-import org.dromara.anduin.model.AuthCallback;
-import org.dromara.anduin.model.AuthToken;
-import org.dromara.anduin.model.AuthUser;
-import org.dromara.anduin.request.AuthDefaultRequest;
-import org.springframework.stereotype.Component;
-import tools.jackson.databind.JsonNode;
-
-@Component
-public class SampleEnterpriseSsoAuthSource implements AuthSource {
-
-    public static final String SOURCE_NAME = "ENTERPRISE_SSO";
-    private static final SampleEnterpriseSsoAuthSource INSTANCE = new SampleEnterpriseSsoAuthSource();
-
-    @Override
-    public String authorize() {
-        return "https://sso.ateng.example.com/oauth2/authorize";
-    }
-
-    @Override
-    public String accessToken() {
-        return "https://sso.ateng.example.com/oauth2/token";
-    }
-
-    @Override
-    public String userInfo() {
-        return "https://sso.ateng.example.com/oauth2/userinfo";
-    }
-
-    @Override
-    public String getName() {
-        return SOURCE_NAME;
-    }
-
-    @Override
-    public Class<? extends AuthDefaultRequest> getTargetClass() {
-        return EnterpriseSsoAuthRequest.class;
-    }
-
-    public static class EnterpriseSsoAuthRequest extends AuthDefaultRequest {
-
-        public EnterpriseSsoAuthRequest(AuthConfig config) {
-            super(config, INSTANCE);
-        }
-
-        public EnterpriseSsoAuthRequest(AuthConfig config, AuthStateCache authStateCache) {
-            super(config, INSTANCE, authStateCache);
-        }
-
-        @Override
-        public AuthToken getAccessToken(AuthCallback authCallback) {
-            String response = doPostAuthorizationCode(authCallback.getCode());
-            JsonNode object = toNode(response);
-            validateResponse(object);
-            return AuthToken.builder()
-                    .accessToken(getStringValue(object, "access_token"))
-                    .refreshToken(getStringValue(object, "refresh_token"))
-                    .expireIn(getIntValue(object, "expires_in"))
-                    .idToken(getStringValue(object, "id_token"))
-                    .openId(getStringValue(object, "sub"))
-                    .build();
-        }
-
-        @Override
-        public AuthUser getUserInfo(AuthToken authToken) {
-            String response = doGetUserInfo(authToken);
-            JsonNode object = toNode(response);
-            validateResponse(object);
-            String openId = getStringValue(object, "sub");
-            if (openId == null || openId.isBlank()) {
-                openId = authToken.getOpenId();
-            }
-            return AuthUser.builder()
-                    .rawUserInfo(object)
-                    .uuid(openId)
-                    .username(getStringValue(object, "username"))
-                    .nickname(getStringValue(object, "nickname"))
-                    .email(getStringValue(object, "email"))
-                    .avatar(getStringValue(object, "avatar"))
-                    .token(authToken)
-                    .source(SOURCE_NAME)
-                    .build();
-        }
-    }
-}
-```
-
-#### 机制与边界说明
-
-- **容器自动发现与对称编程式管理**：实现 `AuthSource` 并标注 `@Component` 即可被 `SocialAppFactory` 自动发现；同时支持运行期调用 `socialAppFactory.registerExtendSource(authSource)` 与 `unregisterExtendSource(sourceName)` 动态增删扩展平台；
-- **三级路由优先级与上游缺陷自愈**：`SocialAppFactory` 按照 `自定义扩展源 (extendSources) > 内置自愈补丁 (AFDIAN / QQ_MINI_PROGRAM) > AuthDefaultSource` 顺序匹配，既允许业务自定义同名源覆盖内置实现，又透明修复了上游 `AFDIAN` 与 `QQ_MINI_PROGRAM` 的枚举映射缺陷。
-
----
-
-### 3.4 企业级平台专有配置矩阵（微软 Entra / 企微 V2 / 钉钉 V2 / Apple / Okta）
-
-#### 专属 YAML 配置片段
-
-```yaml
-ateng:
-  boot:
-    social:
-      apps:
-        microsoft_entra_app:
-          source: MICROSOFT
-          client-id: "YOUR_MS_CLIENT_ID"
-          client-secret: "YOUR_MS_CLIENT_SECRET"
-          redirect-uri: "https://ateng.example.com/auth/social/callback/microsoft_entra_app"
-          microsoft-tenant-id: "YOUR_AZURE_DIRECTORY_TENANT_GUID"
-          pkce: true
-        dingtalk_v2_app:
-          source: DINGTALK_V2
-          client-id: "YOUR_DINGTALK_APPKEY"
-          client-secret: "YOUR_DINGTALK_SECRET"
-          redirect-uri: "https://ateng.example.com/auth/social/callback/dingtalk_v2_app"
-          ding-talk-corp-id: "YOUR_CORP_ID"
-          ding-talk-exclusive-login: true
-          ding-talk-exclusive-corp-id: "YOUR_EXCLUSIVE_CORP_ID"
-        apple_app:
-          source: APPLE
-          client-id: "com.example.ateng.service"
-          client-secret: "YOUR_APPLE_P8_PRIVATE_KEY"
-          redirect-uri: "https://ateng.example.com/auth/social/callback/apple_app"
-          kid: "YOUR_APPLE_KEY_ID"
-          team-id: "YOUR_APPLE_TEAM_ID"
-```
-
-#### 业务 Java 示例（逆向提取自 `SocialMultiTenantConfigController`）
-
-```java
-@GetMapping("/app-config")
-public Result<SocialAppConfig> getAppConfig(
-        @RequestParam("appKey") String appKey,
-        @RequestParam(value = "tenantId", required = false) String tenantId) {
-    SocialAppConfig config;
-    if (tenantId != null && !tenantId.isBlank()) {
-        config = TenantContextHolder.runWithTenant(tenantId, () -> scenarioService.getAppConfig(appKey));
-    } else {
-        config = scenarioService.getAppConfig(appKey);
-    }
-    return Result.success(config);
-}
-```
-
-#### 机制与边界说明
-
-- **100% 强类型穿透**：`SocialAppItemProperties` 与 `SocialAppConfig.toAuthConfig()` 全量映射微软 Entra 目录租户（`microsoft-tenant-id`，向后兼容 `tenant-id`）、Apple Sign In（`kid` / `team-id`）、企业微信网页授权与扫码 V2（`agent-id` / `login-type` / `lang` / `usertype`）、钉钉 V2 专属组织登录（`ding-talk-org-type` / `ding-talk-corp-id` / `ding-talk-exclusive-login` / `ding-talk-exclusive-corp-id`）、Okta（`domain-prefix` / `auth-server-id`）等企业级平台必填字段。
-
----
-
-## 4. OAuth2 授权认证与全场景绑定套件
-
-### 4.1 标准 Web 扫码授权与防伪 State 状态机（含开放重定向白名单）
-
-#### 专属 YAML 配置片段
-
-```yaml
-ateng:
-  boot:
-    social:
-      state-timeout: 5m
-      state-cache-key-prefix: "social:state:"
-      max-in-memory-cache-size: 10000
-      allowed-redirect-domains:
-        - "ateng.example.com"
-        - "*.example.com"
-        - "localhost"
-```
-
-#### 业务 Java 示例
-
-```java
-package io.github.atengk.boot.sample.social.service;
-
-import io.github.atengk.boot.social.model.SocialAuthResult;
-import io.github.atengk.boot.social.model.SocialLoginOptions;
-import io.github.atengk.boot.social.model.StateContext;
-import io.github.atengk.boot.social.template.SocialAuthTemplate;
-import lombok.RequiredArgsConstructor;
-import org.dromara.anduin.model.AuthCallback;
-import org.springframework.stereotype.Service;
-
-@Service
-@RequiredArgsConstructor
-public class WebLoginScenarioService {
-
-    private final SocialAuthTemplate socialAuthTemplate;
-
-    /**
-     * 1. 生成携带多租户与回跳上下文的高熵防伪授权地址（自动白名单校验）
-     */
-    public String buildAuthorizeUrl(String appKey, String redirectUrl, String tenantId) {
-        StateContext context = StateContext.builder()
-                .redirectUrl(redirectUrl)
-                .tenantId(tenantId)
-                .build();
-        return socialAuthTemplate.getAuthorizeUrl(appKey, context);
-    }
-
-    /**
-     * 2. Web 回调换码认证并签发会话
-     */
-    public SocialAuthResult handleCallback(String appKey, String code, String state) {
-        AuthCallback callback = AuthCallback.builder()
-                .code(code)
-                .state(state)
-                .build();
-        SocialLoginOptions options = SocialLoginOptions.builder()
-                .deviceType("PC")
-                .loginType("USER")
-                .build();
-        return socialAuthTemplate.login(appKey, callback, options);
-    }
-}
-```
-
-#### 机制与边界说明
-
-- **高熵防伪防穿透**：`SocialAuthTemplate` 基于无锁安全随机生成全局唯一的防伪 `state`，并结构化绑定 `StateContext`（租户、回跳地址、创建时间戳等）；
-- **开放重定向白名单校验**：当传入 `redirectUrl` 时，框架校验其域名是否属于 `allowed-redirect-domains` 白名单（支持通配符 `*.example.com`）；校验未通过时抛出 `SocialRedirectUriInvalidException`（错误码 `7008`）；
-- **阅后即焚防重放**：换码进入时，`SocialAuthStateCache.removeContext(state)` 原子核销状态码；重复请求抛出 `SocialStateExpiredException`（错误码 `7004`），彻底阻断重放与 CSRF 拦截。
-
----
-
-### 4.2 移动端与小程序直传换码登录（含首次登录 Auto-Signup 自动开户）
-
-#### 专属 YAML 配置片段
-
-```yaml
-ateng:
-  boot:
-    social:
-      apps:
-        wechat_auto_app:
-          source: WECHAT_MINI_PROGRAM
-          client-id: "YOUR_WX_APPID"
-          client-secret: "YOUR_WX_SECRET"
-          ignore-check-state: true
-          ignore-check-redirect-uri: true
-          auto-sign-up: true # 开启首次登录静默自动注册开户
-```
-
-#### 业务 Java 示例
-
-对于微信小程序 `wx.login` 获取的 `js_code` 或 App 原生 SDK 授权的凭据，支持直传换码：
-
-```java
-public SocialAuthResult loginByMiniProgram(String appKey, String wxCode) {
+        SocialCallback callback,
+        @RequestParam(value = "loginType", required = false) String loginType,
+        @RequestParam(value = "deviceType", required = false) String deviceType) {
     SocialLoginOptions options = SocialLoginOptions.builder()
-            .deviceType("MINI_PROGRAM")
+            .loginType(hasText(loginType) ? loginType.trim() : null)
+            .deviceType(hasText(deviceType) ? deviceType.trim() : "PC")
             .build();
-    // 当对应应用开启 autoSignUp: true 且未查找到本地用户时，底层自动调用 autoRegisterUser 完成开户并直接签发登录会话
-    return socialAuthTemplate.directLogin(appKey, wxCode, options);
+    return Result.success(socialAuthTemplate.login(appKey, callback, options));
 }
 ```
 
-#### 机制与边界说明
+- **机制与边界**：`auto-issue=false` 时对已匹配本地用户的 `login(...)` 返回 `SocialAuthState.AUTHENTICATED`（`tokenInfo=null`，`sessionIssued=false`）；`auto-issue=true` 且类路径存在 `LoginHelper` 时签发对应 `StpLogic` 会话并返回 `SocialAuthState.LOGGED_IN`（`sessionIssued=true`）；未绑定本地用户且未开启 `auto-sign-up` 时一律签发高熵 `bindTicket` 并返回 `SocialAuthState.REQUIRE_BIND`。
 
-- **免重定向无状态换码**：移动端与小程序不经过 Web 浏览器 OAuth2 重定向，配置 `ignore-check-state: true` 与 `ignore-check-redirect-uri: true` 后直接向平台服务端发起 `code2Session` 换码；
-- **首次登录静默自动开户**：当应用或全局开启 `auto-sign-up: true` 且 `loadUserIdBySocialUser` 未命中存量绑定时，自动回调 `SocialUserDetailsService.autoRegisterUser(appKey, socialUser)` 创建本地用户并签发会话，免去两阶段绑定步骤。
-
----
-
-### 4.3 阅后即焚 BindTicket 与两阶段账号绑定
-
-#### 专属 YAML 配置片段
-
-```yaml
-ateng:
-  boot:
-    social:
-      bind-ticket-timeout: 5m
-      bind-ticket-key-prefix: "social:bind_ticket:"
-```
-
-#### 业务 Java 示例
-
-当第三方账号未匹配本地用户且未开启自动开户时，框架自动返回 `REQUIRE_BIND` 状态与短时有效的 `bindTicket`。前端引导用户完成身份验证后提交核销：
-
-```java
-public SocialAuthResult bindLocalAccount(String appKey, String bindTicket, String userId) {
-    SocialLoginOptions options = SocialLoginOptions.builder()
-            .deviceType("PC")
-            .loginType("USER")
-            .build();
-    return socialAuthTemplate.bind(appKey, bindTicket, userId, options);
-}
-```
-
-#### 机制与边界说明
-
-- **敏感信息物理隔离**：第三方 AccessToken 与敏感用户凭据不直接暴露给客户端前端，仅在服务端通过 `bindTicket` 暂存并关联；
-- **一次性消费销毁**：`BindTicketStore.remove(ticket)` 执行强一致原子读取并删除；过期或重复消费立即拦截抛出 `SocialException`（错误码 `7005`）。
-
----
-
-### 4.4 个人中心已登录直接绑定与跨号抢占冲突防卫
-
-#### 专属 YAML 配置片段
-
-```yaml
-ateng:
-  boot:
-    social:
-      apps:
-        wechat_mp_app:
-          source: WECHAT_MINI_PROGRAM
-          client-id: "sample_wx_appid"
-          client-secret: "sample_wx_secret"
-          ignore-check-state: true
-          ignore-check-redirect-uri: true
-```
-
-#### 业务 Java 示例
-
-在个人中心设置页面，用户已持有本地系统登录态，直接发起第三方账号绑定（支持直传 code 模式与 Web 回调模式）：
-
-```java
-/**
- * 个人中心已登录态直接绑定第三方账号
- */
-public SocialUser bindDirect(String userId, String appKey, String code) {
-    // 仅完成第三方身份与当前本地用户的持久化关联，发布 SocialBoundEvent，不生成新登录会话
-    return socialAuthTemplate.bindDirect(userId, appKey, code);
-}
-```
-
-#### 机制与边界说明
-
-- **冲突拦截契约**：在两阶段 `bind` 与已登录 `bindDirect` 过程中，框架统一调用 `detailsService.loadUserIdBySocialUser(appKey, socialUser)`：
-  - 若已绑定至其他用户（`existingUserId != null && !existingUserId.equals(userId)`），刚性抛出 `SocialAlreadyBoundException`（错误码 `7007`），阻断账号劫持；
-  - 若已绑定至当前同一用户（`existingUserId.equals(userId)`），幂等放行并安全刷新绑定信息。
-
----
-
-### 4.5 账号安全解绑与孤儿死号防卫
-
-#### 专属 YAML 配置片段
-
-```yaml
-ateng:
-  boot:
-    social:
-      enabled: true
-      apps:
-        github_app:
-          source: GITHUB
-          client-id: "sample_github_client_id"
-          client-secret: "sample_github_client_secret"
-```
-
-#### 业务 Java 示例
-
-```java
-public void unbindAccount(String userId, String appKey) {
-    socialAuthTemplate.unbind(userId, appKey);
-}
-```
-
-#### 机制与边界说明
-
-- **死号防卫契约**：在触发物理解绑前，`SocialAuthTemplate` 显式回调 `SocialUserDetailsService.canUnbind(userId, appKey)` 业务检查；
-- **拒绝规则**：若本地用户未设置独立账号密码，且未绑定手机号等备用凭据，解绑唯一的第三方登入方式将导致该账号永久无法登录（即“孤儿死号”）。此时方法直接阻断并抛出 `SocialUnbindRejectedException`（错误码 `7002`），保障用户资产安全。
-
----
-
-### 4.6 第三方令牌生命周期对称治理（续期与吊销）
-
-#### 专属 YAML 配置片段
-
-```yaml
-ateng:
-  boot:
-    social:
-      apps:
-        baidu_app:
-          source: BAIDU
-          client-id: "sample_baidu_client_id"
-          client-secret: "sample_baidu_client_secret"
-          redirect-uri: "http://localhost:8080/auth/social/callback/baidu_app"
-```
-
-#### 业务 Java 示例
-
-```java
-/**
- * 1. 刷新第三方平台访问令牌 (refreshToken)
- */
-public SocialToken refreshAccessToken(String appKey, String refreshToken) {
-    return socialAuthTemplate.refreshToken(appKey, refreshToken);
-}
-
-/**
- * 2. 吊销第三方平台访问授权 (revokeAuth)
- */
-public void revokeAccessToken(String appKey, String accessToken) {
-    socialAuthTemplate.revokeAuth(appKey, accessToken);
-}
-```
-
-#### 机制与边界说明
-
-- **对称令牌生命周期**：`refreshToken` 与 `revokeAuth` 统一封装底层平台 OAuth2 令牌刷新与撤销协议；当第三方平台不支持刷新或吊销，或凭据已失效时，统一转译为 `SocialAuthException`（错误码 `7003`）并保留原始异常链。
-
----
-
-### 4.7 个人中心已绑定社交账号列表查询
-
-#### 专属 YAML 配置片段
+### 4.2 内置 `SocialAuthController` 按需激活与开放重定向防卫（`7008`）
 
 ```yaml
 ateng:
@@ -687,398 +401,346 @@ ateng:
       controller:
         enabled: true
         prefix: /auth/social
-```
-
-#### 业务 Java 示例
-
-```java
-public List<SocialBoundAccount> listUserBindings(String userId) {
-    // 保底返回空列表 Collections.emptyList()，彻底消除 NPE 风险
-    return socialAuthTemplate.listBoundAccounts(userId);
-}
-```
-
-#### 机制与边界说明
-
-- **空安全集合契约**：当 `userId` 无匹配绑定记录或 `SocialUserDetailsService.listBoundAccounts` 返回 `null` 时，`SocialAuthTemplate` 强制兜底返回 `Collections.emptyList()`，100% 杜绝下游空指针异常。
-
----
-
-### 4.8 OAuth 2.1 PKCE 授权挑战、code_verifier 阅后即焚与 OIDC idToken 透传
-
-#### 专属 YAML 配置片段
-
-```yaml
-ateng:
-  boot:
-    social:
-      apps:
-        huawei_pkce_app:
-          source: HUAWEI_V3
-          client-id: "sample_huawei_client_id"
-          client-secret: "sample_huawei_client_secret"
-          redirect-uri: "http://localhost:8080/sample/social/oauth/callback/huawei_pkce_app"
-          pkce: true # 开启 OAuth 2.1 PKCE (S256 code_challenge)
-```
-
-#### 业务 Java 示例（逆向提取自 `SocialWebOAuthController`）
-
-```java
-@GetMapping("/render-pkce/{appKey}")
-public Result<String> renderPkceAuthorizeUrl(
-        @PathVariable("appKey") String appKey,
-        @RequestParam(value = "redirectUrl", required = false) String redirectUrl,
-        @RequestParam(value = "tenantId", required = false) String tenantId) {
-    String url = scenarioService.generateWebAuthorizeUrl(appKey, redirectUrl, tenantId);
-    return Result.success(url);
-}
-
-@RequestMapping(value = "/callback/{appKey}", method = {RequestMethod.GET, RequestMethod.POST})
-public Result<SocialAuthResult> completeWebLogin(
-        @PathVariable("appKey") String appKey,
-        AuthCallback callback) {
-    SocialAuthResult result = scenarioService.completeWebLogin(appKey, callback);
-    return Result.success(result);
-}
-```
-
-#### 机制与边界说明
-
-- **PKCE 状态缓存隔离**：`SocialAuthStateCache.cache(key, value)` 将非深链原生键值（如 OAuth 2.1 PKCE `code_verifier`）专职写入 `StateContext.rawStateValue`，不写入 `redirectUrl`，在保留内存与 Redis 双模统一存取契约的同时杜绝深链地址污染；
-- **code_verifier 阅后即焚**：在 `login` / `getSocialUser` / `bindDirect` 的 `finally` 块中，框架确定性删除 `<SOURCE>:code_verifier:<state>`，实现 PKCE 校验码单次消费即焚；
-- **OIDC `idToken` 完整透传**：`SocialToken` 完整保留第三方 OIDC 平台（华为 V3、微软 Entra、Apple、Google、企业 SSO 等）签发的 `idToken`。
-
----
-
-### 4.9 微信快照页虚拟账号刚性防卫与 QQ 小程序直传登录
-
-#### 专属 YAML 配置片段
-
-```yaml
-ateng:
-  boot:
-    social:
-      # 全局默认是否拒绝微信快照页虚拟账号 (默认: false)
-      reject-snapshot-user: false
-      apps:
-        wechat_snapshot_guard_app:
-          source: WECHAT_MP
-          client-id: "sample_wx_mp_appid"
-          client-secret: "sample_wx_mp_secret"
-          ignore-check-state: true
-          reject-snapshot-user: true # 刚性阻断微信 is_snapshotuser=1 虚拟号
-        qq_mini_app:
-          source: QQ_MINI_PROGRAM
-          client-id: "sample_qq_mini_appid"
-          client-secret: "sample_qq_mini_secret"
-          ignore-check-state: true
-          ignore-check-redirect-uri: true
-```
-
-#### 业务 Java 示例（逆向提取自 `SocialMiniProgramAuthController`）
-
-```java
-@PostMapping("/qq-direct-login")
-public Result<SocialAuthResult> qqMiniProgramDirectLogin(
-        @Valid @RequestBody SocialDirectLoginRequest request) {
-    SocialAuthResult result = scenarioService.directLogin("qq_mini_app", request.getCode(), request.getDeviceType());
-    return Result.success(result);
-}
-
-@PostMapping("/snapshot-guard-login")
-public Result<SocialAuthResult> snapshotGuardLogin(
-        @Valid @RequestBody SocialDirectLoginRequest request) {
-    SocialAuthResult result = scenarioService.directLogin("wechat_snapshot_guard_app", request.getCode(), request.getDeviceType());
-    return Result.success(result);
-}
-```
-
-#### 机制与边界说明
-
-- **快照虚拟号零污染防线**：当用户在微信公众号/网页授权中未同意隐私协议而进入快照浏览模式（平台返回 `is_snapshotuser=1`，对应 `SocialUser.snapshotUser == true`）且应用开启 `reject-snapshot-user: true` 时，`SocialAuthTemplate` 在入库与签发会话前刚性抛出 `SocialSnapshotUserException`（错误码 `7009`），彻底杜绝虚拟假 OpenID 污染生产用户表。
-
----
-
-## 5. 开箱即用 REST 控制器与前端集成
-
-### 5.1 声明式开箱控制器配置
-
-#### 专属 YAML 配置片段
-
-```yaml
-ateng:
-  boot:
-    social:
-      controller:
-        enabled: true           # 开启内置受管 REST 控制器
-        prefix: /auth/social    # 路由前缀，默认为 /auth/social
-```
-
-#### 暴露端点全景
-
-| HTTP 方法 | 请求路径 | 请求参数 / Body | 响应契约 | 核心功能 |
-| :--- | :--- | :--- | :--- | :--- |
-| `GET` | `{prefix}/render/{appKey}` | Query: `redirectUrl`, `tenantId` | `Result<String>` | 生成带防伪 State 的重定向 URL |
-| `GET` / `POST` | `{prefix}/callback/{appKey}` | Query / Form: `code`, `state`, `auth_code`, `user` 等 | `Result<SocialAuthResult>` | Web 回调换码认证（同时支持 GET 重定向与 Apple `form_post`） |
-| `POST` | `{prefix}/direct-login/{appKey}` | Body: `SocialDirectLoginRequest`（支持 `code`/`authCode`/`oauthToken`） | `Result<SocialAuthResult>` | 小程序/移动端直传凭证认证 |
-| `POST` | `{prefix}/bind/{appKey}` | Body: `SocialBindRequest` | `Result<SocialAuthResult>` | 消费 BindTicket 绑定本地用户 |
-| `POST` | `{prefix}/bind-direct/{appKey}` | Body: `SocialDirectBindRequest` | `Result<SocialUser>` | 个人中心已登录直接绑定第三方账号 |
-| `POST` | `{prefix}/unbind/{appKey}` | Body: `SocialUnbindRequest` | `Result<Void>` | 解除第三方绑定关系（带孤儿防卫） |
-| `POST` | `{prefix}/refresh-token/{appKey}` (兼容 `/refresh/{appKey}`) | Body: `SocialTokenRefreshRequest` | `Result<SocialToken>` | 刷新第三方平台访问令牌 |
-| `POST` | `{prefix}/revoke-token/{appKey}` (兼容 `/revoke/{appKey}`) | Body: `SocialTokenRevokeRequest` | `Result<Void>` | 吊销第三方平台访问授权凭据 |
-| `GET` | `{prefix}/bindings` | Query: `userId` (可选，自动探测会话) | `Result<List<SocialBoundAccount>>` | 查询指定用户已绑定的第三方社交账号 |
-
----
-
-### 5.2 统一响应状态机与错误码体系
-
-#### `SocialAuthResult` 状态机定义（实现 `IBaseEnum<String>` 通用枚举契约）
-
-```java
-public enum SocialAuthState implements IBaseEnum<String> {
-    LOGGED_IN("LOGGED_IN", "已绑定并成功签发会话"),
-    REQUIRE_BIND("REQUIRE_BIND", "首次访问需补充绑定本地账号");
-}
-```
-
-#### 异常转译与业务错误码矩阵
-
-| 错误码 (code) | 语义枚举 / 异常类 | 触发场景说明 | 处理建议 |
-| :--- | :--- | :--- | :--- |
-| `7001` | `SocialAppNotFoundException` | 请求的 `appKey` 在配置和动态提供者中均不存在 | 检查客户端传入的 appKey 是否正确配置 |
-| `7002` | `SocialUnbindRejectedException` | 用户未设密码且未绑手机号，触发孤儿死号前置拦截 | 引导用户先设置密码或绑定手机号后再解绑 |
-| `7003` | `SocialAuthException` | 第三方平台通信失败、授权拒绝或网络超时 | 提示第三方登录服务暂不可用，稍后重试 |
-| `7004` | `SocialStateExpiredException` | OAuth2 防伪 State 非法、过期或被二次消费 | 提示用户授权超时，引导重新扫码 |
-| `7005` | `SocialException (BindTicket Invalid)` | 绑定凭据 BindTicket 非法、已过期或已被重复消费 | 引导用户重新发起第三方授权获取新凭证 |
-| `7006` | `SocialException (User Not Found)` | 未查找到绑定的本地用户且未开启自动开户 | 引导用户进入两阶段账号绑定流程 |
-| `7007` | `SocialAlreadyBoundException` | 待绑定的第三方账号已被其他本地用户绑定 | 提示该账号已被其他用户关联，禁止跨号绑定 |
-| `7008` | `SocialRedirectUriInvalidException` | 授权回调目标域名不在系统允许的白名单内 | 检查客户端传入的 redirectUrl 是否在白名单配置中 |
-| `7009` | `SocialSnapshotUserException` | 命中微信快照页虚拟账号 (`is_snapshotuser=1`) 且开启防卫拦截 | 引导用户点击网页底部同意完整微信网页授权后再试 |
-
----
-
-## 6. 扩展点接管与领域事件驱动
-
-### 6.1 用户身份持久化映射接管 (SocialUserDetailsService SPI)
-
-必须在业务工程中实现并注册为 Spring Bean：
-
-```java
-package io.github.atengk.boot.sample.social.service;
-
-import io.github.atengk.boot.social.model.SocialBoundAccount;
-import io.github.atengk.boot.social.model.SocialUser;
-import io.github.atengk.boot.social.spi.SocialUserDetailsService;
-import org.springframework.stereotype.Service;
-
-import java.util.List;
-
-@Service
-public class EnterpriseSocialUserDetailsService implements SocialUserDetailsService {
-
-    @Override
-    public String loadUserIdBySocialUser(String appKey, SocialUser socialUser) {
-        // 1. 优先通过微信 unionId 匹配全域统一账号
-        if (socialUser.getUnionId() != null) {
-            String userId = findByUnionId(socialUser.getUnionId());
-            if (userId != null) return userId;
-        }
-        // 2. 降级通过 appKey + openId 匹配
-        return findByOpenId(appKey, socialUser.getOpenId());
-    }
-
-    @Override
-    public boolean canUnbind(String userId, String appKey) {
-        // 检查用户是否具备备用登录凭据
-        return checkUserHasPasswordOrMobile(userId);
-    }
-
-    @Override
-    public void bindSocialUser(String userId, String appKey, SocialUser socialUser) {
-        // 记录第三方绑定关系表并更新用户画像
-        insertBinding(userId, appKey, socialUser.getOpenId(), socialUser.getUnionId());
-    }
-
-    @Override
-    public void unbind(String userId, String appKey) {
-        // 物理删除或软删除绑定关系
-        deleteBinding(userId, appKey);
-    }
-
-    @Override
-    public String autoRegisterUser(String appKey, SocialUser socialUser) {
-        // 首次登录静默自动开户
-        return createNewUserFromSocial(appKey, socialUser);
-    }
-
-    @Override
-    public List<SocialBoundAccount> listBoundAccounts(String userId) {
-        // 查询用户已绑定的第三方账号列表
-        return queryBoundAccountsByUserId(userId);
-    }
-}
-```
-
----
-
-### 6.2 登录会话签发与 Sa-Token 深度集成 (SocialSessionManager SPI)
-
-- **默认行为**：当类路径存在 `ateng-boot-satoken` 与 `StpUtil` 时，自动装配 `SaTokenSocialSessionManager`，调用 `LoginHelper.login` 完成受管会话签发；
-- **定制接管**：若系统使用专有 JWT 或双 Token 刷新体系，实现 `SocialSessionManager` 即可无缝覆盖默认行为：
-
-```java
-@Component
-public class CustomJwtSocialSessionManager implements SocialSessionManager {
-    @Override
-    public Object createSession(String userId, SocialLoginOptions options, SocialUser socialUser) {
-        return jwtTokenService.generateToken(userId, options.getDeviceType());
-    }
-}
-```
-
----
-
-### 6.3 Spring 领域事件驱动与异步审计
-
-#### 业务 Java 示例
-
-```java
-package io.github.atengk.boot.sample.social.listener;
-
-import io.github.atengk.boot.social.event.SocialAuthenticatedEvent;
-import io.github.atengk.boot.social.event.SocialBindTicketIssuedEvent;
-import io.github.atengk.boot.social.event.SocialBoundEvent;
-import io.github.atengk.boot.social.event.SocialUnboundEvent;
-import lombok.extern.slf4j.Slf4j;
-import org.springframework.context.event.EventListener;
-import org.springframework.scheduling.annotation.Async;
-import org.springframework.stereotype.Component;
-
-@Slf4j
-@Component
-public class SocialSecurityEventListener {
-
-    @Async
-    @EventListener
-    public void onAuthenticated(SocialAuthenticatedEvent event) {
-        log.info("[审计] 用户社交认证成功: userId={}, appKey={}, openId={}",
-                event.getUserId(), event.getAppKey(), event.getSocialUser().getOpenId());
-    }
-
-    @Async
-    @EventListener
-    public void onBound(SocialBoundEvent event) {
-        log.info("[审计] 用户完成社交绑定: userId={}, appKey={}", event.getUserId(), event.getAppKey());
-    }
-
-    @Async
-    @EventListener
-    public void onUnbound(SocialUnboundEvent event) {
-        log.info("[审计] 用户解除社交绑定: userId={}, appKey={}", event.getUserId(), event.getAppKey());
-    }
-
-    @Async
-    @EventListener
-    public void onTicketIssued(SocialBindTicketIssuedEvent event) {
-        log.info("[审计] 签发两阶段绑定票据: appKey={}, maskedTicket={}", event.getAppKey(), event.getMaskedTicket());
-    }
-}
-```
-
----
-
-## 7. 生产边界、非功能语义与故障模式
-
-1. **分布式集群一致性**：在微服务多副本部署环境下，自动适配 Redis 分布式存储（需引入 `ateng-boot-redis`），确保各节点间防伪 State 与 BindTicket 的透明共享与原子删除；无 Redis 时安全回退为单机本地 Caffeine 缓存；
-2. **防重放与单次有效**：State 与 BindTicket 遵循严格的“读后即焚（Get-and-Delete）”单次语义，杜绝网络嗅探二次回放漏洞；
-3. **跨号抢占防卫**：无论是两阶段绑定还是已登录直绑，持久层必须执行冲突检测，防止不同本地用户抢占同一社交身份；
-4. **钓鱼重定向安全网**：所有授权跳转回跳地址必须经过白名单校验，杜绝开放重定向安全漏洞；
-5. **内存安全与自动驱逐**：在本地单机模式下，底层采用基于 Caffeine 的弱引用与 TTL 有界缓存（默认上限 10,000 条），保障在长期海量未回调场景下内存不膨胀、无 OOM 隐患；
-6. **网络容错与超时降级**：所有第三方 HTTP 交互均由 Spring 6 `RestClient` 受管驱动，遵循 `connect-timeout` 与 `read-timeout` 阈值，遇网络故障抛出受控业务异常 `SocialAuthException`。
-
----
-
-## 8. 完整 YAML 配置属性清单
-
-```yaml
-ateng:
-  boot:
-    social:
-      # 是否启用社交登录核心底座 (默认: true)
-      enabled: true
-      # 底层 HTTP 连接超时时间 (默认: 10s)
-      connect-timeout: 10s
-      # 底层 HTTP 读取超时时间 (默认: 15s)
-      read-timeout: 15s
-      # OAuth2 防伪状态码 State 有效期 (默认: 5m)
-      state-timeout: 5m
-      # 两阶段绑定临时凭据 BindTicket 有效期 (默认: 5m)
-      bind-ticket-timeout: 5m
-      # Redis 防伪 State 缓存键前缀 (默认: social:state:)
-      state-cache-key-prefix: "social:state:"
-      # Redis 绑定票据缓存键前缀 (默认: social:bind_ticket:)
-      bind-ticket-key-prefix: "social:bind_ticket:"
-      # 单机本地 Caffeine 缓存最大条目数上限 (默认: 10000)
-      max-in-memory-cache-size: 10000
-      # 首次社交登录未匹配本地用户时是否全局默认自动注册开户 (默认: false)
-      auto-sign-up: false
-      # 全局默认是否拒绝微信快照页虚拟账号 is_snapshotuser=1 (默认: false)
-      reject-snapshot-user: false
-      # 允许的授权回调重定向域名白名单列表 (为空表示不限制，支持通配符 *.example.com)
       allowed-redirect-domains:
         - "ateng.example.com"
         - "*.example.com"
-        - "localhost"
+```
 
-      # 全局默认网络代理配置 (可选)
-      proxy:
-        type: HTTP          # 代理协议: DIRECT, HTTP, SOCKS
-        hostname: 127.0.0.1  # 代理主机名或 IP
-        port: 7890          # 代理端口号
+```java
+// 传入非白名单域名（如 https://evil.phishing.com/steal）将立即被 SocialRedirectUriValidator 拦截（7008）
+StateContext context = StateContext.builder()
+        .redirectUrl(redirectUrl)
+        .tenantId(tenantId)
+        .build();
+String authorizeUrl = socialAuthTemplate.getAuthorizeUrl("github_app", context);
+```
 
-      # 内置受管 REST 控制器配置
-      controller:
-        enabled: false       # 是否暴露默认控制器 (默认: false)
-        prefix: /auth/social # 控制器请求路径前缀 (默认: /auth/social)
+- **机制与边界**：内置 `SocialAuthController` 默认处于关闭状态（`controller.enabled=false`）；开启后所有端点均按 `Result<T>` 契约响应，其中 `/exchange/{appKey}` 始终不签发会话，`/callback/{appKey}` 与 `/bindings` 支持 `loginType` 参数动态路由多账号体系。
 
-      # 静态声明式第三方应用配置映射集 (Map<appKey, SocialAppItemProperties>)
+### 4.3 第三方令牌续期与授权吊销
+
+```yaml
+ateng:
+  boot:
+    social:
       apps:
-        github_app:
-          source: GITHUB              # 平台标识 (支持内置枚举或自定义 AuthSource 名称)
-          client-id: ""               # 平台客户端 ID / AppId
-          client-secret: ""           # 平台客户端密钥 / AppSecret
-          redirect-uri: ""            # 回调重定向绝对地址
-          server-url: ""              # 私有化部署服务器地址 (如 Gitea 可选)
-          scopes: []                  # 申请授权作用域列表 (可选)
-          ignore-check-state: false   # 是否忽略 State 防伪校验 (小程序等场景可选 true)
-          ignore-check-redirect-uri: false # 是否忽略 RedirectUri 校验
-          pkce: false                 # 是否启用 OAuth 2.1 PKCE 模式 (华为 V3 / Twitter 等可选)
-          reject-snapshot-user: false # 当前应用是否拒绝微信快照页虚拟账号 (覆盖全局)
-          agent-id: ""                # 企业微信应用 AgentId (可选)
-          login-type: "CorpApp"       # 企业微信扫码登录类型 (CorpApp / ServiceApp)
-          lang: "zh"                  # 企业微信语言代码 (zh / en)
-          usertype: "member"          # 企业微信第三方登录用户类型 (admin / member / all)
-          alipay-public-key: ""       # 支付宝公钥 (可选)
-          union-id: false             # 是否申请 unionid (QQ 等可选)
-          microsoft-tenant-id: ""     # 微软 Entra ID (Azure AD) 目录租户标识 (推荐)
-          tenant-id: ""               # 微软 Entra ID 目录租户标识 (向后兼容别名)
-          kid: ""                     # Apple Sign In 密钥标识符 (Key ID)
-          team-id: ""                 # Apple Sign In 开发者团队 ID (Team ID)
-          ding-talk-org-type: ""      # 钉钉 V2 组织类型限制 (可选)
-          ding-talk-corp-id: ""       # 钉钉 V2 企业 CorpId (可选)
-          ding-talk-exclusive-login: false # 钉钉 V2 是否开启专属帐号登录
-          ding-talk-exclusive-corp-id: ""  # 钉钉 V2 专属帐号企业 CorpId
-          domain-prefix: ""           # Okta / Coding 平台域名前缀 (可选)
-          auth-server-id: "default"   # Okta 授权服务器 ID (默认 default)
-          device-id: ""               # 喜马拉雅等平台设备唯一标识 (可选)
-          client-os-type: 3           # 喜马拉雅客户端操作系统类型 (1-iOS, 2-Android, 3-Web)
-          pack-id: ""                 # 喜马拉雅客户端包名 (可选)
-          stack-overflow-key: ""      # StackOverflow API Key (可选)
-          connect-timeout: 5s         # 应用级专有连接超时 (覆盖全局)
-          read-timeout: 5s            # 应用级专有读取超时 (覆盖全局)
-          auto-sign-up: false         # 当前应用是否开启首次登录自动注册 (覆盖全局)
-          proxy:                      # 应用级独立代理配置 (优先级高于全局代理)
+        oidc_keycloak_app:
+          provider: OIDC
+          client-id: YOUR_OIDC_CLIENT_ID
+          client-secret: YOUR_OIDC_CLIENT_SECRET
+          oidc:
+            issuer-uri: https://idp.ateng.example.com/realms/enterprise
+```
+
+```java
+@PostMapping("/refresh-token/{appKey}")
+public Result<SocialToken> refreshToken(
+        @PathVariable("appKey") String appKey,
+        @Valid @RequestBody SocialTokenRefreshRequest request) {
+    return Result.success(socialAuthTemplate.refreshToken(appKey, request.getRefreshToken()));
+}
+
+@PostMapping("/revoke-token/{appKey}")
+public Result<Void> revokeToken(
+        @PathVariable("appKey") String appKey,
+        @Valid @RequestBody SocialTokenRevokeRequest request) {
+    socialAuthTemplate.revokeToken(appKey, request.getAccessToken());
+    return Result.success();
+}
+```
+
+- **机制与边界**：支持 `refreshToken` 的内置平台包括 `OIDC`（存在令牌端点）、`DINGTALK`、`FEISHU`、`WECHAT_OPEN`、`GITEE`；支持 `revokeToken` 的内置平台为 `OIDC`（配置了 `revocation_endpoint` 或 `revocationUri`）；其他未实现对应能力的平台或自定义 SPI 调用时统一受控抛出 `7011 SocialUnsupportedOperationException`。
+
+---
+
+## 5. 能力领域三：全生命周期账号绑定与安全防卫体系
+
+### 5.1 两阶段 `BindTicket` 原子绑定与防重放（`7005`）
+
+```yaml
+ateng:
+  boot:
+    social:
+      bind-ticket-timeout: 5m
+      bind-ticket-key-prefix: "social:bind_ticket:"
+```
+
+```java
+@PostMapping("/two-phase/{appKey}")
+public Result<SocialAuthResult> twoPhaseBind(
+        @PathVariable("appKey") String appKey,
+        @Valid @RequestBody SocialBindRequest request) {
+    SocialLoginOptions options = SocialLoginOptions.builder()
+            .loginType(request.getLoginType())
+            .deviceType(request.getDeviceType())
+            .build();
+    return Result.success(socialAuthTemplate.bind(
+            appKey, request.getBindTicket(), request.getUserId(), options));
+}
+```
+
+- **机制与边界**：当 `login` / `directLogin` 返回 `REQUIRE_BIND` 时，底座基于 256-bit `SecureRandom` 签发高熵 `bindTicket` 并发布 `SocialBindTicketIssuedEvent`（票据首尾掩码）；调用 `bind(...)` 时通过 `bindTicketStore.remove(bindTicket)` 执行一次性原子核销（Redis 环境为 Lua `GETDEL`）并校对 `appKey` 归属，重复提交立即抛出 `7005`。
+
+### 5.2 个人中心已登录直绑与跨号抢占防卫（`7007`）
+
+```yaml
+ateng:
+  boot:
+    social:
+      reject-snapshot-user: true
+```
+
+```java
+@PostMapping("/direct/{appKey}")
+public Result<SocialUser> directBind(
+        @PathVariable("appKey") String appKey,
+        @Valid @RequestBody SocialDirectBindRequest request) {
+    SocialUser socialUser = (request.getState() != null && !request.getState().isBlank())
+            ? socialAuthTemplate.bindDirect(request.getUserId(), appKey,
+                    SocialCallback.builder().code(request.getCode()).state(request.getState()).build())
+            : socialAuthTemplate.bindDirect(request.getUserId(), appKey, request.getCode());
+    return Result.success(socialUser);
+}
+```
+
+- **机制与边界**：无论是两阶段绑定还是已登录直绑，持久层写入前均强制调用 `SocialUserDetailsService#loadUserIdBySocialUser` 检测是否已归属其他本地账号；跨号抢占刚性抛出 `7007 SocialAlreadyBoundException`，同用户重复绑定保持幂等。
+
+### 5.3 孤儿账号解绑防卫（`7002`）与多 `loginType` 已绑定列表
+
+```yaml
+ateng:
+  boot:
+    social:
+      session:
+        default-login-type: USER
+```
+
+```java
+@PostMapping("/unbind/{appKey}")
+public Result<Void> unbindUser(
+        @PathVariable("appKey") String appKey,
+        @Valid @RequestBody SocialUnbindRequest request) {
+    socialAuthTemplate.unbind(request.getUserId(), appKey);
+    return Result.success();
+}
+
+@GetMapping("/bindings")
+public Result<List<SocialBoundAccount>> listBindings(
+        @RequestParam(value = "userId", required = false) String userId,
+        @RequestParam(value = "loginType", required = false) String loginType) {
+    String effectiveLoginType = socialAuthTemplate.resolveEffectiveLoginType(null,
+            loginType != null ? SocialLoginOptions.builder().loginType(loginType).build() : null);
+    StpLogic stpLogic = LoginHelper.getStpLogic(effectiveLoginType);
+    String targetUserId = (userId != null && !userId.isBlank())
+            ? userId : (stpLogic != null && stpLogic.isLogin() ? stpLogic.getLoginIdAsString() : null);
+    return Result.success(socialAuthTemplate.listBoundAccounts(targetUserId));
+}
+```
+
+- **机制与边界**：解绑前置执行 `SocialUserDetailsService#canUnbind(userId, appKey)`，当本地用户既未设独立密码又未绑手机号（唯一登入凭据）时返回 `false`，底座拦截并抛出 `7002 SocialUnbindRejectedException`。
+
+---
+
+## 6. 深 SPI 扩展接管、多租户热更新与生产非功能边界
+
+### 6.1 扩展自定义平台 SPI（小程序直传 / 企业私有 SSO）
+
+将自定义实现注册为 Spring Bean 即可被 `SocialProviderRegistry` 自动发现，亦可通过 `socialAuthTemplate.registerProvider(...)` / `unregisterProvider(...)` 在运行期对称动态启停（1:1 提取自 Sample `SampleWechatMiniProgramProvider` 与 `SampleEnterpriseSsoProvider`）：
+
+```java
+@Component
+public class SampleWechatMiniProgramProvider extends AbstractOAuth2Provider {
+
+    public static final String PROVIDER_TYPE = "WECHAT_MINI_PROGRAM";
+    private static final String CODE2SESSION_URL = "https://api.weixin.qq.com/sns/jscode2session";
+
+    public SampleWechatMiniProgramProvider(SocialHttpClient httpClient) {
+        super(httpClient);
+    }
+
+    @Override
+    public String providerType() {
+        return PROVIDER_TYPE;
+    }
+
+    @Override
+    public String buildAuthorizeUrl(SocialAppConfig config, SocialAuthorizeContext context) {
+        return CODE2SESSION_URL;
+    }
+
+    @Override
+    public SocialUser exchangeUser(SocialAppConfig config, SocialCallback callback, SocialExchangeContext context) {
+        return directExchangeUser(config, callback);
+    }
+
+    @Override
+    public SocialUser directExchangeUser(SocialAppConfig config, SocialCallback callback) {
+        String code = validateCallbackAndExtractCode(config, callback);
+        Map<String, String> params = Map.of(
+                "appid", config.getClientId(),
+                "secret", config.getClientSecret(),
+                "js_code", code,
+                "grant_type", "authorization_code"
+        );
+        SocialHttpResponse response = httpClient.get(config.getAppKey(), CODE2SESSION_URL, params, null);
+        Map<String, Object> data = parseJsonObjectOrThrow(response, config, "微信小程序 code2Session");
+        String openId = getString(data, "openid");
+        boolean snapshot = isTruthyFlag(data, "is_snapshotuser");
+        return SocialUser.builder()
+                .provider(PROVIDER_TYPE)
+                .appKey(config.getAppKey())
+                .providerUserId(openId)
+                .openId(openId)
+                .unionId(getString(data, "unionid"))
+                .snapshotUser(snapshot)
+                .rawAttributes(data)
+                .build();
+    }
+}
+```
+
+### 6.2 SaaS 多租户动态切源、网络指纹热更新与领域事件监听
+
+实现 `SocialAppConfigProvider` 即可基于数据库、Nacos 或 `TenantContextHolder` 按租户动态覆盖 `SocialAppConfig`。结合 `SocialAppFactory#ensureAppClientConfigured` 在代理或超时配置变更时原子重建专属 `RestClient`，同时严禁在查询视图中暴露 `clientSecret`：
+
+```java
+public SocialAppConfigView updateTenantAppNetwork(TenantAppNetworkUpdateRequest request) {
+    SocialAppConfig updated = dynamicConfigProvider.updateNetworkConfig(
+            request.getAppKey(),
+            request.getTenantId(),
+            Duration.ofSeconds(request.getConnectTimeoutSeconds()),
+            Duration.ofSeconds(request.getReadTimeoutSeconds()),
+            SocialProxyConfig.builder().type(Proxy.Type.HTTP)
+                    .host(request.getProxyHost()).port(request.getProxyPort()).build()
+    );
+    socialAppFactory.ensureAppClientConfigured(updated.getAppKey(), updated);
+    return SocialAppConfigView.from(updated);
+}
+```
+
+### 6.3 统一业务错误码表 (`SocialResultCode`)
+
+| 错误码 | 枚举常量 | 对应受控异常类 | 触发场景与防卫说明 |
+| :--- | :--- | :--- | :--- |
+| `7000` | `SOCIAL_ERROR` | `SocialException` | 通用社交模块受控基础异常 |
+| `7001` | `SOCIAL_APP_NOT_FOUND` | `SocialAppNotFoundException` | 指定 `appKey` 未在动态 SPI 或静态 YAML 中配置 |
+| `7002` | `SOCIAL_UNBIND_REJECTED` | `SocialUnbindRejectedException` | `canUnbind` 拦截孤儿死号解绑操作 |
+| `7003` | `SOCIAL_AUTH_FAILED` | `SocialAuthException` | 授权拒签、缺失应用凭据或第三方平台业务 `errcode` 失败 |
+| `7004` | `SOCIAL_STATE_INVALID` | `SocialStateExpiredException` | `state` 缺失、过期、已消费重放或 `appKey` 归属不匹配 |
+| `7005` | `SOCIAL_BIND_TICKET_INVALID` | `SocialException` | `bindTicket` 非法、过期、已销毁或与目标 `appKey` 不一致 |
+| `7006` | `SOCIAL_USER_NOT_FOUND` | `SocialException` | 未匹配到本地绑定用户（保留异常编码契约） |
+| `7007` | `SOCIAL_ALREADY_BOUND` | `SocialAlreadyBoundException` | 第三方身份已归属其他本地用户，阻断跨号抢占冲突 |
+| `7008` | `SOCIAL_REDIRECT_URI_INVALID` | `SocialRedirectUriInvalidException` | 重定向目标包含伪协议、控制字符或未命中域名白名单 |
+| `7009` | `SOCIAL_SNAPSHOT_USER_REJECTED` | `SocialSnapshotUserException` | 微信快照页虚拟号且配置 `reject-snapshot-user=true` 阻断 |
+| `7010` | `SOCIAL_PROVIDER_NOT_FOUND` | `SocialProviderNotFoundException` | 平台类型未注册至 `SocialProviderRegistry` |
+| `7011` | `SOCIAL_OPERATION_UNSUPPORTED` | `SocialUnsupportedOperationException` | 平台不支持 `directExchangeUser`、`refreshToken` 或 `revokeToken` |
+| `7012` | `SOCIAL_OIDC_TOKEN_INVALID` | `SocialOidcTokenException` | OIDC 算法拒绝、签名非法、Claims/`nonce` 不匹配、30s 冷却拦截或 `userinfo.sub` 不一致 |
+| `7013` | `SOCIAL_HTTP_ERROR` | `SocialHttpException` | 上游 HTTP 通信超时、非 2xx 状态码或 JSON 解析异常（保留 `cause` 与凭据脱敏） |
+
+### 6.4 生产非功能与高并发边界
+
+- **HttpClient 5 自适应与代理安全**：类路径存在可选 `org.apache.httpcomponents.client5:httpclient5` 且代理非 `SOCKS` 时自动使用连接池（总连接 `100`、单路由 `20`），缺省或使用 `SOCKS` 代理时回退 JDK 原生工厂；全链路出站请求经 `SocialTraceInterceptor` 自动注入 `X-Trace-Id`。
+- **虚拟线程与有界内存防护**：所有本地缓存与分片锁均基于 `ReentrantLock` + `max-in-memory-cache-size`（默认 `10000`）先清理过期后淘汰最老条目，防止虚拟线程 Pinning 与无界内存增长。
+- **Redis 与内存双向一致**：存在 `StringRedisTemplate` 时 `SocialStateStore` 与 `BindTicketStore` 默认采用 Lua 脚本 `GETDEL` 保证分布式一次性原子消费，`WecomAccessTokenStore` 存入扣除 `300s` 安全余量后的 TTL。
+
+---
+
+## 7. 完整 YAML 配置属性清单
+
+```yaml
+ateng:
+  boot:
+    social:
+      # 是否启用社交登录自动装配（默认 true）
+      enabled: true
+      # 全局 HTTP 连接超时（默认 10s）
+      connect-timeout: 10s
+      # 全局 HTTP 读取超时（默认 15s）
+      read-timeout: 15s
+      # OAuth2 / OIDC 防伪 State 默认有效时长（默认 5m）
+      state-timeout: 5m
+      # 两阶段 BindTicket 默认有效时长（默认 5m）
+      bind-ticket-timeout: 5m
+      # Redis 防伪 State 键前缀（默认 social:state:）
+      state-key-prefix: "social:state:"
+      # Redis 绑定票据键前缀（默认 social:bind_ticket:）
+      bind-ticket-key-prefix: "social:bind_ticket:"
+      # Redis 企业微信 access_token 键前缀（默认 social:wecom:access_token:）
+      wecom-token-key-prefix: "social:wecom:access_token:"
+      # 单机本地有界缓存最大容量上限（默认 10000）
+      max-in-memory-cache-size: 10000
+      # 允许的重定向回跳域名白名单（空表示不限；支持精确域名与 *.example.com）
+      allowed-redirect-domains: []
+      # 全局默认是否开启首次登录静默自动注册（默认 false）
+      auto-sign-up: false
+      # 全局默认是否拒绝第三方平台快照虚拟账号（默认 false）
+      reject-snapshot-user: false
+      # 全局出站网络代理（可选）
+      proxy:
+        type: HTTP # HTTP / SOCKS
+        host: proxy.internal.example.com
+        port: 8080
+      # 会话签发与多账号体系治理
+      session:
+        # 默认 false 非直签模式；开启后且类路径存在 LoginHelper 才直签 Sa-Token 会话
+        auto-issue: false
+        # 全局默认 Sa-Token loginType（为空回退 LoginHelper.getPrimaryLoginType()）
+        default-login-type: USER
+      # 标准通用 OIDC 全局默认安全与缓存配置
+      oidc:
+        discovery-cache-ttl: 1h
+        jwks-cache-ttl: 10m
+        jwks-refresh-cooldown: 30s
+        clock-skew: 60s
+        allow-insecure-http: false
+      # 可选内置 REST 控制器端点（默认关闭）
+      controller:
+        enabled: false
+        prefix: /auth/social
+      # 命名社交应用配置字典
+      apps:
+        <appKey>:
+          provider: GITHUB # GITHUB / GITEE / WECOM / DINGTALK / FEISHU / WECHAT_OPEN / OIDC / 自定义平台
+          client-id: YOUR_CLIENT_ID
+          client-secret: YOUR_CLIENT_SECRET
+          redirect-uri: https://your-domain.example.com/callback
+          scopes: []
+          pkce: null # 为空由具体适配器决定默认值
+          ignore-check-state: false
+          ignore-check-redirect-uri: false
+          login-type: null # 专用于 Sa-Token 多账号体系标识（优先于 session.default-login-type）
+          auto-sign-up: null # 覆盖全局 auto-sign-up
+          reject-snapshot-user: null # 覆盖全局 reject-snapshot-user
+          connect-timeout: null # 覆盖全局连接超时
+          read-timeout: null # 覆盖全局读取超时
+          proxy: # 覆盖全局代理
             type: HTTP
-            hostname: 127.0.0.1
-            port: 7890
+            host: app-proxy.example.com
+            port: 3128
+          wecom:
+            agent-id: YOUR_WECOM_AGENT_ID
+            login-mode: WWLOGIN # WWLOGIN / QRCONNECT
+            wecom-login-type: CorpApp # CorpApp / ServiceApp
+            lang: zh
+            fetch-user-detail: true
+          dingtalk:
+            corp-id: null
+            exclusive-login: false
+            exclusive-corp-id: null
+            org-type: null
+          github:
+            fetch-emails: true
+          gitee:
+            fetch-emails: true
+          oidc:
+            issuer-uri: https://idp.example.com/realms/main
+            authorization-uri: null
+            token-uri: null
+            user-info-uri: null
+            jwks-uri: null
+            revocation-uri: null
+            fetch-user-info: true
+            allow-insecure-http: null
+            clock-skew: null
+          extra: {} # 自定义 SPI 扩展属性字典
 ```
