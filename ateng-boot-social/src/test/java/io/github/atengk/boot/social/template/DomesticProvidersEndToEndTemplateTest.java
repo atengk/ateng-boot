@@ -253,16 +253,18 @@ class DomesticProvidersEndToEndTemplateTest {
                 .isInstanceOf(SocialAuthException.class);
     }
 
-    private String extractQueryParam(String url, String paramName) {
-        int queryIdx = url.indexOf('?');
-        if (queryIdx < 0) {
+    private static String extractQueryParam(String url, String paramName) {
+        if (url == null || url.isBlank()) {
             return null;
         }
-        String query = url.substring(queryIdx + 1);
+        String query = URI.create(url).getRawQuery();
+        if (query == null || query.isBlank()) {
+            return null;
+        }
         for (String pair : query.split("&")) {
-            String[] kv = pair.split("=");
-            if (kv.length >= 2 && kv[0].equals(paramName)) {
-                return kv[1];
+            int eqIdx = pair.indexOf('=');
+            if (eqIdx > 0 && pair.substring(0, eqIdx).equals(paramName)) {
+                return pair.substring(eqIdx + 1);
             }
         }
         return null;
