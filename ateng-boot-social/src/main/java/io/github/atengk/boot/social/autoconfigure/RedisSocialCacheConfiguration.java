@@ -1,6 +1,8 @@
 package io.github.atengk.boot.social.autoconfigure;
 
 import io.github.atengk.boot.social.properties.AtengSocialProperties;
+import io.github.atengk.boot.social.provider.RedisWecomAccessTokenStore;
+import io.github.atengk.boot.social.provider.WecomAccessTokenStore;
 import io.github.atengk.boot.social.state.RedisSocialStateStore;
 import io.github.atengk.boot.social.state.SocialStateStore;
 import io.github.atengk.boot.social.ticket.BindTicketStore;
@@ -40,6 +42,16 @@ public class RedisSocialCacheConfiguration {
                 stringRedisTemplate,
                 properties.getBindTicketKeyPrefix(),
                 properties.getBindTicketTimeout()
+        );
+    }
+
+    @Bean
+    @ConditionalOnMissingBean(WecomAccessTokenStore.class)
+    public WecomAccessTokenStore redisWecomAccessTokenStore(StringRedisTemplate stringRedisTemplate,
+                                                            AtengSocialProperties properties) {
+        return new RedisWecomAccessTokenStore(
+                stringRedisTemplate,
+                properties.getWecomTokenKeyPrefix()
         );
     }
 }

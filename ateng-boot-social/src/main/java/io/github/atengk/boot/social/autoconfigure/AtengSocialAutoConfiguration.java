@@ -5,10 +5,16 @@ import io.github.atengk.boot.social.factory.SocialAppFactory;
 import io.github.atengk.boot.social.http.RestClientSocialHttpClient;
 import io.github.atengk.boot.social.http.SocialHttpClient;
 import io.github.atengk.boot.social.properties.AtengSocialProperties;
+import io.github.atengk.boot.social.provider.DingtalkOAuthProvider;
+import io.github.atengk.boot.social.provider.FeishuOAuthProvider;
 import io.github.atengk.boot.social.provider.GiteeOAuthProvider;
 import io.github.atengk.boot.social.provider.GithubOAuthProvider;
+import io.github.atengk.boot.social.provider.InMemoryWecomAccessTokenStore;
 import io.github.atengk.boot.social.provider.SocialOAuthProvider;
 import io.github.atengk.boot.social.provider.SocialProviderRegistry;
+import io.github.atengk.boot.social.provider.WechatOpenOAuthProvider;
+import io.github.atengk.boot.social.provider.WecomAccessTokenStore;
+import io.github.atengk.boot.social.provider.WecomOAuthProvider;
 import io.github.atengk.boot.social.session.NoopSocialSessionManager;
 import io.github.atengk.boot.social.session.SocialSessionManager;
 import io.github.atengk.boot.social.spi.SocialAppConfigProvider;
@@ -93,6 +99,67 @@ public class AtengSocialAutoConfiguration {
     @ConditionalOnMissingBean(GiteeOAuthProvider.class)
     public GiteeOAuthProvider giteeOAuthProvider(SocialHttpClient httpClient) {
         return new GiteeOAuthProvider(httpClient);
+    }
+
+    /**
+     * 单机内存兜底企业微信 access_token 有界缓存
+     *
+     * @return WecomAccessTokenStore 实例
+     */
+    @Bean
+    @ConditionalOnMissingBean(WecomAccessTokenStore.class)
+    public WecomAccessTokenStore inMemoryWecomAccessTokenStore() {
+        return new InMemoryWecomAccessTokenStore(properties.getMaxInMemoryCacheSize());
+    }
+
+    /**
+     * 注册内置企业微信扫码适配器
+     *
+     * @param httpClient            受管 HTTP 客户端
+     * @param wecomAccessTokenStore 企业微信应用令牌缓存
+     * @return WecomOAuthProvider 实例
+     */
+    @Bean
+    @ConditionalOnMissingBean(WecomOAuthProvider.class)
+    public WecomOAuthProvider wecomOAuthProvider(SocialHttpClient httpClient,
+                                                 WecomAccessTokenStore wecomAccessTokenStore) {
+        return new WecomOAuthProvider(httpClient, wecomAccessTokenStore);
+    }
+
+    /**
+     * 注册内置钉钉新版 OAuth2 适配器
+     *
+     * @param httpClient 受管 HTTP 客户端
+     * @return DingtalkOAuthProvider 实例
+     */
+    @Bean
+    @ConditionalOnMissingBean(DingtalkOAuthProvider.class)
+    public DingtalkOAuthProvider dingtalkOAuthProvider(SocialHttpClient httpClient) {
+        return new DingtalkOAuthProvider(httpClient);
+    }
+
+    /**
+     * 注册内置飞书网页应用适配器
+     *
+     * @param httpClient 受管 HTTP 客户端
+     * @return FeishuOAuthProvider 实例
+     */
+    @Bean
+    @ConditionalOnMissingBean(FeishuOAuthProvider.class)
+    public FeishuOAuthProvider feishuOAuthProvider(SocialHttpClient httpClient) {
+        return new FeishuOAuthProvider(httpClient);
+    }
+
+    /**
+     * 注册内置微信开放平台网站扫码适配器
+     *
+     * @param httpClient 受管 HTTP 客户端
+     * @return WechatOpenOAuthProvider 实例
+     */
+    @Bean
+    @ConditionalOnMissingBean(WechatOpenOAuthProvider.class)
+    public WechatOpenOAuthProvider wechatOpenOAuthProvider(SocialHttpClient httpClient) {
+        return new WechatOpenOAuthProvider(httpClient);
     }
 
     /**

@@ -2,7 +2,9 @@ package io.github.atengk.boot.social.autoconfigure;
 
 import io.github.atengk.boot.social.controller.SocialAuthController;
 import io.github.atengk.boot.social.http.SocialHttpClient;
+import io.github.atengk.boot.social.provider.InMemoryWecomAccessTokenStore;
 import io.github.atengk.boot.social.provider.SocialProviderRegistry;
+import io.github.atengk.boot.social.provider.WecomAccessTokenStore;
 import io.github.atengk.boot.social.session.NoopSocialSessionManager;
 import io.github.atengk.boot.social.session.SaTokenSocialSessionManager;
 import io.github.atengk.boot.social.session.SocialSessionManager;
@@ -43,10 +45,11 @@ class AtengSocialAutoConfigurationTest {
             assertThat(context).hasSingleBean(SocialAuthTemplate.class);
             assertThat(context).hasSingleBean(SocialStateStore.class);
             assertThat(context.getBean(SocialStateStore.class)).isInstanceOf(InMemorySocialStateStore.class);
+            assertThat(context.getBean(WecomAccessTokenStore.class)).isInstanceOf(InMemoryWecomAccessTokenStore.class);
             assertThat(context.getBean(SocialSessionManager.class)).isInstanceOf(NoopSocialSessionManager.class);
             assertThat(context).doesNotHaveBean(SocialAuthController.class);
             assertThat(context.getBean(SocialProviderRegistry.class).getRegisteredProviderTypes())
-                    .containsExactlyInAnyOrder("GITHUB", "GITEE");
+                    .containsExactlyInAnyOrder("GITHUB", "GITEE", "WECOM", "DINGTALK", "FEISHU", "WECHAT_OPEN");
         });
     }
 

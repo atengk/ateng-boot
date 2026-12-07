@@ -116,6 +116,56 @@ public abstract class AbstractOAuth2Provider implements SocialOAuthProvider {
     }
 
     /**
+     * 前置校验客户端标识不能为空
+     *
+     * @param config    应用配置
+     * @param fieldDesc 字段语义描述（如 clientId、corpid、appid）
+     * @return 去除首尾空白的客户端标识
+     */
+    protected String requireClientId(SocialAppConfig config, String fieldDesc) {
+        if (config == null) {
+            throw new IllegalArgumentException("社交应用配置 [SocialAppConfig] 不能为空");
+        }
+        String clientId = config.getClientId();
+        if (clientId == null || clientId.isBlank()) {
+            String desc = (fieldDesc != null && !fieldDesc.isBlank()) ? fieldDesc : "clientId";
+            throw new SocialAuthException("社交应用 [" + config.getAppKey() + "] 平台 ["
+                    + providerType() + "] 缺少必要凭据 [" + desc + "]");
+        }
+        return clientId.trim();
+    }
+
+    /**
+     * 前置校验客户端密钥不能为空
+     *
+     * @param config    应用配置
+     * @param fieldDesc 字段语义描述（如 clientSecret、corpsecret）
+     * @return 去除首尾空白的客户端密钥
+     */
+    protected String requireClientSecret(SocialAppConfig config, String fieldDesc) {
+        if (config == null) {
+            throw new IllegalArgumentException("社交应用配置 [SocialAppConfig] 不能为空");
+        }
+        String clientSecret = config.getClientSecret();
+        if (clientSecret == null || clientSecret.isBlank()) {
+            String desc = (fieldDesc != null && !fieldDesc.isBlank()) ? fieldDesc : "clientSecret";
+            throw new SocialAuthException("社交应用 [" + config.getAppKey() + "] 平台 ["
+                    + providerType() + "] 缺少必要凭据 [" + desc + "]");
+        }
+        return clientSecret.trim();
+    }
+
+    /**
+     * 组合校验应用客户端标识与客户端密钥均非空
+     *
+     * @param config 应用配置
+     */
+    protected void requireClientCredentials(SocialAppConfig config) {
+        requireClientId(config, "clientId");
+        requireClientSecret(config, "clientSecret");
+    }
+
+    /**
      * 校验 HTTP 响应状态码并将 JSON 响应体解析为不可变属性字典
      *
      * @param response  HTTP 响应
@@ -124,12 +174,28 @@ public abstract class AbstractOAuth2Provider implements SocialOAuthProvider {
      * @return 不可变 JSON 对象字典
      */
     protected Map<String, Object> parseJsonObjectOrThrow(SocialHttpResponse response, SocialAppConfig config, String sceneDesc) {
-        String secret = config != null ? config.getClientSecret() : null;
+        return parseJsonObjectOrThrow(response, config, sceneDesc, new String[0]);
+    }
+
+    /**
+     * 校验 HTTP 响应状态码并将 JSON 响应体解析为不可变属性字典（支持额外敏感凭据或令牌掩码）
+     *
+     * @param response     HTTP 响应
+     * @param config       应用配置（自动提取 clientSecret 参与脱敏）
+     * @param sceneDesc    业务阶段说明
+     * @param extraSecrets 额外需遮蔽的敏感明文串（如 accessToken、refreshToken）
+     * @return 不可变 JSON 对象字典
+     */
+    protected Map<String, Object> parseJsonObjectOrThrow(SocialHttpResponse response,
+                                                         SocialAppConfig config,
+                                                         String sceneDesc,
+                                                         String... extraSecrets) {
+        String[] allSecrets = mergeSecrets(config != null ? config.getClientSecret() : null, extraSecrets);
         if (response == null) {
             throw new SocialHttpException("第三方 [" + providerType() + "] " + sceneDesc + " 未返回响应");
         }
         if (!response.isSuccess()) {
-            String safeBody = SocialRandomUtil.maskSensitive(response.getBody(), secret);
+            String safeBody = SocialRandomUtil.maskSensitive(response.getBody(), allSecrets);
             throw new SocialHttpException("第三方 [" + providerType() + "] " + sceneDesc
                     + " HTTP 状态异常: status=" + response.getStatusCode()
                     + (safeBody != null && !safeBody.isBlank() ? ", body=" + safeBody : ""));
@@ -142,8 +208,70 @@ public abstract class AbstractOAuth2Provider implements SocialOAuthProvider {
             Map<String, Object> parsed = JsonUtil.parseMap(body);
             return parsed != null ? Collections.unmodifiableMap(new LinkedHashMap<>(parsed)) : Collections.emptyMap();
         } catch (Exception ex) {
-            throw new SocialHttpException("第三方 [" + providerType() + "] " + sceneDesc + " 响应 JSON 解析失败", ex);
+            String safeMsg = SocialRandomUtil.maskSensitive(
+                    "第三方 [" + providerType() + "] " + sceneDesc + " 响应 JSON 解析失败: " + ex.getMessage(),
+                    allSecrets);
+            throw new SocialHttpException(safeMsg, ex);
         }
+    }
+
+    private static String[] mergeSecrets(String primarySecret, String... extraSecrets) {
+        int extraLen = extraSecrets != null ? extraSecrets.length : 0;
+        String[] merged = new String[1 + extraLen];
+        merged[0] = primarySecret;
+        if (extraLen > 0) {
+            System.arraycopy(extraSecrets, 0, merged, 1, extraLen);
+        }
+        return merged;
+    }
+
+    /**
+     * 安全提取布尔/数字/字符串真值标志（兼容 true、"true"、1、"1"）
+     *
+     * @param map 源字典
+     * @param key 键名
+     * @return true 表示命中真值标记
+     */
+    protected static boolean isTruthyFlag(Map<String, Object> map, String key) {
+        if (map == null || key == null) {
+            return false;
+        }
+        Object val = map.get(key);
+        if (val instanceof Boolean b) {
+            return b;
+        }
+        if (val instanceof Number num) {
+            return num.longValue() == 1L && Double.compare(num.doubleValue(), 1.0d) == 0;
+        }
+        if (val instanceof String str) {
+            String trimmed = str.trim();
+            return "1".equals(trimmed) || "true".equalsIgnoreCase(trimmed);
+        }
+        return false;
+    }
+
+    /**
+     * 安全提取嵌套 JSON 对象字典（无匹配或类型不符时返回 null）
+     *
+     * @param map 源字典
+     * @param key 嵌套键名
+     * @return 字符串键化后的只读嵌套字典，或 null
+     */
+    protected static Map<String, Object> getNestedMap(Map<String, Object> map, String key) {
+        if (map == null || key == null) {
+            return null;
+        }
+        Object val = map.get(key);
+        if (!(val instanceof Map<?, ?> rawMap)) {
+            return null;
+        }
+        Map<String, Object> nested = new LinkedHashMap<>(rawMap.size());
+        for (Map.Entry<?, ?> entry : rawMap.entrySet()) {
+            if (entry.getKey() != null) {
+                nested.put(String.valueOf(entry.getKey()), entry.getValue());
+            }
+        }
+        return Collections.unmodifiableMap(nested);
     }
 
     protected static String getString(Map<String, Object> map, String key) {

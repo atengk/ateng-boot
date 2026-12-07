@@ -57,6 +57,11 @@ public class AtengSocialProperties {
     private String bindTicketKeyPrefix = "social:bind_ticket:";
 
     /**
+     * Redis 企业微信 access_token 缓存键前缀，默认 social:wecom:access_token:
+     */
+    private String wecomTokenKeyPrefix = "social:wecom:access_token:";
+
+    /**
      * 单机本地有界缓存最大条目数上限，默认 10000
      */
     private long maxInMemoryCacheSize = 10_000L;
