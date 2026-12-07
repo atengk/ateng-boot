@@ -199,3 +199,11 @@ _Avoid_: SmsFilter, OutboundHook, SendPlugin
 **SmsCallbackVerifier**:
 短信 Webhook 入站回调安全校验器 SPI（默认实现为 `DefaultSmsCallbackVerifier`），串联来源 CIDR、恒定时间令牌与厂商签名核验。
 _Avoid_: CallbackAuthFilter, WebhookSignatureGuard
+
+**SmsVerifyCodeNamespaceResolver**:
+验证码与滑动窗口频控隔离命名空间解析器 SPI（`@FunctionalInterface`），用于在未显式传入 `namespace` 时动态解析租户或业务隔离前缀。
+_Avoid_: TenantCodeResolver, VerifyNamespaceProvider
+
+**SmsRateLimitPermit**:
+短信滑动窗口频控预扣凭证，记录当次 `acquireWithPermit` 写入的手机号与 IP 维度存储键及成员标识，用于发送失败时精准回滚配额。
+_Avoid_: RateLimitTicket, QuotaToken

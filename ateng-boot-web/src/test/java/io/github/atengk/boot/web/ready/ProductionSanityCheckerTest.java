@@ -112,4 +112,45 @@ class ProductionSanityCheckerTest {
         MockEnvironment env5 = new MockEnvironment();
         assertThat(checker.isProductionProfile(env5)).isFalse();
     }
+
+    @Test
+    @DisplayName("生产 Profile 下当 SMS 默认渠道为 mock 或开启 sandbox 时输出安全警告")
+    void shouldWarnWhenSmsMockOrSandboxEnabledInProd() {
+        WebProperties properties = new WebProperties();
+        ProductionSanityChecker checker = new ProductionSanityChecker(properties);
+
+        MockEnvironment mockChannelEnv = new MockEnvironment();
+        mockChannelEnv.setActiveProfiles("prod");
+        mockChannelEnv.setProperty("ateng.boot.sms.default-channel", "mock");
+        List<String> mockWarnings = checker.checkSanity(mockChannelEnv, null);
+        assertThat(mockWarnings).anyMatch(w -> w.contains("[SECURITY-WARN]") && w.contains("ateng.boot.sms.default-channel"));
+
+        MockEnvironment sandboxEnv = new MockEnvironment();
+        sandboxEnv.setActiveProfiles("prod");
+        sandboxEnv.setProperty("ateng.boot.sms.default-channel", "aliyun");
+        sandboxEnv.setProperty("ateng.boot.sms.sandbox.enabled", "true");
+        List<String> sandboxWarnings = checker.checkSanity(sandboxEnv, null);
+        assertThat(sandboxWarnings).anyMatch(w -> w.contains("[SECURITY-WARN]") && w.contains("ateng.boot.sms.sandbox.enabled"));
+
+        MockEnvironment safeProdEnv = new MockEnvironment();
+        safeProdEnv.setActiveProfiles("prod");
+        safeProdEnv.setProperty("ateng.boot.sms.default-channel", "aliyun");
+        safeProdEnv.setProperty("ateng.boot.sms.sandbox.enabled", "false");
+        List<String> safeWarnings = checker.checkSanity(safeProdEnv, null);
+        assertThat(safeWarnings).noneMatch(w -> w.contains("ateng.boot.sms"));
+
+        MockEnvironment providerCodeMockEnv = new MockEnvironment();
+        providerCodeMockEnv.setActiveProfiles("prod");
+        providerCodeMockEnv.setProperty("ateng.boot.sms.default-channel", "primary");
+        providerCodeMockEnv.setProperty("ateng.boot.sms.channels.primary.provider-code", "mock");
+        assertThat(checker.checkSanity(providerCodeMockEnv, null))
+                .anyMatch(w -> w.contains("[SECURITY-WARN]") && w.contains("ateng.boot.sms.default-channel"));
+
+        MockEnvironment lbMockEnv = new MockEnvironment();
+        lbMockEnv.setActiveProfiles("prod");
+        lbMockEnv.setProperty("ateng.boot.sms.default-channel", "load-balance");
+        lbMockEnv.setProperty("ateng.boot.sms.channels.m1.supplier", "MOCK");
+        assertThat(checker.checkSanity(lbMockEnv, null))
+                .anyMatch(w -> w.contains("[SECURITY-WARN]") && w.contains("ateng.boot.sms.default-channel"));
+    }
 }

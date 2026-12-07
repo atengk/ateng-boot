@@ -107,6 +107,77 @@ public class ProductionSanityChecker implements ApplicationListener<ApplicationR
             warnings.add("[SECURITY-WARN] H2 Web 控制台 ('spring.h2.console.enabled') 在生产环境中处于开启状态！存在严重未经授权的数据库管理控制台公网暴露风险。");
         }
 
+        // 4. 短信基础设施生产环境 Mock 通道与测试沙箱防呆自检
+        checkSmsMockAndSandboxSanity(environment, classLoader, warnings);
+
         return warnings;
+    }
+
+    private void checkSmsMockAndSandboxSanity(Environment environment, ClassLoader classLoader, List<String> warnings) {
+        boolean smsModulePresent = ClassUtils.isPresent("io.github.atengk.boot.sms.template.SmsTemplate", classLoader)
+                || environment.containsProperty("ateng.boot.sms.enabled")
+                || environment.containsProperty("ateng.boot.sms.default-channel")
+                || environment.containsProperty("ateng.boot.sms.sandbox.enabled")
+                || environment.containsProperty("ateng.boot.sms.allow-mock-in-prod");
+        if (!smsModulePresent) {
+            return;
+        }
+        boolean smsEnabled = environment.getProperty("ateng.boot.sms.enabled", Boolean.class, true);
+        if (!smsEnabled) {
+            return;
+        }
+        boolean allowMockInProd = environment.getProperty("ateng.boot.sms.allow-mock-in-prod", Boolean.class, false);
+        String rawDefaultChannel = environment.getProperty("ateng.boot.sms.default-channel", "mock");
+        String defaultChannel = (rawDefaultChannel != null && !rawDefaultChannel.isBlank()) ? rawDefaultChannel.trim() : "mock";
+        String channelSupplier = environment.getProperty("ateng.boot.sms.channels." + defaultChannel + ".supplier", "");
+        String channelProviderCode = environment.getProperty("ateng.boot.sms.channels." + defaultChannel + ".provider-code", "");
+        boolean defaultIsMock = "mock".equalsIgnoreCase(defaultChannel)
+                || "mock".equalsIgnoreCase(channelSupplier != null ? channelSupplier.trim() : "")
+                || "mock".equalsIgnoreCase(channelProviderCode != null ? channelProviderCode.trim() : "")
+                || ("load-balance".equalsIgnoreCase(defaultChannel) && hasOnlyMockOrNoChannels(environment));
+        if (defaultIsMock) {
+            warnings.add("[SECURITY-WARN] 短信默认通道 ('ateng.boot.sms.default-channel=" + defaultChannel
+                    + "') 在生产环境中指向 Mock 模拟驱动 (allow-mock-in-prod=" + allowMockInProd
+                    + ")！请配置真实云厂商短信渠道以防验证码与业务通知静默空跑。");
+        }
+        boolean sandboxEnabled = environment.getProperty("ateng.boot.sms.sandbox.enabled", Boolean.class, false);
+        if (sandboxEnabled) {
+            warnings.add("[SECURITY-WARN] 短信测试安全沙箱 ('ateng.boot.sms.sandbox.enabled=true') 在生产环境中处于开启状态 (allow-mock-in-prod="
+                    + allowMockInProd + ")！可能导致真实客户短信被静默拦截或重定向。");
+        }
+    }
+
+    private static boolean hasOnlyMockOrNoChannels(Environment environment) {
+        if (!(environment instanceof org.springframework.core.env.ConfigurableEnvironment configurableEnv)) {
+            return true;
+        }
+        java.util.Set<String> channelNames = new java.util.LinkedHashSet<>();
+        String prefix = "ateng.boot.sms.channels.";
+        for (org.springframework.core.env.PropertySource<?> ps : configurableEnv.getPropertySources()) {
+            if (ps instanceof org.springframework.core.env.EnumerablePropertySource<?> eps) {
+                for (String key : eps.getPropertyNames()) {
+                    if (key.startsWith(prefix)) {
+                        String rest = key.substring(prefix.length());
+                        int dotIdx = rest.indexOf('.');
+                        if (dotIdx > 0) {
+                            channelNames.add(rest.substring(0, dotIdx));
+                        }
+                    }
+                }
+            }
+        }
+        if (channelNames.isEmpty()) {
+            return true;
+        }
+        for (String name : channelNames) {
+            String supplier = environment.getProperty(prefix + name + ".supplier", "");
+            String providerCode = environment.getProperty(prefix + name + ".provider-code", "");
+            boolean isMock = "mock".equalsIgnoreCase(providerCode.trim())
+                    || (providerCode.isBlank() && (supplier.isBlank() || "mock".equalsIgnoreCase(supplier.trim())));
+            if (!isMock) {
+                return false;
+            }
+        }
+        return true;
     }
 }

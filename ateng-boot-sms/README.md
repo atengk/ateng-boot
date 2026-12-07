@@ -50,8 +50,8 @@
 | **`SmsTemplate`** | `isChannelOpen(String)` / `resetChannelCircuitBreaker(String)` / `resetAllChannelCircuitBreakers()` / `resetLoadBalancer()` | 检视熔断开关态、一键复位渠道熔断器及重建平滑加权轮询状态 |
 | **`SmsTemplate`** | `addBlacklist(String)` / `addBlacklist(String, String)` / `removeBlacklist(String)` / `isBlacklisted(String)` / `getBlacklist()` | 运行时增删改查出站手机号黑名单 |
 | **`SmsTemplate`** | `isInQuietHours()` / `isInQuietHours(LocalTime)` | 判断当前或指定时刻是否落入夜间免打扰窗口 |
-| **`SmsVerifyCodeTemplate`** | `generateAndSend(phone, bizType)` 及 `templateId` / `channel` / `signName` / `ip` 重载 | 冷却校验 -> 独立 `verify:` 滑窗频控 -> 安全随机生成 -> 强制 `urgent=true` 投递 |
-| **`SmsVerifyCodeTemplate`** | `check(phone, code, bizType)` / `verify(phone, code, bizType)` / `invalidate(phone, bizType)` | 只读预检（不销毁不扣次）/ 原子核销自毁（超错冻结）/ 主动作废 |
+| **`SmsVerifyCodeTemplate`** | `generateAndSend(phone, bizType)` 及 `templateId` / `channel` / `signName` / `ip` / `namespace` 重载、`generateAndSendForNamespace(namespace, phone, bizType)` | 冷却校验 -> 独立 `verify:`（或 `verify:{namespace}:`）滑窗频控 -> 安全随机生成 -> 强制 `urgent=true` 投递；发信失败自动回滚验证码并按需退还频控配额 |
+| **`SmsVerifyCodeTemplate`** | `check([namespace, ]phone, code, bizType)` / `verify([namespace, ]phone, code, bizType)` / `invalidate([namespace, ]phone, bizType)` | 只读预检（不销毁不扣次）/ 原子核销自毁（超错冻结）/ 主动作废，支持租户与命名空间隔离 |
 | **`SmsChannelRegistry`** | `register(SmsChannel)` / `unregister(String)` / `get(String)` / `getAll()` / `size()` / `dynamicSize()` / `evictDynamic(String)` / `evictAllDynamic()` | 静态 YAML 与动态 LRU 双轨注册管理与集群热驱逐 |
 | **`SmsChannelCircuitBreaker`** | `getState(String)` / `reset(String)` / `resetAll()` / `getConsecutiveFailures(String)` | 查询与重置渠道滑窗熔断状态（`CLOSED` / `OPEN` / `HALF_OPEN`） |
 
@@ -59,10 +59,10 @@
 
 | 配置前缀 | 属性类 | 核心职责 |
 | :--- | :--- | :--- |
-| `ateng.boot.sms` | `SmsProperties` | 总开关 `enabled`、默认渠道 `default-channel` 与渠道字典 `channels.<name>` |
+| `ateng.boot.sms` | `SmsProperties` | 总开关 `enabled`、默认渠道 `default-channel`、生产禁 Mock 防呆 `allow-mock-in-prod` 与渠道字典 `channels.<name>` |
 | `ateng.boot.sms.channels.<name>` | `SmsChannelProperties` | 厂商 `supplier` / `provider-code`、凭据、签名/扩展码、`failover-channel`、重试/超时、`international-enabled`、`max-quota` / `quota-reset-cycle`、`proxy.*`、`extras.*`、`templates.*` |
-| `ateng.boot.sms.verify-code` | `SmsVerifyCodeProperties` | 验证码长度、`ttl`、`resend-interval`、`max-retry-attempts`、`char-type`、`default-template-id` |
-| `ateng.boot.sms.rate-limit` | `SmsRateLimitProperties` | 滑动窗口 `per-minute` / `per-hour` / `per-day` |
+| `ateng.boot.sms.verify-code` | `SmsVerifyCodeProperties` | 验证码长度、`ttl`、`resend-interval`、`max-retry-attempts`、`char-type`、`default-template-id`、`tenant-isolation-enabled`、`rollback-rate-limit-on-failure` |
+| `ateng.boot.sms.rate-limit` | `SmsRateLimitProperties` | 滑动窗口 `per-minute` / `per-hour` / `per-day` 与独立 IP 限流 `ip-enabled` / `ip-per-minute` / `ip-per-hour` / `ip-per-day` |
 | `ateng.boot.sms.guard` | `SmsGuardProperties` | `daily-max-quota`、黑名单、`circuit-breaker-*`、幂等 `idempotent-*`、免打扰 `quiet-hours-*`、退订自动加黑、`notify-rate-limit-enabled`、`log-desensitize-content` |
 | `ateng.boot.sms.sandbox` | `SmsSandboxProperties` | `enabled`、`log-only`、通配符白名单 `allowed-phones`、重定向测试号 `redirect-to` |
 | `ateng.boot.sms.registry` | `SmsRegistryProperties` | 动态渠道有界 LRU `dynamic-cache-*`、Redis Pub/Sub 跨节点热驱逐 `evict-pub-sub-enabled` / `evict-topic` |
@@ -93,7 +93,7 @@
 | :--- | :--- | :--- |
 | **渠道驱动 SPI** | `SmsProvider` | 15 家内建实现（含 `AbstractHttpSmsProvider` 代理/重试基类）；支持多 `CUSTOM` + `providerCode` 并存 |
 | **渠道解析与供给** | `SmsChannelResolver` / `SmsChannelProvider` | 默认 `TenantSmsChannelResolver`（优先级：请求 -> `SmsContextHolder` -> `TenantContextHolder` -> `defaultChannel`）；支持 DB 动态加载 |
-| **频控与验证码仓储** | `SmsRateLimiter` / `SmsVerifyCodeRepository` | 默认 `InMemory*`；存在 `StringRedisTemplate` 时自动装配分布式 Lua `Redis*` |
+| **频控与验证码仓储** | `SmsRateLimiter` / `SmsVerifyCodeRepository` / `SmsVerifyCodeNamespaceResolver` | 默认 `InMemory*`；存在 `StringRedisTemplate` 时自动装配分布式 Lua `Redis*`；支持 `acquireWithPermit` / `rollback` 精准退还配额与可选命名空间隔离 SPI |
 | **黑名单与幂等守卫** | `SmsBlacklistProvider` / `SmsIdempotentGuard` | 默认 `InMemory*`（有界防 OOM）；有 Redis 时自动升级为分布式 `Redis*` |
 | **预算与渠道配额** | `DailyBudgetBreaker` / `SmsQuotaGuard` | 全局日配额 + 渠道 `DAILY`/`TOTAL` 周期配额硬熔断 |
 | **拦截与失败回调** | `SmsSendInterceptor` / `SmsSendFailureHandler` | 拦截链含默认顺序的 `SmsSandboxInterceptor`；最终失败回调含 `LoggingSmsSendFailureHandler` |
@@ -326,6 +326,7 @@ BatchSmsResult batchResult = smsTemplate.sendBatch(batchReq);
 ateng:
   boot:
     sms:
+      allow-mock-in-prod: false
       verify-code:
         length: 6
         ttl: 5m
@@ -333,27 +334,35 @@ ateng:
         max-retry-attempts: 5
         char-type: NUMERIC
         default-template-id: SMS_VERIFY_CODE
+        tenant-isolation-enabled: false
+        rollback-rate-limit-on-failure: true
       rate-limit:
         per-minute: 1
         per-hour: 5
         per-day: 10
+        ip-enabled: true
+        ip-per-minute: 20
+        ip-per-hour: 100
+        ip-per-day: 300
 ```
 
 - **Sample Java 业务调用片段**（提炼自 `SmsScenarioService`）：
 
 ```java
-// 1. 生成验证码并投递（自动附加 60s 重发冷却与手机号+IP协同防刷）
-smsVerifyCodeTemplate.generateAndSend("13800139001", "login", null, null, null, clientIp);
+// 1. 生成验证码并投递（支持可选 clientIp 与租户/命名空间 namespace 隔离）
+smsVerifyCodeTemplate.generateAndSend("13800139099", "login", null, null, null, clientIp, "tenant-alpha");
 
-// 2. 多步骤表单只读预检（注意参数顺序：phone, code, bizType；不销毁验证码也不扣减错误次数）
-boolean preValid = smsVerifyCodeTemplate.check("13800139001", inputCode, "login");
+// 2. 多步骤表单只读预检（支持传 namespace 隔离；不销毁验证码也不扣减错误次数）
+boolean preValid = smsVerifyCodeTemplate.check("tenant-alpha", "13800139099", inputCode, "login");
 
 // 3. 最终核验并原子自毁（成功立即物理删除防重放；连续输错 5 次触发 5804 冻结锁定）
-boolean passed = smsVerifyCodeTemplate.verify("13800139001", inputCode, "login");
+boolean passed = smsVerifyCodeTemplate.verify("tenant-alpha", "13800139099", inputCode, "login");
 ```
 
 - **机制与边界说明**：
-  - 验证码防刷严格隔离于 `verify:` 命名空间，与业务通知 `notify:` 限流互不挤占额度；冷却未过优先快速拒单，避免虚耗每分钟滑动窗口计数；
+  - **租户/命名空间隔离**：未传 `namespace` 且未开启 `tenant-isolation-enabled` 时 100% 保持原 Key 格式（`ateng:sms:code:{phone}:{bizType}` 与 `ateng:sms:rate:verify:{phone}`）；传入 `namespace` 或激活 `SmsVerifyCodeNamespaceResolver` / `tenant-isolation-enabled=true` 时自动切换至隔离键（`ateng:sms:code:{namespace}:{phone}:{bizType}` 与 `ateng:sms:rate:verify:{namespace}:{phone}`）；
+  - **独立 IP 限流与失败退还配额**：单手机号阈值与客户端 IP 阈值（`ip-per-minute` / `ip-per-hour` / `ip-per-day` / `ip-enabled`）完全拆分解耦，IP 超限拦截时同步退还当次已预扣的手机号额度；当发信通道失败且 `rollback-rate-limit-on-failure=true` 时，自动清理验证码并按 `SmsRateLimitPermit` 精准退还频控配额；
+  - **生产环境禁 Mock 防呆**：在 `prod` / `production` / `prod-*` / `prod_*` Profile 下且 `allow-mock-in-prod=false`（默认）时，若默认渠道为 `mock` 或开启 `sandbox.enabled=true` 将在启动期 Fail-Fast 拦截，同时禁用 `MockSmsProvider` 与隐式 `mock` 兜底，并与 `ateng-boot-web` `ProductionSanityChecker` 启动巡检联动；
   - 存在 `StringRedisTemplate` 时自动装载基于 Lua 脚本的 `RedisSmsVerifyCodeRepository` 与 `RedisSmsRateLimiter` 保障集群原子性，无 Redis 自动降级至有界内存实现（受 `in-memory-max-entries` 约束）。
 
 ---
@@ -564,6 +573,7 @@ ateng:
     sms:
       enabled: true                                # 是否启用短信底座，默认 true
       default-channel: mock                        # 默认发信渠道名称，默认 mock
+      allow-mock-in-prod: false                    # 生产 Profile 下是否放行 Mock/沙箱，默认 false（Fail-Fast 禁 Mock）
 
       verify-code:
         length: 6                                  # 验证码位数，默认 6
@@ -572,11 +582,17 @@ ateng:
         max-retry-attempts: 5                      # 最大连续输错冻结上限，默认 5
         char-type: NUMERIC                         # NUMERIC | ALPHA_NUMERIC | UPPER_NUMERIC
         default-template-id:                       # 默认验证码模板逻辑标识
+        tenant-isolation-enabled: false            # 是否基于 TenantContextHolder 自动隔离验证码与限流键，默认 false
+        rollback-rate-limit-on-failure: true       # 发信明确失败时是否退还预扣频控配额，默认 true
 
       rate-limit:
         per-minute: 1                              # 单号每分钟上限，默认 1
         per-hour: 5                                # 单号每小时上限，默认 5
         per-day: 10                                # 单号每天上限，默认 10
+        ip-enabled: true                           # 是否启用客户端 IP 协同限流，默认 true
+        ip-per-minute: 20                          # 单 IP 每分钟上限，默认 20
+        ip-per-hour: 100                           # 单 IP 每小时上限，默认 100
+        ip-per-day: 300                            # 单 IP 每天上限，默认 300
 
       guard:
         daily-max-quota: 0                         # 全系统日发信总上限（0 不限制），默认 0

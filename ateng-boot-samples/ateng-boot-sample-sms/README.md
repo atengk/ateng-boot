@@ -156,25 +156,25 @@ curl -X POST "http://localhost:8080/sample/sms/batch/differential" \
 ### 3.3 验证码全生命周期治理领域 (`SmsVerifyCodeController` -> `/sample/sms/verify-code`)
 
 ```bash
-# 1. 生成并发送验证码（夜间免打扰自动紧急放行 + 独立 verify: 滑窗频控）
+# 1. 生成并发送验证码（支持可选 namespace 租户隔离与 clientIp 独立 IP 协同防刷）
 curl -X POST "http://localhost:8080/sample/sms/verify-code/send" \
   -H "Content-Type: application/json" \
-  -d '{ "phone": "13800139001", "bizType": "login" }'
+  -d '{ "phone": "13800139001", "bizType": "login", "namespace": "tenant-alpha", "clientIp": "203.0.113.88" }'
 
 # 2. 只读预检（不物理销毁、不扣减重试次数）
 curl -X POST "http://localhost:8080/sample/sms/verify-code/check" \
   -H "Content-Type: application/json" \
-  -d '{ "phone": "13800139001", "bizType": "login", "code": "123456" }'
+  -d '{ "phone": "13800139001", "bizType": "login", "namespace": "tenant-alpha", "code": "123456" }'
 
 # 3. 核验并原子自毁（错误超限自动冻结）
 curl -X POST "http://localhost:8080/sample/sms/verify-code/verify" \
   -H "Content-Type: application/json" \
-  -d '{ "phone": "13800139001", "bizType": "login", "code": "123456" }'
+  -d '{ "phone": "13800139001", "bizType": "login", "namespace": "tenant-alpha", "code": "123456" }'
 
 # 4. 主动作废
 curl -X POST "http://localhost:8080/sample/sms/verify-code/invalidate" \
   -H "Content-Type: application/json" \
-  -d '{ "phone": "13800139001", "bizType": "login" }'
+  -d '{ "phone": "13800139001", "bizType": "login", "namespace": "tenant-alpha" }'
 ```
 
 ---

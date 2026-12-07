@@ -73,6 +73,28 @@ public interface SmsRateLimiter {
     }
 
     /**
+     * 按业务命名空间协同强校验获取手机号与客户端 IP 的发信许可并返回可回滚凭证
+     *
+     * @param namespace 频控命名空间（如 "verify"、"verify:tenantA"、"notify"，可为空）
+     * @param phone     目标手机号
+     * @param ip        客户端 IP（为 null 时仅校验手机号）
+     * @return 本次预扣的限流凭证（可用于发送失败时精准回滚配额）
+     * @throws SmsRateLimitException 频控超限异常
+     */
+    default SmsRateLimitPermit acquireWithPermit(String namespace, String phone, String ip) {
+        acquire(namespace, phone, ip);
+        return SmsRateLimitPermit.empty();
+    }
+
+    /**
+     * 回滚之前通过 {@link #acquireWithPermit(String, String, String)} 预扣的频控配额
+     *
+     * @param permit 限流凭证（为 null 或空凭证时忽略）
+     */
+    default void rollback(SmsRateLimitPermit permit) {
+    }
+
+    /**
      * 按业务命名空间重置指定手机号的频控状态
      *
      * @param namespace 频控命名空间（如 "verify"、"notify"，可为空）
@@ -84,6 +106,20 @@ public interface SmsRateLimiter {
         }
         String prefix = (namespace != null && !namespace.isBlank()) ? namespace.trim() + ":" : "";
         reset(prefix + phone);
+    }
+
+    /**
+     * 按业务命名空间重置指定客户端 IP 的频控状态
+     *
+     * @param namespace 频控命名空间（如 "verify"、"notify"，可为空）
+     * @param ip        客户端 IP
+     */
+    default void resetIp(String namespace, String ip) {
+        if (ip == null || ip.isBlank()) {
+            return;
+        }
+        String prefix = (namespace != null && !namespace.isBlank()) ? namespace.trim() + ":" : "";
+        reset(prefix + "ip:" + ip.trim());
     }
 
     /**

@@ -47,6 +47,16 @@ public class SmsVerifyCodeProperties implements Serializable {
     private String defaultTemplateId;
 
     /**
+     * 是否默认基于 TenantContextHolder 自动隔离验证码与限流键，默认 false（保持原 Key 格式向后兼容）
+     */
+    private boolean tenantIsolationEnabled = false;
+
+    /**
+     * 当短信通道发送明确失败或抛出异常时，是否自动回滚本次预扣的滑动窗口频控配额，默认 true
+     */
+    private boolean rollbackRateLimitOnFailure = true;
+
+    /**
      * 验证码字符集模式
      */
     public enum CharType {

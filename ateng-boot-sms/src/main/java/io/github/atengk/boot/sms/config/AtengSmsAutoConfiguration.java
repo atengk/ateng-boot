@@ -18,6 +18,8 @@ import io.github.atengk.boot.sms.listener.SmsChannelEvictListener;
 import io.github.atengk.boot.sms.loadbalancer.SmsChannelLoadBalancer;
 import io.github.atengk.boot.sms.metrics.SmsMetrics;
 import io.github.atengk.boot.sms.metrics.SmsMetricsRecorder;
+import io.github.atengk.boot.sms.model.SmsSupplier;
+import io.github.atengk.boot.sms.properties.SmsChannelProperties;
 import io.github.atengk.boot.sms.properties.SmsProperties;
 import io.github.atengk.boot.sms.provider.*;
 import io.github.atengk.boot.sms.registry.SmsChannelEvictBroadcaster;
@@ -29,22 +31,33 @@ import io.github.atengk.boot.sms.repository.InMemorySmsVerifyCodeRepository;
 import io.github.atengk.boot.sms.repository.RedisSmsVerifyCodeRepository;
 import io.github.atengk.boot.sms.repository.SmsVerifyCodeRepository;
 import io.github.atengk.boot.sms.template.SmsTemplate;
+import io.github.atengk.boot.sms.template.SmsVerifyCodeNamespaceResolver;
 import io.github.atengk.boot.sms.template.SmsVerifyCodeTemplate;
+import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.boot.autoconfigure.AutoConfiguration;
+import org.springframework.boot.autoconfigure.condition.ConditionOutcome;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnBean;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnClass;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
+import org.springframework.boot.autoconfigure.condition.SpringBootCondition;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.ConditionContext;
+import org.springframework.context.annotation.Conditional;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.context.annotation.Import;
+import org.springframework.core.env.Environment;
+import org.springframework.core.type.AnnotatedTypeMetadata;
+import org.springframework.util.StringUtils;
 import org.springframework.web.client.RestClient;
 
 import java.time.Clock;
 import java.util.List;
+import java.util.Locale;
+import java.util.Map;
 import java.util.concurrent.Executor;
 
 /**
@@ -53,6 +66,7 @@ import java.util.concurrent.Executor;
  * @author Ateng
  * @since 2026-11-02
  */
+@Slf4j
 @AutoConfiguration(afterName = "org.springframework.boot.autoconfigure.data.redis.RedisAutoConfiguration")
 @ConditionalOnClass({SmsTemplate.class, RestClient.class})
 @ConditionalOnProperty(prefix = "ateng.boot.sms", name = "enabled", havingValue = "true", matchIfMissing = true)
@@ -65,12 +79,13 @@ import java.util.concurrent.Executor;
 public class AtengSmsAutoConfiguration {
 
     /**
-     * 自动装配 Mock 测试沙箱短信驱动
+     * 自动装配 Mock 测试沙箱短信驱动（生产 Profile 且未显式放行 allow-mock-in-prod=true 时禁止装配）
      *
      * @return MockSmsProvider
      */
     @Bean
     @ConditionalOnMissingBean
+    @Conditional(MockAllowedInEnvironmentCondition.class)
     public MockSmsProvider mockSmsProvider(ObjectProvider<SmsProperties> propertiesProvider) {
         SmsProperties props = propertiesProvider.getIfAvailable();
         return new MockSmsProvider(props != null ? props.getGuard() : null);
@@ -270,12 +285,106 @@ public class AtengSmsAutoConfiguration {
     @ConditionalOnMissingBean
     public SmsChannelRegistry smsChannelRegistry(SmsProperties properties,
                                                  ObjectProvider<SmsChannelProvider> providerHolder,
-                                                 ObjectProvider<Clock> clockProvider) {
+                                                 ObjectProvider<Clock> clockProvider,
+                                                 Environment environment) {
+        SmsChannelProvider channelProvider = providerHolder.getIfAvailable();
+        boolean prodProfile = isProductionProfile(environment);
+        boolean allowMockInProd = properties != null && properties.isAllowMockInProd();
+        if (prodProfile && (properties == null || properties.isEnabled())) {
+            if (!allowMockInProd) {
+                validateProductionSmsSafety(properties, channelProvider);
+            } else {
+                log.warn("[SECURITY-WARN] 生产环境已显式开启 ateng.boot.sms.allow-mock-in-prod=true，允许使用 Mock/沙箱通道，请确认仅用于灰度演练或非生产流量。");
+            }
+        }
+        boolean mockFallbackAllowed = !prodProfile || allowMockInProd;
         return new SmsChannelRegistry(
                 properties,
-                providerHolder.getIfAvailable(),
-                clockProvider.getIfAvailable(Clock::systemDefaultZone)
+                channelProvider,
+                clockProvider.getIfAvailable(Clock::systemDefaultZone),
+                mockFallbackAllowed
         );
+    }
+
+    static boolean isProductionProfile(Environment environment) {
+        if (environment == null) {
+            return false;
+        }
+        String[] activeProfiles = environment.getActiveProfiles();
+        if (activeProfiles == null || activeProfiles.length == 0) {
+            return false;
+        }
+        for (String profile : activeProfiles) {
+            if (profile != null) {
+                String lower = profile.trim().toLowerCase(Locale.ROOT);
+                if ("prod".equals(lower) || "production".equals(lower)
+                        || lower.startsWith("prod-") || lower.startsWith("prod_")) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private static void validateProductionSmsSafety(SmsProperties properties, SmsChannelProvider channelProvider) {
+        if (properties != null && properties.getSandbox() != null && properties.getSandbox().isEnabled()) {
+            throw new IllegalStateException(
+                    "[SECURITY-BLOCK] 生产环境禁止启用短信测试安全沙箱 (ateng.boot.sms.sandbox.enabled=true)，"
+                            + "请关闭沙箱或显式配置 ateng.boot.sms.allow-mock-in-prod=true。");
+        }
+        String defaultChannel = (properties != null && StringUtils.hasText(properties.getDefaultChannel()))
+                ? properties.getDefaultChannel().trim()
+                : "mock";
+        if ("mock".equalsIgnoreCase(defaultChannel)) {
+            throw new IllegalStateException(
+                    "[SECURITY-BLOCK] 生产环境禁止默认短信渠道使用 Mock (ateng.boot.sms.default-channel=mock)，"
+                            + "请配置真实云厂商短信渠道或显式配置 ateng.boot.sms.allow-mock-in-prod=true。");
+        }
+        Map<String, SmsChannelProperties> channels = properties != null ? properties.getChannels() : null;
+        if ("load-balance".equalsIgnoreCase(defaultChannel)) {
+            boolean hasRealChannel = channels != null && channels.values().stream()
+                    .anyMatch(ch -> ch != null && !isMockChannelProperties(ch));
+            if (!hasRealChannel && channelProvider == null) {
+                throw new IllegalStateException(
+                        "[SECURITY-BLOCK] 生产环境默认负载均衡渠道 load-balance 未配置任何真实云厂商短信渠道，"
+                                + "请配置真实渠道或显式配置 ateng.boot.sms.allow-mock-in-prod=true。");
+            }
+            return;
+        }
+        if (channels != null && channels.containsKey(defaultChannel) && isMockChannelProperties(channels.get(defaultChannel))) {
+            throw new IllegalStateException(
+                    "[SECURITY-BLOCK] 生产环境默认短信渠道 [" + defaultChannel + "] 绑定为 Mock 驱动，"
+                            + "请切换为真实云厂商驱动或显式配置 ateng.boot.sms.allow-mock-in-prod=true。");
+        }
+    }
+
+    private static boolean isMockChannelProperties(SmsChannelProperties prop) {
+        if (prop == null) {
+            return true;
+        }
+        if (StringUtils.hasText(prop.getProviderCode())) {
+            return "mock".equalsIgnoreCase(prop.getProviderCode().trim());
+        }
+        return prop.getSupplier() == null || prop.getSupplier() == SmsSupplier.MOCK;
+    }
+
+    /**
+     * 判定当前环境是否允许装配 MockSmsProvider
+     */
+    static class MockAllowedInEnvironmentCondition extends SpringBootCondition {
+
+        @Override
+        public ConditionOutcome getMatchOutcome(ConditionContext context, AnnotatedTypeMetadata metadata) {
+            Environment env = context.getEnvironment();
+            if (!isProductionProfile(env)) {
+                return ConditionOutcome.match("Non-production profile");
+            }
+            boolean allowMockInProd = env.getProperty("ateng.boot.sms.allow-mock-in-prod", Boolean.class, false);
+            if (allowMockInProd) {
+                return ConditionOutcome.match("Explicitly allowed via ateng.boot.sms.allow-mock-in-prod=true");
+            }
+            return ConditionOutcome.noMatch("MockSmsProvider is disabled in production profile by default");
+        }
     }
 
     /**
@@ -501,8 +610,15 @@ public class AtengSmsAutoConfiguration {
     public SmsVerifyCodeTemplate smsVerifyCodeTemplate(SmsTemplate smsTemplate,
                                                        SmsProperties properties,
                                                        SmsRateLimiter rateLimiter,
-                                                       SmsVerifyCodeRepository repository) {
-        return new SmsVerifyCodeTemplate(smsTemplate, properties, rateLimiter, repository);
+                                                       SmsVerifyCodeRepository repository,
+                                                       ObjectProvider<SmsVerifyCodeNamespaceResolver> namespaceResolverProvider) {
+        return new SmsVerifyCodeTemplate(
+                smsTemplate,
+                properties,
+                rateLimiter,
+                repository,
+                namespaceResolverProvider.getIfAvailable()
+        );
     }
 
     /**

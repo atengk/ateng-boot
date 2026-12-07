@@ -31,4 +31,14 @@ public class SendVerifyCodeRequest {
      */
     @NotBlank(message = "业务类型不能为空")
     private String bizType;
+
+    /**
+     * 可选隔离命名空间/租户 ID（用于多租户验证码与频控键隔离）
+     */
+    private String namespace;
+
+    /**
+     * 可选客户端 IP（用于独立 IP 滑动窗口协同防刷）
+     */
+    private String clientIp;
 }

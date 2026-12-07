@@ -396,6 +396,73 @@ class SampleSmsIntegrationTest {
     }
 
     @Test
+    @DisplayName("场景 10B: 多租户命名空间验证码隔离与同 NAT IP 多用户放行")
+    void testVerifyCode_NamespaceIsolationAndNatIp() throws Exception {
+        String phone = "13800139099";
+        String natIp = "203.0.113.88";
+
+        // 租户 A 与租户 B 使用同一手机号与同一企业 NAT 出口 IP 均可发送，互不覆盖与连坐
+        SendVerifyCodeRequest reqA = SendVerifyCodeRequest.builder()
+                .phone(phone)
+                .bizType("login")
+                .namespace("tenant-alpha")
+                .clientIp(natIp)
+                .build();
+        MvcResult resA = mockMvc.perform(post("/sample/sms/verify-code/send")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(reqA)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code").value(200))
+                .andReturn();
+        String codeA = objectMapper.readTree(resA.getResponse().getContentAsString()).get("data").asText();
+
+        SendVerifyCodeRequest reqB = SendVerifyCodeRequest.builder()
+                .phone(phone)
+                .bizType("login")
+                .namespace("tenant-beta")
+                .clientIp(natIp)
+                .build();
+        MvcResult resB = mockMvc.perform(post("/sample/sms/verify-code/send")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(reqB)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code").value(200))
+                .andReturn();
+        String codeB = objectMapper.readTree(resB.getResponse().getContentAsString()).get("data").asText();
+
+        // 租户 B 下用租户 A 的验证码只读预检不通过
+        VerifyCodeCheckRequest wrongTenantCheck = VerifyCodeCheckRequest.builder()
+                .phone(phone)
+                .bizType("login")
+                .namespace("tenant-beta")
+                .code(codeA)
+                .build();
+        mockMvc.perform(post("/sample/sms/verify-code/check")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(wrongTenantCheck)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code").value(200))
+                .andExpect(jsonPath("$.data").value(false));
+
+        // 各自租户内核销各自验证码均成功
+        mockMvc.perform(post("/sample/sms/verify-code/verify")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(VerifyCodeCheckRequest.builder()
+                                .phone(phone).bizType("login").namespace("tenant-alpha").code(codeA).build())))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code").value(200))
+                .andExpect(jsonPath("$.data").value(true));
+
+        mockMvc.perform(post("/sample/sms/verify-code/verify")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(VerifyCodeCheckRequest.builder()
+                                .phone(phone).bizType("login").namespace("tenant-beta").code(codeB).build())))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code").value(200))
+                .andExpect(jsonPath("$.data").value(true));
+    }
+
+    @Test
     @DisplayName("场景 11: 渠道治理 (列表查询、动态注册、动态注销、加权轮询与熔断管理)")
     void testChannel_GovernanceAndLoadBalance() throws Exception {
         // 1. 查询所有已注册渠道，断言返回脱敏 VO 且绝对不泄露 accessKeySecret

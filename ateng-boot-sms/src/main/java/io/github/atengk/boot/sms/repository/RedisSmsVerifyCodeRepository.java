@@ -76,10 +76,15 @@ public class RedisSmsVerifyCodeRepository implements SmsVerifyCodeRepository {
 
     @Override
     public void checkCooldown(String phone, String bizType) {
+        checkCooldown(null, phone, bizType);
+    }
+
+    @Override
+    public void checkCooldown(String namespace, String phone, String bizType) {
         if (!org.springframework.util.StringUtils.hasText(phone)) {
             return;
         }
-        String key = buildKey(phone, bizType);
+        String key = buildKey(namespace, phone, bizType);
         long now = clock.millis();
         String resendAfterStr = (String) redisTemplate.opsForHash().get(key, "resendAfter");
         if (resendAfterStr != null) {
@@ -99,13 +104,19 @@ public class RedisSmsVerifyCodeRepository implements SmsVerifyCodeRepository {
 
     @Override
     public void save(String phone, String bizType, String code, Duration ttl, Duration resendInterval, int maxRetryAttempts) {
+        save(null, phone, bizType, code, ttl, resendInterval, maxRetryAttempts);
+    }
+
+    @Override
+    public void save(String namespace, String phone, String bizType, String code,
+                     Duration ttl, Duration resendInterval, int maxRetryAttempts) {
         BusinessAssert.hasText(phone, "目标手机号不能为空");
         BusinessAssert.hasText(code, "验证码内容不能为空");
 
         // 1. 前置检查是否存在且在重发冷却期内
-        checkCooldown(phone, bizType);
+        checkCooldown(namespace, phone, bizType);
 
-        String key = buildKey(phone, bizType);
+        String key = buildKey(namespace, phone, bizType);
         long now = clock.millis();
 
         // 2. 计算有效 TTL（亚秒级保底至少 1 秒，杜绝 EXPIRE 0 立即误删）
@@ -123,12 +134,17 @@ public class RedisSmsVerifyCodeRepository implements SmsVerifyCodeRepository {
     }
 
     @Override
-    @SuppressWarnings("unchecked")
     public boolean verify(String phone, String code, String bizType) {
+        return verify(null, phone, code, bizType);
+    }
+
+    @Override
+    @SuppressWarnings("unchecked")
+    public boolean verify(String namespace, String phone, String code, String bizType) {
         BusinessAssert.hasText(phone, "目标手机号不能为空");
         BusinessAssert.hasText(code, "待核验验证码不能为空");
 
-        String key = buildKey(phone, bizType);
+        String key = buildKey(namespace, phone, bizType);
         long now = clock.millis();
         String maskedPhone = DesensitizeUtil.mobilePhone(phone);
 
@@ -165,10 +181,15 @@ public class RedisSmsVerifyCodeRepository implements SmsVerifyCodeRepository {
 
     @Override
     public boolean check(String phone, String code, String bizType) {
+        return check(null, phone, code, bizType);
+    }
+
+    @Override
+    public boolean check(String namespace, String phone, String code, String bizType) {
         if (!org.springframework.util.StringUtils.hasText(phone) || !org.springframework.util.StringUtils.hasText(code)) {
             return false;
         }
-        String key = buildKey(phone, bizType);
+        String key = buildKey(namespace, phone, bizType);
         String frozen = (String) redisTemplate.opsForHash().get(key, "frozen");
         if ("1".equals(frozen)) {
             return false;
@@ -179,8 +200,13 @@ public class RedisSmsVerifyCodeRepository implements SmsVerifyCodeRepository {
 
     @Override
     public void remove(String phone, String bizType) {
+        remove(null, phone, bizType);
+    }
+
+    @Override
+    public void remove(String namespace, String phone, String bizType) {
         if (phone != null) {
-            redisTemplate.delete(buildKey(phone, bizType));
+            redisTemplate.delete(buildKey(namespace, phone, bizType));
         }
     }
 
@@ -191,7 +217,11 @@ public class RedisSmsVerifyCodeRepository implements SmsVerifyCodeRepository {
         return Math.max(1L, (ttl.toMillis() + 999L) / 1000L);
     }
 
-    private String buildKey(String phone, String bizType) {
-        return KEY_PREFIX + phone + ":" + (bizType != null ? bizType.trim() : "default");
+    private String buildKey(String namespace, String phone, String bizType) {
+        String normalizedBizType = bizType != null ? bizType.trim() : "default";
+        if (namespace != null && !namespace.isBlank()) {
+            return KEY_PREFIX + namespace.trim() + ":" + phone + ":" + normalizedBizType;
+        }
+        return KEY_PREFIX + phone + ":" + normalizedBizType;
     }
 }

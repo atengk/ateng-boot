@@ -84,14 +84,82 @@ public class RedisSmsRateLimiter implements SmsRateLimiter {
 
     @Override
     public void acquire(String phone) {
+        acquireSingleKey(phone, properties.getPerMinute(), properties.getPerHour(), properties.getPerDay(), false);
+    }
+
+    @Override
+    public void acquire(String phone, String ip) {
+        acquireWithPermit(null, phone, ip);
+    }
+
+    @Override
+    public void acquire(String namespace, String phone, String ip) {
+        acquireWithPermit(namespace, phone, ip);
+    }
+
+    @Override
+    public SmsRateLimitPermit acquireWithPermit(String namespace, String phone, String ip) {
         BusinessAssert.hasText(phone, "目标手机号不能为空");
+        String prefix = (namespace != null && !namespace.isBlank()) ? namespace.trim() + ":" : "";
+        SmsRateLimitPermit.PermitEntry phoneEntry = acquireSingleKey(
+                prefix + phone.trim(),
+                properties.getPerMinute(),
+                properties.getPerHour(),
+                properties.getPerDay(),
+                false
+        );
+
+        if (ip != null && !ip.isBlank() && properties.isIpEnabled()) {
+            try {
+                SmsRateLimitPermit.PermitEntry ipEntry = acquireSingleKey(
+                        prefix + "ip:" + ip.trim(),
+                        properties.getIpPerMinute(),
+                        properties.getIpPerHour(),
+                        properties.getIpPerDay(),
+                        true
+                );
+                return phoneEntry != null && ipEntry != null
+                        ? new SmsRateLimitPermit(List.of(phoneEntry, ipEntry))
+                        : (phoneEntry != null ? new SmsRateLimitPermit(List.of(phoneEntry)) : SmsRateLimitPermit.empty());
+            } catch (SmsRateLimitException ipEx) {
+                if (phoneEntry != null) {
+                    rollback(new SmsRateLimitPermit(List.of(phoneEntry)));
+                }
+                throw ipEx;
+            }
+        }
+        return phoneEntry != null ? new SmsRateLimitPermit(List.of(phoneEntry)) : SmsRateLimitPermit.empty();
+    }
+
+    @Override
+    public void rollback(SmsRateLimitPermit permit) {
+        if (permit == null || permit.isEmpty()) {
+            return;
+        }
+        for (SmsRateLimitPermit.PermitEntry entry : permit.getEntries()) {
+            if (entry.key() != null && entry.memberId() != null) {
+                try {
+                    redisTemplate.opsForZSet().remove(entry.key(), entry.memberId());
+                } catch (Exception e) {
+                    log.warn("[RedisSmsRateLimiter] 回滚频控记录失败 (key: {}): {}", entry.key(), e.getMessage());
+                }
+            }
+        }
+    }
+
+    private SmsRateLimitPermit.PermitEntry acquireSingleKey(String rawKey,
+                                                            int perMinute,
+                                                            int perHour,
+                                                            int perDay,
+                                                            boolean ipDimension) {
+        BusinessAssert.hasText(rawKey, ipDimension ? "客户端 IP 不能为空" : "目标手机号不能为空");
 
         long now = Instant.now().toEpochMilli();
         long oneMinuteAgo = now - 60_000L;
         long oneHourAgo = now - 3_600_000L;
         long oneDayAgo = now - 86_400_000L;
 
-        String key = KEY_PREFIX + phone;
+        String key = KEY_PREFIX + rawKey;
         String memberId = now + ":" + UUID.randomUUID().toString().substring(0, 8);
 
         try {
@@ -102,14 +170,14 @@ public class RedisSmsRateLimiter implements SmsRateLimiter {
                     String.valueOf(oneMinuteAgo),
                     String.valueOf(oneHourAgo),
                     String.valueOf(oneDayAgo),
-                    String.valueOf(properties.getPerMinute()),
-                    String.valueOf(properties.getPerHour()),
-                    String.valueOf(properties.getPerDay()),
+                    String.valueOf(perMinute),
+                    String.valueOf(perHour),
+                    String.valueOf(perDay),
                     memberId
             );
 
             if (result == null || result == 1L) {
-                return;
+                return new SmsRateLimitPermit.PermitEntry(key, memberId, now);
             }
 
             if (result == -1L) {
@@ -119,10 +187,12 @@ public class RedisSmsRateLimiter implements SmsRateLimiter {
             } else if (result == -3L) {
                 throw new SmsRateLimitException("今日短信发送次数已达上限，请明天再试", 86400L);
             }
+            return null;
         } catch (SmsRateLimitException e) {
             throw e;
         } catch (Exception e) {
             log.warn("[RedisSmsRateLimiter] Redis 频控判定通信异常，降级放行: {}", e.getMessage());
+            return null;
         }
     }
 

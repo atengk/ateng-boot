@@ -170,9 +170,10 @@ public class SmsScenarioService {
      * @return 生成的验证码字符串
      */
     public String sendVerifyCode(SendVerifyCodeRequest req) {
-        log.info("[SmsScenarioService] 触发业务验证码生成与投递 -> 号码: {}, 业务类型: {}",
-                DesensitizeUtil.mobilePhone(req.getPhone()), req.getBizType());
-        return verifyCodeTemplate.generateAndSend(req.getPhone(), req.getBizType());
+        log.info("[SmsScenarioService] 触发业务验证码生成与投递 -> 号码: {}, 业务类型: {}, 命名空间: {}",
+                DesensitizeUtil.mobilePhone(req.getPhone()), req.getBizType(), req.getNamespace());
+        return verifyCodeTemplate.generateAndSend(
+                req.getPhone(), req.getBizType(), null, null, null, req.getClientIp(), req.getNamespace());
     }
 
     /**
@@ -182,9 +183,9 @@ public class SmsScenarioService {
      * @return 是否有效
      */
     public boolean checkVerifyCode(VerifyCodeCheckRequest req) {
-        log.info("[SmsScenarioService] 触发业务验证码只读预检 -> 号码: {}, 业务类型: {}",
-                DesensitizeUtil.mobilePhone(req.getPhone()), req.getBizType());
-        return verifyCodeTemplate.check(req.getPhone(), req.getCode(), req.getBizType());
+        log.info("[SmsScenarioService] 触发业务验证码只读预检 -> 号码: {}, 业务类型: {}, 命名空间: {}",
+                DesensitizeUtil.mobilePhone(req.getPhone()), req.getBizType(), req.getNamespace());
+        return verifyCodeTemplate.check(req.getNamespace(), req.getPhone(), req.getCode(), req.getBizType());
     }
 
     /**
@@ -194,9 +195,9 @@ public class SmsScenarioService {
      * @return 是否核验成功
      */
     public boolean verifyCode(VerifyCodeCheckRequest req) {
-        log.info("[SmsScenarioService] 触发业务验证码核验 -> 号码: {}, 业务类型: {}",
-                DesensitizeUtil.mobilePhone(req.getPhone()), req.getBizType());
-        return verifyCodeTemplate.verify(req.getPhone(), req.getCode(), req.getBizType());
+        log.info("[SmsScenarioService] 触发业务验证码核验 -> 号码: {}, 业务类型: {}, 命名空间: {}",
+                DesensitizeUtil.mobilePhone(req.getPhone()), req.getBizType(), req.getNamespace());
+        return verifyCodeTemplate.verify(req.getNamespace(), req.getPhone(), req.getCode(), req.getBizType());
     }
 
     /**
@@ -205,9 +206,9 @@ public class SmsScenarioService {
      * @param req 作废请求
      */
     public void invalidateVerifyCode(VerifyCodeInvalidateRequest req) {
-        log.info("[SmsScenarioService] 触发业务验证码主动作废 -> 号码: {}, 业务类型: {}",
-                DesensitizeUtil.mobilePhone(req.getPhone()), req.getBizType());
-        verifyCodeTemplate.invalidate(req.getPhone(), req.getBizType());
+        log.info("[SmsScenarioService] 触发业务验证码主动作废 -> 号码: {}, 业务类型: {}, 命名空间: {}",
+                DesensitizeUtil.mobilePhone(req.getPhone()), req.getBizType(), req.getNamespace());
+        verifyCodeTemplate.invalidate(req.getNamespace(), req.getPhone(), req.getBizType());
     }
 
     /**
