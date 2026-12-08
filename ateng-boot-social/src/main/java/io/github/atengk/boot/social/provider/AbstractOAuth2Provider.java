@@ -116,6 +116,34 @@ public abstract class AbstractOAuth2Provider implements SocialOAuthProvider {
     }
 
     /**
+     * 解析授权阶段实际生效的协议级回调地址（优先单次覆写 {@code context.callbackRedirectUri}，回退应用静态 {@code config.redirectUri}）
+     *
+     * @param config  应用配置
+     * @param context 授权上下文
+     * @return 去首尾空白后的协议级回调地址；若两者均为空或空白则返回 null
+     */
+    protected String resolveCallbackRedirectUri(SocialAppConfig config, SocialAuthorizeContext context) {
+        String override = context != null ? context.getCallbackRedirectUri() : null;
+        String fallback = config != null ? config.getRedirectUri() : null;
+        String resolved = firstNonBlank(override, fallback);
+        return resolved != null ? resolved.trim() : null;
+    }
+
+    /**
+     * 解析换码阶段实际生效的协议级回调地址（优先从服务端防伪 State 还原后的覆写值，回退应用静态 {@code config.redirectUri}）
+     *
+     * @param config  应用配置
+     * @param context 换码上下文
+     * @return 去首尾空白后的协议级回调地址；若两者均为空或空白则返回 null
+     */
+    protected String resolveCallbackRedirectUri(SocialAppConfig config, SocialExchangeContext context) {
+        String override = context != null ? context.resolveCallbackRedirectUri() : null;
+        String fallback = config != null ? config.getRedirectUri() : null;
+        String resolved = firstNonBlank(override, fallback);
+        return resolved != null ? resolved.trim() : null;
+    }
+
+    /**
      * 前置校验客户端标识不能为空
      *
      * @param config    应用配置

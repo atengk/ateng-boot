@@ -253,6 +253,53 @@ class DomesticProvidersEndToEndTemplateTest {
                 .isInstanceOf(SocialAuthException.class);
     }
 
+    @Test
+    @DisplayName("SocialAuthTemplate 端到端校验企微、钉钉、飞书与微信开放平台 callbackRedirectUri 覆写及回放")
+    void testDomesticProvidersCallbackRedirectUriOverrideAndReplay() throws InterruptedException {
+        String wecomOverride = "https://app.example.com/portal/cb/wecom";
+        String wecomUrl = template.getAuthorizeUrl("wecom_app", StateContext.builder()
+                .callbackRedirectUri(wecomOverride)
+                .build());
+        assertThat(wecomUrl).contains("redirect_uri=" + wecomOverride);
+
+        String dtOverride = "https://app.example.com/portal/cb/dingtalk";
+        String dtUrl = template.getAuthorizeUrl("dingtalk_app", StateContext.builder()
+                .callbackRedirectUri(dtOverride)
+                .build());
+        assertThat(dtUrl).contains("redirect_uri=" + dtOverride);
+
+        String wxOverride = "https://app.example.com/portal/cb/wechat";
+        String wxUrl = template.getAuthorizeUrl("wechat_open_app", StateContext.builder()
+                .callbackRedirectUri(wxOverride)
+                .build());
+        assertThat(wxUrl).contains("redirect_uri=" + wxOverride);
+
+        String fsOverride = "https://app.example.com/portal/cb/feishu";
+        String fsUrl = template.getAuthorizeUrl("feishu_app", StateContext.builder()
+                .callbackRedirectUri(fsOverride)
+                .redirectUrl("/feishu/home")
+                .build());
+        assertThat(fsUrl).contains("redirect_uri=" + fsOverride);
+        String fsState = extractQueryParam(fsUrl, "state");
+
+        mockWebServer.enqueue(new MockResponse().setResponseCode(200)
+                .setHeader(HttpHeaders.CONTENT_TYPE, MediaType.APPLICATION_JSON_VALUE)
+                .setBody("{\"code\":0,\"access_token\":\"fs_ov_t\",\"expires_in\":7200}"));
+        mockWebServer.enqueue(new MockResponse().setResponseCode(200)
+                .setHeader(HttpHeaders.CONTENT_TYPE, MediaType.APPLICATION_JSON_VALUE)
+                .setBody("{\"code\":0,\"data\":{\"union_id\":\"fs_ov_u\",\"open_id\":\"fs_ov_o\",\"tenant_key\":\"tk_ov\"}}"));
+
+        SocialExchangeResult fsResult = template.exchangeUser("feishu_app",
+                SocialCallback.builder().code("fs_ov_code").state(fsState).build());
+        assertThat(fsResult.getStateContext().getCallbackRedirectUri()).isEqualTo(fsOverride);
+        assertThat(fsResult.getStateContext().getRedirectUrl()).isEqualTo("/feishu/home");
+
+        RecordedRequest fsTokenReq = mockWebServer.takeRequest();
+        Map<String, Object> tokenPayload = JsonUtil.parseObject(
+                fsTokenReq.getBody().readUtf8(), new TypeReference<Map<String, Object>>() {});
+        assertThat(tokenPayload.get("redirect_uri")).isEqualTo(fsOverride);
+    }
+
     private static String extractQueryParam(String url, String paramName) {
         if (url == null || url.isBlank()) {
             return null;

@@ -47,6 +47,11 @@ public class SocialAuthorizeContext {
     private String nonce;
 
     /**
+     * 按次覆写应用配置的 OAuth2 / OIDC 协议级绝对回调地址（可选，为空时回退应用静态 redirectUri）
+     */
+    private String callbackRedirectUri;
+
+    /**
      * 扩展参数字典
      */
     @Builder.Default

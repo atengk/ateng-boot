@@ -39,9 +39,17 @@ public class SampleSocialScenarioService {
     private final SampleSocialAppConfigProvider dynamicConfigProvider;
 
     public String generateAuthorizeUrl(String appKey, String redirectUrl, String tenantId) {
+        return generateAuthorizeUrl(appKey, redirectUrl, tenantId, null);
+    }
+
+    public String generateAuthorizeUrl(String appKey,
+                                       String redirectUrl,
+                                       String tenantId,
+                                       String callbackRedirectUri) {
         StateContext context = StateContext.builder()
                 .redirectUrl(redirectUrl)
                 .tenantId(tenantId)
+                .callbackRedirectUri(callbackRedirectUri)
                 .build();
         return socialAuthTemplate.getAuthorizeUrl(appKey, context);
     }

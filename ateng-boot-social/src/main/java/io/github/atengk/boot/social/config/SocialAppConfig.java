@@ -48,7 +48,7 @@ public class SocialAppConfig implements Serializable {
     private String clientSecret;
 
     /**
-     * OAuth2 / OIDC 授权回调地址
+     * OAuth2 / OIDC 默认静态授权回调地址（单次请求传入 {@code StateContext.callbackRedirectUri} 时可按次覆写）
      */
     private String redirectUri;
 
@@ -69,7 +69,7 @@ public class SocialAppConfig implements Serializable {
     private boolean ignoreCheckState;
 
     /**
-     * 是否忽略校验 redirectUri（为空或直传场景适用）
+     * 是否忽略校验静态 redirectUri（仅限直传场景配置标识，绝不豁免 {@code callbackRedirectUri} 的安全校验）
      */
     private boolean ignoreCheckRedirectUri;
 

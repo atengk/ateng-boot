@@ -181,4 +181,87 @@ class GithubAndGiteeProviderTest {
         assertThat(refreshed.getAccessToken()).isEqualTo("ge_tok_new");
         assertThat(refreshed.getRefreshToken()).isEqualTo("ge_ref_new");
     }
+
+    @Test
+    @DisplayName("GitHub 与 Gitee 支持 callbackRedirectUri 按次覆写并在换码阶段一致回放")
+    void testGithubAndGiteeCallbackRedirectUriOverrideAndReplay() throws InterruptedException {
+        SocialAppConfig githubConfig = SocialAppConfig.builder()
+                .appKey("github_app")
+                .provider("GITHUB")
+                .clientId("gh_cid")
+                .clientSecret("gh_csec")
+                .redirectUri("https://static.example.com/cb/github")
+                .github(GithubAppConfig.builder().fetchEmails(false).build())
+                .build();
+        String ghOverride = "https://spa-a.example.com/cb/github";
+
+        assertThat(githubProvider.buildAuthorizeUrl(githubConfig,
+                SocialAuthorizeContext.builder().appKey("github_app").state("s1").build()))
+                .contains("redirect_uri=https://static.example.com/cb/github");
+        assertThat(githubProvider.buildAuthorizeUrl(githubConfig,
+                SocialAuthorizeContext.builder()
+                        .appKey("github_app").state("s1")
+                        .callbackRedirectUri(ghOverride)
+                        .build()))
+                .contains("redirect_uri=" + ghOverride)
+                .doesNotContain("static.example.com");
+
+        mockWebServer.enqueue(new MockResponse().setResponseCode(200)
+                .setHeader(HttpHeaders.CONTENT_TYPE, MediaType.APPLICATION_JSON_VALUE)
+                .setBody("{\"access_token\":\"gh_tok_ov\",\"token_type\":\"bearer\"}"));
+        mockWebServer.enqueue(new MockResponse().setResponseCode(200)
+                .setHeader(HttpHeaders.CONTENT_TYPE, MediaType.APPLICATION_JSON_VALUE)
+                .setBody("{\"id\":2001,\"login\":\"gh_ov\"}"));
+
+        SocialUser ghUser = githubProvider.exchangeUser(githubConfig,
+                SocialCallback.builder().code("gh_c_ov").state("s1").build(),
+                SocialExchangeContext.builder()
+                        .appKey("github_app")
+                        .stateContext(StateContext.builder().callbackRedirectUri(ghOverride).build())
+                        .build());
+        assertThat(ghUser.getProviderUserId()).isEqualTo("2001");
+
+        RecordedRequest ghTokenReq = mockWebServer.takeRequest();
+        assertThat(ghTokenReq.getBody().readUtf8())
+                .contains("redirect_uri=https%3A%2F%2Fspa-a.example.com%2Fcb%2Fgithub");
+        mockWebServer.takeRequest();
+
+        SocialAppConfig giteeConfig = SocialAppConfig.builder()
+                .appKey("gitee_app")
+                .provider("GITEE")
+                .clientId("ge_cid")
+                .clientSecret("ge_csec")
+                .redirectUri("https://static.example.com/cb/gitee")
+                .gitee(GiteeAppConfig.builder().fetchEmails(false).build())
+                .build();
+        String geOverride = "https://spa-b.example.com/cb/gitee";
+
+        assertThat(giteeProvider.buildAuthorizeUrl(giteeConfig,
+                SocialAuthorizeContext.builder()
+                        .appKey("gitee_app").state("s2")
+                        .callbackRedirectUri(geOverride)
+                        .build()))
+                .contains("redirect_uri=" + geOverride)
+                .doesNotContain("static.example.com");
+
+        mockWebServer.enqueue(new MockResponse().setResponseCode(200)
+                .setHeader(HttpHeaders.CONTENT_TYPE, MediaType.APPLICATION_JSON_VALUE)
+                .setBody("{\"access_token\":\"ge_tok_ov\",\"expires_in\":86400}"));
+        mockWebServer.enqueue(new MockResponse().setResponseCode(200)
+                .setHeader(HttpHeaders.CONTENT_TYPE, MediaType.APPLICATION_JSON_VALUE)
+                .setBody("{\"id\":3001,\"login\":\"ge_ov\"}"));
+
+        SocialUser geUser = giteeProvider.exchangeUser(giteeConfig,
+                SocialCallback.builder().code("ge_c_ov").state("s2").build(),
+                SocialExchangeContext.builder()
+                        .appKey("gitee_app")
+                        .callbackRedirectUri(geOverride)
+                        .build());
+        assertThat(geUser.getProviderUserId()).isEqualTo("3001");
+
+        RecordedRequest geTokenReq = mockWebServer.takeRequest();
+        assertThat(geTokenReq.getBody().readUtf8())
+                .contains("redirect_uri=https%3A%2F%2Fspa-b.example.com%2Fcb%2Fgitee");
+        mockWebServer.takeRequest();
+    }
 }

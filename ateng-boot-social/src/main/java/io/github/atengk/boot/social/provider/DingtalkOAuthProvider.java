@@ -51,7 +51,7 @@ public class DingtalkOAuthProvider extends AbstractOAuth2Provider {
                 ? DEFAULT_CORP_SCOPES : DEFAULT_SCOPES;
 
         Map<String, String> params = new LinkedHashMap<>();
-        params.put("redirect_uri", config.getRedirectUri());
+        params.put("redirect_uri", resolveCallbackRedirectUri(config, context));
         params.put("response_type", "code");
         params.put("client_id", clientId);
         params.put("scope", resolveScopes(config, " ", defaultScopes));

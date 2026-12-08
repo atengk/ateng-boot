@@ -28,19 +28,21 @@ public class SocialExchangeController {
     private final SampleSocialScenarioService scenarioService;
 
     /**
-     * 渲染第三方平台授权跳转地址（附带 256-bit 防伪 State、可选 PKCE S256 与 OIDC nonce）
+     * 渲染第三方平台授权跳转地址（附带 256-bit 防伪 State、可选 PKCE S256、OIDC nonce 与按次覆写 callbackRedirectUri）
      *
-     * @param appKey      社交应用标识
-     * @param redirectUrl 业务回跳深链地址（受 allowed-redirect-domains 白名单守护）
-     * @param tenantId    可选租户标识
+     * @param appKey              社交应用标识
+     * @param redirectUrl         业务回跳深链地址（允许站内相对路径，绝对 URL 受白名单守护）
+     * @param tenantId            可选租户标识
+     * @param callbackRedirectUri 按次覆写的协议级绝对回调地址（可选；须命中 allowed-redirect-domains 白名单）
      * @return 授权跳转 URL
      */
     @GetMapping("/render/{appKey}")
     public Result<String> renderAuthorizeUrl(
             @PathVariable("appKey") String appKey,
             @RequestParam(value = "redirectUrl", required = false) String redirectUrl,
-            @RequestParam(value = "tenantId", required = false) String tenantId) {
-        return Result.success(scenarioService.generateAuthorizeUrl(appKey, redirectUrl, tenantId));
+            @RequestParam(value = "tenantId", required = false) String tenantId,
+            @RequestParam(value = "callbackRedirectUri", required = false) String callbackRedirectUri) {
+        return Result.success(scenarioService.generateAuthorizeUrl(appKey, redirectUrl, tenantId, callbackRedirectUri));
     }
 
     /**

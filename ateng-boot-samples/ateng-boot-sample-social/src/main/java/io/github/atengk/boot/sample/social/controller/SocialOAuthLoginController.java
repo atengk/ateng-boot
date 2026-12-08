@@ -34,17 +34,19 @@ public class SocialOAuthLoginController {
     /**
      * 生成授权跳转 URL 并执行开放重定向白名单拦截校验（非法域名抛出 7008）
      *
-     * @param appKey      社交应用标识
-     * @param redirectUrl 业务跳转地址
-     * @param tenantId    可选租户标识
+     * @param appKey              社交应用标识
+     * @param redirectUrl         业务跳转深链地址
+     * @param tenantId            可选租户标识
+     * @param callbackRedirectUri 按次覆写的协议级绝对回调地址（可选）
      * @return 授权跳转 URL
      */
     @GetMapping("/render/{appKey}")
     public Result<String> renderAuthorizeUrl(
             @PathVariable("appKey") String appKey,
             @RequestParam(value = "redirectUrl", required = false) String redirectUrl,
-            @RequestParam(value = "tenantId", required = false) String tenantId) {
-        return Result.success(scenarioService.generateAuthorizeUrl(appKey, redirectUrl, tenantId));
+            @RequestParam(value = "tenantId", required = false) String tenantId,
+            @RequestParam(value = "callbackRedirectUri", required = false) String callbackRedirectUri) {
+        return Result.success(scenarioService.generateAuthorizeUrl(appKey, redirectUrl, tenantId, callbackRedirectUri));
     }
 
     /**

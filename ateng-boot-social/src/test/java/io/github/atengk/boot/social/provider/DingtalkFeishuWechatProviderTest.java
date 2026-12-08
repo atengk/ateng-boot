@@ -243,4 +243,75 @@ class DingtalkFeishuWechatProviderTest {
                 SocialCallback.builder().code("c").build(), null))
                 .isInstanceOf(SocialAuthException.class);
     }
+
+    @Test
+    @DisplayName("钉钉、飞书与微信开放平台支持 callbackRedirectUri 按次覆写并在飞书换码阶段一致回放")
+    void testCallbackRedirectUriOverrideAndFeishuReplay() throws InterruptedException {
+        SocialAppConfig dtConfig = SocialAppConfig.builder()
+                .appKey("dt_app")
+                .provider("DINGTALK")
+                .clientId("dt_cid")
+                .clientSecret("dt_csec")
+                .redirectUri("https://static.example.com/cb/dt")
+                .build();
+        assertThat(dingtalkProvider.buildAuthorizeUrl(dtConfig,
+                SocialAuthorizeContext.builder().appKey("dt_app").state("s1").build()))
+                .contains("redirect_uri=https://static.example.com/cb/dt");
+        assertThat(dingtalkProvider.buildAuthorizeUrl(dtConfig,
+                SocialAuthorizeContext.builder()
+                        .appKey("dt_app").state("s1")
+                        .callbackRedirectUri("https://tenant-a.example.com/cb/dt")
+                        .build()))
+                .contains("redirect_uri=https://tenant-a.example.com/cb/dt")
+                .doesNotContain("static.example.com");
+
+        SocialAppConfig wxConfig = SocialAppConfig.builder()
+                .appKey("wx_app")
+                .provider("WECHAT_OPEN")
+                .clientId("wx_cid")
+                .clientSecret("wx_csec")
+                .redirectUri("https://static.example.com/cb/wx")
+                .build();
+        assertThat(wechatOpenProvider.buildAuthorizeUrl(wxConfig,
+                SocialAuthorizeContext.builder()
+                        .appKey("wx_app").state("s2")
+                        .callbackRedirectUri("https://tenant-a.example.com/cb/wx")
+                        .build()))
+                .contains("redirect_uri=https://tenant-a.example.com/cb/wx")
+                .doesNotContain("static.example.com");
+
+        SocialAppConfig fsConfig = SocialAppConfig.builder()
+                .appKey("fs_app")
+                .provider("FEISHU")
+                .clientId("fs_cid")
+                .clientSecret("fs_csec")
+                .redirectUri("https://static.example.com/cb/feishu")
+                .build();
+        String fsOverrideUri = "https://tenant-a.example.com/cb/feishu";
+        assertThat(feishuProvider.buildAuthorizeUrl(fsConfig,
+                SocialAuthorizeContext.builder()
+                        .appKey("fs_app").state("s3")
+                        .callbackRedirectUri(fsOverrideUri)
+                        .build()))
+                .contains("redirect_uri=" + fsOverrideUri);
+
+        mockWebServer.enqueue(new MockResponse().setResponseCode(200)
+                .setHeader(HttpHeaders.CONTENT_TYPE, MediaType.APPLICATION_JSON_VALUE)
+                .setBody("{\"code\":0,\"access_token\":\"fs_tok_ov\",\"expires_in\":7200}"));
+        mockWebServer.enqueue(new MockResponse().setResponseCode(200)
+                .setHeader(HttpHeaders.CONTENT_TYPE, MediaType.APPLICATION_JSON_VALUE)
+                .setBody("{\"code\":0,\"data\":{\"union_id\":\"fs_u_ov\",\"open_id\":\"fs_o_ov\",\"tenant_key\":\"tk_1\"}}"));
+
+        SocialUser fsUser = feishuProvider.exchangeUser(fsConfig,
+                SocialCallback.builder().code("fs_code_ov").state("s3").build(),
+                SocialExchangeContext.builder()
+                        .appKey("fs_app")
+                        .stateContext(StateContext.builder().callbackRedirectUri(fsOverrideUri).build())
+                        .build());
+        assertThat(fsUser.getProviderUserId()).isEqualTo("fs_u_ov");
+
+        RecordedRequest tokenReq = mockWebServer.takeRequest();
+        assertThat(tokenReq.getBody().readUtf8()).contains("\"redirect_uri\":\"" + fsOverrideUri + "\"");
+        mockWebServer.takeRequest();
+    }
 }

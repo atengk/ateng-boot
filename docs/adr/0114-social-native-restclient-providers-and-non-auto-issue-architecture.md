@@ -201,3 +201,15 @@ flowchart TB
   3. `SocialAccountBindController`：演示两阶段 `bindTicket` 绑定防重放、个人中心直绑、跨号冲突防卫（`7007`）、`canUnbind` 孤儿账号防卫与已绑定列表多 `loginType` 查询；
   4. `SocialCustomProviderController`：演示通过自定义 `SocialOAuthProvider` Bean 扩展微信小程序 `directLogin` / `directExchangeUser`、微信快照虚拟号拦截（`7009`）与 `SocialAppConfigProvider` 多租户动态切源及代理超时热更新。
 - **文档与测试闭环**：实施阶段将依先 Sample 全绿实测再 1:1 逆向提取更新 `ateng-boot-social/README.md`（5D 生产标准）与 `ateng-boot-sample-social/README.md`（四段式体验卡），并通过阶梯二定向测试及 `/code-review` 双轴准出门禁。
+
+---
+
+## 5. 演进注记 (Incremental Addendum — #1217)
+
+针对多前端入口、多域名 SPA 与多租户自定义域名共用单一 `appKey` 场景（详见 Issue [`#1217`](https://github.com/atengk/ateng-boot/issues/1217)），在保持 100% 向后兼容的前提下增量补充协议级 `callbackRedirectUri` 按次覆写与一致回放机制：
+
+1. **语义隔离与防伪固化**：严格区分站内业务深链 `StateContext.redirectUrl`（允许单斜杠相对路径，绝不发往第三方 IdP）与协议级 `StateContext.callbackRedirectUri`；后者经校验后持久化于防伪 `StateContext`，并在换码（`exchangeUser` / `doBindDirect`）阶段仅从服务端消费的 `StateContext` 还原并按 RFC 6749 §4.1.3 回放至全部 7 个内置适配器（其中 `Feishu`、`Gitee`、`GitHub`、`OIDC` 在换码请求同步回放一致的 `redirect_uri`），严禁信任回调请求侧额外传入的覆写参数。
+2. **RFC 6749 §3.1.2 绝对地址边界**：`SocialRedirectUriValidator.validateAbsoluteCallbackUri` 对空值 Fail-Fast 抛出 `7008`，同时拒绝控制字符/CRLF、危险伪协议、`//` 与单斜杠相对路径、非 `http(s)` 协议、`userinfo` 与 `#fragment`；`ignoreCheckRedirectUri` 历史字段绝不豁免上述安全校验。
+3. **双层白名单安全权衡（Template 弹性放行 vs 内置 Controller Fail-Closed）**：
+   - **`SocialAuthTemplate` 编程层**：复用 `ateng.boot.social.allowed-redirect-domains`，非空时强校，为空时放行，避免阻断由数据库驱动动态域名、无法在 YAML 静态穷举的多租户 SaaS 接入；
+   - **内置公网端点 `SocialAuthController#renderAuthorizeUrl`**：当未鉴权的 HTTP 请求传入非空 `callbackRedirectUri` 时，强制要求 `allowed-redirect-domains` 至少包含一个非空白域名条目，否则直接抛出 `7008`（Fail-Closed），从架构上杜绝运维忘配白名单时公网接口沦为任意 `redirect_uri` 注入面。

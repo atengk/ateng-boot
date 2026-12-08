@@ -13,9 +13,9 @@ import java.util.Map;
 /**
  * OAuth2 / OIDC 防伪 State 服务端防篡改上下文载荷
  * <p>
- * 单条状态记录同时内聚归属 {@code appKey}、多租户标识、前端安全回跳地址、
- * OAuth 2.1 PKCE {@code codeVerifier}、OIDC {@code nonce} 及自定义扩展参数，
- * 并在回调换码前执行一次性原子消费与归属核验。
+ * 单条状态记录同时内聚归属 {@code appKey}、多租户标识、前端安全回跳地址（{@code redirectUrl}）、
+ * 协议级按次覆写回调地址（{@code callbackRedirectUri}）、OAuth 2.1 PKCE {@code codeVerifier}、OIDC {@code nonce}
+ * 及自定义扩展参数，并在回调换码前执行一次性原子消费与归属核验。
  * </p>
  *
  * @author Ateng
@@ -40,9 +40,14 @@ public class StateContext implements Serializable {
     private String tenantId;
 
     /**
-     * 业务登录授权完成后的前端重定向 Deep-Link 地址
+     * 业务登录授权完成后的前端重定向 Deep-Link 地址（允许站内单斜杠相对路径，绝不发往第三方平台）
      */
     private String redirectUrl;
+
+    /**
+     * 按次覆写应用配置 {@code redirectUri} 的 OAuth2 / OIDC 协议级绝对回调地址（可选；随 State 服务端固化并在换码阶段一致回放）
+     */
+    private String callbackRedirectUri;
 
     /**
      * OAuth 2.1 PKCE 原始校验码（随 State 单次原子消费销毁）

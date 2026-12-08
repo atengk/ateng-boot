@@ -100,7 +100,7 @@ public class OidcOAuthProvider extends AbstractOAuth2Provider {
         Map<String, String> params = new LinkedHashMap<>();
         params.put("response_type", "code");
         params.put("client_id", clientId);
-        params.put("redirect_uri", config.getRedirectUri());
+        params.put("redirect_uri", resolveCallbackRedirectUri(config, context));
         params.put("scope", resolveScopes(config, " ", DEFAULT_SCOPES));
         if (context != null && hasText(context.getState())) {
             params.put("state", context.getState());
@@ -131,8 +131,9 @@ public class OidcOAuthProvider extends AbstractOAuth2Provider {
         if (hasText(config.getClientSecret())) {
             form.put("client_secret", config.getClientSecret());
         }
-        if (hasText(config.getRedirectUri())) {
-            form.put("redirect_uri", config.getRedirectUri());
+        String callbackRedirectUri = resolveCallbackRedirectUri(config, context);
+        if (hasText(callbackRedirectUri)) {
+            form.put("redirect_uri", callbackRedirectUri);
         }
         if (isPkceEnabled(config) && context != null) {
             String codeVerifier = context.resolveCodeVerifier();

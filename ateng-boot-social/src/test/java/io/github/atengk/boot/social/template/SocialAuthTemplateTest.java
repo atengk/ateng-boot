@@ -7,6 +7,7 @@ import io.github.atengk.boot.social.config.SocialAppConfig;
 import io.github.atengk.boot.social.event.SocialAuthenticatedEvent;
 import io.github.atengk.boot.social.event.SocialBoundEvent;
 import io.github.atengk.boot.social.exception.SocialAlreadyBoundException;
+import io.github.atengk.boot.social.exception.SocialRedirectUriInvalidException;
 import io.github.atengk.boot.social.exception.SocialSnapshotUserException;
 import io.github.atengk.boot.social.exception.SocialStateExpiredException;
 import io.github.atengk.boot.social.exception.SocialUnbindRejectedException;
@@ -38,6 +39,7 @@ import io.github.atengk.boot.social.ticket.BindTicketStore;
 import io.github.atengk.boot.social.ticket.InMemoryBindTicketStore;
 import okhttp3.mockwebserver.MockResponse;
 import okhttp3.mockwebserver.MockWebServer;
+import okhttp3.mockwebserver.RecordedRequest;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
@@ -53,6 +55,7 @@ import java.io.IOException;
 import java.net.URI;
 import java.time.Duration;
 import java.util.List;
+import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -60,6 +63,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -335,6 +339,123 @@ class SocialAuthTemplateTest {
 
         assertThat(template.unregisterProvider("MINI_CUSTOM")).isTrue();
         assertThat(template.getRegisteredProviderTypes()).doesNotContain("MINI_CUSTOM");
+    }
+
+    @Test
+    @DisplayName("callbackRedirectUri 与相对路径 redirectUrl 共存，并在 exchangeUser 与 bindDirect 中一致回放防回调篡改")
+    void testCallbackRedirectUriOverrideExchangeAndBindDirectReplay() throws InterruptedException {
+        SocialAuthTemplate template = buildTemplate(new NoopSocialSessionManager());
+        String overrideUri = "https://tenant-spa.example.com/oauth/github/cb";
+
+        // 1. 允许相对路径 redirectUrl (/workspace/home) 与带空白绝对 callbackRedirectUri 共存
+        String authUrl = template.getAuthorizeUrl("github_app", StateContext.builder()
+                .redirectUrl("/workspace/home")
+                .callbackRedirectUri("  " + overrideUri + "  ")
+                .tenantId("t_multi_origin")
+                .build());
+        assertThat(authUrl)
+                .contains("redirect_uri=" + overrideUri)
+                .doesNotContain("example.com/cb/github");
+
+        String state = extractQueryParam(authUrl, "state");
+        StateContext stored = stateStore.get(state);
+        assertThat(stored).isNotNull();
+        assertThat(stored.getRedirectUrl()).isEqualTo("/workspace/home");
+        assertThat(stored.getCallbackRedirectUri()).isEqualTo(overrideUri);
+
+        // 2. exchangeUser 阶段：即使回调参数额外注入恶意 redirect_uri，仍严格回放服务端 State 中固化的值
+        mockWebServer.enqueue(new MockResponse().setResponseCode(200)
+                .setHeader(HttpHeaders.CONTENT_TYPE, MediaType.APPLICATION_JSON_VALUE)
+                .setBody("{\"access_token\":\"gh_tok_ov\",\"token_type\":\"bearer\"}"));
+        mockWebServer.enqueue(new MockResponse().setResponseCode(200)
+                .setHeader(HttpHeaders.CONTENT_TYPE, MediaType.APPLICATION_JSON_VALUE)
+                .setBody("{\"id\":7001,\"login\":\"ov_user\"}"));
+        mockWebServer.enqueue(new MockResponse().setResponseCode(200)
+                .setHeader(HttpHeaders.CONTENT_TYPE, MediaType.APPLICATION_JSON_VALUE)
+                .setBody("[]"));
+
+        SocialExchangeResult exchangeResult = template.exchangeUser("github_app", SocialCallback.builder()
+                .code("gh_ov_code")
+                .state(state)
+                .extraParams(Map.of("redirect_uri", "https://attacker.evil.com/steal"))
+                .build());
+        assertThat(exchangeResult.getStateContext().getRedirectUrl()).isEqualTo("/workspace/home");
+        assertThat(exchangeResult.getStateContext().getCallbackRedirectUri()).isEqualTo(overrideUri);
+
+        RecordedRequest exchangeTokenReq = mockWebServer.takeRequest();
+        assertThat(exchangeTokenReq.getBody().readUtf8())
+                .contains("redirect_uri=https%3A%2F%2Ftenant-spa.example.com%2Foauth%2Fgithub%2Fcb")
+                .doesNotContain("attacker.evil.com");
+        mockWebServer.takeRequest();
+        mockWebServer.takeRequest();
+
+        // 3. 个人中心 bindDirect (checkState=true) 同样从 StateContext 回放 callbackRedirectUri，且静态配置为空时也生效
+        properties.getApps().get("github_app").setRedirectUri(null);
+        String bindAuthUrl = template.getAuthorizeUrl("github_app", StateContext.builder()
+                .callbackRedirectUri(overrideUri)
+                .build());
+        String bindState = extractQueryParam(bindAuthUrl, "state");
+
+        mockWebServer.enqueue(new MockResponse().setResponseCode(200)
+                .setHeader(HttpHeaders.CONTENT_TYPE, MediaType.APPLICATION_JSON_VALUE)
+                .setBody("{\"access_token\":\"gh_tok_bind\",\"token_type\":\"bearer\"}"));
+        mockWebServer.enqueue(new MockResponse().setResponseCode(200)
+                .setHeader(HttpHeaders.CONTENT_TYPE, MediaType.APPLICATION_JSON_VALUE)
+                .setBody("{\"id\":7002,\"login\":\"bind_ov_user\"}"));
+        mockWebServer.enqueue(new MockResponse().setResponseCode(200)
+                .setHeader(HttpHeaders.CONTENT_TYPE, MediaType.APPLICATION_JSON_VALUE)
+                .setBody("[]"));
+        when(userDetailsService.loadUserIdBySocialUser(eq("github_app"), any(SocialUser.class))).thenReturn(null);
+
+        SocialUser boundUser = template.bindDirect("user_100", "github_app",
+                SocialCallback.builder().code("gh_bind_code").state(bindState).build());
+        assertThat(boundUser.getProviderUserId()).isEqualTo("7002");
+
+        RecordedRequest bindTokenReq = mockWebServer.takeRequest();
+        assertThat(bindTokenReq.getBody().readUtf8())
+                .contains("redirect_uri=https%3A%2F%2Ftenant-spa.example.com%2Foauth%2Fgithub%2Fcb");
+    }
+
+    @Test
+    @DisplayName("非法 callbackRedirectUri 在生成 State 前即抛出 7008（不受 ignoreCheckRedirectUri 豁免），空白名单时模板编程层放行")
+    void testInvalidCallbackRedirectUriBeforeStateAndDynamicWhitelistPolicy() {
+        SocialStateStore spyStateStore = spy(new InMemorySocialStateStore());
+        properties.getApps().get("github_app").setIgnoreCheckRedirectUri(true);
+
+        StaticListableBeanFactory bf = new StaticListableBeanFactory();
+        bf.addBean("userDetailsService", userDetailsService);
+        SocialAuthTemplate template = new SocialAuthTemplate(
+                new SocialAppFactory(properties, bf.getBeanProvider(io.github.atengk.boot.social.spi.SocialAppConfigProvider.class), httpClient),
+                providerRegistry,
+                spyStateStore,
+                bindTicketStore,
+                bf.getBeanProvider(SocialUserDetailsService.class),
+                new NoopSocialSessionManager(),
+                properties,
+                eventPublisher
+        );
+
+        for (String invalidUri : List.of(
+                "/relative/callback",
+                "https://sub.example.com/cb#frag",
+                "https://trusted.example.com@evil.com/cb",
+                "https://evil.org/cb",
+                "https://example.com/cb\r\nHeader:1"
+        )) {
+            assertThatThrownBy(() -> template.getAuthorizeUrl("github_app",
+                    StateContext.builder().callbackRedirectUri(invalidUri).build()))
+                    .isInstanceOf(SocialRedirectUriInvalidException.class)
+                    .satisfies(ex -> assertThat(((SocialRedirectUriInvalidException) ex).getResultCode())
+                            .isEqualTo(SocialResultCode.SOCIAL_REDIRECT_URI_INVALID));
+        }
+        verify(spyStateStore, never()).generateState(any(), any());
+
+        // 空白名单下，编程直调 SocialAuthTemplate 允许动态多租户合法绝对 callbackRedirectUri
+        properties.setAllowedRedirectDomains(List.of());
+        String dynamicSaasUrl = template.getAuthorizeUrl("github_app", StateContext.builder()
+                .callbackRedirectUri("https://custom-tenant.saas-cloud.io/oauth/cb")
+                .build());
+        assertThat(dynamicSaasUrl).contains("redirect_uri=https://custom-tenant.saas-cloud.io/oauth/cb");
     }
 
     private static String extractQueryParam(String url, String name) {

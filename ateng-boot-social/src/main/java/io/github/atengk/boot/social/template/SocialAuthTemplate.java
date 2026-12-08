@@ -170,6 +170,14 @@ public class SocialAuthTemplate implements ApplicationEventPublisherAware {
             SocialRedirectUriValidator.validate(redirectUrl, properties.getAllowedRedirectDomains());
         }
 
+        String rawCallbackRedirectUri = context != null ? context.getCallbackRedirectUri() : null;
+        String callbackRedirectUri = null;
+        if (hasText(rawCallbackRedirectUri)) {
+            callbackRedirectUri = rawCallbackRedirectUri.trim();
+            SocialRedirectUriValidator.validateAbsoluteCallbackUri(
+                    callbackRedirectUri, properties.getAllowedRedirectDomains());
+        }
+
         String tenantId = context != null && hasText(context.getTenantId())
                 ? context.getTenantId()
                 : (hasText(TenantContextHolder.getTenantId()) ? TenantContextHolder.getTenantId() : null);
@@ -187,6 +195,7 @@ public class SocialAuthTemplate implements ApplicationEventPublisherAware {
                 .appKey(appKey)
                 .tenantId(tenantId)
                 .redirectUrl(redirectUrl)
+                .callbackRedirectUri(callbackRedirectUri)
                 .codeVerifier(codeVerifier)
                 .nonce(nonce)
                 .extraParams(context != null && context.getExtraParams() != null
@@ -204,6 +213,7 @@ public class SocialAuthTemplate implements ApplicationEventPublisherAware {
                 .codeVerifier(codeVerifier)
                 .codeChallenge(codeChallenge)
                 .nonce(nonce)
+                .callbackRedirectUri(callbackRedirectUri)
                 .extraParams(effectiveContext.getExtraParams())
                 .build();
 
@@ -239,6 +249,7 @@ public class SocialAuthTemplate implements ApplicationEventPublisherAware {
         SocialExchangeContext exchangeContext = SocialExchangeContext.builder()
                 .appKey(appKey)
                 .stateContext(consumedContext)
+                .callbackRedirectUri(consumedContext != null ? consumedContext.getCallbackRedirectUri() : null)
                 .build();
 
         SocialUser socialUser = provider.exchangeUser(appConfig, callback, exchangeContext);
@@ -505,6 +516,7 @@ public class SocialAuthTemplate implements ApplicationEventPublisherAware {
             SocialExchangeContext exchangeContext = SocialExchangeContext.builder()
                     .appKey(appKey)
                     .stateContext(consumedContext)
+                    .callbackRedirectUri(consumedContext != null ? consumedContext.getCallbackRedirectUri() : null)
                     .build();
             socialUser = provider.exchangeUser(appConfig, callback, exchangeContext);
         } else {

@@ -39,6 +39,11 @@ public class SocialExchangeContext {
     private String nonce;
 
     /**
+     * 按次覆写的 OAuth2 / OIDC 协议级绝对回调地址（优先显式字段，回退 stateContext.callbackRedirectUri）
+     */
+    private String callbackRedirectUri;
+
+    /**
      * 解析实际生效的 PKCE code_verifier
      *
      * @return code_verifier 字符串，无则返回 null
@@ -60,5 +65,21 @@ public class SocialExchangeContext {
             return nonce;
         }
         return stateContext != null ? stateContext.getNonce() : null;
+    }
+
+    /**
+     * 解析实际生效的协议级 OAuth2 / OIDC 回调地址（优先显式字段，回退 {@code stateContext.callbackRedirectUri}）
+     *
+     * @return 去首尾空白后的回调地址字符串，均为空或空白时返回 null
+     */
+    public String resolveCallbackRedirectUri() {
+        if (callbackRedirectUri != null && !callbackRedirectUri.isBlank()) {
+            return callbackRedirectUri.trim();
+        }
+        if (stateContext != null && stateContext.getCallbackRedirectUri() != null
+                && !stateContext.getCallbackRedirectUri().isBlank()) {
+            return stateContext.getCallbackRedirectUri().trim();
+        }
+        return null;
     }
 }

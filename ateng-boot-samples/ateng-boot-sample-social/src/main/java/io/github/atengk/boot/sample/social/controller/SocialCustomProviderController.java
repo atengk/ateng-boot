@@ -101,15 +101,18 @@ public class SocialCustomProviderController {
     /**
      * 自定义企业自建 SSO SPI 平台授权跳转地址生成
      *
-     * @param redirectUrl 业务回跳地址
-     * @param tenantId    可选租户标识
+     * @param redirectUrl         业务回跳深链地址
+     * @param tenantId            可选租户标识
+     * @param callbackRedirectUri 按次覆写的协议级绝对回调地址（可选）
      * @return 授权跳转 URL
      */
     @GetMapping("/sso/render")
     public Result<String> renderEnterpriseSso(
             @RequestParam(value = "redirectUrl", required = false) String redirectUrl,
-            @RequestParam(value = "tenantId", required = false) String tenantId) {
-        return Result.success(scenarioService.generateAuthorizeUrl("enterprise_sso_app", redirectUrl, tenantId));
+            @RequestParam(value = "tenantId", required = false) String tenantId,
+            @RequestParam(value = "callbackRedirectUri", required = false) String callbackRedirectUri) {
+        return Result.success(scenarioService.generateAuthorizeUrl(
+                "enterprise_sso_app", redirectUrl, tenantId, callbackRedirectUri));
     }
 
     /**

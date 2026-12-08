@@ -2,6 +2,7 @@ package io.github.atengk.boot.social.controller;
 
 import io.github.atengk.boot.core.context.UserContextHolder;
 import io.github.atengk.boot.core.model.Result;
+import io.github.atengk.boot.social.exception.SocialRedirectUriInvalidException;
 import io.github.atengk.boot.social.model.SocialAuthResult;
 import io.github.atengk.boot.social.model.SocialBindRequest;
 import io.github.atengk.boot.social.model.SocialBoundAccount;
@@ -16,6 +17,8 @@ import io.github.atengk.boot.social.model.SocialTokenRevokeRequest;
 import io.github.atengk.boot.social.model.SocialUnbindRequest;
 import io.github.atengk.boot.social.model.SocialUser;
 import io.github.atengk.boot.social.model.StateContext;
+import io.github.atengk.boot.social.properties.AtengSocialProperties;
+import io.github.atengk.boot.social.support.SocialRedirectUriValidator;
 import io.github.atengk.boot.social.template.SocialAuthTemplate;
 import jakarta.validation.Valid;
 import lombok.RequiredArgsConstructor;
@@ -53,19 +56,30 @@ public class SocialAuthController {
     /**
      * 生成第三方平台授权跳转 URL
      *
-     * @param appKey      社交应用唯一标识
-     * @param redirectUrl 认证成功后最终重定向地址
-     * @param tenantId    租户标识
+     * @param appKey              社交应用唯一标识
+     * @param redirectUrl         认证成功后最终重定向地址（业务站内或跨站深链）
+     * @param tenantId            租户标识
+     * @param callbackRedirectUri 按次覆写的协议级绝对回调地址（可选；启用时须已配置非空白域名白名单）
      * @return 授权跳转 URL
      */
     @GetMapping("/render/{appKey}")
     public Result<String> renderAuthorizeUrl(
             @PathVariable("appKey") String appKey,
             @RequestParam(value = "redirectUrl", required = false) String redirectUrl,
-            @RequestParam(value = "tenantId", required = false) String tenantId) {
+            @RequestParam(value = "tenantId", required = false) String tenantId,
+            @RequestParam(value = "callbackRedirectUri", required = false) String callbackRedirectUri) {
+        if (hasText(callbackRedirectUri)) {
+            AtengSocialProperties properties = socialAuthTemplate.getProperties();
+            if (!SocialRedirectUriValidator.hasConfiguredAllowedDomains(
+                    properties != null ? properties.getAllowedRedirectDomains() : null)) {
+                throw new SocialRedirectUriInvalidException(
+                        "通过内置控制器覆写 callbackRedirectUri 时必须配置非空的 ateng.boot.social.allowed-redirect-domains 白名单");
+            }
+        }
         StateContext context = StateContext.builder()
                 .redirectUrl(redirectUrl)
                 .tenantId(tenantId)
+                .callbackRedirectUri(callbackRedirectUri)
                 .build();
         return Result.success(socialAuthTemplate.getAuthorizeUrl(appKey, context));
     }

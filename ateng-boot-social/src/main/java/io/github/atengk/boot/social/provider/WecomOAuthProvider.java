@@ -81,6 +81,7 @@ public class WecomOAuthProvider extends AbstractOAuth2Provider {
         String wecomLoginType = firstNonBlank(wecom.getWecomLoginType(), "CorpApp");
         String lang = firstNonBlank(wecom.getLang(), "zh");
         String state = context != null ? context.getState() : null;
+        String callbackRedirectUri = resolveCallbackRedirectUri(config, context);
 
         Map<String, String> params = new LinkedHashMap<>();
         if ("WWLOGIN".equalsIgnoreCase(loginMode)) {
@@ -93,7 +94,7 @@ public class WecomOAuthProvider extends AbstractOAuth2Provider {
             if (agentId != null && !agentId.isBlank()) {
                 params.put("agentid", agentId);
             }
-            params.put("redirect_uri", config.getRedirectUri());
+            params.put("redirect_uri", callbackRedirectUri);
             params.put("state", state);
             params.put("lang", lang);
             return buildUrl(WWLOGIN_URL, params);
@@ -106,7 +107,7 @@ public class WecomOAuthProvider extends AbstractOAuth2Provider {
             }
             params.put("appid", corpId);
             params.put("agentid", agentId);
-            params.put("redirect_uri", config.getRedirectUri());
+            params.put("redirect_uri", callbackRedirectUri);
             params.put("state", state);
             params.put("lang", lang);
             return buildUrl(QRCONNECT_URL, params);

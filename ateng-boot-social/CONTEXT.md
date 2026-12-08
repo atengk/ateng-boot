@@ -45,12 +45,20 @@ _Avoid_: AuthToken, OAuthToken, AccessTokenVO, ThirdPartyToken
 _Avoid_: BoundUserVO, SocialBindingDTO, ThirdPartyAccountVO
 
 **SocialStateStore**:
-防伪 State 状态存储与原子消费 SPI，基于 256-bit `SecureRandom` 生成防伪键并在单条记录内聚 `appKey`、`tenantId`、`redirectUrl`、PKCE `codeVerifier`、`nonce` 与扩展上下文，换码前强制一次性原子消费并核验 `appKey` 归属（纯 JDK 17 有界 TTL 内存兜底，Redis 环境使用 Lua `GETDEL`）。
+防伪 State 状态存储与原子消费 SPI，基于 256-bit `SecureRandom` 生成防伪键并在单条记录内聚 `appKey`、`tenantId`、`redirectUrl`、`callbackRedirectUri`、PKCE `codeVerifier`、`nonce` 与扩展上下文，换码前强制一次性原子消费并核验 `appKey` 归属（纯 JDK 17 有界 TTL 内存兜底，Redis 环境使用 Lua `GETDEL`）。
 _Avoid_: SocialAuthStateCache, AuthStateCache, SocialStateRepository, StateCache, OAuthStateStore, StateService
 
 **StateContext**:
-防伪状态服务端上下文载荷，持久化 `appKey`、`tenantId`、`redirectUrl`、PKCE `codeVerifier`、OIDC `nonce` 与自定义扩展参数，杜绝浏览器 URL 明文传参篡改与跨应用串用。
+防伪状态服务端上下文载荷，持久化 `appKey`、`tenantId`、`redirectUrl`、`callbackRedirectUri`、PKCE `codeVerifier`、OIDC `nonce` 与自定义扩展参数，杜绝浏览器 URL 明文传参篡改与跨应用串用。
 _Avoid_: StatePayload, OAuthStateData, StateMeta
+
+**redirectUrl**:
+授权换码完成后业务侧站内或跨站落地跳转深链（允许单斜杠相对路径，绝不发往第三方 IdP）。
+_Avoid_: callbackUrl, idpRedirectUri
+
+**callbackRedirectUri**:
+按次覆写 `SocialAppConfig.redirectUri`、随防伪 `StateContext` 服务端固化并在换码阶段按 RFC 6749 §4.1.3 一致回放的协议级绝对 `http(s)` 回调端点。
+_Avoid_: overrideRedirectUri, dynamicRedirectUrl, oauthCallbackUrl
 
 **BindTicketStore**:
 两阶段绑定临时票据存储 SPI，基于 256-bit `SecureRandom` 签发短时高熵 `BindTicket` 并提供原子消费即焚（`remove`），默认提供纯 JDK 17 有界 TTL 内存实现与 Redis Lua `GETDEL` 实现。

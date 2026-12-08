@@ -47,6 +47,8 @@ class RedisSocialStateStoreTest {
         StateContext context = StateContext.builder()
                 .appKey("github_app")
                 .tenantId("tenant_01")
+                .redirectUrl("/workspace")
+                .callbackRedirectUri("https://tenant.example.com/oauth/cb")
                 .codeVerifier("verifier_abc")
                 .nonce("nonce_xyz")
                 .build();
@@ -62,8 +64,25 @@ class RedisSocialStateStoreTest {
         StateContext consumed = store.consume(state);
         assertThat(consumed).isNotNull();
         assertThat(consumed.getAppKey()).isEqualTo("github_app");
+        assertThat(consumed.getRedirectUrl()).isEqualTo("/workspace");
+        assertThat(consumed.getCallbackRedirectUri()).isEqualTo("https://tenant.example.com/oauth/cb");
         assertThat(consumed.getCodeVerifier()).isEqualTo("verifier_abc");
 
         assertThat(store.consume(state)).isNull();
+    }
+
+    @Test
+    @DisplayName("反序列化不含 callbackRedirectUri 的历史 State JSON 时保持向后兼容")
+    @SuppressWarnings("unchecked")
+    void testLegacyStateJsonBackwardCompatibility() {
+        String legacyJson = "{\"appKey\":\"github_app\",\"tenantId\":\"t_legacy\",\"redirectUrl\":\"/home\"}";
+        when(redisTemplate.execute(any(DefaultRedisScript.class), eq(Collections.singletonList("social:state:legacy_st"))))
+                .thenReturn(legacyJson);
+
+        StateContext consumed = store.consume("legacy_st");
+        assertThat(consumed).isNotNull();
+        assertThat(consumed.getAppKey()).isEqualTo("github_app");
+        assertThat(consumed.getRedirectUrl()).isEqualTo("/home");
+        assertThat(consumed.getCallbackRedirectUri()).isNull();
     }
 }

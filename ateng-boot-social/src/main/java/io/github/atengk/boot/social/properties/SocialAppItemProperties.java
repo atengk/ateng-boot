@@ -39,7 +39,7 @@ public class SocialAppItemProperties {
     private String clientSecret;
 
     /**
-     * OAuth2 / OIDC 授权回调地址
+     * OAuth2 / OIDC 默认静态授权回调地址（可通过 {@code StateContext.callbackRedirectUri} 按次覆写）
      */
     private String redirectUri;
 
@@ -59,7 +59,7 @@ public class SocialAppItemProperties {
     private boolean ignoreCheckState = false;
 
     /**
-     * 是否忽略校验 redirectUri 回调地址，默认 false
+     * 是否忽略校验静态 redirectUri（仅限直传场景配置标识，绝不豁免 {@code callbackRedirectUri} 的安全校验），默认 false
      */
     private boolean ignoreCheckRedirectUri = false;
 

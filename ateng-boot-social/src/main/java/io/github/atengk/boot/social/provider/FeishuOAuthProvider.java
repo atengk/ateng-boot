@@ -54,7 +54,7 @@ public class FeishuOAuthProvider extends AbstractOAuth2Provider {
         String clientId = requireClientId(config, "clientId");
         Map<String, String> params = new LinkedHashMap<>();
         params.put("client_id", clientId);
-        params.put("redirect_uri", config.getRedirectUri());
+        params.put("redirect_uri", resolveCallbackRedirectUri(config, context));
         params.put("response_type", "code");
         String scopeStr = resolveScopes(config, " ", null);
         if (!scopeStr.isBlank()) {
@@ -78,8 +78,9 @@ public class FeishuOAuthProvider extends AbstractOAuth2Provider {
         tokenBody.put("client_id", config.getClientId());
         tokenBody.put("client_secret", config.getClientSecret());
         tokenBody.put("code", code);
-        if (config.getRedirectUri() != null && !config.getRedirectUri().isBlank()) {
-            tokenBody.put("redirect_uri", config.getRedirectUri());
+        String callbackRedirectUri = resolveCallbackRedirectUri(config, context);
+        if (callbackRedirectUri != null && !callbackRedirectUri.isBlank()) {
+            tokenBody.put("redirect_uri", callbackRedirectUri);
         }
         if (isPkceEnabled(config) && context != null) {
             String codeVerifier = context.resolveCodeVerifier();

@@ -48,7 +48,7 @@ public class WechatOpenOAuthProvider extends AbstractOAuth2Provider {
         String appId = requireClientId(config, "appid");
         Map<String, String> params = new LinkedHashMap<>();
         params.put("appid", appId);
-        params.put("redirect_uri", config.getRedirectUri());
+        params.put("redirect_uri", resolveCallbackRedirectUri(config, context));
         params.put("response_type", "code");
         params.put("scope", resolveScopes(config, ",", DEFAULT_SCOPES));
         if (context != null && context.getState() != null && !context.getState().isBlank()) {

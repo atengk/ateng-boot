@@ -10,6 +10,7 @@ import io.github.atengk.boot.social.model.SocialCallback;
 import io.github.atengk.boot.social.model.SocialExchangeResult;
 import io.github.atengk.boot.social.model.SocialToken;
 import io.github.atengk.boot.social.model.SocialUser;
+import io.github.atengk.boot.social.model.StateContext;
 import io.github.atengk.boot.social.properties.AtengSocialProperties;
 import io.github.atengk.boot.social.properties.SocialAppItemProperties;
 import io.github.atengk.boot.social.provider.oidc.OidcTestKeyHelper;
@@ -428,6 +429,68 @@ class OidcOAuthProviderTest {
         assertThat(result.getSocialUser().getProvider()).isEqualTo("OIDC");
         assertThat(result.getSocialUser().getProviderUserId()).isEqualTo("e2e_sub_1");
         assertThat(result.getSocialUser().getScopedUserId()).isEqualTo(iss + "#e2e_sub_1");
+    }
+
+    @Test
+    @DisplayName("OIDC 授权跳转与令牌换码支持 callbackRedirectUri 按次覆写与一致回放")
+    void testOidcCallbackRedirectUriOverrideAndReplay() throws InterruptedException {
+        KeyPair rsaKey = OidcTestKeyHelper.generateRsaKeyPair();
+        String iss = "https://idp-override.example.com";
+        String overrideUri = "https://tenant-oidc.example.com/oauth/oidc/cb";
+
+        SocialAppConfig config = SocialAppConfig.builder()
+                .appKey("oidc_override")
+                .provider("OIDC")
+                .clientId("ov_client")
+                .clientSecret("ov_secret")
+                .redirectUri("https://static.example.com/cb/oidc")
+                .oidc(OidcAppConfig.builder()
+                        .issuerUri(iss)
+                        .authorizationUri(iss + "/authorize")
+                        .tokenUri(iss + "/token")
+                        .jwksUri(iss + "/jwks")
+                        .fetchUserInfo(false)
+                        .build())
+                .build();
+
+        assertThat(oidcProvider.buildAuthorizeUrl(config,
+                SocialAuthorizeContext.builder().appKey("oidc_override").state("st_0").build()))
+                .contains("redirect_uri=https://static.example.com/cb/oidc");
+
+        String overrideAuthUrl = oidcProvider.buildAuthorizeUrl(config,
+                SocialAuthorizeContext.builder()
+                        .appKey("oidc_override")
+                        .state("st_ov")
+                        .nonce("nonce_ov")
+                        .callbackRedirectUri(overrideUri)
+                        .build());
+        assertThat(overrideAuthUrl)
+                .contains("redirect_uri=" + overrideUri)
+                .doesNotContain("static.example.com");
+
+        long exp = (nowMillis.get() / 1000L) + 600L;
+        String idToken = OidcTestKeyHelper.signJwt("RS256", "ov_k1",
+                Map.of("iss", iss, "sub", "ov_sub_1", "aud", "ov_client", "exp", exp, "nonce", "nonce_ov"),
+                rsaKey.getPrivate());
+
+        mockWebServer.enqueue(jsonOk("{\"access_token\":\"ov_acc\",\"expires_in\":3600,\"id_token\":\"" + idToken + "\"}"));
+        mockWebServer.enqueue(jsonOk(OidcTestKeyHelper.toJwksJson(List.of(
+                OidcTestKeyHelper.toRsaJwk("ov_k1", (RSAPublicKey) rsaKey.getPublic(), "RS256", "sig")))));
+
+        SocialUser user = oidcProvider.exchangeUser(config,
+                SocialCallback.builder().code("ov_code").state("st_ov").build(),
+                SocialExchangeContext.builder()
+                        .appKey("oidc_override")
+                        .stateContext(StateContext.builder()
+                                .nonce("nonce_ov")
+                                .callbackRedirectUri(overrideUri)
+                                .build())
+                        .build());
+        assertThat(user.getProviderUserId()).isEqualTo("ov_sub_1");
+
+        RecordedRequest tokenReq = mockWebServer.takeRequest();
+        assertThat(tokenReq.getBody().readUtf8())
+                .contains("redirect_uri=https%3A%2F%2Ftenant-oidc.example.com%2Foauth%2Foidc%2Fcb");
     }
 
     private static MockResponse jsonOk(String json) {

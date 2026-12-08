@@ -59,7 +59,7 @@ public class GithubOAuthProvider extends AbstractOAuth2Provider {
     public String buildAuthorizeUrl(SocialAppConfig config, SocialAuthorizeContext context) {
         Map<String, String> params = new LinkedHashMap<>();
         params.put("client_id", config.getClientId());
-        params.put("redirect_uri", config.getRedirectUri());
+        params.put("redirect_uri", resolveCallbackRedirectUri(config, context));
         params.put("scope", resolveScopes(config, " ", DEFAULT_SCOPES));
         if (context != null && context.getState() != null) {
             params.put("state", context.getState());
@@ -114,8 +114,9 @@ public class GithubOAuthProvider extends AbstractOAuth2Provider {
         form.put("client_id", config.getClientId());
         form.put("client_secret", config.getClientSecret());
         form.put("code", code);
-        if (config.getRedirectUri() != null && !config.getRedirectUri().isBlank()) {
-            form.put("redirect_uri", config.getRedirectUri());
+        String callbackRedirectUri = resolveCallbackRedirectUri(config, context);
+        if (callbackRedirectUri != null && !callbackRedirectUri.isBlank()) {
+            form.put("redirect_uri", callbackRedirectUri);
         }
         if (isPkceEnabled(config) && context != null) {
             String codeVerifier = context.resolveCodeVerifier();

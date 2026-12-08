@@ -120,6 +120,35 @@ class WecomOAuthProviderTest {
     }
 
     @Test
+    @DisplayName("企微 WWLOGIN 与 QRCONNECT 双模式均支持 callbackRedirectUri 按次覆写")
+    void testCallbackRedirectUriOverrideInBothModes() {
+        String overrideUri = "https://tenant-b.example.com/cb/wecom";
+
+        SocialAppConfig wwloginConfig = buildWecomConfig("wecom_1", "ww_corp_01", "100001");
+        assertThat(provider.buildAuthorizeUrl(wwloginConfig,
+                SocialAuthorizeContext.builder()
+                        .appKey("wecom_1")
+                        .state("st_ww_ov")
+                        .callbackRedirectUri(overrideUri)
+                        .build()))
+                .startsWith("https://login.work.weixin.qq.com/wwlogin/sso/login")
+                .contains("redirect_uri=" + overrideUri)
+                .doesNotContain("app.example.com");
+
+        SocialAppConfig qrConfig = buildWecomConfig("wecom_qr", "ww_corp_01", "100002");
+        qrConfig.getWecom().setLoginMode("QRCONNECT");
+        assertThat(provider.buildAuthorizeUrl(qrConfig,
+                SocialAuthorizeContext.builder()
+                        .appKey("wecom_qr")
+                        .state("st_qr_ov")
+                        .callbackRedirectUri(overrideUri)
+                        .build()))
+                .startsWith("https://open.work.weixin.qq.com/wwopen/sso/qrConnect")
+                .contains("redirect_uri=" + overrideUri)
+                .doesNotContain("app.example.com");
+    }
+
+    @Test
     @DisplayName("16线程并发防击穿与提前300秒刷新，及多 (appKey, corpid, agentId) 缓存隔离")
     void testConcurrentGetTokenAndAheadOfTimeRefresh() throws Exception {
         AtomicInteger getTokenHits = new AtomicInteger(0);

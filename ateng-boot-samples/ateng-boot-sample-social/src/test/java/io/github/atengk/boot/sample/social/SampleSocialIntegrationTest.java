@@ -515,6 +515,92 @@ class SampleSocialIntegrationTest {
                 .andExpect(jsonPath("$.data.stateContext.tenantId").value("t_builtin"));
     }
 
+    @Test
+    @DisplayName("7. [CallbackRedirectUri] 多域名按次覆写 callbackRedirectUri、换码一致回放、内置控制器与自定义 SSO 闭环")
+    void test7_CallbackRedirectUriOverrideEndToEnd() throws Exception {
+        // 7.1 多域名 SPA：站内相对深链 redirectUrl + 绝对 callbackRedirectUri 共存并在换码阶段一致回放
+        String spaCallbackUri = "https://tenant-a.example.com/oauth/callback";
+        MvcResult spaRender = mockMvc.perform(get("/sample/social/exchange/render/github_app")
+                        .param("redirectUrl", "/workspace/home")
+                        .param("tenantId", "t_spa")
+                        .param("callbackRedirectUri", spaCallbackUri))
+                .andExpect(status().isOk())
+                .andReturn();
+        String spaAuthUrl = extractDataText(spaRender);
+        assertThat(spaAuthUrl)
+                .contains("redirect_uri=" + spaCallbackUri)
+                .doesNotContain("localhost:8080");
+        String spaState = extractQueryParam(spaAuthUrl, "state");
+
+        mockWebServer.enqueue(jsonOk("{\"access_token\":\"spa_tok\",\"token_type\":\"bearer\"}"));
+        mockWebServer.enqueue(jsonOk("{\"id\":1001,\"login\":\"ateng_normal\",\"name\":\"阿腾测试用户\"}"));
+        mockWebServer.enqueue(jsonOk("[]"));
+
+        mockMvc.perform(get("/sample/social/exchange/callback/github_app")
+                        .param("code", "spa_code_01")
+                        .param("state", spaState))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.stateContext.redirectUrl").value("/workspace/home"))
+                .andExpect(jsonPath("$.data.stateContext.callbackRedirectUri").value(spaCallbackUri))
+                .andExpect(jsonPath("$.data.stateContext.tenantId").value("t_spa"));
+
+        RecordedRequest ghTokenReq = mockWebServer.takeRequest();
+        assertThat(ghTokenReq.getBody().readUtf8())
+                .contains("redirect_uri=https%3A%2F%2Ftenant-a.example.com%2Foauth%2Fcallback");
+        mockWebServer.takeRequest();
+        mockWebServer.takeRequest();
+
+        // 7.2 内置控制器与 OAuthLogin 端点白名单校验与 7008 拦截
+        String builtInCallbackUri = "https://tenant-b.example.com/auth/cb";
+        String builtInAuthUrl = extractDataText(mockMvc.perform(get("/auth/social/render/github_app")
+                        .param("callbackRedirectUri", builtInCallbackUri))
+                .andExpect(status().isOk())
+                .andReturn());
+        assertThat(builtInAuthUrl).contains("redirect_uri=" + builtInCallbackUri);
+
+        mockMvc.perform(get("/auth/social/render/github_app")
+                        .param("callbackRedirectUri", "/relative/callback"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code").value(SocialResultCode.SOCIAL_REDIRECT_URI_INVALID.getCode()));
+
+        mockMvc.perform(get("/auth/social/render/github_app")
+                        .param("callbackRedirectUri", "https://evil.phishing.com/cb"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code").value(SocialResultCode.SOCIAL_REDIRECT_URI_INVALID.getCode()));
+
+        String loginRenderUrl = extractDataText(mockMvc.perform(get("/sample/social/login/render/github_app")
+                        .param("callbackRedirectUri", "https://tenant-c.example.com/login/cb"))
+                .andExpect(status().isOk())
+                .andReturn());
+        assertThat(loginRenderUrl).contains("redirect_uri=https://tenant-c.example.com/login/cb");
+
+        // 7.3 自定义企业 SSO SPI 继承 AbstractOAuth2Provider 实现 callbackRedirectUri 覆写与换码回放
+        String ssoCallbackUri = "https://sso-portal.example.com/sso/cb";
+        String ssoAuthUrl = extractDataText(mockMvc.perform(get("/sample/social/custom/sso/render")
+                        .param("redirectUrl", "/portal/home")
+                        .param("tenantId", "tenant_sso")
+                        .param("callbackRedirectUri", ssoCallbackUri))
+                .andExpect(status().isOk())
+                .andReturn());
+        assertThat(ssoAuthUrl).contains("redirect_uri=" + ssoCallbackUri);
+        String ssoState = extractQueryParam(ssoAuthUrl, "state");
+
+        mockWebServer.enqueue(jsonOk("{\"access_token\":\"sso_ov_t\",\"expires_in\":3600,\"sub\":\"esso_ov_u1\"}"));
+        mockWebServer.enqueue(jsonOk("{\"sub\":\"esso_ov_u1\",\"username\":\"lisi_corp\",\"nickname\":\"李四\"}"));
+        mockMvc.perform(get("/sample/social/custom/sso/callback")
+                        .param("code", "sso_ov_code")
+                        .param("state", ssoState))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.state").value("LOGGED_IN"))
+                .andExpect(jsonPath("$.data.stateContext.redirectUrl").value("/portal/home"))
+                .andExpect(jsonPath("$.data.stateContext.callbackRedirectUri").value(ssoCallbackUri));
+
+        RecordedRequest ssoTokenReq = mockWebServer.takeRequest();
+        assertThat(ssoTokenReq.getBody().readUtf8())
+                .contains("redirect_uri=https%3A%2F%2Fsso-portal.example.com%2Fsso%2Fcb");
+        mockWebServer.takeRequest();
+    }
+
     private String extractDataText(MvcResult result) throws Exception {
         JsonNode root = objectMapper.readTree(result.getResponse().getContentAsString());
         return root.get("data").asText();

@@ -8,8 +8,8 @@
 
 | 特性分类 | 特性名称 | 核心门面 / SPI / 模型 | 关键配置项 (`ateng.boot.social.*`) | 关键 API 签名 / 核心行为 | 锚定验证源头 (`*Test` / Sample) |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **核心门面** | 生成授权跳转 URL (含 PKCE / nonce) | `SocialAuthTemplate` | `allowed-redirect-domains`, `state-timeout`, `apps.<key>.pkce` | `getAuthorizeUrl(appKey)` / `getAuthorizeUrl(appKey, context)` / `getAuthorizeUrl(appKey, context, stateTimeout)` | `SocialAuthTemplateTest` / `SocialExchangeController` |
-| **核心门面** | 默认非直签纯协议换码 (Web 回调) | `SocialAuthTemplate` | `state-timeout`, `apps.<key>.ignore-check-state`, `reject-snapshot-user` | `exchangeUser(appKey, callback)` 返回 `SocialExchangeResult`（含 `socialUser` 与消费还原后的 `stateContext`） | `SocialAuthTemplateTest` / `SocialExchangeController` |
+| **核心门面** | 生成授权跳转 URL (含 PKCE / nonce / 回调覆写) | `SocialAuthTemplate` | `allowed-redirect-domains`, `state-timeout`, `apps.<key>.pkce` | `getAuthorizeUrl(appKey)` / `getAuthorizeUrl(appKey, context)` / `getAuthorizeUrl(appKey, context, stateTimeout)`（支持 `StateContext.callbackRedirectUri` 按次覆写并校验绝对 URL） | `SocialAuthTemplateTest` / `SocialExchangeController` |
+| **核心门面** | 默认非直签纯协议换码 (Web 回调) | `SocialAuthTemplate` | `state-timeout`, `apps.<key>.ignore-check-state`, `reject-snapshot-user` | `exchangeUser(appKey, callback)` 返回 `SocialExchangeResult`（含 `socialUser` 与消费还原后的 `stateContext`，并在 7 大适配器回放一致的 `callbackRedirectUri`） | `SocialAuthTemplateTest` / `SocialExchangeController` |
 | **核心门面** | 纯协议凭证直传换码 | `SocialAuthTemplate` | `apps.<key>.reject-snapshot-user` | `directExchangeUser(appKey, code)` / `directExchangeUser(appKey, callback)` | `SocialCustomProviderController` |
 | **核心门面** | Web 回调编排认证登录 | `SocialAuthTemplate` | `session.auto-issue`, `session.default-login-type`, `apps.<key>.auto-sign-up` | `login(appKey, callback)` / `login(appKey, callback, options)` 返回 `LOGGED_IN` / `AUTHENTICATED` / `REQUIRE_BIND` | `SocialAuthTemplateTest` / `SocialOAuthLoginController` |
 | **核心门面** | 凭据直传编排登录 | `SocialAuthTemplate` | `apps.<key>.auto-sign-up`, `reject-snapshot-user` | `directLogin(appKey, code)` / `directLogin(appKey, code, options)` / `directLogin(appKey, callback, options)` | `SocialCustomProviderController` |
@@ -26,12 +26,12 @@
 | **内置平台** | GitHub 与 Gitee 适配器 | `GithubOAuthProvider` / `GiteeOAuthProvider` | `apps.<key>.github.fetch-emails`, `gitee.fetch-emails` | `GITHUB`（默认 `S256` PKCE、数字 `id`、已验证主邮箱）与 `GITEE`（v5 数字 `id`、`confirmed` 邮箱、`refreshToken`） | `GithubAndGiteeProviderTest` / `SocialExchangeController` |
 | **内置平台** | 纯 JDK 17 标准通用 OIDC | `OidcOAuthProvider` / `OidcJwsVerifier` / `OidcMetadataManager` | `oidc.*`, `apps.<key>.oidc.*` | `OIDC`：Discovery/静态端点、9 算法白名单拒 `none`/`HS*`、Claims/`nonce`、30s 冷却、`userinfo.sub` 校对、HTTPS 强制 | `OidcJwsVerifierTest` / `OidcOAuthProviderTest` |
 | **HTTP 与工厂** | 显式应用客户端与配置工厂 | `SocialHttpClient` (`RestClientSocialHttpClient`) / `SocialAppFactory` | `connect-timeout`, `read-timeout`, `proxy.*`, `apps.<key>.proxy.*` | `get`, `postForm`, `postJson`, `registerAppRestClient`, `unregisterAppRestClient`, `clearAppRestClients`, `setUrlRewriter`, `ensureAppClientConfigured` | `RestClientSocialHttpClientTest` / `SocialAppFactoryTest` |
-| **扩展 SPI** | 平台协议扩展深 SPI | `SocialOAuthProvider` / `SocialProviderRegistry` | `apps.<key>.provider` | `providerType()`, `buildAuthorizeUrl(...)`, `exchangeUser(...)`, `supportsPkce()`, `isPkceEnabled(...)`, `supportsNonce()`, `directExchangeUser(...)`, `refreshToken(...)`, `revokeToken(...)` | `SampleWechatMiniProgramProvider` / `SampleEnterpriseSsoProvider` |
+| **扩展 SPI** | 平台协议扩展深 SPI | `SocialOAuthProvider` / `AbstractOAuth2Provider` / `SocialProviderRegistry` | `apps.<key>.provider` | `providerType()`, `buildAuthorizeUrl(...)`, `exchangeUser(...)`, `supportsPkce()`, `isPkceEnabled(...)`, `supportsNonce()`, `directExchangeUser(...)`, `refreshToken(...)`, `revokeToken(...)`, `resolveCallbackRedirectUri(...)` | `SampleWechatMiniProgramProvider` / `SampleEnterpriseSsoProvider` |
 | **扩展 SPI** | 持久映射、动态切源与令牌存储 | `SocialUserDetailsService` / `SocialAppConfigProvider` / `WecomAccessTokenStore` | `wecom-token-key-prefix` | 本地用户反查/自动开户/绑定/解绑/列表查询；多租户动态配置热更新；企微令牌内存与 Redis 持久化 | `SampleSocialUserDetailsService` / `SampleSocialAppConfigProvider` |
 | **扩展 SPI** | 会话、State 与 Ticket 存储 | `SocialSessionManager` / `SocialStateStore` / `BindTicketStore` | `session.*`, `state-*`, `bind-ticket-*`, `max-in-memory-cache-size` | 默认 `NoopSocialSessionManager` 绝不直签；`generateState`/`consume`；`createTicket`/`remove`（Redis 使用 Lua `GETDEL`） | `InMemorySocialStateStoreTest` / `RedisSocialStateStoreTest` / `SaTokenSocialSessionManagerTest` |
-| **REST 控制器** | 可选内置统一端点 | `SocialAuthController` | `controller.enabled` (默认 `false`), `controller.prefix` | `/render/{appKey}`, `/exchange/{appKey}`, `/callback/{appKey}`, `/direct-login/{appKey}`, `/bind/{appKey}`, `/bind-direct/{appKey}`, `/unbind/{appKey}`, `/refresh-token/{appKey}`, `/revoke-token/{appKey}`, `/bindings` | `SocialAuthControllerTest` / `SampleSocialIntegrationTest` |
-| **领域模型** | 用户画像、令牌、结果与上下文 | `SocialUser`, `SocialToken`, `SocialCallback`, `SocialExchangeResult`, `SocialAuthResult`, `SocialAuthState`, `SocialBoundAccount`, `StateContext`, `SocialLoginOptions` | 无 | `SocialUser#getScopedUserId()` 防多企/多Issuer撞车、三态 `emailVerified`/`phoneVerified`、`SocialToken#getExpireDuration()`、三态 `SocialAuthState` | `SocialUserTest` / `SocialTokenTest` / `StateContextAndOptionsTest` |
-| **安全与异常** | 错误码 `7000`–`7013` 与校验器 | `SocialResultCode`, `SocialRedirectUriValidator` 与 10 个受控 `SocialException` 子类 | `allowed-redirect-domains`, `reject-snapshot-user` | `7001`~`7013` 精准错误码转译与原始 `cause` 链保留、`SocialRandomUtil#maskSensitive` 凭据遮蔽 | `SocialExceptionHierarchyTest` / `SampleSocialIntegrationTest` |
+| **REST 控制器** | 可选内置统一端点 | `SocialAuthController` | `controller.enabled` (默认 `false`), `controller.prefix`, `allowed-redirect-domains` | `/render/{appKey}`（含可选 `callbackRedirectUri` 与非空白名单 Fail-Closed 守卫）, `/exchange/{appKey}`, `/callback/{appKey}`, `/direct-login/{appKey}`, `/bind/{appKey}`, `/bind-direct/{appKey}`, `/unbind/{appKey}`, `/refresh-token/{appKey}`, `/revoke-token/{appKey}`, `/bindings` | `SocialAuthControllerTest` / `SampleSocialIntegrationTest` |
+| **领域模型** | 用户画像、令牌、结果与上下文 | `SocialUser`, `SocialToken`, `SocialCallback`, `SocialExchangeResult`, `SocialAuthResult`, `SocialAuthState`, `SocialBoundAccount`, `StateContext`, `SocialAuthorizeContext`, `SocialExchangeContext`, `SocialLoginOptions` | 无 | `SocialUser#getScopedUserId()` 防撞车、三态 `emailVerified`/`phoneVerified`、`StateContext#callbackRedirectUri` 与 `SocialExchangeContext#resolveCallbackRedirectUri()`、三态 `SocialAuthState` | `SocialUserTest` / `SocialTokenTest` / `StateContextAndOptionsTest` |
+| **安全与异常** | 错误码 `7000`–`7013` 与校验器 | `SocialResultCode`, `SocialRedirectUriValidator` 与 10 个受控 `SocialException` 子类 | `allowed-redirect-domains`, `reject-snapshot-user` | `validate(...)`、`validateAbsoluteCallbackUri(...)`（RFC 6749 §3.1.2）、`hasConfiguredAllowedDomains(...)`、`7001`~`7013` 精准转译与 `cause` 链保留 | `SocialRedirectUriValidatorTest` / `SocialExceptionHierarchyTest` / `SampleSocialIntegrationTest` |
 | **领域事件** | 认证、绑定、解绑与票据审计 | `SocialAuthenticatedEvent`, `SocialBoundEvent`, `SocialUnboundEvent`, `SocialBindTicketIssuedEvent` | 无 (Spring `ApplicationEvent`) | `isSessionIssued()` 区分已直签与待宿主签发；`getMaskedTicket()` 票据脱敏广播 | `SampleSocialEventListener` |
 
 ---
@@ -96,8 +96,9 @@ public class SocialExchangeController {
     public Result<String> renderAuthorizeUrl(
             @PathVariable("appKey") String appKey,
             @RequestParam(value = "redirectUrl", required = false) String redirectUrl,
-            @RequestParam(value = "tenantId", required = false) String tenantId) {
-        return Result.success(scenarioService.generateAuthorizeUrl(appKey, redirectUrl, tenantId));
+            @RequestParam(value = "tenantId", required = false) String tenantId,
+            @RequestParam(value = "callbackRedirectUri", required = false) String callbackRedirectUri) {
+        return Result.success(scenarioService.generateAuthorizeUrl(appKey, redirectUrl, tenantId, callbackRedirectUri));
     }
 
     @RequestMapping(value = "/callback/{appKey}", method = {RequestMethod.GET, RequestMethod.POST})
@@ -353,6 +354,48 @@ Boolean trustedEmail = githubResult.getSocialUser().getEmailVerified();
 
 - **机制与边界**：`GITHUB` 与 `GITEE` 均采用平台不可变数字 `id` 字符串作为 `providerUserId`（避免用户改 `login` 登录名引发漂移）；`GITHUB` 默认开启 `S256` PKCE 且不支持刷新与吊销（调用 `refreshToken`/`revokeToken` 抛出 `7011`），`GITEE` 支持 `refreshToken` 续期。
 
+### 3.6 多域名按次覆写 `callbackRedirectUri` 与换码一致回放（RFC 6749 §4.1.3）
+
+```yaml
+ateng:
+  boot:
+    social:
+      allowed-redirect-domains:
+        - "ateng.example.com"
+        - "*.example.com"
+        - "localhost"
+      apps:
+        github_app:
+          provider: GITHUB
+          client-id: YOUR_GITHUB_CLIENT_ID
+          client-secret: YOUR_GITHUB_CLIENT_SECRET
+          redirect-uri: http://localhost:8080/sample/social/exchange/callback/github_app
+```
+
+```java
+// 1. 站内相对深链 redirectUrl 与协议级绝对 callbackRedirectUri 共存（提取自 SampleSocialScenarioService 与 SampleSocialIntegrationTest）
+StateContext context = StateContext.builder()
+        .redirectUrl("/workspace/home")
+        .tenantId("t_spa")
+        .callbackRedirectUri("https://tenant-a.example.com/oauth/callback")
+        .build();
+String authorizeUrl = socialAuthTemplate.getAuthorizeUrl("github_app", context);
+
+// 2. 换码阶段仅采信服务端 State 中固化的 callbackRedirectUri（绝不信任回调侧额外入参）
+SocialExchangeResult exchangeResult = socialAuthTemplate.exchangeUser(
+        "github_app",
+        SocialCallback.builder().code(code).state(state).build()
+);
+String restoredDeepLink = exchangeResult.getStateContext().getRedirectUrl();
+String restoredCallbackUri = exchangeResult.getStateContext().getCallbackRedirectUri();
+```
+
+- **机制与边界**：
+  - **双语义严格隔离**：`StateContext.redirectUrl` 专用于换码后的站内落地跳转（放行 `/workspace/home` 等单斜杠相对路径，绝不发往第三方 IdP）；`StateContext.callbackRedirectUri` 用于按次覆写静态 `SocialAppConfig.redirectUri`。
+  - **RFC 6749 §3.1.2 安全校验**：生成 State 前先调用 `SocialRedirectUriValidator.validateAbsoluteCallbackUri`（对空值 Fail-Fast，拒绝控制字符/CRLF、危险伪协议、相对路径、`userinfo` 与 `#fragment`，且历史开关 `ignore-check-redirect-uri` 绝不豁免安全校验）。
+  - **全适配器一致回放**：7 个内置适配器在 `buildAuthorizeUrl` 均调用 `AbstractOAuth2Provider#resolveCallbackRedirectUri`（其中 `WECOM` 覆盖 `WWLOGIN` 与 `QRCONNECT` 双模式）；`FEISHU`、`GITEE`、`GITHUB` 与 `OIDC` 在换码请求体同步回放一致的 `redirect_uri`，`bindDirect(..., checkState=true)` 同样从服务端 State 还原回放。
+  - **双层白名单防卫**：直调 `SocialAuthTemplate` 时复用 `allowed-redirect-domains`（非空强校、为空放行以兼容数据库驱动的多租户动态域名）；启用内置公网 `SocialAuthController#renderAuthorizeUrl` 且传入非空 `callbackRedirectUri` 时，强制要求已配置非空 `allowed-redirect-domains`（否则直接抛出 `7008`）。
+
 ---
 
 ## 4. 能力领域二：显式会话直签、四级多 `loginType` 治理与令牌生命周期
@@ -415,7 +458,7 @@ StateContext context = StateContext.builder()
 String authorizeUrl = socialAuthTemplate.getAuthorizeUrl("github_app", context);
 ```
 
-- **机制与边界**：内置 `SocialAuthController` 默认处于关闭状态（`controller.enabled=false`）；开启后所有端点均按 `Result<T>` 契约响应，其中 `/exchange/{appKey}` 始终不签发会话，`/callback/{appKey}` 与 `/bindings` 支持 `loginType` 参数动态路由多账号体系。
+- **机制与边界**：内置 `SocialAuthController` 默认处于关闭状态（`controller.enabled=false`）；开启后所有端点均按 `Result<T>` 契约响应，其中 `/render/{appKey}` 支持可选 `callbackRedirectUri` 参数并在未配置非空 `allowed-redirect-domains` 时 Fail-Closed 阻断（`7008`），`/exchange/{appKey}` 始终不签发会话，`/callback/{appKey}` 与 `/bindings` 支持 `loginType` 参数动态路由多账号体系。
 
 ### 4.3 第三方令牌续期与授权吊销
 
@@ -545,7 +588,7 @@ public Result<List<SocialBoundAccount>> listBindings(
 
 ### 6.1 扩展自定义平台 SPI（小程序直传 / 企业私有 SSO）
 
-将自定义实现注册为 Spring Bean 即可被 `SocialProviderRegistry` 自动发现，亦可通过 `socialAuthTemplate.registerProvider(...)` / `unregisterProvider(...)` 在运行期对称动态启停（1:1 提取自 Sample `SampleWechatMiniProgramProvider` 与 `SampleEnterpriseSsoProvider`）：
+将自定义实现注册为 Spring Bean 即可被 `SocialProviderRegistry` 自动发现，亦可通过 `socialAuthTemplate.registerProvider(...)` / `unregisterProvider(...)` 在运行期对称动态启停；继承 `AbstractOAuth2Provider` 的自定义适配器可直接调用 `resolveCallbackRedirectUri(config, context)` 零成本复用单次回调地址覆写与换码回放能力（1:1 提取自 Sample `SampleWechatMiniProgramProvider` 与 `SampleEnterpriseSsoProvider`）：
 
 ```java
 @Component
@@ -630,7 +673,7 @@ public SocialAppConfigView updateTenantAppNetwork(TenantAppNetworkUpdateRequest 
 | `7005` | `SOCIAL_BIND_TICKET_INVALID` | `SocialException` | `bindTicket` 非法、过期、已销毁或与目标 `appKey` 不一致 |
 | `7006` | `SOCIAL_USER_NOT_FOUND` | `SocialException` | 未匹配到本地绑定用户（保留异常编码契约） |
 | `7007` | `SOCIAL_ALREADY_BOUND` | `SocialAlreadyBoundException` | 第三方身份已归属其他本地用户，阻断跨号抢占冲突 |
-| `7008` | `SOCIAL_REDIRECT_URI_INVALID` | `SocialRedirectUriInvalidException` | 重定向目标包含伪协议、控制字符或未命中域名白名单 |
+| `7008` | `SOCIAL_REDIRECT_URI_INVALID` | `SocialRedirectUriInvalidException` | 重定向或协议回调地址包含伪协议、控制字符、相对路径/`userinfo`/`#fragment`（`callbackRedirectUri`）、未命中域名白名单或内置控制器覆写时未配非空白名单 |
 | `7009` | `SOCIAL_SNAPSHOT_USER_REJECTED` | `SocialSnapshotUserException` | 微信快照页虚拟号且配置 `reject-snapshot-user=true` 阻断 |
 | `7010` | `SOCIAL_PROVIDER_NOT_FOUND` | `SocialProviderNotFoundException` | 平台类型未注册至 `SocialProviderRegistry` |
 | `7011` | `SOCIAL_OPERATION_UNSUPPORTED` | `SocialUnsupportedOperationException` | 平台不支持 `directExchangeUser`、`refreshToken` 或 `revokeToken` |
@@ -669,7 +712,7 @@ ateng:
       wecom-token-key-prefix: "social:wecom:access_token:"
       # 单机本地有界缓存最大容量上限（默认 10000）
       max-in-memory-cache-size: 10000
-      # 允许的重定向回跳域名白名单（空表示不限；支持精确域名与 *.example.com）
+      # 允许的重定向回跳域名白名单（空表示编程直调不限；内置控制器传 callbackRedirectUri 时必须非空；支持精确域名与 *.example.com）
       allowed-redirect-domains: []
       # 全局默认是否开启首次登录静默自动注册（默认 false）
       auto-sign-up: false
@@ -703,10 +746,12 @@ ateng:
           provider: GITHUB # GITHUB / GITEE / WECOM / DINGTALK / FEISHU / WECHAT_OPEN / OIDC / 自定义平台
           client-id: YOUR_CLIENT_ID
           client-secret: YOUR_CLIENT_SECRET
+          # OAuth2 / OIDC 默认静态回调地址（可通过 StateContext.callbackRedirectUri 按次覆写）
           redirect-uri: https://your-domain.example.com/callback
           scopes: []
           pkce: null # 为空由具体适配器决定默认值
           ignore-check-state: false
+          # 仅限直传场景配置标识，绝不豁免 callbackRedirectUri 的绝对 URL 与白名单校验
           ignore-check-redirect-uri: false
           login-type: null # 专用于 Sa-Token 多账号体系标识（优先于 session.default-login-type）
           auto-sign-up: null # 覆盖全局 auto-sign-up

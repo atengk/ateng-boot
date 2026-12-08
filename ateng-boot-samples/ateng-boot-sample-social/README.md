@@ -32,14 +32,14 @@
 | 功能场景 | 请求方式与路径 | 快速体验 cURL 命令 |
 | :--- | :--- | :--- |
 | **查看已注册全部平台** | `GET /sample/social/exchange/providers` | `curl "http://localhost:8080/sample/social/exchange/providers"` |
-| **生成纯换码授权跳转 URL** | `GET /sample/social/exchange/render/{appKey}` | `curl "http://localhost:8080/sample/social/exchange/render/github_app?redirectUrl=https%3A%2F%2Fateng.example.com%2Fhome&tenantId=t_github"` |
+| **生成纯换码授权跳转 URL (支持回调覆写)** | `GET /sample/social/exchange/render/{appKey}` | `curl "http://localhost:8080/sample/social/exchange/render/github_app?redirectUrl=%2Fworkspace%2Fhome&tenantId=t_spa&callbackRedirectUri=https%3A%2F%2Ftenant-a.example.com%2Foauth%2Fcallback"` |
 | **纯协议回调换码（不签发会话）** | `GET/POST /sample/social/exchange/callback/{appKey}` | `curl "http://localhost:8080/sample/social/exchange/callback/github_app?code=MOCK_CODE&state=MOCK_STATE"` |
 
 ### 3.2 领域二：显式会话直签、多 `loginType` 与令牌生命周期 (`SocialOAuthLoginController`)
 
 | 功能场景 | 请求方式与路径 | 快速体验 cURL 命令 |
 | :--- | :--- | :--- |
-| **授权跳转与白名单校验 (`7008`)** | `GET /sample/social/login/render/{appKey}` | `curl "http://localhost:8080/sample/social/login/render/dingtalk_app?redirectUrl=https%3A%2F%2Fateng.example.com%2Fadmin"` |
+| **授权跳转与白名单校验 (`7008`)** | `GET /sample/social/login/render/{appKey}` | `curl "http://localhost:8080/sample/social/login/render/dingtalk_app?redirectUrl=https%3A%2F%2Fateng.example.com%2Fadmin&callbackRedirectUri=https%3A%2F%2Ftenant-c.example.com%2Flogin%2Fcb"` |
 | **探测四级生效 `loginType`** | `GET /sample/social/login/effective-login-type/{appKey}` | `curl "http://localhost:8080/sample/social/login/effective-login-type/dingtalk_app?loginType=VIP"` |
 | **Web 回调多账号体系登录** | `GET/POST /sample/social/login/callback/{appKey}` | `curl "http://localhost:8080/sample/social/login/callback/dingtalk_app?authCode=MOCK_AUTH_CODE&state=MOCK_STATE&loginType=VIP"` |
 | **刷新第三方访问令牌** | `POST /sample/social/login/refresh-token/{appKey}` | `curl -X POST "http://localhost:8080/sample/social/login/refresh-token/gitee_app" -H "Content-Type: application/json" -d "{\"refreshToken\":\"MOCK_REFRESH_TOKEN\"}"` |
@@ -62,14 +62,14 @@
 | **小程序直传登录与快照拦截 (`7009`)** | `POST /sample/social/custom/miniapp/direct-login/{appKey}` | `curl -X POST "http://localhost:8080/sample/social/custom/miniapp/direct-login/wechat_snapshot_guard_app" -H "Content-Type: application/json" -d "{\"code\":\"wx_snapshot_code\",\"deviceType\":\"MINI_PROGRAM\"}"` |
 | **查询脱敏多租户动态配置视图** | `GET /sample/social/custom/tenant/app-config` | `curl "http://localhost:8080/sample/social/custom/tenant/app-config?appKey=saas_github&tenantId=tenant_saas_01"` |
 | **热更新代理与超时客户端指纹** | `POST /sample/social/custom/tenant/update-network` | `curl -X POST "http://localhost:8080/sample/social/custom/tenant/update-network" -H "Content-Type: application/json" -d "{\"appKey\":\"saas_github\",\"tenantId\":\"tenant_saas_01\",\"connectTimeoutSeconds\":12,\"readTimeoutSeconds\":20,\"proxyHost\":\"127.0.0.1\",\"proxyPort\":18080}"` |
-| **自定义企业 SSO 授权跳转与回调** | `GET /sample/social/custom/sso/render` | `curl "http://localhost:8080/sample/social/custom/sso/render?redirectUrl=https%3A%2F%2Fateng.example.com%2Fsso&tenantId=tenant_sso"` |
+| **自定义企业 SSO 授权跳转与回调** | `GET /sample/social/custom/sso/render` | `curl "http://localhost:8080/sample/social/custom/sso/render?redirectUrl=%2Fportal%2Fhome&tenantId=tenant_sso&callbackRedirectUri=https%3A%2F%2Fsso-portal.example.com%2Fsso%2Fcb"` |
 | **查询领域事件审计流水** | `GET /sample/social/custom/audit-events` | `curl "http://localhost:8080/sample/social/custom/audit-events"` |
 
 ### 3.5 Starter 内置控制器 (`SocialAuthController`)
 
 | 功能场景 | 请求方式与路径 | 快速体验 cURL 命令 |
 | :--- | :--- | :--- |
-| **开箱生成授权跳转** | `GET /auth/social/render/{appKey}` | `curl "http://localhost:8080/auth/social/render/github_app?redirectUrl=https%3A%2F%2Fateng.example.com%2Fwelcome"` |
+| **开箱生成授权跳转 (含 `callbackRedirectUri`)** | `GET /auth/social/render/{appKey}` | `curl "http://localhost:8080/auth/social/render/github_app?redirectUrl=%2Fwelcome&callbackRedirectUri=https%3A%2F%2Ftenant-b.example.com%2Fauth%2Fcb"` |
 | **开箱纯协议回调换码** | `GET/POST /auth/social/exchange/{appKey}` | `curl "http://localhost:8080/auth/social/exchange/github_app?code=MOCK_CODE&state=MOCK_STATE"` |
 | **开箱 Web 回调认证 (支持 `loginType`)** | `GET/POST /auth/social/callback/{appKey}` | `curl "http://localhost:8080/auth/social/callback/github_app?code=MOCK_CODE&state=MOCK_STATE&loginType=USER"` |
 | **开箱直传、绑定、解绑、续期、吊销与绑定查询** | `POST /auth/social/{direct-login\|bind\|bind-direct\|unbind\|refresh-token\|revoke-token}/{appKey}` / `GET /auth/social/bindings` | `curl "http://localhost:8080/auth/social/bindings?userId=user_bound_1001&loginType=USER"` |
