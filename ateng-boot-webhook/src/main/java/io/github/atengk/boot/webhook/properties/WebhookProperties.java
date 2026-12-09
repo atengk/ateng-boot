@@ -3,11 +3,15 @@ package io.github.atengk.boot.webhook.properties;
 import io.github.atengk.boot.core.exception.BusinessException;
 import io.github.atengk.boot.webhook.exception.WebhookResultCode;
 import lombok.Data;
+import lombok.ToString;
 import org.springframework.boot.context.properties.ConfigurationProperties;
 import org.springframework.boot.context.properties.NestedConfigurationProperty;
 import org.springframework.util.unit.DataSize;
 
 import java.time.Duration;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Locale;
 
 /**
  * Webhook 安全出站基础设施强类型配置属性类
@@ -36,10 +40,16 @@ public class WebhookProperties {
     private PoolProperties pool = new PoolProperties();
 
     /**
-     * 签名密钥、防重放窗口与载荷容量安全治理配置
+     * 签名密钥、防重放窗口、SSRF 防卫与载荷容量安全治理配置
      */
     @NestedConfigurationProperty
     private SecurityProperties security = new SecurityProperties();
+
+    /**
+     * 出口正向代理治理配置
+     */
+    @NestedConfigurationProperty
+    private ProxyProperties proxy = new ProxyProperties();
 
     /**
      * 启动期或手工构造期主动校验全部配置边界（Fail-Fast）
@@ -63,6 +73,10 @@ public class WebhookProperties {
             throw new BusinessException(WebhookResultCode.CONFIG_INVALID, "ateng.boot.webhook.security 配置不能为空");
         }
         security.validate();
+        if (proxy == null) {
+            throw new BusinessException(WebhookResultCode.CONFIG_INVALID, "ateng.boot.webhook.proxy 配置不能为空");
+        }
+        proxy.validate();
     }
 
     /**
@@ -188,6 +202,36 @@ public class WebhookProperties {
         private DataSize maxResponseBytes = DataSize.ofKilobytes(16);
 
         /**
+         * 是否强制目标端点必须使用 HTTPS 协议（默认 true）
+         */
+        private boolean requireHttps = true;
+
+        /**
+         * 是否拦截内网、回环、链路本地（含云元数据）及保留地址（默认 true）
+         */
+        private boolean blockPrivateAddresses = true;
+
+        /**
+         * 严格出站目标主机白名单（支持精确主机名与 .suffix 后缀；为空表示不限公网主机，非空表示仅允许投递至列表内主机）
+         */
+        private List<String> allowedHosts = new ArrayList<>();
+
+        /**
+         * 允许使用明文 HTTP 协议的例外主机列表（仅放行协议本身，不绕过私有/保留地址阻断）
+         */
+        private List<String> httpAllowedHosts = new ArrayList<>();
+
+        /**
+         * 允许解析或建连至私有/回环地址的例外主机列表（供私有化回调或本地回环测试使用）
+         */
+        private List<String> privateAddressAllowedHosts = new ArrayList<>();
+
+        /**
+         * 允许出站的目标端口白名单（为空表示允许全部 1~65535 合法端口）
+         */
+        private List<Integer> allowedPorts = new ArrayList<>();
+
+        /**
          * 校验安全子配置边界
          */
         public void validate() {
@@ -203,6 +247,153 @@ public class WebhookProperties {
                 throw new BusinessException(WebhookResultCode.CONFIG_INVALID,
                         "ateng.boot.webhook.security.max-response-bytes 必须大于 0");
             }
+            validateHostPatterns(allowedHosts, "ateng.boot.webhook.security.allowed-hosts");
+            validateHostPatterns(httpAllowedHosts, "ateng.boot.webhook.security.http-allowed-hosts");
+            validateHostPatterns(privateAddressAllowedHosts, "ateng.boot.webhook.security.private-address-allowed-hosts");
+            if (allowedPorts != null) {
+                for (Integer port : allowedPorts) {
+                    if (port == null || port < 1 || port > 65535) {
+                        throw new BusinessException(WebhookResultCode.CONFIG_INVALID,
+                                "ateng.boot.webhook.security.allowed-ports 包含非法端口号: " + port);
+                    }
+                }
+            }
         }
+
+        private static void validateHostPatterns(List<String> patterns, String key) {
+            if (patterns == null) {
+                return;
+            }
+            for (String pattern : patterns) {
+                if (pattern == null || pattern.isBlank()) {
+                    throw new BusinessException(WebhookResultCode.CONFIG_INVALID, key + " 不允许包含空白主机项");
+                }
+                String trimmed = pattern.trim();
+                if (containsControlChar(trimmed) || containsWhitespace(trimmed) || trimmed.contains("://")) {
+                    throw new BusinessException(WebhookResultCode.CONFIG_INVALID,
+                            key + " 包含非法主机模式: " + trimmed);
+                }
+            }
+        }
+    }
+
+    /**
+     * 出口正向代理安全配置
+     */
+    @Data
+    @ToString(exclude = "password")
+    public static class ProxyProperties {
+
+        /**
+         * 是否启用出口正向代理（默认 false）
+         */
+        private boolean enabled = false;
+
+        /**
+         * 代理服务器主机名或 IP
+         */
+        private String host;
+
+        /**
+         * 代理服务器端口号（默认 8080）
+         */
+        private int port = 8080;
+
+        /**
+         * 代理认证用户名（可选）
+         */
+        private String username;
+
+        /**
+         * 代理认证密码（可选，已从 toString 排除）
+         */
+        private String password;
+
+        /**
+         * 不经过代理直连的主机规则列表（支持精确主机名、*.domain 与 10.* 通配符）
+         */
+        private List<String> nonProxyHosts = new ArrayList<>();
+
+        /**
+         * 校验代理子配置边界
+         */
+        public void validate() {
+            if (enabled) {
+                if (host == null || host.isBlank()) {
+                    throw new BusinessException(WebhookResultCode.CONFIG_INVALID,
+                            "启用代理时 ateng.boot.webhook.proxy.host 不能为空");
+                }
+                String trimmedHost = host.trim();
+                if (containsControlChar(trimmedHost) || containsWhitespace(trimmedHost) || trimmedHost.contains("://")) {
+                    throw new BusinessException(WebhookResultCode.CONFIG_INVALID,
+                            "ateng.boot.webhook.proxy.host 格式非法: " + trimmedHost);
+                }
+                if (port < 1 || port > 65535) {
+                    throw new BusinessException(WebhookResultCode.CONFIG_INVALID,
+                            "ateng.boot.webhook.proxy.port 必须在 [1, 65535] 范围内，实际值: " + port);
+                }
+            }
+            if (username != null && containsControlChar(username)) {
+                throw new BusinessException(WebhookResultCode.CONFIG_INVALID,
+                        "ateng.boot.webhook.proxy.username 不允许包含控制字符");
+            }
+            if (nonProxyHosts != null) {
+                for (String pattern : nonProxyHosts) {
+                    if (pattern == null || pattern.isBlank()) {
+                        throw new BusinessException(WebhookResultCode.CONFIG_INVALID,
+                                "ateng.boot.webhook.proxy.non-proxy-hosts 不允许包含空白项");
+                    }
+                    String trimmed = pattern.trim();
+                    if (containsControlChar(trimmed) || containsWhitespace(trimmed)) {
+                        throw new BusinessException(WebhookResultCode.CONFIG_INVALID,
+                                "ateng.boot.webhook.proxy.non-proxy-hosts 包含非法项: " + trimmed);
+                    }
+                }
+            }
+        }
+
+        /**
+         * 判断指定目标主机是否匹配不经代理直连规则
+         *
+         * @param targetHost 目标主机名
+         * @return true 表示绕过代理直连
+         */
+        public boolean isNonProxyHost(String targetHost) {
+            if (targetHost == null || targetHost.isBlank() || nonProxyHosts == null || nonProxyHosts.isEmpty()) {
+                return false;
+            }
+            String cleanHost = targetHost.trim().toLowerCase(Locale.ROOT);
+            for (String pattern : nonProxyHosts) {
+                if (pattern == null || pattern.isBlank()) {
+                    continue;
+                }
+                String cleanPattern = pattern.trim().toLowerCase(Locale.ROOT);
+                if ("*".equals(cleanPattern) || cleanPattern.equals(cleanHost)) {
+                    return true;
+                }
+                if (cleanPattern.startsWith("*.") && cleanHost.endsWith(cleanPattern.substring(1))) {
+                    return true;
+                }
+                if (cleanPattern.endsWith(".*") && cleanHost.startsWith(cleanPattern.substring(0, cleanPattern.length() - 1))) {
+                    return true;
+                }
+                if (cleanPattern.contains("*")) {
+                    String regex = "^" + cleanPattern.replace(".", "\\.").replace("*", ".*") + "$";
+                    if (cleanHost.matches(regex)) {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+    }
+
+    private static boolean containsWhitespace(String text) {
+        for (int i = 0; i < text.length(); i++) {
+            if (Character.isWhitespace(text.charAt(i))) {
+                return true;
+            }
+        }
+        return false;
     }
 }

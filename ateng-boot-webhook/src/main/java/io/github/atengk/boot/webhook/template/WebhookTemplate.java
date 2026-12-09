@@ -8,6 +8,7 @@ import io.github.atengk.boot.webhook.core.WebhookSigner;
 import io.github.atengk.boot.webhook.core.WebhookUrlMasker;
 import io.github.atengk.boot.webhook.enums.WebhookDeliveryStatus;
 import io.github.atengk.boot.webhook.enums.WebhookFailureCategory;
+import io.github.atengk.boot.webhook.exception.WebhookBlockedHostException;
 import io.github.atengk.boot.webhook.exception.WebhookResultCode;
 import io.github.atengk.boot.webhook.model.WebhookDeliveryRequest;
 import io.github.atengk.boot.webhook.model.WebhookDeliveryResult;
@@ -17,10 +18,15 @@ import io.github.atengk.boot.webhook.model.WebhookSecret;
 import io.github.atengk.boot.webhook.model.WebhookSignatureHeaders;
 import io.github.atengk.boot.webhook.model.WebhookVerifyResult;
 import io.github.atengk.boot.webhook.properties.WebhookProperties;
+import io.github.atengk.boot.webhook.security.WebhookSafeApacheDnsResolver;
+import io.github.atengk.boot.webhook.security.WebhookSecurityPolicy;
+import io.github.atengk.boot.webhook.spi.WebhookDnsResolver;
+import io.github.atengk.boot.webhook.spi.WebhookHostAddressValidator;
 import io.github.atengk.boot.webhook.transport.WebhookHttpTransport;
 import lombok.extern.slf4j.Slf4j;
 
 import java.net.URI;
+import java.net.UnknownHostException;
 import java.nio.charset.StandardCharsets;
 import java.time.Clock;
 import java.time.Duration;
@@ -34,10 +40,10 @@ import java.util.Map;
 /**
  * Webhook 安全出站基础设施对外唯一无状态主操作门面
  * <p>
- * 对称提供标准化事件投递（{@link #deliver} / {@link #deliverOrThrow}）、
+ * 对称提供标准化事件投递（{@link #deliver} / {@link #deliverOrThrow}）、订阅端点前置校验（{@link #validateEndpoint}）、
  * 高熵密钥生成（{@link #generateSecret}）、双密钥线缆签名（{@link #sign}）及无状态对称验签（{@link #verify} / {@link #verifyOrThrow}）。
- * 编程/入参错误在前置阶段立即 Fail-Fast 抛出 {@link BusinessException}；外部投递期异常由 {@link #deliver} 收敛返回结构化回执，
- * 并严格保证物理请求体字节与签名计算的精确一致及零内部上下文请求头外泄。
+ * 编程/入参错误在前置阶段立即 Fail-Fast 抛出 {@link BusinessException}；外部投递期异常（含运行期 SSRF 拦截）由 {@link #deliver} 收敛返回结构化回执，
+ * 并严格保证物理请求体字节与签名计算的精确一致、连接期 IP Pinning 与零内部上下文请求头外泄。
  * </p>
  *
  * @author Ateng
@@ -52,6 +58,8 @@ public class WebhookTemplate {
     private final WebhookJsonSerializer jsonSerializer;
     private final WebhookSigner signer;
     private final WebhookHttpTransport transport;
+    private final WebhookSecurityPolicy securityPolicy;
+    private final WebhookSafeApacheDnsResolver safeDnsResolver;
     private final Clock clock;
 
     /**
@@ -83,6 +91,27 @@ public class WebhookTemplate {
                            WebhookSigner signer,
                            WebhookHttpTransport transport,
                            Clock clock) {
+        this(properties, jsonSerializer, signer, transport, null, null, clock);
+    }
+
+    /**
+     * 构建全量注入安全策略与原子 DNS 解析器的 WebhookTemplate 主门面实例
+     *
+     * @param properties      强类型配置属性
+     * @param jsonSerializer  确定性 JSON 字节序列化器
+     * @param signer          HMAC-SHA256 双密钥签名验签引擎
+     * @param transport       物理隔离 HttpClient 5 传输内核
+     * @param securityPolicy  SSRF 安全策略引擎（为空时按配置构建默认实例）
+     * @param safeDnsResolver 安全 Apache DNS 解析器（为空时按默认策略构建）
+     * @param clock           时钟源（为空时回退 {@link Clock#systemUTC()}）
+     */
+    public WebhookTemplate(WebhookProperties properties,
+                           WebhookJsonSerializer jsonSerializer,
+                           WebhookSigner signer,
+                           WebhookHttpTransport transport,
+                           WebhookSecurityPolicy securityPolicy,
+                           WebhookSafeApacheDnsResolver safeDnsResolver,
+                           Clock clock) {
         if (properties == null) {
             throw new BusinessException(WebhookResultCode.CONFIG_INVALID, "WebhookProperties 不能为空");
         }
@@ -91,7 +120,61 @@ public class WebhookTemplate {
         this.jsonSerializer = jsonSerializer != null ? jsonSerializer : new WebhookJsonSerializer();
         this.clock = clock != null ? clock : Clock.systemUTC();
         this.signer = signer != null ? signer : new WebhookSigner(this.clock);
-        this.transport = transport != null ? transport : new WebhookHttpTransport(properties);
+        this.securityPolicy = securityPolicy != null ? securityPolicy : new WebhookSecurityPolicy(properties);
+        this.safeDnsResolver = safeDnsResolver != null
+                ? safeDnsResolver
+                : new WebhookSafeApacheDnsResolver(
+                WebhookDnsResolver.systemDefault(),
+                WebhookHostAddressValidator.publicOnly(),
+                this.securityPolicy);
+        this.transport = transport != null
+                ? transport
+                : new WebhookHttpTransport(properties, this.safeDnsResolver, null);
+    }
+
+    /**
+     * 在保存或更新订阅端点前执行全量合规与 SSRF 安全预检（默认开启实时 DNS 安全核验）
+     *
+     * @param endpoint 待保存的订阅端点配置
+     */
+    public void validateEndpoint(WebhookEndpoint endpoint) {
+        validateEndpoint(endpoint, true);
+    }
+
+    /**
+     * 在保存或更新订阅端点前执行合规与 SSRF 安全预检
+     *
+     * @param endpoint   待保存的订阅端点配置
+     * @param resolveDns 是否立即执行一次原子 DNS 解析并校验全部解析 IP 是否合法
+     */
+    public void validateEndpoint(WebhookEndpoint endpoint, boolean resolveDns) {
+        if (endpoint == null) {
+            throw new BusinessException(WebhookResultCode.INVALID_PARAMETER, "WebhookEndpoint 不能为空");
+        }
+        URI targetUri = parseAndValidateBasicUri(endpoint.getUrl());
+        if (properties.getSecurity().isRequireSecret()
+                && (endpoint.getSecret() == null || !endpoint.getSecret().hasPrimary())) {
+            throw new BusinessException(WebhookResultCode.SECRET_INVALID, "Webhook 签名主密钥不能为空");
+        }
+        WebhookHeaderValidator.mergeAndValidate(endpoint.getCustomHeaders(), null);
+
+        WebhookSecurityPolicy.SecurityCheckResult securityCheck = securityPolicy.checkTargetUri(targetUri);
+        if (!securityCheck.allowed()) {
+            throw new BusinessException(WebhookResultCode.SSRF_BLOCKED, securityCheck.blockReason());
+        }
+
+        if (resolveDns && !securityPolicy.routesThroughProxy(securityCheck.normalizedHost())) {
+            try {
+                safeDnsResolver.resolve(securityCheck.normalizedHost());
+            } catch (WebhookBlockedHostException ex) {
+                throw new BusinessException(WebhookResultCode.SSRF_BLOCKED, ex.getMessage(), ex);
+            } catch (UnknownHostException ex) {
+                throw new BusinessException(WebhookResultCode.DELIVERY_NETWORK_ERROR,
+                        "Webhook 目标端点域名解析失败: " + ex.getMessage(), ex);
+            } finally {
+                safeDnsResolver.clearLastResolvedIp();
+            }
+        }
     }
 
     /**
@@ -412,6 +495,22 @@ public class WebhookTemplate {
         WebhookSignatureHeaders signatureHeaders = sign(
                 request.getEventId(), deliveryId, payloadBytes, endpoint.getSecret());
 
+        int effectiveMaxAttempts = request.getMaxAttempts() != null
+                ? request.getMaxAttempts()
+                : DEFAULT_MAX_ATTEMPTS;
+
+        // 零 DNS 静态 SSRF 防线前置拦截（拦截明文 HTTP、userinfo、非法端口、严格白名单与字面量私网地址）
+        WebhookSecurityPolicy.SecurityCheckResult securityCheck = securityPolicy.checkTargetUri(targetUri);
+        if (!securityCheck.allowed()) {
+            WebhookHttpTransport.TransportOutcome blockedOutcome = WebhookHttpTransport.TransportOutcome.failure(
+                    WebhookFailureCategory.SECURITY_BLOCKED,
+                    securityCheck.blockReason(),
+                    new WebhookBlockedHostException(securityCheck.normalizedHost(), null, securityCheck.blockReason())
+            );
+            return buildDeliveryResult(request, deliveryId, effectiveMaxAttempts,
+                    blockedOutcome, Duration.ZERO, clock.instant());
+        }
+
         Map<String, String> outboundHeaders = new LinkedHashMap<>(
                 signatureHeaders.toHeaderMap().size() + customHeaders.size());
         outboundHeaders.putAll(signatureHeaders.toHeaderMap());
@@ -420,9 +519,6 @@ public class WebhookTemplate {
         Duration readTimeoutOverride = request.getReadTimeout() != null
                 ? request.getReadTimeout()
                 : endpoint.getReadTimeout();
-        int effectiveMaxAttempts = request.getMaxAttempts() != null
-                ? request.getMaxAttempts()
-                : DEFAULT_MAX_ATTEMPTS;
 
         long startNanos = System.nanoTime();
         WebhookHttpTransport.TransportOutcome outcome =
@@ -542,6 +638,7 @@ public class WebhookTemplate {
                 .retryAfterHeader(outcome.retryAfterHeader())
                 .responseBodySnippet(outcome.responseBodySnippet())
                 .responseTruncated(outcome.responseTruncated())
+                .resolvedIp(outcome.resolvedIp())
                 .duration(elapsed)
                 .occurredAt(occurredAt)
                 .errorMessage(errorMessage)

@@ -37,6 +37,7 @@ import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.ZoneOffset;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
 
@@ -70,6 +71,8 @@ class WebhookTemplateDeliveryTest {
         properties.getPool().setConnectTimeout(Duration.ofSeconds(1));
         properties.getPool().setReadTimeout(Duration.ofSeconds(2));
         properties.getPool().setMaxReadTimeout(Duration.ofSeconds(5));
+        properties.getSecurity().setHttpAllowedHosts(List.of("127.0.0.1", "localhost"));
+        properties.getSecurity().setPrivateAddressAllowedHosts(List.of("127.0.0.1", "localhost"));
         transport = new WebhookHttpTransport(properties);
         template = new WebhookTemplate(
                 properties, new WebhookJsonSerializer(), new WebhookSigner(FIXED_CLOCK), transport, FIXED_CLOCK);
