@@ -1,5 +1,6 @@
 package io.github.atengk.boot.realtime.websocket;
 
+import io.github.atengk.boot.realtime.enums.BufferOverflowPolicy;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.web.socket.CloseStatus;
 import org.springframework.web.socket.WebSocketHandler;
@@ -31,28 +32,46 @@ public class ConcurrentWebSocketHandlerDecorator extends WebSocketHandlerDecorat
 
     private final int sendTimeLimit;
     private final int bufferSizeLimit;
+    private final BufferOverflowPolicy overflowPolicy;
     private final Map<String, WebSocketSession> sessionRegistry = new ConcurrentHashMap<>();
 
     /**
-     * 构造并发安全处理器装饰器
+     * 构造并发安全处理器装饰器（默认使用 CLOSE 溢出策略，向下兼容）
      *
      * @param delegate        目标底层 WebSocketHandler 实例
      * @param sendTimeLimit   单次发送超时阈值（毫秒）
      * @param bufferSizeLimit 发送排队缓冲区上限（字节数）
      */
     public ConcurrentWebSocketHandlerDecorator(WebSocketHandler delegate, int sendTimeLimit, int bufferSizeLimit) {
+        this(delegate, sendTimeLimit, bufferSizeLimit, BufferOverflowPolicy.CLOSE);
+    }
+
+    /**
+     * 构造支持分级背压治理的并发安全处理器装饰器
+     *
+     * @param delegate        目标底层 WebSocketHandler 实例
+     * @param sendTimeLimit   单次发送超时阈值（毫秒）
+     * @param bufferSizeLimit 发送排队缓冲区上限（字节数）
+     * @param overflowPolicy  慢消费者缓冲区溢出策略（CLOSE / DROP_OLDEST_DROPPABLE）
+     */
+    public ConcurrentWebSocketHandlerDecorator(WebSocketHandler delegate,
+                                               int sendTimeLimit,
+                                               int bufferSizeLimit,
+                                               BufferOverflowPolicy overflowPolicy) {
         super(delegate);
         this.sendTimeLimit = sendTimeLimit;
         this.bufferSizeLimit = bufferSizeLimit;
+        this.overflowPolicy = overflowPolicy != null ? overflowPolicy : BufferOverflowPolicy.CLOSE;
     }
 
     @Override
     public void afterConnectionEstablished(WebSocketSession session) throws Exception {
-        WebSocketSession concurrentSession = new ConcurrentWebSocketSessionDecorator(session, sendTimeLimit, bufferSizeLimit);
+        WebSocketSession concurrentSession = new AtengWebSocketSessionDecorator(
+                session, sendTimeLimit, bufferSizeLimit, overflowPolicy);
         session.getAttributes().put(CONCURRENT_SESSION_ATTR, concurrentSession);
         sessionRegistry.put(session.getId(), concurrentSession);
-        log.trace("[Realtime] 装配并发安全装饰器 Session: sessionId={}, sendTimeLimit={}ms, bufferSizeLimit={}B",
-                session.getId(), sendTimeLimit, bufferSizeLimit);
+        log.trace("[Realtime] 装配并发安全装饰器 Session: sessionId={}, sendTimeLimit={}ms, bufferSizeLimit={}B, overflowPolicy={}",
+                session.getId(), sendTimeLimit, bufferSizeLimit, overflowPolicy);
         super.afterConnectionEstablished(concurrentSession);
     }
 
@@ -84,7 +103,7 @@ public class ConcurrentWebSocketHandlerDecorator extends WebSocketHandlerDecorat
      * @return 并发安全 Session
      */
     public WebSocketSession getConcurrentSession(WebSocketSession session) {
-        if (session instanceof ConcurrentWebSocketSessionDecorator) {
+        if (session instanceof AtengWebSocketSessionDecorator || session instanceof ConcurrentWebSocketSessionDecorator) {
             return session;
         }
         WebSocketSession concurrentSession = (WebSocketSession) session.getAttributes().get(CONCURRENT_SESSION_ATTR);

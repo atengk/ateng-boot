@@ -51,6 +51,22 @@ public class RealtimeTokenExtractor {
      * @return 提取到的令牌（未找到时返回 null）
      */
     public String extract(ServerHttpRequest request, Map<String, String> queryParams) {
+        return extract(request, queryParams, null, null);
+    }
+
+    /**
+     * 从 WebSocket 握手请求中按三阶优先级提取令牌（支持端点级令牌名与 Query 参数覆写）
+     *
+     * @param request                WebSocket 握手请求
+     * @param queryParams            已解析的 Query 参数映射
+     * @param overrideTokenName      可选端点专属令牌名覆盖
+     * @param overrideQueryParamNames 可选端点专属 Query 参数列表覆盖
+     * @return 提取到的令牌（未找到时返回 null）
+     */
+    public String extract(ServerHttpRequest request,
+                          Map<String, String> queryParams,
+                          String overrideTokenName,
+                          List<String> overrideQueryParamNames) {
         if (request == null) {
             return null;
         }
@@ -65,7 +81,9 @@ public class RealtimeTokenExtractor {
                 name -> queryParams != null ? queryParams.get(name) : null,
                 name -> request.getHeaders() != null ? request.getHeaders().getFirst(name) : null,
                 cookies,
-                protocolHeader
+                protocolHeader,
+                overrideTokenName,
+                overrideQueryParamNames
         );
     }
 
@@ -83,6 +101,8 @@ public class RealtimeTokenExtractor {
                 request::getParameter,
                 request::getHeader,
                 request.getCookies(),
+                null,
+                null,
                 null
         );
     }
@@ -90,18 +110,25 @@ public class RealtimeTokenExtractor {
     private String doExtract(Function<String, String> queryLookup,
                              Function<String, String> headerLookup,
                              Cookie[] cookies,
-                             String secWebSocketProtocol) {
+                             String secWebSocketProtocol,
+                             String overrideTokenName,
+                             List<String> overrideQueryParamNames) {
         RealtimeProperties.AuthProperties authProps = (properties != null && properties.getAuth() != null)
                 ? properties.getAuth()
                 : new RealtimeProperties.AuthProperties();
 
-        ResolvedTokenName resolved = resolveEffectiveTokenName(authProps);
+        ResolvedTokenName resolved = resolveEffectiveTokenName(authProps, overrideTokenName);
         String effectiveTokenName = resolved.tokenName();
         boolean explicit = resolved.explicit();
 
-        List<String> tokenParamNames = (authProps.getTokenQueryParamNames() != null && !authProps.getTokenQueryParamNames().isEmpty())
-                ? authProps.getTokenQueryParamNames()
-                : DEFAULT_QUERY_PARAM_NAMES;
+        List<String> tokenParamNames;
+        if (overrideQueryParamNames != null && !overrideQueryParamNames.isEmpty()) {
+            tokenParamNames = overrideQueryParamNames;
+        } else {
+            tokenParamNames = (authProps.getTokenQueryParamNames() != null && !authProps.getTokenQueryParamNames().isEmpty())
+                    ? authProps.getTokenQueryParamNames()
+                    : DEFAULT_QUERY_PARAM_NAMES;
+        }
 
         // 一阶：Query 参数（优先 effectiveTokenName，其次 tokenQueryParamNames）
         if (effectiveTokenName != null) {
@@ -182,7 +209,11 @@ public class RealtimeTokenExtractor {
         return null;
     }
 
-    private ResolvedTokenName resolveEffectiveTokenName(RealtimeProperties.AuthProperties authProps) {
+    private ResolvedTokenName resolveEffectiveTokenName(RealtimeProperties.AuthProperties authProps,
+                                                      String overrideTokenName) {
+        if (overrideTokenName != null && !overrideTokenName.isBlank()) {
+            return new ResolvedTokenName(overrideTokenName.trim(), true);
+        }
         String configuredTokenName = authProps.getTokenName();
         if (configuredTokenName != null && !configuredTokenName.isBlank()) {
             return new ResolvedTokenName(configuredTokenName.trim(), true);

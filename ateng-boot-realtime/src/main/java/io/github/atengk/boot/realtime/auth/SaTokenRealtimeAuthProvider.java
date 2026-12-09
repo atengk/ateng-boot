@@ -7,9 +7,11 @@ import io.github.atengk.boot.realtime.model.SessionKey;
 import io.github.atengk.boot.realtime.properties.RealtimeProperties;
 import lombok.extern.slf4j.Slf4j;
 
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 
 /**
  * 基于 Sa-Token 框架的实时通信握手鉴权提供者
@@ -25,24 +27,53 @@ import java.util.Objects;
 @Slf4j
 public class SaTokenRealtimeAuthProvider implements RealtimeAuthHandshakeProvider {
 
+    /**
+     * Sa-Token 认证方式标识
+     */
+    public static final String AUTH_TYPE = "satoken";
+
+    /**
+     * 默认排序优先级（低于短票据/自定义分享票据提供者，作为兜底标准登录态认证）
+     */
+    public static final int DEFAULT_ORDER = 100;
+
     private final RealtimeProperties properties;
     private final RealtimeStpLogicResolver stpLogicResolver;
     private final RealtimeUserIdResolver userIdResolver;
+    private final RealtimeTenantResolver tenantResolver;
 
     public SaTokenRealtimeAuthProvider() {
-        this(new RealtimeProperties(), new DefaultRealtimeStpLogicResolver(), new DefaultRealtimeUserIdResolver());
+        this(new RealtimeProperties(), new DefaultRealtimeStpLogicResolver(), new DefaultRealtimeUserIdResolver(), null);
     }
 
     public SaTokenRealtimeAuthProvider(RealtimeProperties properties,
                                        RealtimeStpLogicResolver stpLogicResolver,
                                        RealtimeUserIdResolver userIdResolver) {
+        this(properties, stpLogicResolver, userIdResolver, null);
+    }
+
+    public SaTokenRealtimeAuthProvider(RealtimeProperties properties,
+                                       RealtimeStpLogicResolver stpLogicResolver,
+                                       RealtimeUserIdResolver userIdResolver,
+                                       RealtimeTenantResolver tenantResolver) {
         this.properties = properties != null ? properties : new RealtimeProperties();
         this.stpLogicResolver = Objects.requireNonNull(stpLogicResolver, "stpLogicResolver must not be null");
         this.userIdResolver = Objects.requireNonNull(userIdResolver, "userIdResolver must not be null");
+        this.tenantResolver = tenantResolver;
+    }
+
+    @Override
+    public int getOrder() {
+        return DEFAULT_ORDER;
     }
 
     @Override
     public RealtimeAuthPayload authenticate(String token) {
+        return authenticate((RealtimeHandshakeContext) null, token);
+    }
+
+    @Override
+    public RealtimeAuthPayload authenticate(RealtimeHandshakeContext context, String token) {
         if (token == null || token.isBlank()) {
             return null;
         }
@@ -81,6 +112,8 @@ public class SaTokenRealtimeAuthProvider implements RealtimeAuthHandshakeProvide
             // 3. 尝试从 TokenSession 提取可选 LoginUser 载荷（强隔离可选依赖）
             Object rawLoginUser = null;
             Map<String, Object> extraAttributes = new HashMap<>();
+            Set<String> roles = Collections.emptySet();
+            Set<String> permissions = Collections.emptySet();
             try {
                 SaSession session = useDefaultStpUtil
                         ? StpUtil.getTokenSessionByToken(token)
@@ -88,30 +121,48 @@ public class SaTokenRealtimeAuthProvider implements RealtimeAuthHandshakeProvide
                 AtengSaTokenSupport.LoginUserInfo loginUserInfo = AtengSaTokenSupport.extractLoginUser(session);
                 if (loginUserInfo != null) {
                     rawLoginUser = loginUserInfo.rawLoginUser();
-                    extraAttributes.put("loginUser", rawLoginUser);
-                    extraAttributes.put("userName", loginUserInfo.userName());
-                    extraAttributes.put("userAccount", loginUserInfo.userAccount());
+                    if (rawLoginUser != null) {
+                        extraAttributes.put("loginUser", rawLoginUser);
+                    }
+                    if (loginUserInfo.userName() != null) {
+                        extraAttributes.put("userName", loginUserInfo.userName());
+                    }
+                    if (loginUserInfo.userAccount() != null) {
+                        extraAttributes.put("userAccount", loginUserInfo.userAccount());
+                    }
+                    roles = loginUserInfo.roles();
+                    permissions = loginUserInfo.permissions();
                 }
             } catch (Throwable t) {
                 log.debug("[Realtime] 读取 TokenSession LoginUser 异常: {}", t.getMessage());
             }
 
-            // 4. 统一经由 RealtimeUserIdResolver 对称归一化身份
+            // 4. 统一经由 RealtimeUserIdResolver 对称归一化身份并执行受控租户解析
             RealtimeUserIdentity identity = userIdResolver.resolve(effectiveLoginType, loginId, rawLoginUser);
             if (identity == null || !identity.hasUserId()) {
                 log.warn("[Realtime] Sa-Token 身份归一化结果为空，拒绝握手: loginType={}, loginId={}",
                         effectiveLoginType, loginId);
                 return null;
             }
+            Long originTenantId = identity.tenantId();
+            Long effectiveTenantId = tenantResolver != null
+                    ? tenantResolver.resolveTenantId(context, effectiveLoginType, loginId, originTenantId, rawLoginUser)
+                    : originTenantId;
 
             return RealtimeAuthPayload.builder()
                     .userId(identity.userId())
                     .deviceType(deviceType)
-                    .tenantId(identity.tenantId())
+                    .tenantId(effectiveTenantId)
+                    .originTenantId(originTenantId)
+                    .authType(AUTH_TYPE)
+                    .roles(roles)
+                    .permissions(permissions)
                     .anonymous(false)
                     .extraAttributes(extraAttributes)
                     .build();
 
+        } catch (RealtimeAuthRejectedException ex) {
+            throw ex;
         } catch (Throwable t) {
             log.warn("[Realtime] Sa-Token 握手鉴权解析异常: loginType={}, error={}", effectiveLoginType, t.getMessage());
             return null;

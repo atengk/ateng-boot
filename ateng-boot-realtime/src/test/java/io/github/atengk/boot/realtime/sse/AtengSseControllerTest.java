@@ -35,12 +35,20 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 @DisplayName("AtengSseController 端点控制器测试")
 class AtengSseControllerTest {
 
+    private RealtimeAuthHandshakeProvider mockAuthProvider() {
+        RealtimeAuthHandshakeProvider provider = mock(RealtimeAuthHandshakeProvider.class);
+        when(provider.supports(org.mockito.ArgumentMatchers.any(io.github.atengk.boot.realtime.auth.RealtimeHandshakeContext.class), org.mockito.ArgumentMatchers.any())).thenReturn(true);
+        when(provider.authenticate(org.mockito.ArgumentMatchers.any(io.github.atengk.boot.realtime.auth.RealtimeHandshakeContext.class), org.mockito.ArgumentMatchers.any())).thenCallRealMethod();
+        when(provider.authenticate(org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.anyMap())).thenCallRealMethod();
+        return provider;
+    }
+
     @Test
     @DisplayName("已认证用户通过 Token 建立 SSE 连接并自动托管会话")
     void testAuthorizedUserConnect() {
         RealtimeProperties properties = new RealtimeProperties();
         RealtimeSessionManager sessionManager = new RealtimeSessionManager(properties);
-        RealtimeAuthHandshakeProvider authProvider = mock(RealtimeAuthHandshakeProvider.class);
+        RealtimeAuthHandshakeProvider authProvider = mockAuthProvider();
         when(authProvider.authenticate("tok-u-001")).thenReturn(RealtimeAuthPayload.of("u-001", "web", 100L));
 
         StaticListableBeanFactory beanFactory = new StaticListableBeanFactory();
@@ -143,7 +151,7 @@ class AtengSseControllerTest {
         properties.getAuth().setAllowAnonymous(false);
 
         RealtimeSessionManager sessionManager = new RealtimeSessionManager(properties);
-        RealtimeAuthHandshakeProvider authProvider = mock(RealtimeAuthHandshakeProvider.class);
+        RealtimeAuthHandshakeProvider authProvider = mockAuthProvider();
         when(authProvider.authenticate("secret-123456")).thenReturn(RealtimeAuthPayload.of("u-custom-header", "browser", 999L));
 
         StaticListableBeanFactory beanFactory = new StaticListableBeanFactory();
@@ -171,7 +179,7 @@ class AtengSseControllerTest {
         properties.getAuth().setAllowAnonymous(false);
 
         RealtimeSessionManager sessionManager = new RealtimeSessionManager(properties);
-        RealtimeAuthHandshakeProvider authProvider = mock(RealtimeAuthHandshakeProvider.class);
+        RealtimeAuthHandshakeProvider authProvider = mockAuthProvider();
         when(authProvider.authenticate("cookie-token-val")).thenReturn(RealtimeAuthPayload.of("u-cookie-user", "desktop", 777L));
 
         StaticListableBeanFactory beanFactory = new StaticListableBeanFactory();
@@ -234,7 +242,7 @@ class AtengSseControllerTest {
         properties.getAuth().setAllowAnonymous(false);
 
         RealtimeSessionManager sessionManager = new RealtimeSessionManager(properties);
-        RealtimeAuthHandshakeProvider authProvider = mock(RealtimeAuthHandshakeProvider.class);
+        RealtimeAuthHandshakeProvider authProvider = mockAuthProvider();
         when(authProvider.authenticate("admin-sse-token")).thenReturn(RealtimeAuthPayload.of("u-admin", "web", 500L));
 
         StaticListableBeanFactory beanFactory = new StaticListableBeanFactory();
@@ -270,7 +278,7 @@ class AtengSseControllerTest {
         properties.getAuth().setAllowAnonymous(false);
 
         RealtimeSessionManager sessionManager = new RealtimeSessionManager(properties);
-        RealtimeAuthHandshakeProvider authProvider = mock(RealtimeAuthHandshakeProvider.class);
+        RealtimeAuthHandshakeProvider authProvider = mockAuthProvider();
         StaticListableBeanFactory beanFactory = new StaticListableBeanFactory();
         beanFactory.addBean("authProvider", authProvider);
 
@@ -293,7 +301,7 @@ class AtengSseControllerTest {
         properties.getAuth().setAllowAnonymous(false);
 
         RealtimeSessionManager sessionManager = new RealtimeSessionManager(properties);
-        RealtimeAuthHandshakeProvider authProvider = mock(RealtimeAuthHandshakeProvider.class);
+        RealtimeAuthHandshakeProvider authProvider = mockAuthProvider();
         when(authProvider.authenticate("valid-tok")).thenReturn(RealtimeAuthPayload.of("alice", "web", 100L));
 
         StaticListableBeanFactory beanFactory = new StaticListableBeanFactory();
@@ -352,7 +360,7 @@ class AtengSseControllerTest {
         properties.getAuth().setAllowAnonymous(true);
 
         RealtimeSessionManager sessionManager = new RealtimeSessionManager(properties);
-        RealtimeAuthHandshakeProvider authProvider = mock(RealtimeAuthHandshakeProvider.class);
+        RealtimeAuthHandshakeProvider authProvider = mockAuthProvider();
         when(authProvider.authenticate("valid-tok")).thenReturn(RealtimeAuthPayload.of("alice", "web", 100L));
         when(authProvider.authenticate("bad-tok")).thenReturn(null);
 

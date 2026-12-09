@@ -1,10 +1,15 @@
 package io.github.atengk.boot.sample.realtime.controller;
 
 import io.github.atengk.boot.core.model.Result;
+import io.github.atengk.boot.core.util.JsonUtil;
+import io.github.atengk.boot.realtime.enums.CoalesceMode;
+import io.github.atengk.boot.realtime.model.PreparedRealtimeMessage;
 import io.github.atengk.boot.realtime.model.RealtimeMessage;
 import io.github.atengk.boot.realtime.model.SessionKey;
 import io.github.atengk.boot.realtime.template.RealtimeTemplate;
 import io.github.atengk.boot.sample.realtime.dto.PushBroadcastRequest;
+import io.github.atengk.boot.sample.realtime.dto.PushGroupCoalescedRequest;
+import io.github.atengk.boot.sample.realtime.dto.PushGroupMessageRequest;
 import io.github.atengk.boot.sample.realtime.dto.PushUserMessageRequest;
 import jakarta.validation.Valid;
 import lombok.RequiredArgsConstructor;
@@ -128,6 +133,51 @@ public class RealtimePushController {
             count = realtimeTemplate.sendToAll(message);
         }
         return Result.success(count);
+    }
+
+    /**
+     * 使用 PreparedRealtimeMessage 单次预序列化向群组高效推流
+     */
+    @PostMapping("/group-prepared")
+    public Result<Integer> sendPreparedToGroup(@Valid @RequestBody PushGroupMessageRequest request) {
+        PreparedRealtimeMessage prepared = realtimeTemplate.prepareMessage(
+                RealtimeMessage.of(request.getEvent(), request.getContent()));
+        return Result.success(realtimeTemplate.sendToGroup(request.getGroupId(), prepared));
+    }
+
+    /**
+     * 使用 sendRawTextToGroup 直接透传原始 JSON 字符串至群组（零序列化开销）
+     */
+    @PostMapping("/group-raw")
+    public Result<Integer> sendRawTextToGroup(@Valid @RequestBody PushGroupMessageRequest request) {
+        String rawJson = request.getContent().trim().startsWith("{")
+                ? request.getContent()
+                : JsonUtil.toJsonString(RealtimeMessage.of(request.getEvent(), request.getContent()));
+        return Result.success(realtimeTemplate.sendRawTextToGroup(request.getGroupId(), rawJson));
+    }
+
+    /**
+     * 发送标记为可丢弃（droppable=true）的高频快照消息，在慢消费者拥塞时可优先舍弃以保护关键消息
+     */
+    @PostMapping("/group-droppable")
+    public Result<Integer> sendDroppableToGroup(@Valid @RequestBody PushGroupMessageRequest request) {
+        RealtimeMessage<String> droppableMsg = RealtimeMessage.ofDroppable(request.getEvent(), request.getContent());
+        return Result.success(realtimeTemplate.sendToGroup(request.getGroupId(), droppableMsg));
+    }
+
+    /**
+     * 通过窗口合流器向群组推送高频行情覆盖（LATEST_ONLY）或微批合流消息（MICRO_BATCH）
+     */
+    @PostMapping("/group-coalesced")
+    public Result<Void> sendCoalescedToGroup(@Valid @RequestBody PushGroupCoalescedRequest request) {
+        CoalesceMode mode = request.getMode() != null ? request.getMode() : CoalesceMode.LATEST_ONLY;
+        realtimeTemplate.sendToGroupCoalesced(
+                request.getGroupId(),
+                request.getCoalesceKey(),
+                RealtimeMessage.of(request.getEvent(), request.getContent()),
+                mode
+        );
+        return Result.success();
     }
 
     private boolean sendViaDedicatedChannel(String userId, String clientId, String event, boolean isWebSocket, String content) {

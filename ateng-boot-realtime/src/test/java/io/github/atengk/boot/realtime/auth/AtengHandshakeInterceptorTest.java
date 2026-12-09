@@ -1,5 +1,6 @@
 package io.github.atengk.boot.realtime.auth;
 
+import io.github.atengk.boot.realtime.enums.SubprotocolEchoMode;
 import io.github.atengk.boot.realtime.model.SessionKey;
 import io.github.atengk.boot.realtime.properties.RealtimeProperties;
 import io.github.atengk.boot.realtime.websocket.AtengWebSocketHandler;
@@ -34,11 +35,18 @@ class AtengHandshakeInterceptorTest {
 
     private final WebSocketHandler wsHandler = mock(WebSocketHandler.class);
 
+    private RealtimeAuthHandshakeProvider mockAuthProvider() {
+        RealtimeAuthHandshakeProvider provider = mock(RealtimeAuthHandshakeProvider.class);
+        when(provider.supports(any(RealtimeHandshakeContext.class), any())).thenReturn(true);
+        when(provider.authenticate(any(RealtimeHandshakeContext.class), any())).thenCallRealMethod();
+        return provider;
+    }
+
     @Test
     @DisplayName("Query 参数 Token 提取与鉴权成功")
     void testQueryTokenSuccess() throws Exception {
         RealtimeProperties properties = new RealtimeProperties();
-        RealtimeAuthHandshakeProvider authProvider = mock(RealtimeAuthHandshakeProvider.class);
+        RealtimeAuthHandshakeProvider authProvider = mockAuthProvider();
         when(authProvider.authenticate(eq("token-query"), any())).thenReturn(RealtimeAuthPayload.of("user-query", "pc", 100L));
 
         StaticListableBeanFactory beanFactory = new StaticListableBeanFactory();
@@ -69,7 +77,7 @@ class AtengHandshakeInterceptorTest {
     @DisplayName("Header 请求头 (Authorization: Bearer xxx) Token 提取")
     void testHeaderTokenSuccess() throws Exception {
         RealtimeProperties properties = new RealtimeProperties();
-        RealtimeAuthHandshakeProvider authProvider = mock(RealtimeAuthHandshakeProvider.class);
+        RealtimeAuthHandshakeProvider authProvider = mockAuthProvider();
         when(authProvider.authenticate(eq("token-bearer-xyz"), any())).thenReturn(RealtimeAuthPayload.of("user-bearer", "mobile", 200L));
 
         StaticListableBeanFactory beanFactory = new StaticListableBeanFactory();
@@ -100,7 +108,7 @@ class AtengHandshakeInterceptorTest {
     @DisplayName("Cookie (satoken) 凭据提取")
     void testCookieTokenSuccess() throws Exception {
         RealtimeProperties properties = new RealtimeProperties();
-        RealtimeAuthHandshakeProvider authProvider = mock(RealtimeAuthHandshakeProvider.class);
+        RealtimeAuthHandshakeProvider authProvider = mockAuthProvider();
         when(authProvider.authenticate(eq("token-cookie-123"), any())).thenReturn(RealtimeAuthPayload.of("user-cookie", "web", 300L));
 
         StaticListableBeanFactory beanFactory = new StaticListableBeanFactory();
@@ -132,7 +140,7 @@ class AtengHandshakeInterceptorTest {
     @DisplayName("优先级验证：Query 优先于 Header，Header 优先于 Cookie")
     void testExtractionPrecedence() throws Exception {
         RealtimeProperties properties = new RealtimeProperties();
-        RealtimeAuthHandshakeProvider authProvider = mock(RealtimeAuthHandshakeProvider.class);
+        RealtimeAuthHandshakeProvider authProvider = mockAuthProvider();
         when(authProvider.authenticate(eq("token-from-query"), any())).thenReturn(RealtimeAuthPayload.of("winner-query"));
 
         StaticListableBeanFactory beanFactory = new StaticListableBeanFactory();
@@ -163,11 +171,13 @@ class AtengHandshakeInterceptorTest {
     }
 
     @Test
-    @DisplayName("Sec-WebSocket-Protocol 协议头回执")
+    @DisplayName("Sec-WebSocket-Protocol 默认 WHITELIST 清洗回执与 LEGACY 显式回退模式")
     void testSecWebSocketProtocolEcho() throws Exception {
+        // 1. 默认 WHITELIST 模式：不在白名单 [bearer, realtime.v1] 内的子协议不回写
         RealtimeProperties properties = new RealtimeProperties();
         properties.getAuth().setAllowAnonymous(true);
-        AtengHandshakeInterceptor interceptor = new AtengHandshakeInterceptor(properties, new StaticListableBeanFactory().getBeanProvider(RealtimeAuthHandshakeProvider.class));
+        AtengHandshakeInterceptor interceptor = new AtengHandshakeInterceptor(
+                properties, new StaticListableBeanFactory().getBeanProvider(RealtimeAuthHandshakeProvider.class));
 
         HttpHeaders reqHeaders = new HttpHeaders();
         reqHeaders.put("Sec-WebSocket-Protocol", List.of("custom-proto-v1, auth-token-xxx"));
@@ -183,14 +193,105 @@ class AtengHandshakeInterceptorTest {
         boolean pass = interceptor.beforeHandshake(request, response, wsHandler, new HashMap<>());
 
         assertThat(pass).isTrue();
-        assertThat(respHeaders.getFirst("Sec-WebSocket-Protocol")).isEqualTo("custom-proto-v1");
+        assertThat(respHeaders.getFirst("Sec-WebSocket-Protocol")).isNull();
+
+        // 2. WHITELIST 命中 realtime.v1 时回写白名单子协议
+        HttpHeaders allowedReqHeaders = new HttpHeaders();
+        allowedReqHeaders.put("Sec-WebSocket-Protocol", List.of("custom-proto-v1, realtime.v1"));
+        ServerHttpRequest allowedRequest = mock(ServerHttpRequest.class);
+        when(allowedRequest.getURI()).thenReturn(URI.create("ws://localhost:8080/ws/realtime"));
+        when(allowedRequest.getHeaders()).thenReturn(allowedReqHeaders);
+        HttpHeaders allowedRespHeaders = new HttpHeaders();
+        ServerHttpResponse allowedResp = mock(ServerHttpResponse.class);
+        when(allowedResp.getHeaders()).thenReturn(allowedRespHeaders);
+
+        assertThat(interceptor.beforeHandshake(allowedRequest, allowedResp, wsHandler, new HashMap<>())).isTrue();
+        assertThat(allowedRespHeaders.getFirst("Sec-WebSocket-Protocol")).isEqualTo("realtime.v1");
+
+        // 3. 显式配置 LEGACY 模式：鉴权通过后兼容回写首个子协议
+        RealtimeProperties legacyProps = new RealtimeProperties();
+        legacyProps.getAuth().setAllowAnonymous(true);
+        legacyProps.getWebsocket().getSubprotocol().setEchoMode(SubprotocolEchoMode.LEGACY);
+        AtengHandshakeInterceptor legacyInterceptor = new AtengHandshakeInterceptor(
+                legacyProps, new StaticListableBeanFactory().getBeanProvider(RealtimeAuthHandshakeProvider.class));
+        HttpHeaders legacyRespHeaders = new HttpHeaders();
+        ServerHttpResponse legacyResp = mock(ServerHttpResponse.class);
+        when(legacyResp.getHeaders()).thenReturn(legacyRespHeaders);
+
+        assertThat(legacyInterceptor.beforeHandshake(request, legacyResp, wsHandler, new HashMap<>())).isTrue();
+        assertThat(legacyRespHeaders.getFirst("Sec-WebSocket-Protocol")).isEqualTo("custom-proto-v1");
+    }
+
+    @Test
+    @DisplayName("Sec-WebSocket-Protocol 绝不反射原始 Token、鉴权失败绝不回写，且支持 NONE 与端点级覆盖")
+    void testSecWebSocketProtocolSanitizationModesAndEndpointOverride() throws Exception {
+        RealtimeProperties props = new RealtimeProperties();
+        props.getWebsocket().getSubprotocol().setAllowedProtocols(List.of("bearer", "realtime.v1", "secret-tok-123"));
+
+        RealtimeProperties.WebSocketEndpointProperties noneEndpoint = new RealtimeProperties.WebSocketEndpointProperties();
+        noneEndpoint.setPath("/ws/none");
+        RealtimeProperties.SubprotocolProperties noneSub = new RealtimeProperties.SubprotocolProperties();
+        noneSub.setEchoMode(SubprotocolEchoMode.NONE);
+        noneEndpoint.setSubprotocol(noneSub);
+        props.getWebsocket().getEndpoints().put("none", noneEndpoint);
+
+        RealtimeAuthHandshakeProvider provider = mock(RealtimeAuthHandshakeProvider.class);
+        when(provider.supports(any(RealtimeHandshakeContext.class), any())).thenReturn(true);
+        when(provider.supports(any(ServerHttpRequest.class), any())).thenCallRealMethod();
+        when(provider.authenticate(any(RealtimeHandshakeContext.class), eq("secret-tok-123")))
+                .thenReturn(RealtimeAuthPayload.of("u-sub", "pc", 1L));
+        when(provider.authenticate(any(RealtimeHandshakeContext.class), eq("bad-tok"))).thenReturn(null);
+        StaticListableBeanFactory bf = new StaticListableBeanFactory();
+        bf.addBean("provider", provider);
+
+        AtengHandshakeInterceptor interceptor = new AtengHandshakeInterceptor(
+                props, bf.getBeanProvider(RealtimeAuthHandshakeProvider.class));
+
+        // 1. Token 本身即使误入白名单也不回显，自动跳过 Token 选用安全白名单项 realtime.v1
+        HttpHeaders tokHeaders = new HttpHeaders();
+        tokHeaders.put("Sec-WebSocket-Protocol", List.of("secret-tok-123, realtime.v1"));
+        ServerHttpRequest tokReq = mock(ServerHttpRequest.class);
+        when(tokReq.getURI()).thenReturn(URI.create("ws://localhost:8080/ws/realtime?token=secret-tok-123"));
+        when(tokReq.getHeaders()).thenReturn(tokHeaders);
+        HttpHeaders tokRespHeaders = new HttpHeaders();
+        ServerHttpResponse tokResp = mock(ServerHttpResponse.class);
+        when(tokResp.getHeaders()).thenReturn(tokRespHeaders);
+
+        assertThat(interceptor.beforeHandshake(tokReq, tokResp, wsHandler, new HashMap<>())).isTrue();
+        assertThat(tokRespHeaders.getFirst("Sec-WebSocket-Protocol")).isEqualTo("realtime.v1");
+
+        // 2. 鉴权失败绝不回写 Sec-WebSocket-Protocol
+        HttpHeaders badHeaders = new HttpHeaders();
+        badHeaders.put("Sec-WebSocket-Protocol", List.of("bearer, realtime.v1"));
+        ServerHttpRequest badReq = mock(ServerHttpRequest.class);
+        when(badReq.getURI()).thenReturn(URI.create("ws://localhost:8080/ws/realtime?token=bad-tok"));
+        when(badReq.getHeaders()).thenReturn(badHeaders);
+        HttpHeaders badRespHeaders = new HttpHeaders();
+        ServerHttpResponse badResp = mock(ServerHttpResponse.class);
+        when(badResp.getHeaders()).thenReturn(badRespHeaders);
+
+        assertThat(interceptor.beforeHandshake(badReq, badResp, wsHandler, new HashMap<>())).isFalse();
+        assertThat(badRespHeaders.getFirst("Sec-WebSocket-Protocol")).isNull();
+
+        // 3. 端点覆盖 EchoMode=NONE 时禁止回写
+        HttpHeaders noneHeaders = new HttpHeaders();
+        noneHeaders.put("Sec-WebSocket-Protocol", List.of("bearer, realtime.v1"));
+        ServerHttpRequest noneReq = mock(ServerHttpRequest.class);
+        when(noneReq.getURI()).thenReturn(URI.create("ws://localhost:8080/ws/none?token=secret-tok-123"));
+        when(noneReq.getHeaders()).thenReturn(noneHeaders);
+        HttpHeaders noneRespHeaders = new HttpHeaders();
+        ServerHttpResponse noneResp = mock(ServerHttpResponse.class);
+        when(noneResp.getHeaders()).thenReturn(noneRespHeaders);
+
+        assertThat(interceptor.beforeHandshake(noneReq, noneResp, wsHandler, new HashMap<>())).isTrue();
+        assertThat(noneRespHeaders.getFirst("Sec-WebSocket-Protocol")).isNull();
     }
 
     @Test
     @DisplayName("Token 无效鉴权失败返回 401 拒绝握手")
     void testAuthFailedRejection() throws Exception {
         RealtimeProperties properties = new RealtimeProperties();
-        RealtimeAuthHandshakeProvider authProvider = mock(RealtimeAuthHandshakeProvider.class);
+        RealtimeAuthHandshakeProvider authProvider = mockAuthProvider();
         when(authProvider.authenticate(eq("bad-token"), any())).thenReturn(null);
 
         StaticListableBeanFactory beanFactory = new StaticListableBeanFactory();
@@ -246,7 +347,7 @@ class AtengHandshakeInterceptorTest {
         properties.getAuth().setHeaderName("X-Api-Key");
         properties.getAuth().setTokenPrefix("Token ");
 
-        RealtimeAuthHandshakeProvider authProvider = mock(RealtimeAuthHandshakeProvider.class);
+        RealtimeAuthHandshakeProvider authProvider = mockAuthProvider();
         when(authProvider.authenticate(eq("custom-api-token"), any())).thenReturn(RealtimeAuthPayload.of("user-custom", "pc", 333L));
 
         StaticListableBeanFactory beanFactory = new StaticListableBeanFactory();
@@ -279,7 +380,7 @@ class AtengHandshakeInterceptorTest {
         RealtimeProperties properties = new RealtimeProperties();
         properties.getAuth().setTokenName("X-Admin-Token");
 
-        RealtimeAuthHandshakeProvider authProvider = mock(RealtimeAuthHandshakeProvider.class);
+        RealtimeAuthHandshakeProvider authProvider = mockAuthProvider();
         when(authProvider.authenticate(eq("admin-ws-token"), any())).thenReturn(RealtimeAuthPayload.of("admin-1", "pc", 10L));
 
         StaticListableBeanFactory beanFactory = new StaticListableBeanFactory();

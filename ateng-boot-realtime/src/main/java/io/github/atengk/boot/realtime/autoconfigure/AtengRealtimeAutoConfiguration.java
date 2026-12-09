@@ -4,11 +4,18 @@ import cn.dev33.satoken.stp.StpLogic;
 import cn.dev33.satoken.stp.StpUtil;
 import io.github.atengk.boot.realtime.auth.AtengHandshakeInterceptor;
 import io.github.atengk.boot.realtime.auth.DefaultRealtimeStpLogicResolver;
+import io.github.atengk.boot.realtime.auth.DefaultRealtimeTenantResolver;
 import io.github.atengk.boot.realtime.auth.DefaultRealtimeUserIdResolver;
+import io.github.atengk.boot.realtime.auth.InMemoryRealtimeHandshakeTicketStore;
 import io.github.atengk.boot.realtime.auth.RealtimeAuthHandshakeProvider;
+import io.github.atengk.boot.realtime.auth.RealtimeHandshakeTicketAuthProvider;
+import io.github.atengk.boot.realtime.auth.RealtimeHandshakeTicketService;
+import io.github.atengk.boot.realtime.auth.RealtimeHandshakeTicketStore;
 import io.github.atengk.boot.realtime.auth.RealtimeStpLogicResolver;
+import io.github.atengk.boot.realtime.auth.RealtimeTenantResolver;
 import io.github.atengk.boot.realtime.auth.RealtimeTokenExtractor;
 import io.github.atengk.boot.realtime.auth.RealtimeUserIdResolver;
+import io.github.atengk.boot.realtime.auth.RedissonRealtimeHandshakeTicketStore;
 import io.github.atengk.boot.realtime.auth.SaTokenRealtimeAuthProvider;
 import io.github.atengk.boot.realtime.cluster.RealtimeClusterBroadcaster;
 import io.github.atengk.boot.realtime.cluster.RealtimeClusterMetricsProvider;
@@ -22,6 +29,7 @@ import io.github.atengk.boot.realtime.dispatcher.RealtimeMessageDispatcher;
 import io.github.atengk.boot.realtime.dispatcher.RealtimeMessageListener;
 import io.github.atengk.boot.realtime.enums.ClusterMode;
 import io.github.atengk.boot.realtime.event.RealtimeSessionEventPublisher;
+import io.github.atengk.boot.realtime.group.RealtimeGroupAuthProvider;
 import io.github.atengk.boot.realtime.group.RealtimeGroupManager;
 import io.github.atengk.boot.realtime.heartbeat.GhostConnectionDetector;
 import io.github.atengk.boot.realtime.properties.RealtimeProperties;
@@ -34,9 +42,11 @@ import io.github.atengk.boot.realtime.spi.InMemoryRealtimeOfflineMessageProvider
 import io.github.atengk.boot.realtime.spi.NoOpRealtimeOfflineMessageProvider;
 import io.github.atengk.boot.realtime.spi.RealtimeOfflineMessageProvider;
 import io.github.atengk.boot.realtime.sse.AtengSseController;
+import io.github.atengk.boot.realtime.template.RealtimeCoalescer;
 import io.github.atengk.boot.realtime.template.RealtimeTemplate;
 import io.github.atengk.boot.realtime.websocket.AtengWebSocketConfigurer;
 import io.github.atengk.boot.realtime.websocket.AtengWebSocketHandler;
+import io.github.atengk.boot.realtime.websocket.RealtimeWebSocketEndpointSupport;
 import org.redisson.api.RedissonClient;
 import org.springframework.beans.factory.InitializingBean;
 import org.springframework.beans.factory.ObjectProvider;
@@ -49,9 +59,11 @@ import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnWebApplication;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
+import org.springframework.context.ApplicationContext;
 import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
+import org.springframework.scheduling.TaskScheduler;
 import org.springframework.web.servlet.config.annotation.CorsRegistry;
 import org.springframework.web.servlet.config.annotation.WebMvcConfigurer;
 import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
@@ -83,6 +95,15 @@ public class AtengRealtimeAutoConfiguration {
     @ConditionalOnMissingBean(name = "realtimeCorsValidator")
     public InitializingBean realtimeCorsValidator(RealtimeProperties properties) {
         return () -> RealtimeCorsSupport.validate(properties.getCors());
+    }
+
+    /**
+     * 启动期校验多 WebSocket 端点路径唯一性与配置合法性（Fail-Fast 拦截重复/空白路径）
+     */
+    @Bean
+    @ConditionalOnMissingBean(name = "realtimeWebSocketEndpointValidator")
+    public InitializingBean realtimeWebSocketEndpointValidator(RealtimeProperties properties) {
+        return () -> RealtimeWebSocketEndpointSupport.validate(properties);
     }
 
     /**
@@ -155,8 +176,12 @@ public class AtengRealtimeAutoConfiguration {
     @ConditionalOnMissingBean(RealtimeMessageDispatcher.class)
     public RealtimeMessageDispatcher realtimeMessageDispatcher(
             ObjectProvider<RealtimeMessageListener> messageListeners,
-            ObjectProvider<RealtimeActionInterceptor> actionInterceptors) {
-        return new RealtimeMessageDispatcher(messageListeners, actionInterceptors);
+            ObjectProvider<RealtimeActionInterceptor> actionInterceptors,
+            RealtimeProperties properties,
+            ObjectProvider<RealtimeGroupManager> groupManagerProvider,
+            ObjectProvider<RealtimeGroupAuthProvider> groupAuthProvider) {
+        return new RealtimeMessageDispatcher(
+                messageListeners, actionInterceptors, properties, groupManagerProvider, groupAuthProvider);
     }
 
     /**
@@ -170,6 +195,17 @@ public class AtengRealtimeAutoConfiguration {
     }
 
     /**
+     * 注册高频群组推流有界窗口合流器
+     */
+    @Bean
+    @ConditionalOnMissingBean(RealtimeCoalescer.class)
+    public RealtimeCoalescer realtimeCoalescer(RealtimeProperties properties,
+                                               ObjectProvider<RealtimeTemplate> templateProvider,
+                                               ObjectProvider<TaskScheduler> taskSchedulerProvider) {
+        return new RealtimeCoalescer(properties, templateProvider, taskSchedulerProvider);
+    }
+
+    /**
      * 注册统一实时通信门面
      */
     @Bean
@@ -179,11 +215,14 @@ public class AtengRealtimeAutoConfiguration {
                                              RealtimeProperties properties,
                                              ObjectProvider<RealtimeClusterBroadcaster> clusterBroadcasterProvider,
                                              ObjectProvider<RealtimeOfflineMessageProvider> offlineMessageProvider,
-                                             ObjectProvider<RealtimeClusterMetricsProvider> clusterMetricsProvider) {
-        return new RealtimeTemplate(sessionManager, groupManager, properties,
+                                             ObjectProvider<RealtimeClusterMetricsProvider> clusterMetricsProvider,
+                                             ObjectProvider<RealtimeCoalescer> coalescerProvider) {
+        RealtimeTemplate template = new RealtimeTemplate(sessionManager, groupManager, properties,
                 clusterBroadcasterProvider.getIfAvailable(),
                 offlineMessageProvider.getIfAvailable(),
                 clusterMetricsProvider.getIfAvailable());
+        template.setCoalescer(coalescerProvider.getIfAvailable());
+        return template;
     }
 
     /**
@@ -197,9 +236,18 @@ public class AtengRealtimeAutoConfiguration {
             RealtimeSessionManager sessionManager,
             ObjectProvider<RealtimeClusterBroadcaster> clusterBroadcasterProvider,
             ObjectProvider<RealtimeClusterMetricsProvider> clusterMetricsProvider,
-            ObjectProvider<RealtimeGroupManager> groupManagerProvider) {
+            ObjectProvider<RealtimeGroupManager> groupManagerProvider,
+            ObjectProvider<RealtimeCoalescer> coalescerProvider) {
         return new RealtimeGracefulShutdownHandler(properties, sessionManager,
-                clusterBroadcasterProvider, clusterMetricsProvider, groupManagerProvider);
+                clusterBroadcasterProvider, clusterMetricsProvider, groupManagerProvider, coalescerProvider);
+    }
+
+    @Bean
+    @ConditionalOnMissingBean(RealtimeTenantResolver.class)
+    public RealtimeTenantResolver realtimeTenantResolver(
+            RealtimeProperties properties,
+            ApplicationContext applicationContext) {
+        return new DefaultRealtimeTenantResolver(properties, applicationContext);
     }
 
     /**
@@ -238,12 +286,14 @@ public class AtengRealtimeAutoConfiguration {
         }
 
         @Bean
-        @ConditionalOnMissingBean(RealtimeAuthHandshakeProvider.class)
+        @ConditionalOnMissingBean(SaTokenRealtimeAuthProvider.class)
         public SaTokenRealtimeAuthProvider saTokenRealtimeAuthProvider(
                 RealtimeProperties properties,
                 RealtimeStpLogicResolver stpLogicResolver,
-                RealtimeUserIdResolver userIdResolver) {
-            return new SaTokenRealtimeAuthProvider(properties, stpLogicResolver, userIdResolver);
+                RealtimeUserIdResolver userIdResolver,
+                ObjectProvider<RealtimeTenantResolver> tenantResolverProvider) {
+            return new SaTokenRealtimeAuthProvider(
+                    properties, stpLogicResolver, userIdResolver, tenantResolverProvider.getIfAvailable());
         }
 
         @Bean
@@ -332,6 +382,22 @@ public class AtengRealtimeAutoConfiguration {
             }
             return new io.github.atengk.boot.realtime.spi.RedissonRealtimeOfflineMessageProvider(redissonClient, properties);
         }
+
+        @Bean
+        @ConditionalOnBean(RedissonClient.class)
+        @ConditionalOnMissingBean(RealtimeHandshakeTicketStore.class)
+        @ConditionalOnProperty(prefix = "ateng.boot.realtime.auth.ticket", name = "enabled", havingValue = "true", matchIfMissing = true)
+        public RealtimeHandshakeTicketStore redissonRealtimeHandshakeTicketStore(
+                RedissonClient redissonClient,
+                RealtimeProperties properties) {
+            if (properties.getClusterMode() == ClusterMode.STANDALONE) {
+                int maxEntries = properties.getAuth().getTicket() != null
+                        ? properties.getAuth().getTicket().getMaxLocalEntries()
+                        : 10_000;
+                return new InMemoryRealtimeHandshakeTicketStore(maxEntries);
+            }
+            return new RedissonRealtimeHandshakeTicketStore(redissonClient, properties);
+        }
     }
 
     /**
@@ -371,6 +437,43 @@ public class AtengRealtimeAutoConfiguration {
             return new InMemoryRealtimeOfflineMessageProvider(properties);
         }
         return new NoOpRealtimeOfflineMessageProvider();
+    }
+
+    /**
+     * 注册单机有界内存握手短票据存储（无 Redisson 时保底生效）
+     */
+    @Bean
+    @ConditionalOnMissingBean(RealtimeHandshakeTicketStore.class)
+    @ConditionalOnProperty(prefix = "ateng.boot.realtime.auth.ticket", name = "enabled", havingValue = "true", matchIfMissing = true)
+    public RealtimeHandshakeTicketStore inMemoryRealtimeHandshakeTicketStore(RealtimeProperties properties) {
+        int maxEntries = (properties.getAuth() != null && properties.getAuth().getTicket() != null)
+                ? properties.getAuth().getTicket().getMaxLocalEntries()
+                : 10_000;
+        return new InMemoryRealtimeHandshakeTicketStore(maxEntries);
+    }
+
+    /**
+     * 注册一次性 WebSocket 握手短票据服务门面
+     */
+    @Bean
+    @ConditionalOnMissingBean(RealtimeHandshakeTicketService.class)
+    @ConditionalOnProperty(prefix = "ateng.boot.realtime.auth.ticket", name = "enabled", havingValue = "true", matchIfMissing = true)
+    public RealtimeHandshakeTicketService realtimeHandshakeTicketService(
+            RealtimeHandshakeTicketStore ticketStore,
+            RealtimeProperties properties) {
+        return new RealtimeHandshakeTicketService(ticketStore, properties);
+    }
+
+    /**
+     * 注册高优先级 rtkt_ 一次性握手短票据鉴权提供者
+     */
+    @Bean
+    @ConditionalOnMissingBean(RealtimeHandshakeTicketAuthProvider.class)
+    @ConditionalOnProperty(prefix = "ateng.boot.realtime.auth.ticket", name = "enabled", havingValue = "true", matchIfMissing = true)
+    public RealtimeHandshakeTicketAuthProvider realtimeHandshakeTicketAuthProvider(
+            RealtimeHandshakeTicketService ticketService,
+            RealtimeProperties properties) {
+        return new RealtimeHandshakeTicketAuthProvider(ticketService, properties);
     }
 
     /**

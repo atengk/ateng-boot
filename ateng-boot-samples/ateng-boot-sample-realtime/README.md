@@ -38,6 +38,8 @@
 | **主动注销登录会话** | `RealtimeAuthController` | `POST /sample/realtime/auth/logout` | `curl -X POST "http://localhost:8080/sample/realtime/auth/logout?userId=user1001&tenantId=100&loginType=admin"` |
 | **Sa-Token 踢人下线** | `RealtimeAuthController` | `POST /sample/realtime/auth/kickout` | `curl -X POST "http://localhost:8080/sample/realtime/auth/kickout?userId=user1001&tenantId=100&loginType=admin"` |
 | **Sa-Token 账号封禁** | `RealtimeAuthController` | `POST /sample/realtime/auth/disable` | `curl -X POST "http://localhost:8080/sample/realtime/auth/disable?userId=user1001&disableTime=86400&tenantId=100&loginType=admin"` |
+| **兑换一次性 WS 短票据** | `RealtimeTicketController` | `POST /sample/realtime/ticket/ws` | `curl -X POST "http://localhost:8080/sample/realtime/ticket/ws" -H "satoken: YOUR_TOKEN" -H "Content-Type: application/json" -d '{"endpointId":"default","scopes":["screen:view"]}'` |
+| **签发只读大屏分享票据** | `RealtimeTicketController` | `POST /sample/realtime/ticket/screen-share` | `curl -X POST "http://localhost:8080/sample/realtime/ticket/screen-share" -H "satoken: YOUR_TOKEN" -H "Content-Type: application/json" -d '{"screenId":"hall-1"}'` |
 | **用户单播消息** | `RealtimePushController` | `POST /sample/realtime/push/user` | `curl -X POST "http://localhost:8080/sample/realtime/push/user" -H "Content-Type: application/json" -d '{"userId":"user1001","event":"notice:order","content":"订单已支付成功"}'` |
 | **事务提交后用户推送** | `RealtimePushController` | `POST /sample/realtime/push/user-after-commit` | `curl -X POST "http://localhost:8080/sample/realtime/push/user-after-commit" -H "Content-Type: application/json" -d '{"userId":"user1001","event":"order:paid","content":"订单事务提交后通知"}'` |
 | **排除指定会话单播** | `RealtimePushController` | `POST /sample/realtime/push/user-except` | `curl -X POST "http://localhost:8080/sample/realtime/push/user-except" -H "Content-Type: application/json" -d '{"userId":"user1001","event":"cart:sync","content":"同步购物车","deviceType":"WEB","excludeClientIds":["tab-01"]}'` |
@@ -45,6 +47,10 @@
 | **定向 SSE 专线单播** | `RealtimePushController` | `POST /sample/realtime/push/sse` | `curl -X POST "http://localhost:8080/sample/realtime/push/sse?userId=user1001&clientId=tab-01&message=专线通知"` |
 | **租户全域组播** | `RealtimePushController` | `POST /sample/realtime/push/tenant` | `curl -X POST "http://localhost:8080/sample/realtime/push/tenant?tenantId=1001&message=租户系统升级公告"` |
 | **全服跨节点广播** | `RealtimePushController` | `POST /sample/realtime/push/broadcast` | `curl -X POST "http://localhost:8080/sample/realtime/push/broadcast" -H "Content-Type: application/json" -d '{"event":"system:announcement","content":"全服大促开启"}'` |
+| **预序列化群组推送** | `RealtimePushController` | `POST /sample/realtime/push/group-prepared` | `curl -X POST "http://localhost:8080/sample/realtime/push/group-prepared" -H "Content-Type: application/json" -d '{"groupId":"screen:hall-1","event":"kpi:sync","content":"99.9%"}'` |
+| **Raw JSON 零序列化透传** | `RealtimePushController` | `POST /sample/realtime/push/group-raw` | `curl -X POST "http://localhost:8080/sample/realtime/push/group-raw" -H "Content-Type: application/json" -d '{"groupId":"screen:hall-1","event":"kpi:raw","content":"{\"event\":\"kpi:raw\",\"data\":1}"}'` |
+| **可丢弃快照快照推送** | `RealtimePushController` | `POST /sample/realtime/push/group-droppable` | `curl -X POST "http://localhost:8080/sample/realtime/push/group-droppable" -H "Content-Type: application/json" -d '{"groupId":"screen:hall-1","event":"kpi:snap","content":"TICK_102"}'` |
+| **窗口合流与微批推送** | `RealtimePushController` | `POST /sample/realtime/push/group-coalesced` | `curl -X POST "http://localhost:8080/sample/realtime/push/group-coalesced" -H "Content-Type: application/json" -d '{"groupId":"screen:hall-1","coalesceKey":"orders","event":"orders:batch","content":"ORD-1","mode":"MICRO_BATCH"}'` |
 | **加入协同房间** | `RealtimeGroupController` | `POST /sample/realtime/group/join` | `curl -X POST "http://localhost:8080/sample/realtime/group/join?groupId=room-meeting-101&userId=user1001"` |
 | **群组房间组播** | `RealtimeGroupController` | `POST /sample/realtime/group/send` | `curl -X POST "http://localhost:8080/sample/realtime/group/send" -H "Content-Type: application/json" -d '{"groupId":"room-meeting-101","event":"meeting:chat","content":"会议开始"}'` |
 | **排除发送方房间组播** | `RealtimeGroupController` | `POST /sample/realtime/group/send-except` | `curl -X POST "http://localhost:8080/sample/realtime/group/send-except" -H "Content-Type: application/json" -d '{"groupId":"room-meeting-101","event":"meeting:chat","content":"同步给其余成员","excludeSessionKeys":["user1001:WEB:tab-01"]}'` |
@@ -72,6 +78,8 @@
 | **上行 DTO 校验与拦截器** | 强类型 `OrderConfirmActionRequest` 自动 JSR-303 校验并触发 `SampleActionAuditInterceptor` 审计链 | 合法载荷：`{"id":"req-val","event":"order:confirm","data":{"orderId":"ORD-2026-971","quantity":2}}` 正常返回确认结果并记录 `preHandle`/`afterCompletion`；非法载荷（如 `quantity:0`）自动回发 `code:400` 校验错误帧 |
 | **SSE 实时流监听** | 建立 SSE 长连接并持续监听事件流 | `curl -N "http://localhost:8080/sse/realtime?token=YOUR_TOKEN&clientId=sse-client-01"` |
 | **SSE 断点续传** | 携带 `Last-Event-ID`（毫秒时间戳游标）重连只读重放历史离线消息 | `curl -N -H "Last-Event-ID: 1700000001000" "http://localhost:8080/sse/realtime?token=YOUR_TOKEN&clientId=sse-client-01"` |
+| **只读大屏端接入与 `$subscribe`** | 使用 `share_ticket` 连接隔离端点 `/ws/screen` 并经 `SampleGroupAuthProvider` 动态订阅授权大屏组 | `wscat -c "ws://localhost:8080/ws/screen?shareToken=rtkt_YOUR_SHARE_TICKET&clientId=wall-1"`<br>连上后发送 `{"event":"$subscribe","data":"screen:hall-1"}` 收到 `$subscribe:reply (200)`；发送业务写入 `order:query` 将收到只读拒绝 `403` |
+| **子协议白名单协商** | 在 WS 握手中携带允许子协议 `realtime.v1`（非白名单协议与令牌绝不被反射） | `wscat -c "ws://localhost:8080/ws/realtime?token=rtkt_YOUR_TICKET" -s "realtime.v1"` |
 
 ---
 

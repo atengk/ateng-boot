@@ -8,7 +8,7 @@
 
 | 特性分类 | 特性名称 | 核心门面 / 注解 / SPI | 关键配置项 (`ateng.boot.*`) | 关键 API 签名 / 核心行为 | 锚定验证源头 (*Test / Sample) |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **统一推送门面** | 统一推送、事务感知、排除会话与会话治理门面 | `RealtimeTemplate` | `ateng.boot.realtime.enabled` | `sendToSession(sessionKey, message)` / `sendToSession(userId, clientId, message)` / `sendBinary(sessionKey, payload)` / `sendToUser(userId, [tenantId,] message)` / `sendToUserExcept(userId, [tenantId,] message, excludeSessionKeys)` / `sendViaWebSocket(sessionKey, message)` / `sendViaSse(sessionKey, message)` / `sendToUserViaWebSocket(userId, message)` / `sendToUserViaSse(userId, message)` / `sendToGroup(groupId, message)` / `sendToGroupExcept(groupId, message, excludeSessionKeys)` / `sendToTenant(tenantId, message)` / `sendToAll(message)` / `sendToAllExcept(message, excludeSessionKeys)` / `sendToSessionAfterCommit(sessionKey, message)` / `sendToSessionAfterCommit(userId, clientId, message)` / `sendToUserAfterCommit(userId, [tenantId,] message)` / `sendToGroupAfterCommit(groupId, message)` / `sendToTenantAfterCommit(tenantId, message)` / `sendToAllAfterCommit(message)` / `joinGroup(groupId, sessionKey/userId)` / `leaveGroup(groupId, sessionKey/userId)` / `getGroupSessions(groupId)` / `getGroupMemberCount(groupId)` / `getClusterGroupMemberCount(groupId)` / `getClusterGroupMembers(groupId)` / `dismissGroup(groupId)` / `kickoutSession(sessionKey, [status])` / `kickoutUser(userId, [status])` / `kickoutUser(userId, tenantId, status)` / `kickoutTenant(tenantId, [status])` / `isUserOnline(userId)` / `isSessionOnline(sessionKey)` / `getOnlineCount()` / `getOnlineUserCount()` / `getOnlineCountByChannel(channelType)` / `getOnlineCountByTenant(tenantId)` / `getSessionsByTenant(tenantId)` / `getSessionsByUser(userId)` / `getAllSessions()` / `getSession(sessionKey)` / `getClusterOnlineCount()` / `pullAndClearOfflineMessages(userId)` / `getOfflineMessages(userId)` / `getOfflineMessagesSince(userId, fromTimestamp/lastEventId)` / `clearOfflineMessages(userId)` / `getOfflineMessageCount(userId)` | `RealtimeTemplateTest` / `RealtimePushController` / `RealtimeControllersScenarioTest` |
+| **统一推送与预序列化/合流门面** | 统一推送、单次预序列化、窗口合流与会话治理门面 | `RealtimeTemplate`<br>`PreparedRealtimeMessage`<br>`RealtimeCoalescer`<br>`CoalesceMode` | `ateng.boot.realtime.enabled`<br>`ateng.boot.realtime.coalesce.window`<br>`ateng.boot.realtime.coalesce.max-batch-size`<br>`ateng.boot.realtime.coalesce.max-pending-keys` | `prepareMessage(message)` / `prepareRawText(rawJson)` / `sendToSession|User|Group|Tenant|All(target, prepared)` / `sendRawTextTo*(target, rawJson)` / `sendToGroupCoalesced(groupId, coalesceKey, message, mode)`（`LATEST_ONLY` / `MICRO_BATCH`）以及原全套单播/`*Except`/`*AfterCommit`/`joinGroup`/`kickoutUser`（同时匹配 `tenantId` 与 `originTenantId`）与度量查询；多端派发自动单次预序列化不膨胀 `RealtimeClusterPacket` | `RealtimeTemplateTest` / `PreparedRealtimeMessageTest` / `RealtimeCoalescerTest` / `RealtimePushController` / `RealtimeMultiEndpointAndCoalesceScenarioTest` |
 | **集群分布式协同** | 多节点去中心化广播门面 | `RealtimeClusterBroadcaster`<br>`StandaloneRealtimeClusterBroadcaster`<br>`RedissonRealtimeClusterBroadcaster` | `ateng.boot.realtime.cluster-mode`<br>`ateng.boot.realtime.cluster.topic` | `broadcast(packet)` / `addConsumer(consumer)` / `removeConsumer(consumer)` / `getNodeId()` / `isClusterEnabled()` / `isUserOnline(userId)`，依托 Redis Pub/Sub 广播并注入 `sourceNodeId` 防反射回环 | `RealtimeClusterBroadcasterTest` / `RealtimeClusterAntiReflectionTest` / `RealtimeClusterDualModeScenarioTest` |
 | **集群在线度量** | 节点心跳租约上报与死节点惰性淘汰 | `RealtimeClusterMetricsProvider`<br>`StandaloneClusterMetricsProvider`<br>`RedissonClusterMetricsReporter` | `ateng.boot.realtime.cluster.nodes-hash-key`<br>`ateng.boot.realtime.cluster.metrics-interval` | `getClusterOnlineCount()` / `reportMetrics()`，以 `count:timestampMillis` 上报 Redis Hash 并按 `max(3 * metricsInterval, 15s)` 租约惰性剔除崩溃死节点，防止幽灵在线数虚高 | `RealtimeClusterMetricsTest` / `RealtimeSessionController` / `ClusterAndOfflineScenarioTest` |
 | **分布式群组治理** | Redisson Set 正反向双索引群组管理 | `RealtimeGroupManager`<br>`RedissonRealtimeGroupManager` | `ateng.boot.realtime.cluster.group-key-prefix`<br>`ateng.boot.realtime.cluster.session-groups-key-prefix` | `joinGroup(groupId, sessionKey)` / `leaveGroup(groupId, sessionKey)` / `leaveAllGroups(sessionKey)` / `dismissGroup(groupId)` / `getClusterGroupMembers(groupId)` / `getClusterGroupMemberCount(groupId)` / `getGroupSessions(groupId)` / `getGroupMemberCount(groupId)` / `getSessionGroups(sessionKey)` / `getAllGroupIds()` / `clear()`，解散时广播 `group_dismissed` 并级联清理 | `RealtimeGroupManagerTest` / `RedissonRealtimeGroupManagerTest` / `RealtimeGroupController` / `GroupMulticastScenarioTest` |
@@ -18,13 +18,15 @@
 | **上行动作拦截器 SPI** | 上行 `@RealtimeAction` 责任链拦截扩展点 | `RealtimeActionInterceptor` | - | `preHandle(session, message, targetBean, targetMethod, args)` / `afterCompletion(session, message, targetBean, targetMethod, result, ex)`，按 `@Order` 编排权限校验、审计日志与耗时统计，`afterCompletion` 早于上下文 `clear()` 执行 | `RealtimeActionDispatcherTest` / `SampleActionAuditInterceptor` / `WebSocketActionScenarioTest` |
 | **原始与二进制监听 SPI** | 上行文本兜底与原生二进制帧消费 SPI | `RealtimeMessageListener`<br>`RealtimeBinaryMessageListener` | `ateng.boot.realtime.websocket.max-binary-message-buffer-size` | `RealtimeMessageListener#onMessage(session, message)`（未匹配 `@RealtimeAction` 时回退）；`RealtimeBinaryMessageListener#onBinaryMessage(session, payload)`（直收语音 ASR/Protobuf/分片流，对称 `sendBinary`） | `RealtimeActionDispatcherTest` / `AtengWebSocketHandlerTest` / `AudioBinaryStreamListener` |
 | **打字机流助手** | 专职 SSE 命令式流助手与托管端点 | `SseStreamHelper`<br>`AtengSseController` | `ateng.boot.realtime.sse.enabled`<br>`ateng.boot.realtime.sse.path`<br>`ateng.boot.realtime.sse.default-timeout` | `create([timeout])` / `sendChunk(emitter, chunk)` / `sendEvent(emitter, eventName, data)` / `sendEvent(emitter, message)` / `sendComment(emitter, comment)` / `complete(emitter)` / `completeWithError(emitter, error)` / `isClientAbortException(throwable)`，静默吞咽客户端断开防日志风暴；非匿名强鉴权防参数越权覆写 | `SseStreamHelperTest` / `AtengSseControllerTest` / `RealtimeSseStreamController` / `SseSubscriptionScenarioTest` / `SseKeepaliveSurvivalScenarioTest` |
-| **并发写安全装饰器** | WebSocket 处理器与会话并发写包装 | `ConcurrentWebSocketHandlerDecorator`<br>Spring `ConcurrentWebSocketSessionDecorator` | `ateng.boot.realtime.websocket.enabled`<br>`ateng.boot.realtime.websocket.path`<br>`ateng.boot.realtime.websocket.max-text-message-buffer-size`<br>`ateng.boot.realtime.websocket.async-send-timeout`<br>`ateng.boot.realtime.websocket.send-buffer-limit`<br>`ateng.boot.realtime.websocket.send-timeout` | `getConcurrentSession(session)`，建连时自动为物理 `WebSocketSession` 装配 Spring 原生 `ConcurrentWebSocketSessionDecorator`，提供 512KB 有界写队列与 `10s` 发送超时熔断，彻底消除 `TEXT_PARTIAL_WRITING` | `ConcurrentWebSocketSessionDecoratorTest` / `AtengWebSocketHandlerTest` |
+| **多端点隔离与自订阅群组鉴权** | 多 WS 端点隔离、只读端点防护、`$subscribe` 鉴权与零 Servlet 权限上下文 | `WebSocketEndpointProperties`<br>`RealtimeGroupAuthProvider`<br>`RealtimeSessionContextHolder`<br>`$subscribe` / `$unsubscribe` | `ateng.boot.realtime.websocket.endpoints.*`<br>`ateng.boot.realtime.group.client-subscribe-enabled`<br>`ateng.boot.realtime.group.allow-subscribe-on-read-only` | `endpoints.<id>` 独立配置 `path` / `allowed-auth-types` / `read-only` / `max-connections-per-user` / `subprotocol` / `cors`；只读端点放行 Ping 与受控订阅，阻断业务写动作及二进制帧；`$subscribe`/`$unsubscribe` 支持单组 `groupId` 与批量 `groupIds` 列表并经 `RealtimeGroupAuthProvider` Fail-Closed 原子鉴权；`RealtimeSession` 原生提供 `hasScope` / `hasAnyScope` / `hasRole` / `hasPermission` / `getAuthType` / `isReadOnly` | `WebSocketEndpointIsolationTest` / `RealtimeGroupAuthAndReadOnlyTest` / `SampleGroupAuthProvider` / `RealtimeMultiEndpointAndCoalesceScenarioTest` |
+| **并发写安全与分级背压装饰器** | 模块原生 ReentrantLock 装饰器与慢消费丢帧保护 | `ConcurrentWebSocketHandlerDecorator`<br>`AtengWebSocketSessionDecorator`<br>`BufferOverflowPolicy` | `ateng.boot.realtime.websocket.enabled`<br>`ateng.boot.realtime.websocket.path`<br>`ateng.boot.realtime.websocket.max-text-message-buffer-size`<br>`ateng.boot.realtime.websocket.async-send-timeout`<br>`ateng.boot.realtime.websocket.send-buffer-limit`<br>`ateng.boot.realtime.websocket.send-timeout`<br>`ateng.boot.realtime.websocket.overflow-policy` | `getConcurrentSession(session)`，建连时自动装配 `ReentrantLock` 驱动的 `AtengWebSocketSessionDecorator`，零 `synchronized` 防 Pinning；支持 `CLOSE` 与 `DROP_OLDEST_DROPPABLE`（仅驱逐 `droppable=true` 旧帧保活关键消息与连接），消除 `TEXT_PARTIAL_WRITING` | `AtengWebSocketSessionDecoratorTest` / `ConcurrentWebSocketSessionDecoratorTest` / `AtengWebSocketHandlerTest` |
 | **死链心跳探针** | 幽灵死链定时探测与空闲排空 | `GhostConnectionDetector` | `ateng.boot.realtime.heartbeat.interval`<br>`ateng.boot.realtime.heartbeat.idle-timeout` | 基于 Spring `SmartLifecycle` 周期向 WebSocket 发送 Ping 帧（空闲超 60s 以 `IDLE_TIMEOUT (4004)` 强制排空），向单向 SSE 下发 `:keepalive\n\n` 保活注释（豁免 `idleTimeout` 误杀，写失败时立即回收死链） | `GhostConnectionDetectorTest` / `SseKeepaliveSurvivalScenarioTest` |
+| **复合鉴权链、短票据、租户同步与子协议清洗** | 多端握手鉴权链、`rtkt_` 一次性短票据、超管切租户与防反射协商 | `RealtimeHandshakeAuthChain`<br>`RealtimeHandshakeContext`<br>`RealtimeAuthRejectedException`<br>`RealtimeHandshakeTicketService`<br>`RealtimeHandshakeTicketStore`<br>`RealtimeTenantResolver`<br>`SubprotocolEchoMode` | `ateng.boot.realtime.auth.ticket.*`<br>`ateng.boot.realtime.auth.tenant-header-name`<br>`ateng.boot.realtime.auth.allow-query-tenant-switch`<br>`ateng.boot.realtime.websocket.subprotocol.echo-mode`<br>`ateng.boot.realtime.websocket.subprotocol.allowed-protocols` | `RealtimeAuthHandshakeProvider` 链按 `getOrder()` 升序协同；`RealtimeHandshakeTicketService` 提供 `issueTicket(ticket[, ttl])` / `consumeTicket(token)` / `issueFromCurrentSaToken(...)` / `issueFromTempToken(...)` / `issueFromChallengeToken(...)`，依托 `GETDEL` Lua / 有界 `ReentrantLock` 原子核销；`RealtimeTenantResolver` 协同 SaToken 超管切租户并保留 `originTenantId`；`Sec-WebSocket-Protocol` 仅鉴权后按 `WHITELIST`/`NONE`/`LEGACY` 清洗回写 | `RealtimeHandshakeAuthChainTest` / `RealtimeHandshakeTicketTest` / `RealtimeTenantSyncTest` / `AtengHandshakeInterceptorTest` / `RealtimeTicketController` / `RealtimeMultiEndpointAndCoalesceScenarioTest` |
 | **三阶握手鉴权与统一跨域** | 多账号端点握手提取、解析 SPI 与 WS/SSE 跨域防呆 | `AtengHandshakeInterceptor`<br>`RealtimeTokenExtractor`<br>`RealtimeAuthHandshakeProvider`<br>`SaTokenRealtimeAuthProvider`<br>`RealtimeStpLogicResolver`<br>`RealtimeUserIdResolver`<br>`RealtimeUserIdentity`<br>`RealtimeCorsSupport` | `ateng.boot.realtime.auth.login-type`<br>`ateng.boot.realtime.auth.token-name`<br>`ateng.boot.realtime.auth.allow-anonymous`<br>`ateng.boot.realtime.auth.token-query-param-names`<br>`ateng.boot.realtime.auth.header-name`<br>`ateng.boot.realtime.auth.token-prefix`<br>`ateng.boot.realtime.auth.cookie-name`<br>`ateng.boot.realtime.cors.allowed-origins`<br>`ateng.boot.realtime.cors.allow-credentials` | `RealtimeTokenExtractor` 统一按 `Query -> Header -> Cookie` 提取（支持自定义 `token-name` 与动态探测 `StpLogic.getTokenName()`）；`RealtimeStpLogicResolver` 按 `login-type` 解析目标体系；`RealtimeUserIdResolver` 对称归一化复合 `loginId`；WS/SSE 共享 `cors.*` 与 `allow-credentials` 通配符 Fail-Fast 防呆 | `AtengHandshakeInterceptorTest` / `RealtimeTokenExtractorTest` / `RealtimeStpLogicResolverTest` / `RealtimeUserIdResolverTest` / `SaTokenRealtimeAuthProviderTest` / `RealtimeCorsConfigurationTest` / `RealtimeAuthScenarioTest` / `RealtimeMultiAccountAndCorsScenarioTest` |
 | **权限事件联动切断** | Sa-Token 封禁/踢退实时租户级切断监听 | `RealtimeSaTokenListener` | `ateng.boot.realtime.auth.login-type` | 实现 `SaTokenListener`，按 `auth.login-type` 严格过滤事件后监听 `doLogout` / `doReplaced` / `doKickout` / `doDisable`，经 `RealtimeUserIdResolver` 对称归一化后向集群广播租户作用域 `4002 (USER_KICKED_OUT)` 强制切断 | `RealtimeSaTokenSecurityTest` / `ClusterAndOfflineScenarioTest` / `RealtimeMultiAccountAndCorsScenarioTest` |
 | **优雅停机排空** | 云原生四阶优雅停机处理器 | `RealtimeGracefulShutdownHandler` | `ateng.boot.realtime.shutdown.enabled`<br>`ateng.boot.realtime.shutdown.drain-timeout`<br>`ateng.boot.realtime.shutdown.quiet-period` | `SmartLifecycle` 停机阶段拒绝新握手 -> 广播 `1012 (SERVICE_RESTART)` 帧 -> 缓冲冲刷排空 -> 确定性物理断开 | `RealtimeGracefulShutdownTest` |
 | **会话与生命周期事件 SPI** | 会话注册/注销与 Spring 应用事件 | `RealtimeSessionListener`<br>`RealtimeSessionEventPublisher`<br>`RealtimeConnectedEvent`<br>`RealtimeDisconnectedEvent` | `ateng.boot.realtime.session.max-connections-per-user`<br>`ateng.boot.realtime.session.eviction-policy` | `RealtimeSessionListener#onSessionRegistered` / `onSessionClosed(session, [status])`；发布 Spring 原生 `RealtimeConnectedEvent` / `RealtimeDisconnectedEvent` | `RealtimeSessionEventPublisherTest` / `RealtimeSessionManagerTest` |
-| **基础契约与状态码** | 强类型消息、三维坐标与 RFC 6455 状态码 | `` `RealtimeMessage<T>` ``<br>`SessionKey`<br>`RealtimeCloseStatus` | - | `RealtimeMessage.of` / `ofPersistent` / `freezeContextMetadata` / `ping` / `pong`；`SessionKey.of` / `anonymous` / `format` / `parse`；`RealtimeCloseStatus` (`1000/1012/4001~4005`) | `RealtimeMessageTest` / `SessionKeyTest` / `RealtimeCloseStatusTest` |
+| **基础契约与状态码** | 强类型消息、三维坐标与 RFC 6455 状态码 | `` `RealtimeMessage<T>` ``<br>`SessionKey`<br>`RealtimeCloseStatus` | - | `RealtimeMessage.of` / `ofPersistent` / `ofDroppable` / `freezeContextMetadata` / `ping` / `pong` / `EVENT_SUBSCRIBE` / `EVENT_UNSUBSCRIBE`；`SessionKey.of` / `anonymous` / `format` / `parse`；`RealtimeCloseStatus` (`1000/1012/4001~4005`) | `RealtimeMessageTest` / `SessionKeyTest` / `RealtimeCloseStatusTest` |
 
 ---
 
@@ -139,10 +141,10 @@ flowchart TD
     end
 
     subgraph SecurityLayer["接入安全与装饰层 (Handshake & Security)"]
-        Handshake["AtengHandshakeInterceptor<br>(Query -> Header -> Cookie)"]
-        AuthBridge["SaTokenRealtimeAuthProvider<br>(StpUtil 会话桥接)"]
-        RateLimiter["SessionRateLimiter<br>(滑窗限流 429 / 4005)"]
-        HandlerDeco["ConcurrentWebSocketHandlerDecorator<br>(装配 Spring ConcurrentWebSocketSessionDecorator)"]
+        Handshake["AtengHandshakeInterceptor (多端点 / 复合链 / 子协议清洗)"]
+        AuthBridge["SaToken & Ticket 鉴权链 (ws_ticket / share_ticket / 租户同步)"]
+        RateLimiter["SessionRateLimiter (滑窗限流 429 / 4005)"]
+        HandlerDeco["ConcurrentWebSocketHandlerDecorator (AtengWebSocketSessionDecorator)"]
     end
 
     subgraph CoreEngine["实时调度与会话中枢 (Realtime Core Engine)"]
@@ -175,16 +177,17 @@ flowchart TD
 ```
 
 ### 核心设计不变量：
-1. **并发写安全与防 Pinning 不变量**：`ConcurrentWebSocketHandlerDecorator` 为每个物理 `WebSocketSession` 装配 Spring 原生 `ConcurrentWebSocketSessionDecorator`，内置 512KB 有界发送队列消除 `TEXT_PARTIAL_WRITING`；所有自研阻塞/同步临界区全面使用 `ReentrantLock` 替代 `synchronized`，适配 JDK 21+ 虚拟线程。
-2. **集群防反射与死节点不变量**：节点启动生成不可变 `sourceNodeId` 阻断 Redis Pub/Sub 自发自收；节点在线度量采用 `count:timestampMillis` 租约与惰性淘汰，根除实例崩溃后的幽灵在线统计漂移。
-3. **上下文贯通与确定性清理不变量**：`@RealtimeAction` 上行分发在调度前后严格装配与清理 MDC `traceId`、`UserContextHolder` 与 `TenantContextHolder`；`*AfterCommit` 事务提交后推送则通过 Core `AsyncContext` 捕获并恢复完整四维上下文（`MDC`、`UserContextHolder`、`TenantContextHolder`、`IgnoreTenant`），并在 `finally` 中确定性清理。
-4. **传输契约解耦与离线零丢失不变量**：Controller 与动作入参统一使用 DTO/VO 与 `Result<T>`；Redisson 离线存储通过单次 Lua 脚本原子完成 `ZADD + ZREMRANGEBYRANK + PEXPIRE`，WebSocket 重连自动补发遇异常即时回存未投递消息。
+1. **并发写安全、防 Pinning 与慢消费分级降级不变量**：`ConcurrentWebSocketHandlerDecorator` 为每个物理 `WebSocketSession` 装配模块自研 `ReentrantLock` 有界写装饰器 `AtengWebSocketSessionDecorator`（彻底零 `synchronized`，完美适配 JDK 21+ 虚拟线程防 Carrier Pinning），内置 `512KB` 发送队列消除 `TEXT_PARTIAL_WRITING`，并支持 `DROP_OLDEST_DROPPABLE` 策略在拥塞时仅丢弃 `droppable=true` 旧帧以保活关键消息与在线连接。
+2. **多端点硬隔离与握手安全清洗不变量**：所有 WebSocket 端点路径（默认 `default` `/ws/realtime` 及自定义如 `screen` `/ws/screen`）共享有序复合 `RealtimeAuthHandshakeProvider` 鉴权链（含内置一次性 `rtkt_` 短票据），强制校验 `allowedAuthTypes`，并在鉴权成功后方按 `SubprotocolEchoMode`（默认 `WHITELIST`）协商 `Sec-WebSocket-Protocol` 且绝不反射提取 Token。
+3. **集群防反射、单次预序列化与死节点不变量**：节点启动生成不可变 `sourceNodeId` 阻断 Redis Pub/Sub 自发自收；多端派发与远端接收节点均经 `PreparedRealtimeMessage` 实现消息仅序列化一次而不膨胀 `RealtimeClusterPacket` 体积；节点在线度量采用 `count:timestampMillis` 租约与惰性淘汰，根除实例崩溃后的幽灵在线统计漂移。
+4. **上下文贯通、双租户协同与确定性清理不变量**：`@RealtimeAction`、`RealtimeMessageListener` 与 `$subscribe` 分发在调度前后严格装配与清理 `RealtimeSessionContextHolder`（零 Servlet 权限视图）、MDC `traceId`、`UserContextHolder` 与 `TenantContextHolder`；`*AfterCommit` 事务提交后推送则通过 Core `AsyncContext` 捕获并恢复完整四维上下文并在 `finally` 中清理；`RealtimeTemplate.kickoutUserLocally` 同时匹配激活 `tenantId` 与原始 `originTenantId`，防止超管切换工作租户后逃逸强退。
+5. **传输契约解耦与离线零丢失不变量**：Controller 与动作入参统一使用 DTO/VO 与 `Result<T>`；Redisson 离线存储与一次性短票据核销均依托单次 Lua 原子脚本（`ZADD+ZREMRANGEBYRANK+PEXPIRE` / `GET+DEL`），WebSocket 重连自动补发遇异常即时回存未投递消息。
 
 ---
 
 ## 3. 全双工 WebSocket 与声明式双向交互 (Full-Duplex WebSocket)
 
-### 3.1 并发写安全与 512KB 发送缓冲治理 (Concurrent Writing Safety & Buffer Governance)
+### 3.1 并发写安全、512KB 发送缓冲与分级背压降级治理 (Buffer Overflow Governance)
 
 #### 专属 YAML 配置
 ```yaml
@@ -194,35 +197,29 @@ ateng:
       websocket:
         enabled: true                   # 启用 WebSocket 传输引擎（默认：true）
         path: /ws/realtime              # 端点路径（默认：/ws/realtime）
-        send-buffer-limit: 512KB        # Spring ConcurrentWebSocketSessionDecorator 发送缓冲上限（默认：512KB）
+        send-buffer-limit: 512KB        # AtengWebSocketSessionDecorator 发送缓冲上限（默认：512KB）
         send-timeout: 10s               # 单次写阻塞超时熔断阈值（默认：10s）
+        overflow-policy: drop_oldest_droppable # 溢出策略：CLOSE（默认关闭）/ DROP_OLDEST_DROPPABLE（驱逐可丢弃旧帧）
         max-text-message-buffer-size: 64KB # 底层容器文本帧接收缓冲区上限（默认：64KB）
 ```
 
-#### 实战业务代码 (逆向提取自 RealtimePushController.java 与 AtengRealtimeAutoConfiguration.java)
+#### 实战业务代码 (逆向提取自 RealtimePushController.java 与 AtengWebSocketConfigurer.java)
 ```java
-// 1. 自动装配层 (AtengRealtimeAutoConfiguration.AtengWebSocketConfigurer) 自动包装处理器：
-//    new ConcurrentWebSocketHandlerDecorator(rawHandler, sendTimeoutMillis, sendBufferLimitBytes)
-//    每当物理 WebSocketSession 建连时，底层自动生成 org.springframework.web.socket.handler.ConcurrentWebSocketSessionDecorator
+// 1. 自动装配层 (AtengWebSocketConfigurer) 自动包装处理器：
+//    new ConcurrentWebSocketHandlerDecorator(rawHandler, sendTimeoutMillis, sendBufferLimitBytes, overflowPolicy)
+//    每当物理 WebSocketSession 建连时，底层自动生成 ReentrantLock 驱动的 AtengWebSocketSessionDecorator
 
-// 2. 业务控制器并发向指定会话下发（逆向提取自 RealtimePushController.java）
-@PostMapping("/user")
-public Result<Integer> sendToUser(@Valid @RequestBody PushUserMessageRequest request) {
-    RealtimeMessage<String> message = RealtimeMessage.of(request.getEvent(), request.getContent());
-    if (StringUtils.hasText(request.getDeviceType()) && StringUtils.hasText(request.getClientId())) {
-        SessionKey key = SessionKey.of(request.getUserId(), request.getDeviceType(), request.getClientId());
-        boolean success = realtimeTemplate.sendToSession(key, message);
-        return Result.success(success ? 1 : 0);
-    }
-    int count = realtimeTemplate.sendToUser(request.getUserId(), message);
-    return Result.success(count);
+// 2. 标记高频行情/大屏瞬态快照为可丢弃（不输出 droppable 字段至客户端 JSON），慢消费时优先让路关键指令（提取自 RealtimePushController.java）
+@PostMapping("/group-droppable")
+public Result<Integer> sendDroppableToGroup(@Valid @RequestBody PushGroupMessageRequest request) {
+    RealtimeMessage<String> droppableMsg = RealtimeMessage.ofDroppable(request.getEvent(), request.getContent());
+    return Result.success(realtimeTemplate.sendToGroup(request.getGroupId(), droppableMsg));
 }
 ```
 
 #### 核心机制与生产边界
-- **Spring 原生装饰器托底**：`ConcurrentWebSocketHandlerDecorator` 直接复用 Spring Framework 原生 `org.springframework.web.socket.handler.ConcurrentWebSocketSessionDecorator`，无额外造轮子风险，彻底杜绝多线程并发写同一原生 JSR-356/Tomcat 会话引发的 `IllegalStateException: TEXT_PARTIAL_WRITING`；
-- **防慢客户端 OOM 熔断**：当对端接收缓慢导致缓冲积压超过 `send-buffer-limit`（`512KB`）或单次写耗时超过 `send-timeout`（`10s`）时，装饰器按策略主动切断慢连接，保护服务端堆内存；
-- **全库虚拟线程防 Pinning**：模块自研锁（如 `InMemoryRealtimeOfflineMessageProvider` 每用户邮箱锁与分布式连接协调临界区）全部采用 `ReentrantLock` 并在 `finally` 检查 `isHeldByCurrentThread()` 后解锁。
+- **无 Pinning 并发写保序**：`ConcurrentWebSocketHandlerDecorator` 内层使用模块原生 `AtengWebSocketSessionDecorator`，队列与写出路径全面采用 `ReentrantLock`（`queueLock` 与 `flushLock` 分离），零 `synchronized` 关键字彻底杜绝 JDK 21+ 虚拟线程 Carrier Pinning 与 `TEXT_PARTIAL_WRITING` 崩溃；
+- **智能分级丢帧与集群隔离**：在 `DROP_OLDEST_DROPPABLE` 策略下，缓冲区紧张时仅从队头淘汰 `droppable=true` 旧帧并计数（关键业务帧始终保活、长连接不断）；若关键帧自身击穿 `send-buffer-limit` 或触发 `CLOSE` 熔断，群组推流循环自动捕获 `SessionLimitExceededException` 隔离剔除慢连接，确保不拖垮同群其余健康成员。
 
 ---
 
@@ -379,6 +376,70 @@ public class AudioBinaryStreamListener implements RealtimeBinaryMessageListener 
 
 #### 核心机制与生产边界
 - **正交双流与对称二进制回写**：二进制消息绕过 JSON 解析直达 `RealtimeBinaryMessageListener`；配合 `session.sendBinary(byte[])` 或 `realtimeTemplate.sendBinary(sessionKey, bytes)`，实现纯二进制双向流式交互，并同样享有四维上下文透传。
+
+---
+
+### 3.5 多 WebSocket 端点隔离、只读大屏端与 `$subscribe` 群组鉴权
+
+#### 专属 YAML 配置
+```yaml
+ateng:
+  boot:
+    realtime:
+      websocket:
+        endpoints:
+          screen:                       # 逻辑端点标识（默认主端点保留 "default" -> /ws/realtime）
+            path: /ws/screen            # 端点路径（启动期 Fail-Fast 校验唯一性）
+            read-only: true             # 只读端点：放行 ping 与允许的自订阅，阻断业务写指令与二进制帧
+            allow-anonymous: false      # 覆盖全局匿名开关，强制仅限授权共享票据接入
+            allowed-auth-types:         # 仅允许认证类型 share_ticket（携带普通 Sa-Token 立即 403）
+              - share_ticket
+            token-query-param-names:    # 端点专属凭据参数名覆盖
+              - shareToken
+              - ticket
+            max-connections-per-user: 0 # 0 表示单共享账号不限制大屏并发数
+      group:
+        client-subscribe-enabled: true  # 允许客户端发送 $subscribe / $unsubscribe（默认 false）
+        allow-subscribe-on-read-only: true # 允许只读会话在群组鉴权通过后主动订阅目标看板群组
+```
+
+#### 实战业务代码 (逆向提取自 SampleGroupAuthProvider.java 与 ChatActionHandler.java)
+```java
+// 1. 实现客户端主动订阅 Fail-Closed 权限裁判 SPI（提取自 SampleGroupAuthProvider.java）
+@Component
+public class SampleGroupAuthProvider implements RealtimeGroupAuthProvider {
+
+    @Override
+    public boolean canJoin(RealtimeSession session, String groupId) {
+        if (groupId.startsWith("admin:") || groupId.startsWith("secret:")) {
+            return false; // 拒绝订阅高敏内部群组，回执 $subscribe:reply (code=403)
+        }
+        if (groupId.startsWith("screen:")) {
+            // 基于 Zero-Servlet 权限快照验证大屏分享票据作用域
+            return session.hasScope("screen:view")
+                    && (session.hasScope("screen:all") || session.hasScope(groupId));
+        }
+        return !session.isReadOnly();
+    }
+}
+
+// 2. 在业务 @RealtimeAction 中零 Servlet 依赖读取当前会话作用域与只读视图（提取自 ChatActionHandler.java）
+@RealtimeAction("screen:inspect-context")
+public Result<Map<String, Object>> inspectSessionContext() {
+    RealtimeSession current = RealtimeSessionContextHolder.getSession();
+    return Result.success(Map.of(
+            "userId", String.valueOf(current.getUserId()),
+            "authType", String.valueOf(current.getAuthType()),
+            "readOnly", current.isReadOnly(),
+            "scopes", current.getScopes()
+    ));
+}
+```
+
+#### 核心机制与生产边界
+- **端点级 Fail-Fast 与配额覆盖**：`RealtimeWebSocketEndpointSupport` 在启动阶段校验所有 `endpoints.*.path` 唯一性，并将逻辑 `endpointId`（兼容 `server.servlet.context-path`）、`allowedAuthTypes`、`readOnly` 与 `maxConnectionsPerUser` 隔离映射至对应路径；`maxConnectionsPerUser = 0` 时不限制多屏同主体并发数，且仅在同一 `endpointId` 维度独立计数。
+- **`$subscribe`/`$unsubscribe` Fail-Closed 护栏**：默认关闭客户端自订阅（`client-subscribe-enabled=false`）；支持单组 `groupId` 与批量 `groupIds` 列表，若任一目标群组未经 `RealtimeGroupAuthProvider` 放行则整批原子拒绝（返回 `403`）杜绝部分入群泄露；未注册 `RealtimeGroupAuthProvider` Bean 仍严格返回 `403`，而服务端 `RealtimeTemplate.joinGroup/leaveGroup` 保持受信任直通；只读连接（`readOnly=true`）在处理器与调度器双层拦截所有非心跳、非允许订阅的业务写入及二进制帧。
+- **Zero-Servlet 权限上下文清理**：`RealtimeSessionContextHolder` 绑定于调度执行期并严格在 `finally` 中 `clear()`，彻底杜绝线程池及虚拟线程上的 ThreadLocal 残留。
 
 ---
 
@@ -814,6 +875,58 @@ if (!missed.isEmpty()) {
 
 ---
 
+### 6.4 高频推流单次预序列化 (`PreparedRealtimeMessage` / `sendRawText*`) 与有界窗口合流 (`RealtimeCoalescer`)
+
+#### 专属 YAML 配置
+```yaml
+ateng:
+  boot:
+    realtime:
+      coalesce:
+        window: 80ms                    # 合流时间窗定频冲刷周期（默认：100ms）
+        max-batch-size: 50              # MICRO_BATCH 单批最大合并条数（默认：100，达到即刻提前冲刷）
+        max-pending-keys: 5000          # 待冲刷合流桶键数量上限（默认：10000，超限 FIFO 驱逐最旧键防 OOM）
+```
+
+#### 实战业务代码 (逆向提取自 RealtimePushController.java)
+```java
+// 1. 预序列化复用推流：仅对 WS / SSE 载荷分别至多计算 1 次 JSON（集群跨节点同样不膨胀 Redis 报文）
+@PostMapping("/group-prepared")
+public Result<Integer> sendPreparedToGroup(@Valid @RequestBody PushGroupMessageRequest request) {
+    PreparedRealtimeMessage prepared = realtimeTemplate.prepareMessage(
+            RealtimeMessage.of(request.getEvent(), request.getContent()));
+    return Result.success(realtimeTemplate.sendToGroup(request.getGroupId(), prepared));
+}
+
+// 2. 原始 JSON 零反序列化/再序列化透传（适合上游已序列化完行情报文广播）
+@PostMapping("/group-raw")
+public Result<Integer> sendRawTextToGroup(@Valid @RequestBody PushGroupMessageRequest request) {
+    String rawJson = request.getContent().trim().startsWith("{")
+            ? request.getContent()
+            : JsonUtil.toJsonString(RealtimeMessage.of(request.getEvent(), request.getContent()));
+    return Result.success(realtimeTemplate.sendRawTextToGroup(request.getGroupId(), rawJson));
+}
+
+// 3. 窗口合流群组推送：支持 LATEST_ONLY（最新快照覆盖）与 MICRO_BATCH（List<Object> 微批聚合并保留原始 event）
+@PostMapping("/group-coalesced")
+public Result<Void> sendCoalescedToGroup(@Valid @RequestBody PushGroupCoalescedRequest request) {
+    CoalesceMode mode = request.getMode() != null ? request.getMode() : CoalesceMode.LATEST_ONLY;
+    realtimeTemplate.sendToGroupCoalesced(
+            request.getGroupId(),
+            request.getCoalesceKey(),
+            RealtimeMessage.of(request.getEvent(), request.getContent()),
+            mode
+    );
+    return Result.success();
+}
+```
+
+#### 核心机制与生产边界
+- **$O(N) \to O(1)$ 单次序列化**：直接调用 `realtimeTemplate.sendToGroup`、`sendToTenant`、`sendToAll` 或经由 `RealtimeClusterBroadcaster` 远端接收扩散时，`RealtimeTemplate` 内部自动懒创建 `PreparedRealtimeMessage` 按通道缓存序列化结果，避免数千连接下重复 `JsonUtil.toJsonString`。
+- **受控合流与停机排空**：`RealtimeCoalescer` 优先复用容器注入的 Spring `TaskScheduler`（无则启用带 `NamedThreadFactory` 的 `SmartLifecycle` 单线程调度器），并在 `RealtimeGracefulShutdownHandler` 断开会话前（Phase 1.5）抢先排空全部挂起合流桶。
+
+---
+
 ## 7. 全链路握手安全、会话生命周期与停机治理 (Security & Lifecycle)
 
 ### 7.1 三阶自适应握手鉴权、多账号体系与自定义令牌桥接
@@ -1069,6 +1182,77 @@ curl -i -X OPTIONS "http://localhost:8080/sse/realtime" \
 
 ---
 
+### 7.8 复合握手鉴权链、一次性 `rtkt_` 短票据、受控租户同步与子协议防反射清洗
+
+#### 专属 YAML 配置
+```yaml
+ateng:
+  boot:
+    realtime:
+      auth:
+        tenant-header-name: X-Tenant-Id # 可选租户切换头覆盖（为空回退 SaToken TenantProperties#headerName -> X-Tenant-Id）
+        allow-query-tenant-switch: false # 默认禁止通过 URL ?tenantId=... 切换租户（需超管 + 白名单 + 校验器三重授权方生效）
+        ticket:
+          enabled: true                 # 启用内置 rtkt_ 短票据签发与核销链（默认：true）
+          default-ttl: 30s              # 默认短票据有效窗口（默认：30s）
+          max-ttl: 5m                   # 允许签发的最大票据寿命上限（默认：5m）
+          max-local-entries: 10000      # 单机有界内存票据上限
+          redis-key-prefix: "ateng:realtime:ticket:" # Redis 集群票据 Key 前缀
+          token-prefix: "rtkt_"         # 短票据凭据前缀（O(1) 快速识别防穿透）
+      websocket:
+        subprotocol:
+          echo-mode: whitelist          # WHITELIST（默认白名单防反射）/ NONE（静默禁用）/ LEGACY（兼容模式）
+          allowed-protocols:            # 白名单子协议（绝不反射提取出的认证 Token 字面量）
+            - bearer
+            - realtime.v1
+```
+
+#### 实战业务代码 (逆向提取自 RealtimeTicketController.java)
+```java
+// 1. 凭当前已认证 Sa-Token 会话兑换绑定 /ws/realtime 的一次性 rtkt_ 握手短票据
+@PostMapping("/ws")
+public Result<TicketIssueVo> issueWsTicket(@Valid @RequestBody(required = false) IssueWsTicketRequest request) {
+    if (!StpUtil.isLogin()) {
+        throw new BusinessException(CommonResultCode.UNAUTHORIZED, "当前未登录 Sa-Token 会话，无法签发短票据");
+    }
+    RealtimeUserIdentity identity = userIdResolver.resolve(StpUtil.TYPE, StpUtil.getLoginIdAsString(), null);
+    RealtimeHandshakeTicket ticketPayload = RealtimeHandshakeTicket.builder()
+            .userId(identity.userId())
+            .tenantId(identity.tenantId())
+            .originTenantId(identity.tenantId())
+            .loginType(StpUtil.TYPE)
+            .authType(RealtimeHandshakeTicket.DEFAULT_AUTH_TYPE)
+            .endpointId(request != null ? request.getEndpointId() : null)
+            .scopes(request != null && request.getScopes() != null ? request.getScopes() : Collections.emptySet())
+            .build();
+    String rawTicket = ticketService.issueTicket(ticketPayload); // 返回 rtkt_ 前缀一次性票据
+    return Result.success(TicketIssueVo.builder().ticket(rawTicket).authType("ws_ticket").build());
+}
+
+// 2. 签发仅限 /ws/screen 只读端点的分享短票据（authType = share_ticket, readOnly = true）
+@PostMapping("/screen-share")
+public Result<TicketIssueVo> issueScreenShareTicket(@Valid @RequestBody IssueScreenShareTicketRequest request) {
+    RealtimeUserIdentity identity = userIdResolver.resolve(StpUtil.TYPE, StpUtil.getLoginIdAsString(), null);
+    RealtimeHandshakeTicket sharePayload = RealtimeHandshakeTicket.builder()
+            .userId("share:" + identity.userId())
+            .tenantId(identity.tenantId())
+            .originTenantId(identity.tenantId())
+            .authType("share_ticket")
+            .readOnly(true)
+            .endpointId("screen")
+            .scopes(Set.of("screen:view", "screen:" + request.getScreenId().trim()))
+            .build();
+    return Result.success(TicketIssueVo.builder().ticket(ticketService.issueTicket(sharePayload)).build());
+}
+```
+
+#### 核心机制与生产边界
+- **有序复合链 (`RealtimeHandshakeAuthChain`)**：默认同时注册 `RealtimeHandshakeTicketAuthProvider`（处理 `rtkt_` 前缀短票据，`order=-100`）、`SaTokenRealtimeAuthProvider`（`order=100`）及业务自定义 `RealtimeAuthHandshakeProvider`。返回 `null` 回落下一匹配者，抛出 `RealtimeAuthRejectedException` 立即中止返回对应 401/403，WebSocket 与 SSE 共享同一裁决逻辑。
+- **一次性消费防重放 & 租户双轨安全**：`RedissonRealtimeHandshakeTicketStore` 采用原子 Lua `GET+DEL` 脚本单 RTT 核销并销毁（单机使用 `ReentrantLock` 有界存储）；`RealtimeTenantResolver` 默认对齐 Sa-Token 超管切租户策略并保留 `originTenantId`，保障踢人下线既可按工作租户也可按原始登录租户精准切断。
+- **`Sec-WebSocket-Protocol` 后置安全协商**：延后至握手鉴权成功后由 `AtengHandshakeInterceptor` 执行，默认仅按 `allowed-protocols` 白名单回写首个非 Token 协议头，彻底杜绝将 URL/子协议中传递的明文鉴权令牌回显进响应头。
+
+---
+
 ## 8. 生产扩展接管与高阶定制 (Customization & SPI Panorama)
 
 ### 8.1 自定义握手鉴权提供者 SPI (`RealtimeAuthHandshakeProvider`)
@@ -1225,6 +1409,43 @@ public class CustomRealtimeAuthSpiConfig {
 
 ---
 
+### 8.6 受控租户解析、客户端群组鉴权与自定义短票据存储 SPI
+
+```java
+@Configuration
+public class AdvancedRealtimeSpiConfig {
+
+    /**
+     * 1. 自定义租户切换 SPI（覆写默认 Sa-Token 超管/X-Tenant-Id 同步逻辑）
+     */
+    @Bean
+    public RealtimeTenantResolver realtimeTenantResolver() {
+        return (context, loginType, loginId, originTenantId, rawLoginUser) -> {
+            String headerTenant = context != null ? context.getHeader("X-Tenant-Id") : null;
+            return (headerTenant != null && !headerTenant.isBlank()) ? Long.valueOf(headerTenant) : originTenantId;
+        };
+    }
+
+    /**
+     * 2. 客户端 $subscribe / $unsubscribe 权限仲裁 SPI（参考 SampleGroupAuthProvider）
+     */
+    @Bean
+    public RealtimeGroupAuthProvider realtimeGroupAuthProvider() {
+        return (session, groupId) -> !groupId.startsWith("admin:") && session.hasScope("screen:view");
+    }
+
+    /**
+     * 3. 接管一次性短票据持久化介质（如存储至关系库/自定义签名 JWT）
+     */
+    @Bean
+    public RealtimeHandshakeTicketStore realtimeHandshakeTicketStore() {
+        return new InMemoryRealtimeHandshakeTicketStore(10_000);
+    }
+}
+```
+
+---
+
 ## 9. 完整 YAML 配置属性清单 (Configuration Properties Appendix)
 
 | 配置属性路径 | 类型 | 默认值 | 详细说明 | 对应能力章节 |
@@ -1241,8 +1462,17 @@ public class CustomRealtimeAuthSpiConfig {
 | `ateng.boot.realtime.websocket.max-text-message-buffer-size` | `DataSize` | `64KB` | 底层容器单次文本消息缓冲区上限 | 第 3.1 节 |
 | `ateng.boot.realtime.websocket.max-binary-message-buffer-size` | `DataSize` | `64KB` | 底层容器单次二进制消息缓冲区上限 | 第 3.4 节 |
 | `ateng.boot.realtime.websocket.async-send-timeout` | `Duration` | `10s` | 底层容器异步发送超时阈值 | 第 3.1 节 |
-| `ateng.boot.realtime.websocket.send-buffer-limit` | `DataSize` | `512KB` | `ConcurrentWebSocketSessionDecorator` 发送缓冲队列上限 | 第 3.1 节 |
-| `ateng.boot.realtime.websocket.send-timeout` | `Duration` | `10s` | `ConcurrentWebSocketSessionDecorator` 单次写超时阈值 | 第 3.1 节 |
+| `ateng.boot.realtime.websocket.send-buffer-limit` | `DataSize` | `512KB` | `AtengWebSocketSessionDecorator` 发送缓冲队列上限 | 第 3.1 节 |
+| `ateng.boot.realtime.websocket.send-timeout` | `Duration` | `10s` | `AtengWebSocketSessionDecorator` 单次写超时阈值 | 第 3.1 节 |
+| `ateng.boot.realtime.websocket.overflow-policy` | `BufferOverflowPolicy` | `CLOSE` | 慢消费者缓冲区溢出策略（`CLOSE` / `DROP_OLDEST_DROPPABLE`） | 第 3.1 节 |
+| `ateng.boot.realtime.websocket.subprotocol.echo-mode` | `SubprotocolEchoMode` | `WHITELIST` | `Sec-WebSocket-Protocol` 回写清洗策略（`WHITELIST` / `NONE` / `LEGACY`） | 第 7.8 节 |
+| `ateng.boot.realtime.websocket.subprotocol.allowed-protocols` | `List<String>` | `["bearer", "realtime.v1"]` | 白名单子协议允许列表（忽略大小写） | 第 7.8 节 |
+| `ateng.boot.realtime.websocket.endpoints` | `Map<String, WebSocketEndpointProperties>` | `{}` | 多 WebSocket 端点隔离配置（`path`/`allowed-auth-types`/`read-only`/`max-connections-per-user`/`subprotocol`/`cors`） | 第 3.5 节 |
+| `ateng.boot.realtime.group.client-subscribe-enabled` | `boolean` | `false` | 是否允许客户端主动发送 `$subscribe` / `$unsubscribe` | 第 3.5 节 |
+| `ateng.boot.realtime.group.allow-subscribe-on-read-only` | `boolean` | `true` | 是否允许只读会话在鉴权通过后发送订阅指令 | 第 3.5 节 |
+| `ateng.boot.realtime.coalesce.window` | `Duration` | `100ms` | 有界窗口推流合流冲刷周期 | 第 6.4 节 |
+| `ateng.boot.realtime.coalesce.max-batch-size` | `int` | `100` | `MICRO_BATCH` 模式单批最大消息条数（达上限即提前冲刷） | 第 6.4 节 |
+| `ateng.boot.realtime.coalesce.max-pending-keys` | `int` | `10000` | 合流缓冲最多容纳键数（超限逐出最旧键） | 第 6.4 节 |
 | `ateng.boot.realtime.websocket.rate-limit.enabled` | `boolean` | `false` | 是否开启会话级上行流量限制 | 第 3.3 节 |
 | `ateng.boot.realtime.websocket.rate-limit.max-requests-per-second` | `int` | `50` | 单会话每秒最大允许上行请求数 | 第 3.3 节 |
 | `ateng.boot.realtime.websocket.rate-limit.consecutive-violations-before-close` | `int` | `3` | 连续超限触发强制断开（`4005`）的违规次数阈值（0 表示不强制断开） | 第 3.3 节 |
@@ -1262,6 +1492,14 @@ public class CustomRealtimeAuthSpiConfig {
 | `ateng.boot.realtime.auth.header-name` | `String` | `Authorization` | HTTP 请求头凭据名称 | 第 7.1 节 |
 | `ateng.boot.realtime.auth.token-prefix` | `String` | `Bearer ` | HTTP 请求头凭据前缀 | 第 7.1 节 |
 | `ateng.boot.realtime.auth.cookie-name` | `String` | `satoken` | Cookie 凭据名称 | 第 7.1 节 |
+| `ateng.boot.realtime.auth.tenant-header-name` | `String` | `null` | 可选租户切换头覆盖名称（为空回退 SaToken 配置或 `X-Tenant-Id`） | 第 7.8 节 |
+| `ateng.boot.realtime.auth.allow-query-tenant-switch` | `boolean` | `false` | 是否允许通过 Query `?tenantId` 联动超级管理员租户切换 | 第 7.8 节 |
+| `ateng.boot.realtime.auth.ticket.enabled` | `boolean` | `true` | 是否启用一次性 `rtkt_` 握手短票据签发与核销 | 第 7.8 节 |
+| `ateng.boot.realtime.auth.ticket.default-ttl` | `Duration` | `30s` | 一次性握手短票据默认有效时长 | 第 7.8 节 |
+| `ateng.boot.realtime.auth.ticket.max-ttl` | `Duration` | `5m` | 签发握手短票据允许的最大生命周期上限 | 第 7.8 节 |
+| `ateng.boot.realtime.auth.ticket.max-local-entries` | `int` | `10000` | 单机内存有界短票据最大容量上限 | 第 7.8 节 |
+| `ateng.boot.realtime.auth.ticket.redis-key-prefix` | `String` | `ateng:realtime:ticket:` | Redis 集群短票据键前缀 | 第 7.8 节 |
+| `ateng.boot.realtime.auth.ticket.token-prefix` | `String` | `rtkt_` | 短票据凭据前缀（$O(1)$ 快速识别防穿透） | 第 7.8 节 |
 | `ateng.boot.realtime.offline.enabled` | `boolean` | `false` | 是否启用离线消息暂存 | 第 6.2 节 |
 | `ateng.boot.realtime.offline.max-messages-per-user` | `int` | `100` | 单用户离线消息最大保留条数（超出按 FIFO 淘汰防 OOM） | 第 6.2 节 |
 | `ateng.boot.realtime.offline.ttl` | `Duration` | `7d` | 离线消息保留时间 | 第 6.2 节 |

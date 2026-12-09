@@ -1,6 +1,7 @@
 package io.github.atengk.boot.realtime.autoconfigure;
 
 import io.github.atengk.boot.realtime.auth.RealtimeAuthHandshakeProvider;
+import io.github.atengk.boot.realtime.auth.RealtimeHandshakeTicketAuthProvider;
 import io.github.atengk.boot.realtime.auth.RealtimeStpLogicResolver;
 import io.github.atengk.boot.realtime.auth.RealtimeTokenExtractor;
 import io.github.atengk.boot.realtime.auth.RealtimeUserIdResolver;
@@ -159,9 +160,12 @@ class AtengRealtimeAutoConfigurationTest {
             assertThat(context).hasSingleBean(RealtimeTokenExtractor.class);
             assertThat(context).hasSingleBean(RealtimeStpLogicResolver.class);
             assertThat(context).hasSingleBean(RealtimeUserIdResolver.class);
-            assertThat(context).hasSingleBean(RealtimeAuthHandshakeProvider.class);
-            assertThat(context.getBean(RealtimeAuthHandshakeProvider.class))
-                    .isInstanceOf(SaTokenRealtimeAuthProvider.class);
+            assertThat(context).hasSingleBean(SaTokenRealtimeAuthProvider.class);
+            assertThat(context).hasSingleBean(RealtimeHandshakeTicketAuthProvider.class);
+            assertThat(context.getBeansOfType(RealtimeAuthHandshakeProvider.class).values())
+                    .hasSize(2)
+                    .anyMatch(p -> p instanceof SaTokenRealtimeAuthProvider)
+                    .anyMatch(p -> p instanceof RealtimeHandshakeTicketAuthProvider);
             assertThat(context).hasSingleBean(RealtimeSaTokenListener.class);
         });
     }

@@ -9,7 +9,10 @@ import io.github.atengk.boot.realtime.cluster.StandaloneClusterMetricsProvider;
 import io.github.atengk.boot.realtime.cluster.StandaloneRealtimeClusterBroadcaster;
 import io.github.atengk.boot.realtime.constant.RealtimeCloseStatus;
 import io.github.atengk.boot.realtime.enums.ChannelType;
+import io.github.atengk.boot.realtime.enums.ClusterBroadcastType;
+import io.github.atengk.boot.realtime.enums.CoalesceMode;
 import io.github.atengk.boot.realtime.group.RealtimeGroupManager;
+import io.github.atengk.boot.realtime.model.PreparedRealtimeMessage;
 import io.github.atengk.boot.realtime.model.RealtimeMessage;
 import io.github.atengk.boot.realtime.model.SessionKey;
 import io.github.atengk.boot.realtime.properties.RealtimeProperties;
@@ -20,6 +23,7 @@ import io.github.atengk.boot.realtime.spi.RealtimeOfflineMessageProvider;
 import lombok.Getter;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.web.socket.CloseStatus;
+import org.springframework.web.socket.handler.SessionLimitExceededException;
 
 import java.io.IOException;
 import java.util.*;
@@ -52,6 +56,7 @@ public class RealtimeTemplate {
     private final RealtimeOfflineMessageProvider offlineMessageProvider;
     @Getter
     private final RealtimeClusterMetricsProvider clusterMetricsProvider;
+    private volatile RealtimeCoalescer coalescer;
 
     public RealtimeTemplate(RealtimeSessionManager sessionManager,
                             RealtimeGroupManager groupManager,
@@ -100,6 +105,15 @@ public class RealtimeTemplate {
             return;
         }
         Set<String> excludeKeys = packet.getExcludeSessionKeys();
+        boolean isRawText = packet.getRawText() != null;
+        boolean droppable = Boolean.TRUE.equals(packet.getDroppable());
+        PreparedRealtimeMessage rawPrepared = isRawText
+                ? PreparedRealtimeMessage.ofRawJson(packet.getRawText(), droppable)
+                : null;
+        RealtimeMessage<?> remoteMessage = packet.getMessage();
+        if (remoteMessage != null && droppable && !remoteMessage.isDroppableFlag()) {
+            remoteMessage.setDroppable(true);
+        }
         switch (packet.getBroadcastType()) {
             case USER -> {
                 String targetUserId = packet.getTargetKey();
@@ -109,7 +123,12 @@ public class RealtimeTemplate {
                     Predicate<RealtimeSession> tenantPredicate = tenantId == null
                             ? null
                             : s -> Objects.equals(tenantId, s.getTenantId());
-                    sendToSessions(sessions, buildExcludePredicate(tenantPredicate, excludeKeys), packet.getMessage());
+                    Predicate<RealtimeSession> filter = buildExcludePredicate(tenantPredicate, excludeKeys);
+                    if (isRawText) {
+                        sendToSessionsPrepared(sessions, filter, rawPrepared);
+                    } else {
+                        sendToSessions(sessions, filter, remoteMessage);
+                    }
                 }
             }
             case GROUP -> {
@@ -123,7 +142,12 @@ public class RealtimeTemplate {
                             sessions.add(session);
                         }
                     }
-                    sendToSessions(sessions, buildExcludePredicate(null, excludeKeys), packet.getMessage());
+                    Predicate<RealtimeSession> filter = buildExcludePredicate(null, excludeKeys);
+                    if (isRawText) {
+                        sendToSessionsPrepared(sessions, filter, rawPrepared);
+                    } else {
+                        sendToSessions(sessions, filter, remoteMessage);
+                    }
                 }
             }
             case TENANT -> {
@@ -132,7 +156,12 @@ public class RealtimeTemplate {
                     try {
                         Long tenantId = Long.valueOf(tenantKey);
                         List<RealtimeSession> sessions = sessionManager.getSessionsByTenant(tenantId);
-                        sendToSessions(sessions, buildExcludePredicate(null, excludeKeys), packet.getMessage());
+                        Predicate<RealtimeSession> filter = buildExcludePredicate(null, excludeKeys);
+                        if (isRawText) {
+                            sendToSessionsPrepared(sessions, filter, rawPrepared);
+                        } else {
+                            sendToSessions(sessions, filter, remoteMessage);
+                        }
                     } catch (NumberFormatException e) {
                         log.warn("[Realtime-Cluster] 远端广播租户 ID 格式非法，忽略投递: tenantKey={}, error={}",
                                 tenantKey, e.getMessage());
@@ -141,7 +170,12 @@ public class RealtimeTemplate {
             }
             case ALL -> {
                 List<RealtimeSession> sessions = sessionManager.getAllSessions();
-                sendToSessions(sessions, buildExcludePredicate(null, excludeKeys), packet.getMessage());
+                Predicate<RealtimeSession> filter = buildExcludePredicate(null, excludeKeys);
+                if (isRawText) {
+                    sendToSessionsPrepared(sessions, filter, rawPrepared);
+                } else {
+                    sendToSessions(sessions, filter, remoteMessage);
+                }
             }
             case KICKOUT -> {
                 String targetUserId = packet.getTargetKey();
@@ -896,7 +930,9 @@ public class RealtimeTemplate {
         int count = 0;
         CloseStatus closeStatus = status != null ? status : RealtimeCloseStatus.USER_KICKED_OUT;
         for (RealtimeSession s : sessions) {
-            if (tenantId == null || Objects.equals(tenantId, s.getTenantId())) {
+            if (tenantId == null
+                    || Objects.equals(tenantId, s.getTenantId())
+                    || Objects.equals(tenantId, s.getOriginTenantId())) {
                 if (sessionManager.removeAndClose(s.getSessionKey(), closeStatus) != null) {
                     count++;
                 }
@@ -1174,6 +1210,226 @@ public class RealtimeTemplate {
     // ==================== 内部稳健发送核心 (Internal Defensive Send) ====================
 
     /**
+     * 显式预序列化包装标准业务消息，供外部调用方复用并在多路扇出时消除重复序列化耗时
+     */
+    public PreparedRealtimeMessage prepareMessage(RealtimeMessage<?> message) {
+        return PreparedRealtimeMessage.prepare(message);
+    }
+
+    /**
+     * 将外部已序列化的 JSON 字符串直接封装为预序列化载体（零反序列化/再序列化）
+     */
+    public PreparedRealtimeMessage prepareRawText(String rawJson) {
+        return PreparedRealtimeMessage.ofRawJson(rawJson);
+    }
+
+    /**
+     * 向指定物理会话下发预序列化消息
+     */
+    public boolean sendToSession(SessionKey sessionKey, PreparedRealtimeMessage prepared) {
+        if (sessionKey == null || prepared == null) {
+            return false;
+        }
+        return doSendPrepared(sessionManager.getSession(sessionKey), prepared);
+    }
+
+    /**
+     * 向指定物理会话直接下发原始 JSON/文本字符串
+     */
+    public boolean sendRawTextToSession(SessionKey sessionKey, String rawJson) {
+        if (sessionKey == null || rawJson == null) {
+            return false;
+        }
+        return sendToSession(sessionKey, PreparedRealtimeMessage.ofRawJson(rawJson));
+    }
+
+    /**
+     * 向指定用户的全部在线会话下发预序列化消息
+     */
+    public int sendToUser(Object userId, PreparedRealtimeMessage prepared) {
+        return sendToUser(userId, null, prepared);
+    }
+
+    /**
+     * 向指定租户下指定用户的全部在线会话下发预序列化消息
+     */
+    public int sendToUser(Object userId, Long tenantId, PreparedRealtimeMessage prepared) {
+        if (userId == null || prepared == null) {
+            return 0;
+        }
+        if (prepared.getSourceMessage() != null) {
+            return sendToUserPreparedInternal(userId, tenantId, prepared, null);
+        }
+        Predicate<RealtimeSession> predicate = (tenantId == null)
+                ? null
+                : s -> Objects.equals(tenantId, s.getTenantId());
+        int localCount = sendToSessionsPrepared(sessionManager.getSessionsByUser(userId), predicate, prepared);
+        if (clusterBroadcaster.isClusterEnabled()) {
+            clusterBroadcaster.broadcast(RealtimeClusterPacket.ofRawText(
+                    clusterBroadcaster.getNodeId(), ClusterBroadcastType.USER,
+                    String.valueOf(userId), tenantId, prepared.getWsJson(), prepared.isDroppable()));
+        }
+        return localCount;
+    }
+
+    /**
+     * 向指定用户下发原始 JSON/文本字符串
+     */
+    public int sendRawTextToUser(Object userId, String rawJson) {
+        return sendRawTextToUser(userId, null, rawJson);
+    }
+
+    /**
+     * 向指定租户下指定用户下发原始 JSON/文本字符串
+     */
+    public int sendRawTextToUser(Object userId, Long tenantId, String rawJson) {
+        if (userId == null || rawJson == null) {
+            return 0;
+        }
+        return sendToUser(userId, tenantId, PreparedRealtimeMessage.ofRawJson(rawJson));
+    }
+
+    /**
+     * 向指定群组下的全部成员下发预序列化消息
+     */
+    public int sendToGroup(String groupId, PreparedRealtimeMessage prepared) {
+        if (groupId == null || groupId.isBlank() || prepared == null) {
+            return 0;
+        }
+        Set<SessionKey> members = groupManager.getGroupSessions(groupId);
+        List<RealtimeSession> sessions = new ArrayList<>(members.size());
+        for (SessionKey key : members) {
+            RealtimeSession session = sessionManager.getSession(key);
+            if (session != null) {
+                sessions.add(session);
+            }
+        }
+        int successCount = sendToSessionsPrepared(sessions, null, prepared);
+        if (clusterBroadcaster.isClusterEnabled()) {
+            if (prepared.getSourceMessage() != null) {
+                RealtimeClusterPacket packet = RealtimeClusterPacket.ofGroup(
+                        clusterBroadcaster.getNodeId(), groupId, prepared.getSourceMessage(), null);
+                if (prepared.isDroppable()) {
+                    packet.setDroppable(Boolean.TRUE);
+                }
+                clusterBroadcaster.broadcast(packet);
+            } else {
+                clusterBroadcaster.broadcast(RealtimeClusterPacket.ofRawText(
+                        clusterBroadcaster.getNodeId(), ClusterBroadcastType.GROUP,
+                        groupId, null, prepared.getWsJson(), prepared.isDroppable()));
+            }
+        }
+        return successCount;
+    }
+
+    /**
+     * 向指定群组下发原始 JSON/文本字符串（零反序列化直通）
+     */
+    public int sendRawTextToGroup(String groupId, String rawJson) {
+        if (groupId == null || groupId.isBlank() || rawJson == null) {
+            return 0;
+        }
+        return sendToGroup(groupId, PreparedRealtimeMessage.ofRawJson(rawJson));
+    }
+
+    /**
+     * 向指定租户下的在线会话下发预序列化消息
+     */
+    public int sendToTenant(Long tenantId, PreparedRealtimeMessage prepared) {
+        if (tenantId == null || prepared == null) {
+            return 0;
+        }
+        int localCount = sendToSessionsPrepared(sessionManager.getSessionsByTenant(tenantId), null, prepared);
+        if (clusterBroadcaster.isClusterEnabled()) {
+            if (prepared.getSourceMessage() != null) {
+                RealtimeClusterPacket packet = RealtimeClusterPacket.ofTenant(
+                        clusterBroadcaster.getNodeId(), tenantId, prepared.getSourceMessage());
+                if (prepared.isDroppable()) {
+                    packet.setDroppable(Boolean.TRUE);
+                }
+                clusterBroadcaster.broadcast(packet);
+            } else {
+                clusterBroadcaster.broadcast(RealtimeClusterPacket.ofRawText(
+                        clusterBroadcaster.getNodeId(), ClusterBroadcastType.TENANT,
+                        String.valueOf(tenantId), tenantId, prepared.getWsJson(), prepared.isDroppable()));
+            }
+        }
+        return localCount;
+    }
+
+    /**
+     * 向指定租户下的在线会话直接下发原始 JSON/文本字符串
+     */
+    public int sendRawTextToTenant(Long tenantId, String rawJson) {
+        if (tenantId == null || rawJson == null) {
+            return 0;
+        }
+        return sendToTenant(tenantId, PreparedRealtimeMessage.ofRawJson(rawJson));
+    }
+
+    /**
+     * 向全局全网在线会话下发预序列化消息
+     */
+    public int sendToAll(PreparedRealtimeMessage prepared) {
+        if (prepared == null) {
+            return 0;
+        }
+        int localCount = sendToSessionsPrepared(sessionManager.getAllSessions(), null, prepared);
+        if (clusterBroadcaster.isClusterEnabled()) {
+            if (prepared.getSourceMessage() != null) {
+                RealtimeClusterPacket packet = RealtimeClusterPacket.ofAll(
+                        clusterBroadcaster.getNodeId(), prepared.getSourceMessage(), null);
+                if (prepared.isDroppable()) {
+                    packet.setDroppable(Boolean.TRUE);
+                }
+                clusterBroadcaster.broadcast(packet);
+            } else {
+                clusterBroadcaster.broadcast(RealtimeClusterPacket.ofRawText(
+                        clusterBroadcaster.getNodeId(), ClusterBroadcastType.ALL,
+                        null, null, prepared.getWsJson(), prepared.isDroppable()));
+            }
+        }
+        return localCount;
+    }
+
+    /**
+     * 向全局全网在线会话直接下发原始 JSON/文本字符串
+     */
+    public int sendRawTextToAll(String rawJson) {
+        if (rawJson == null) {
+            return 0;
+        }
+        return sendToAll(PreparedRealtimeMessage.ofRawJson(rawJson));
+    }
+
+    private int sendToUserPreparedInternal(Object userId, Long tenantId, PreparedRealtimeMessage prepared, Set<SessionKey> excludeSet) {
+        RealtimeMessage<?> message = prepared.getSourceMessage();
+        Set<String> excludeKeyStrings = toExcludeKeyStrings(excludeSet);
+        Predicate<RealtimeSession> tenantPredicate = (tenantId == null)
+                ? null
+                : s -> Objects.equals(tenantId, s.getTenantId());
+        Predicate<RealtimeSession> finalPredicate = buildExcludePredicate(tenantPredicate, excludeKeyStrings);
+        List<RealtimeSession> userSessions = sessionManager.getSessionsByUser(userId);
+        int localCount = sendToSessionsPrepared(userSessions, finalPredicate, prepared);
+        boolean clusterEnabled = clusterBroadcaster.isClusterEnabled();
+        if (clusterEnabled && message != null) {
+            RealtimeClusterPacket packet = RealtimeClusterPacket.ofUser(
+                    clusterBroadcaster.getNodeId(), userId, tenantId, message, excludeSet);
+            if (prepared.isDroppable()) {
+                packet.setDroppable(Boolean.TRUE);
+            }
+            clusterBroadcaster.broadcast(packet);
+        }
+        boolean hasActiveLocalSession = localCount > 0 || (!excludeKeyStrings.isEmpty()
+                && userSessions.stream().anyMatch(s -> s.isOpen() && (tenantId == null || Objects.equals(tenantId, s.getTenantId()))));
+        boolean isOnline = hasActiveLocalSession || (clusterEnabled && clusterBroadcaster.isUserOnline(userId));
+        if (!isOnline && message != null && isOfflineSaveEligible(message)) {
+            offlineMessageProvider.saveOfflineMessage(userId, message);
+        }
+        return localCount;
+    }
+
+    /**
      * 向候选会话集合批量执行稳健投递，支持按需谓词过滤
      *
      * @param sessions 候选会话列表
@@ -1185,15 +1441,54 @@ public class RealtimeTemplate {
         if (sessions == null || sessions.isEmpty() || message == null) {
             return 0;
         }
+        PreparedRealtimeMessage prepared = null;
         int successCount = 0;
         for (RealtimeSession session : sessions) {
-            if (session != null && (filter == null || filter.test(session))) {
-                if (doSend(session, message)) {
+            if (session != null && session.isOpen() && (filter == null || filter.test(session))) {
+                if (prepared == null) {
+                    prepared = PreparedRealtimeMessage.lazy(message);
+                }
+                if (doSendPrepared(session, prepared)) {
                     successCount++;
                 }
             }
         }
         return successCount;
+    }
+
+    private int sendToSessionsPrepared(Collection<RealtimeSession> sessions, Predicate<RealtimeSession> filter, PreparedRealtimeMessage prepared) {
+        if (sessions == null || sessions.isEmpty() || prepared == null) {
+            return 0;
+        }
+        int successCount = 0;
+        for (RealtimeSession session : sessions) {
+            if (session != null && session.isOpen() && (filter == null || filter.test(session))) {
+                if (doSendPrepared(session, prepared)) {
+                    successCount++;
+                }
+            }
+        }
+        return successCount;
+    }
+
+    private boolean doSendPrepared(RealtimeSession session, PreparedRealtimeMessage prepared) {
+        if (session == null || !session.isOpen() || prepared == null) {
+            return false;
+        }
+        try {
+            session.sendPrepared(prepared);
+            return true;
+        } catch (SessionLimitExceededException e) {
+            log.warn("[Realtime] 慢消费者发送缓冲溢出触发隔离切断: sessionKey={}, error={}",
+                    session.getSessionKey(), e.getMessage());
+            sessionManager.removeAndClose(session.getSessionKey(), e.getStatus());
+            return false;
+        } catch (IOException e) {
+            log.warn("[Realtime] 发送预序列化消息发生网络/通道异常，执行安全排空: sessionKey={}, error={}",
+                    session.getSessionKey(), e.getMessage());
+            sessionManager.removeAndClose(session.getSessionKey(), CloseStatus.SERVER_ERROR);
+            return false;
+        }
     }
 
     private boolean doSend(RealtimeSession session, RealtimeMessage<?> message) {
@@ -1203,11 +1498,59 @@ public class RealtimeTemplate {
         try {
             session.sendMessage(message);
             return true;
+        } catch (SessionLimitExceededException e) {
+            log.warn("[Realtime] 慢消费者发送缓冲溢出触发隔离切断: sessionKey={}, error={}",
+                    session.getSessionKey(), e.getMessage());
+            sessionManager.removeAndClose(session.getSessionKey(), e.getStatus());
+            return false;
         } catch (IOException e) {
             log.warn("[Realtime] 发送消息发生网络/通道异常，执行安全排空: sessionKey={}, error={}",
                     session.getSessionKey(), e.getMessage());
             sessionManager.removeAndClose(session.getSessionKey(), CloseStatus.SERVER_ERROR);
             return false;
+        }
+    }
+
+    /**
+     * 挂载有界推流合流器（由自动装配或外部测试注入，避免启动环路）
+     */
+    public void setCoalescer(RealtimeCoalescer coalescer) {
+        this.coalescer = coalescer;
+    }
+
+    /**
+     * 以时间窗口合流模式向指定群组推流（高频行情 LWW 覆盖或微批 List 聚合，减少下发与集群广播压力）
+     *
+     * @param groupId     目标群组标识
+     * @param coalesceKey 同群组内合流区分键（可为空）
+     * @param message     待推流原始业务消息
+     * @param mode        合流策略（LATEST_ONLY / MICRO_BATCH）
+     */
+    public void sendToGroupCoalesced(String groupId,
+                                     String coalesceKey,
+                                     RealtimeMessage<?> message,
+                                     CoalesceMode mode) {
+        if (groupId == null || groupId.isBlank() || message == null || mode == null) {
+            return;
+        }
+        RealtimeCoalescer activeCoalescer = this.coalescer;
+        if (activeCoalescer != null) {
+            activeCoalescer.submit(groupId, coalesceKey, message, mode);
+            return;
+        }
+        if (mode == CoalesceMode.MICRO_BATCH) {
+            RealtimeMessage<List<Object>> singleBatch = RealtimeMessage.of(
+                    message.getEvent(),
+                    Collections.singletonList(message.getData())
+            );
+            singleBatch.setTenantId(message.getTenantId());
+            singleBatch.setTraceId(message.getTraceId());
+            if (message.getTimestamp() != null) {
+                singleBatch.setTimestamp(message.getTimestamp());
+            }
+            sendToGroup(groupId, singleBatch);
+        } else {
+            sendToGroup(groupId, message);
         }
     }
 

@@ -18,6 +18,23 @@ ateng:
         enabled: true
         path: /ws/realtime
         send-buffer-limit: 512KB
+        overflow-policy: drop_oldest_droppable
+        subprotocol:
+          echo-mode: whitelist
+          allowed-protocols:
+            - bearer
+            - realtime.v1
+        endpoints:
+          screen:
+            path: /ws/screen
+            read-only: true
+            allow-anonymous: false
+            allowed-auth-types:
+              - share_ticket
+            token-query-param-names:
+              - shareToken
+              - ticket
+            max-connections-per-user: 0
       cors:
         allowed-origins:
           - "*"
@@ -48,6 +65,13 @@ ateng:
         enabled: true
         drain-timeout: 3s
         quiet-period: 500ms
+      group:
+        client-subscribe-enabled: true
+        allow-subscribe-on-read-only: true
+      coalesce:
+        window: 80ms
+        max-batch-size: 50
+        max-pending-keys: 5000
 
 sa-token:
   token-name: satoken

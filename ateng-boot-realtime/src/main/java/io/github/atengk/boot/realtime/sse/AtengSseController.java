@@ -2,6 +2,9 @@ package io.github.atengk.boot.realtime.sse;
 
 import io.github.atengk.boot.realtime.auth.RealtimeAuthHandshakeProvider;
 import io.github.atengk.boot.realtime.auth.RealtimeAuthPayload;
+import io.github.atengk.boot.realtime.auth.RealtimeAuthRejectedException;
+import io.github.atengk.boot.realtime.auth.RealtimeHandshakeAuthChain;
+import io.github.atengk.boot.realtime.auth.RealtimeHandshakeContext;
 import io.github.atengk.boot.realtime.auth.RealtimeTokenExtractor;
 import io.github.atengk.boot.realtime.constant.RealtimeCloseStatus;
 import io.github.atengk.boot.realtime.model.SessionKey;
@@ -9,6 +12,7 @@ import io.github.atengk.boot.realtime.properties.RealtimeProperties;
 import io.github.atengk.boot.realtime.session.RealtimeSession;
 import io.github.atengk.boot.realtime.session.RealtimeSessionManager;
 import io.github.atengk.boot.realtime.shutdown.RealtimeGracefulShutdownHandler;
+import io.github.atengk.boot.realtime.websocket.AtengWebSocketHandler;
 import jakarta.servlet.http.HttpServletRequest;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.ObjectProvider;
@@ -20,7 +24,10 @@ import org.springframework.web.server.ResponseStatusException;
 import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 
 import java.time.Duration;
+import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
 
@@ -129,7 +136,7 @@ public class AtengSseController {
         SseEmitter emitter = SseStreamHelper.create(defaultTimeout);
 
         // 4. 注册生命周期托管到 RealtimeSessionManager
-        RealtimeSession session = RealtimeSession.ofSse(sessionKey, emitter, identity.tenantId(), null);
+        RealtimeSession session = RealtimeSession.ofSse(sessionKey, emitter, identity.tenantId(), identity.sessionAttributes());
 
         emitter.onCompletion(() -> {
             log.debug("[Realtime] SSE 连接自然关闭: sessionKey={}", sessionKey);
@@ -173,14 +180,14 @@ public class AtengSseController {
                                              String actualDeviceType,
                                              String actualClientId,
                                              HttpServletRequest request) {
-        RealtimeAuthHandshakeProvider provider = authProvider != null ? authProvider.getIfAvailable() : null;
+        boolean hasProvider = RealtimeHandshakeAuthChain.hasAnyProvider(authProvider);
         String token = request != null ? extractToken(request) : null;
 
-        if (provider != null && token != null && !token.isBlank()) {
-            return authenticateToken(provider, token, requestedUserId, requestedTenantId, actualDeviceType, actualClientId);
+        if (hasProvider && token != null && !token.isBlank()) {
+            return authenticateToken(token, requestedUserId, requestedTenantId, actualDeviceType, actualClientId, request);
         }
         if (!properties.getAuth().isAllowAnonymous()) {
-            if (provider != null) {
+            if (hasProvider) {
                 log.warn("[Realtime] SSE 拒绝未携带有效凭据的连接请求: clientId={}", actualClientId);
                 throw new ResponseStatusException(HttpStatus.UNAUTHORIZED, "Authentication required for SSE connection");
             }
@@ -190,7 +197,8 @@ public class AtengSseController {
                 log.warn("[Realtime] SSE 拒绝未经身份验证的连接请求: clientId={}", actualClientId);
                 throw new ResponseStatusException(HttpStatus.UNAUTHORIZED, "Authentication required for SSE connection");
             }
-            return new ResolvedIdentity(attrUserId, extractAttributeLong(request, "tenantId"), actualDeviceType);
+            return new ResolvedIdentity(attrUserId, extractAttributeLong(request, "tenantId"), actualDeviceType,
+                    Collections.singletonMap(AtengWebSocketHandler.ENDPOINT_ID_ATTR, RealtimeHandshakeContext.DEFAULT_SSE_ENDPOINT_ID));
         }
         // 匿名模式且未携带凭据（或未配置 AuthProvider）：兼容参数/属性兜底，缺省生成匿名坐标
         String anonUserId = requestedUserId != null ? requestedUserId : extractAttributeString(request, "userId");
@@ -198,16 +206,36 @@ public class AtengSseController {
             anonUserId = SessionKey.ANONYMOUS_USER_PREFIX + actualClientId;
         }
         Long anonTenantId = requestedTenantId != null ? requestedTenantId : extractAttributeLong(request, "tenantId");
-        return new ResolvedIdentity(anonUserId, anonTenantId, actualDeviceType);
+        Map<String, Object> anonAttrs = new LinkedHashMap<>();
+        anonAttrs.put(AtengWebSocketHandler.ENDPOINT_ID_ATTR, RealtimeHandshakeContext.DEFAULT_SSE_ENDPOINT_ID);
+        anonAttrs.put(AtengWebSocketHandler.AUTH_TYPE_ATTR, "anonymous");
+        return new ResolvedIdentity(anonUserId, anonTenantId, actualDeviceType, anonAttrs);
     }
 
-    private ResolvedIdentity authenticateToken(RealtimeAuthHandshakeProvider provider,
-                                               String token,
+    private ResolvedIdentity authenticateToken(String token,
                                                String requestedUserId,
                                                Long requestedTenantId,
                                                String actualDeviceType,
-                                               String actualClientId) {
-        RealtimeAuthPayload payload = provider.authenticate(token);
+                                               String actualClientId,
+                                               HttpServletRequest request) {
+        Map<String, Object> sessionAttrs = new LinkedHashMap<>();
+        sessionAttrs.put(AtengWebSocketHandler.ENDPOINT_ID_ATTR, RealtimeHandshakeContext.DEFAULT_SSE_ENDPOINT_ID);
+        String ssePath = (properties != null && properties.getSse() != null) ? properties.getSse().getPath() : "/sse/realtime";
+        RealtimeHandshakeContext context = RealtimeHandshakeContext.ofSse(
+                request,
+                ssePath,
+                extractQueryParams(request),
+                Collections.emptySet(),
+                sessionAttrs
+        );
+        RealtimeAuthPayload payload;
+        try {
+            payload = RealtimeHandshakeAuthChain.authenticate(authProvider, context, token);
+        } catch (RealtimeAuthRejectedException ex) {
+            log.warn("[Realtime] SSE 握手鉴权被拒绝: clientId={}, status={}, reason={}",
+                    actualClientId, ex.getStatus(), ex.getMessage());
+            throw new ResponseStatusException(ex.getStatus(), ex.getMessage(), ex);
+        }
         if (payload == null || payload.getUserId() == null || payload.getUserId().isBlank()) {
             log.warn("[Realtime] SSE 握手鉴权失败: 无效或已过期的 Token, clientId={}", actualClientId);
             throw new ResponseStatusException(HttpStatus.UNAUTHORIZED, "Invalid or expired token");
@@ -222,13 +250,37 @@ public class AtengSseController {
                     requestedTenantId, payload.getTenantId());
             throw new ResponseStatusException(HttpStatus.FORBIDDEN, "Query parameter tenantId conflicts with authenticated token");
         }
+        RealtimeHandshakeAuthChain.applyPayloadAttributes(payload, false, false, sessionAttrs);
         String resolvedDevice = (actualDeviceType.equals(SessionKey.DEFAULT_DEVICE_TYPE) && payload.getDeviceType() != null)
                 ? payload.getDeviceType()
                 : actualDeviceType;
-        return new ResolvedIdentity(payload.getUserId(), payload.getTenantId(), resolvedDevice);
+        return new ResolvedIdentity(payload.getUserId(), payload.getTenantId(), resolvedDevice, sessionAttrs);
     }
 
-    private record ResolvedIdentity(String userId, Long tenantId, String deviceType) {
+    private Map<String, String> extractQueryParams(HttpServletRequest request) {
+        if (request == null) {
+            return Collections.emptyMap();
+        }
+        try {
+            Map<String, String[]> paramMap = request.getParameterMap();
+            if (paramMap == null || paramMap.isEmpty()) {
+                return Collections.emptyMap();
+            }
+            Map<String, String> result = new LinkedHashMap<>(paramMap.size());
+            for (Map.Entry<String, String[]> entry : paramMap.entrySet()) {
+                String[] values = entry.getValue();
+                if (entry.getKey() != null && values != null && values.length > 0 && values[0] != null) {
+                    result.put(entry.getKey(), values[0]);
+                }
+            }
+            return result;
+        } catch (Throwable ex) {
+            log.debug("[Realtime] 提取 SSE Query 参数失败，回落为空映射: reason={}", ex.getMessage());
+            return Collections.emptyMap();
+        }
+    }
+
+    private record ResolvedIdentity(String userId, Long tenantId, String deviceType, Map<String, Object> sessionAttributes) {
     }
 
     private void replayMissedEventsIfNecessary(SseEmitter emitter, String userId, HttpServletRequest request) {

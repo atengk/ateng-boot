@@ -90,36 +90,41 @@ public class RealtimeSessionManager {
         SessionKey sessionKey = session.getSessionKey();
         String userId = session.getUserId();
 
-        // 1. 用户连接数配额检查与超限治理
-        int maxPerUser = (properties != null && properties.getSession() != null)
-                ? properties.getSession().getMaxConnectionsPerUser()
-                : 10;
+        // 1. 用户连接数配额检查与超限治理（支持端点级 maxConnectionsPerUser 隔离覆盖）
+        Integer endpointMaxOverride = extractMaxConnectionsOverride(session);
+        int maxPerUser = endpointMaxOverride != null
+                ? endpointMaxOverride
+                : ((properties != null && properties.getSession() != null)
+                        ? properties.getSession().getMaxConnectionsPerUser()
+                        : 10);
         if (maxPerUser > 0) {
             Set<SessionKey> existingKeys = userSessions.get(userId);
-            if (existingKeys != null && existingKeys.size() >= maxPerUser && !existingKeys.contains(sessionKey)) {
-                EvictionPolicy evictionPolicy = (properties != null && properties.getSession() != null)
-                        ? properties.getSession().getEvictionPolicy()
-                        : EvictionPolicy.FIFO;
-                if (evictionPolicy == EvictionPolicy.REJECT) {
-                    log.warn("[Realtime] 用户 [{}] 会话数已达上限 [{}], 策略为 REJECT, 拒绝新会话: {}",
-                            userId, maxPerUser, sessionKey);
-                    session.close(RealtimeCloseStatus.MAX_CONNECTIONS_EXCEEDED);
-                    return false;
-                } else {
-                    // FIFO: 找到活跃时间最久远的会话并淘汰
-                    SessionKey oldestKey = null;
-                    long oldestTime = Long.MAX_VALUE;
-                    for (SessionKey k : existingKeys) {
-                        RealtimeSession s = sessions.get(k);
-                        if (s != null && s.getLastActiveTime() < oldestTime) {
-                            oldestTime = s.getLastActiveTime();
-                            oldestKey = k;
+            if (existingKeys != null && !existingKeys.contains(sessionKey)) {
+                List<RealtimeSession> scopeSessions = collectQuotaScopeSessions(
+                        existingKeys, endpointMaxOverride != null ? session.getEndpointId() : null);
+                if (scopeSessions.size() >= maxPerUser) {
+                    EvictionPolicy evictionPolicy = (properties != null && properties.getSession() != null)
+                            ? properties.getSession().getEvictionPolicy()
+                            : EvictionPolicy.FIFO;
+                    if (evictionPolicy == EvictionPolicy.REJECT) {
+                        log.warn("[Realtime] 用户 [{}] 会话数已达上限 [{}], 策略为 REJECT, 拒绝新会话: {}",
+                                userId, maxPerUser, sessionKey);
+                        session.close(RealtimeCloseStatus.MAX_CONNECTIONS_EXCEEDED);
+                        return false;
+                    } else {
+                        SessionKey oldestKey = null;
+                        long oldestTime = Long.MAX_VALUE;
+                        for (RealtimeSession s : scopeSessions) {
+                            if (s.getLastActiveTime() < oldestTime) {
+                                oldestTime = s.getLastActiveTime();
+                                oldestKey = s.getSessionKey();
+                            }
                         }
-                    }
-                    if (oldestKey != null) {
-                        log.info("[Realtime] 用户 [{}] 会话数已达上限 [{}], FIFO 淘汰最旧会话: {}",
-                                userId, maxPerUser, oldestKey);
-                        removeAndClose(oldestKey, RealtimeCloseStatus.MAX_CONNECTIONS_EXCEEDED);
+                        if (oldestKey != null) {
+                            log.info("[Realtime] 用户 [{}] 会话数已达上限 [{}], FIFO 淘汰最旧会话: {}",
+                                    userId, maxPerUser, oldestKey);
+                            removeAndClose(oldestKey, RealtimeCloseStatus.MAX_CONNECTIONS_EXCEEDED);
+                        }
                     }
                 }
             }
@@ -382,6 +387,36 @@ public class RealtimeSessionManager {
         userSessions.clear();
         channelSessions.clear();
         tenantSessions.clear();
+    }
+
+    private Integer extractMaxConnectionsOverride(RealtimeSession session) {
+        Object raw = session.getAttribute(io.github.atengk.boot.realtime.websocket.AtengWebSocketHandler.MAX_CONNECTIONS_OVERRIDE_ATTR);
+        if (raw instanceof Integer i) {
+            return i >= 0 ? i : null;
+        }
+        if (raw instanceof Number n) {
+            int val = n.intValue();
+            return val >= 0 ? val : null;
+        }
+        return null;
+    }
+
+    private List<RealtimeSession> collectQuotaScopeSessions(Set<SessionKey> existingKeys, String scopedEndpointId) {
+        List<RealtimeSession> result = new ArrayList<>(existingKeys.size());
+        for (SessionKey k : existingKeys) {
+            RealtimeSession s = sessions.get(k);
+            if (s == null) {
+                continue;
+            }
+            if (scopedEndpointId != null) {
+                if (Objects.equals(scopedEndpointId, s.getEndpointId())) {
+                    result.add(s);
+                }
+            } else if (extractMaxConnectionsOverride(s) == null) {
+                result.add(s);
+            }
+        }
+        return result;
     }
 
     private void notifySessionRegistered(RealtimeSession session) {

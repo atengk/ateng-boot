@@ -1,7 +1,9 @@
 package io.github.atengk.boot.realtime.properties;
 
+import io.github.atengk.boot.realtime.enums.BufferOverflowPolicy;
 import io.github.atengk.boot.realtime.enums.ClusterMode;
 import io.github.atengk.boot.realtime.enums.EvictionPolicy;
+import io.github.atengk.boot.realtime.enums.SubprotocolEchoMode;
 import lombok.Data;
 import org.springframework.boot.context.properties.ConfigurationProperties;
 import org.springframework.boot.context.properties.NestedConfigurationProperty;
@@ -9,7 +11,11 @@ import org.springframework.util.unit.DataSize;
 
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
 
 /**
  * 实时双向通信与流式事件底座配置属性
@@ -86,6 +92,18 @@ public class RealtimeProperties {
     private ShutdownProperties shutdown = new ShutdownProperties();
 
     /**
+     * 客户端群组订阅控制与只读订阅治理配置
+     */
+    @NestedConfigurationProperty
+    private GroupProperties group = new GroupProperties();
+
+    /**
+     * 高频群组推流窗口合流与微批聚合配置
+     */
+    @NestedConfigurationProperty
+    private CoalesceProperties coalesce = new CoalesceProperties();
+
+    /**
      * 握手鉴权与凭据解析属性
      */
     @Data
@@ -117,6 +135,16 @@ public class RealtimeProperties {
         private String headerName = "Authorization";
 
         /**
+         * 可选租户切换请求头覆盖名（为空时自动回退 SaToken TenantProperties#headerName，最终兜底 "X-Tenant-Id"）
+         */
+        private String tenantHeaderName;
+
+        /**
+         * 是否允许通过 Query URL 参数 ?tenantId=... 进行跨租户受控切换（默认 false，仅超管且通过校验器时生效）
+         */
+        private boolean allowQueryTenantSwitch = false;
+
+        /**
          * HTTP 请求头凭据前缀（如 Bearer ）
          */
         private String tokenPrefix = "Bearer ";
@@ -125,6 +153,49 @@ public class RealtimeProperties {
          * Cookie 凭据名称
          */
         private String cookieName = "satoken";
+
+        /**
+         * 一次性 WebSocket 握手短票据治理配置
+         */
+        @NestedConfigurationProperty
+        private TicketProperties ticket = new TicketProperties();
+    }
+
+    /**
+     * 一次性 WebSocket 握手短票据配置属性
+     */
+    @Data
+    public static class TicketProperties {
+
+        /**
+         * 是否启用内置一次性短票据签发与核销门面（默认 true）
+         */
+        private boolean enabled = true;
+
+        /**
+         * 默认短票据有效期（默认 30s）
+         */
+        private Duration defaultTtl = Duration.ofSeconds(30);
+
+        /**
+         * 允许签发的最大短票据有效期上限（默认 5m）
+         */
+        private Duration maxTtl = Duration.ofMinutes(5);
+
+        /**
+         * 非 Redis 单机兜底内存容器最大容量上限（默认 10000，防 OOM）
+         */
+        private int maxLocalEntries = 10_000;
+
+        /**
+         * 分布式 Redis 短票据键前缀（默认 ateng:realtime:ticket:）
+         */
+        private String redisKeyPrefix = "ateng:realtime:ticket:";
+
+        /**
+         * 短票据凭据前缀（默认 rtkt_，用于 O(1) 快速识别避免穿透查询）
+         */
+        private String tokenPrefix = "rtkt_";
     }
 
     /**
@@ -169,10 +240,97 @@ public class RealtimeProperties {
         private Duration sendTimeout = Duration.ofSeconds(10);
 
         /**
+         * 并发安全装饰器发送缓冲区溢出治理策略（默认 CLOSE：超出上限触发切断；可选 DROP_OLDEST_DROPPABLE 智能分级保活）
+         */
+        private BufferOverflowPolicy overflowPolicy = BufferOverflowPolicy.CLOSE;
+
+        /**
          * 上行消息会话级流量限制与防 DoS 配置
          */
         @NestedConfigurationProperty
         private RateLimitProperties rateLimit = new RateLimitProperties();
+
+        /**
+         * WebSocket 子协议（Sec-WebSocket-Protocol）安全协商与防 Token 反射配置
+         */
+        @NestedConfigurationProperty
+        private SubprotocolProperties subprotocol = new SubprotocolProperties();
+
+        /**
+         * 多 WebSocket 端点隔离策略配置（Key 为逻辑 endpointId，例如 screen / admin；默认主端点为 default）
+         */
+        private Map<String, WebSocketEndpointProperties> endpoints = new LinkedHashMap<>();
+    }
+
+    /**
+     * WebSocket 子协议（Sec-WebSocket-Protocol）回写清洗策略配置
+     */
+    @Data
+    public static class SubprotocolProperties {
+
+        /**
+         * 子协议响应头回写策略（默认 WHITELIST：仅鉴权通过后按白名单回写且绝不回显提取 Token）
+         */
+        private SubprotocolEchoMode echoMode = SubprotocolEchoMode.WHITELIST;
+
+        /**
+         * 白名单模式下允许回写的子协议名称列表（忽略大小写，默认包含 bearer 与 realtime.v1）
+         */
+        private List<String> allowedProtocols = new ArrayList<>(List.of("bearer", "realtime.v1"));
+    }
+
+    /**
+     * 单个 WebSocket 端点的独立接入与安全策略配置
+     */
+    @Data
+    public static class WebSocketEndpointProperties {
+
+        /**
+         * 端点映射路径（非 default 附加端点必填且不可与既有端点重复，例如 /ws/screen）
+         */
+        private String path;
+
+        /**
+         * 允许接入该端点的认证方式白名单（为空时表示不限；非空时如 [share_ticket] 将拦截其他认证方式返回 403）
+         */
+        private Set<String> allowedAuthTypes = new LinkedHashSet<>();
+
+        /**
+         * 是否允许匿名连接覆盖（为空时继承全局 ateng.boot.realtime.auth.allow-anonymous）
+         */
+        private Boolean allowAnonymous;
+
+        /**
+         * 端点专属鉴权令牌名称覆盖（为空时继承全局配置）
+         */
+        private String tokenName;
+
+        /**
+         * 端点专属 Query 参数提取名称列表覆盖（为空时继承全局配置）
+         */
+        private List<String> tokenQueryParamNames;
+
+        /**
+         * 是否为只读连接端点（默认 false；开启后自动放行心跳，拦截业务写上行动作与二进制帧）
+         */
+        private boolean readOnly = false;
+
+        /**
+         * 端点维度单用户最大并发连接数覆盖（为空时继承全局配置；0 表示不限制，适合多屏共享主体场景）
+         */
+        private Integer maxConnectionsPerUser;
+
+        /**
+         * 端点专属跨域配置覆盖（为空时继承全局 ateng.boot.realtime.cors）
+         */
+        @NestedConfigurationProperty
+        private CorsProperties cors;
+
+        /**
+         * 端点专属子协议协商策略覆盖（为空时继承全局 ateng.boot.realtime.websocket.subprotocol）
+         */
+        @NestedConfigurationProperty
+        private SubprotocolProperties subprotocol;
     }
 
     /**
@@ -354,5 +512,44 @@ public class RealtimeProperties {
          * 握手熔断静默期（默认: 500ms）
          */
         private Duration quietPeriod = Duration.ofMillis(500);
+    }
+
+    /**
+     * 客户端群组主动订阅安全策略配置
+     */
+    @Data
+    public static class GroupProperties {
+
+        /**
+         * 是否允许客户端主动发送 $subscribe / $unsubscribe 指令管理群组订阅（默认 false；开启后必须匹配 RealtimeGroupAuthProvider）
+         */
+        private boolean clientSubscribeEnabled = false;
+
+        /**
+         * 只读端点会话（readOnly=true）是否允许发送受控的 $subscribe / $unsubscribe 订阅指令（默认 true）
+         */
+        private boolean allowSubscribeOnReadOnly = true;
+    }
+
+    /**
+     * 高频群组推流窗口合流配置
+     */
+    @Data
+    public static class CoalesceProperties {
+
+        /**
+         * 合流窗口定时冲刷周期（默认: 100ms）
+         */
+        private Duration window = Duration.ofMillis(100);
+
+        /**
+         * MICRO_BATCH 模式下单批最大聚合成员消息条数（默认: 100，达到即触发提前冲刷）
+         */
+        private int maxBatchSize = 100;
+
+        /**
+         * 待冲刷合流桶最大允许键数量（默认: 10000，超限按最旧键 FIFO 驱逐防内存溢泄）
+         */
+        private int maxPendingKeys = 10_000;
     }
 }

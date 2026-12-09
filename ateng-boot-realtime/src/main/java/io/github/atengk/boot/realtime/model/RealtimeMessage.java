@@ -1,5 +1,6 @@
 package io.github.atengk.boot.realtime.model;
 
+import com.fasterxml.jackson.annotation.JsonIgnore;
 import io.github.atengk.boot.core.context.TenantContextHolder;
 import io.github.atengk.boot.core.util.IdUtil;
 import lombok.AllArgsConstructor;
@@ -66,6 +67,16 @@ public class RealtimeMessage<T> implements Serializable {
     public static final String EVENT_STREAM_DONE = "stream:done";
 
     /**
+     * 客户端主动申请订阅指定群组事件指令
+     */
+    public static final String EVENT_SUBSCRIBE = "$subscribe";
+
+    /**
+     * 客户端主动申请退订指定群组事件指令
+     */
+    public static final String EVENT_UNSUBSCRIBE = "$unsubscribe";
+
+    /**
      * 消息唯一编号（基于 Snowflake 分布式主键或短 UUID 生成）
      */
     private String id;
@@ -101,6 +112,12 @@ public class RealtimeMessage<T> implements Serializable {
     private Boolean persistent;
 
     /**
+     * 慢消费者背压策略下是否允许作为可丢弃帧优先驱逐（仅服务端内存流控使用，不参与 JSON 协议序列化）
+     */
+    @JsonIgnore
+    private Boolean droppable;
+
+    /**
      * 快速构建业务事件消息（自动填充 id, timestamp, traceId, tenantId）
      *
      * @param event 业务事件标识
@@ -124,6 +141,23 @@ public class RealtimeMessage<T> implements Serializable {
         RealtimeMessage<T> message = of(event, data);
         message.setPersistent(true);
         return message;
+    }
+
+    /**
+     * 快速构建可丢弃的高频推送消息（如行情 Ticker、大屏瞬态快照，配合 DROP_OLDEST_DROPPABLE 策略保护慢消费者不断连）
+     */
+    public static <T> RealtimeMessage<T> ofDroppable(String event, T data) {
+        RealtimeMessage<T> message = of(event, data);
+        message.setDroppable(true);
+        return message;
+    }
+
+    /**
+     * 获取可丢弃标记的布尔安全视图
+     */
+    @JsonIgnore
+    public boolean isDroppableFlag() {
+        return Boolean.TRUE.equals(droppable);
     }
 
     /**

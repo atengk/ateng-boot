@@ -1,7 +1,9 @@
 package io.github.atengk.boot.realtime.websocket;
 
+import io.github.atengk.boot.core.code.CommonResultCode;
 import io.github.atengk.boot.core.context.TenantContextHolder;
 import io.github.atengk.boot.core.context.UserContextHolder;
+import io.github.atengk.boot.core.model.Result;
 import io.github.atengk.boot.core.util.IdUtil;
 import io.github.atengk.boot.core.util.JsonUtil;
 import io.github.atengk.boot.realtime.constant.RealtimeCloseStatus;
@@ -50,6 +52,46 @@ public class AtengWebSocketHandler extends TextWebSocketHandler {
      * WebSocketSession 属性中存储多租户 ID 的属性键
      */
     public static final String TENANT_ID_ATTR = "ateng.boot.realtime.tenantId";
+
+    /**
+     * WebSocketSession 属性中存储原始归属租户 ID 的属性键
+     */
+    public static final String ORIGIN_TENANT_ID_ATTR = "ateng.boot.realtime.originTenantId";
+
+    /**
+     * WebSocketSession 属性中存储逻辑端点 ID 的属性键
+     */
+    public static final String ENDPOINT_ID_ATTR = "ateng.boot.realtime.endpointId";
+
+    /**
+     * WebSocketSession 属性中存储认证方式标识的属性键
+     */
+    public static final String AUTH_TYPE_ATTR = "ateng.boot.realtime.authType";
+
+    /**
+     * WebSocketSession 属性中存储只读会话标记的属性键
+     */
+    public static final String READ_ONLY_ATTR = "ateng.boot.realtime.readOnly";
+
+    /**
+     * WebSocketSession 属性中存储授权范围集合的属性键
+     */
+    public static final String SCOPES_ATTR = "ateng.boot.realtime.scopes";
+
+    /**
+     * WebSocketSession 属性中存储角色编码快照集合的属性键
+     */
+    public static final String ROLES_ATTR = "ateng.boot.realtime.roles";
+
+    /**
+     * WebSocketSession 属性中存储权限码快照集合的属性键
+     */
+    public static final String PERMISSIONS_ATTR = "ateng.boot.realtime.permissions";
+
+    /**
+     * WebSocketSession 属性中存储端点单用户最大连接数覆盖值的属性键
+     */
+    public static final String MAX_CONNECTIONS_OVERRIDE_ATTR = "ateng.boot.realtime.maxConnectionsOverride";
 
     private final RealtimeSessionManager sessionManager;
     private final RealtimeMessageDispatcher dispatcher;
@@ -209,6 +251,8 @@ public class AtengWebSocketHandler extends TextWebSocketHandler {
             }
         } catch (Exception ignored) {
             // 非 JSON 格式或自定义消息
+            log.trace("[Realtime] 收到非标准 JSON 上行帧，跳过结构化解析: sessionId={}, reason={}",
+                    session.getId(), ignored.getMessage());
         }
 
         // 3. 会话级上行流量限制检查与阶梯防御（心跳放行后，仅对业务请求进行频控）
@@ -240,7 +284,28 @@ public class AtengWebSocketHandler extends TextWebSocketHandler {
             }
         }
 
-        // 4. 上行业务事件通过 RealtimeMessageDispatcher 统一路由调度
+        // 4. 只读端点兜底安全防御：当无 dispatcher 或收到非标准 JSON 上行文本时在此直接拦截；标准消息交由 dispatcher 统一鉴权回执
+        if (realtimeSession != null && realtimeSession.isReadOnly()
+                && (dispatcher == null || realtimeMessage == null)) {
+            String eventName = realtimeMessage != null && realtimeMessage.getEvent() != null
+                    ? realtimeMessage.getEvent().trim()
+                    : null;
+            if (!RealtimeMessageDispatcher.isAllowedOnReadOnly(eventName, properties)) {
+                log.warn("[Realtime] 只读连接端点拦截上行文本请求: event={}, sessionKey={}, endpointId={}",
+                        eventName, realtimeSession.getSessionKey(), realtimeSession.getEndpointId());
+                String replyEvent = (eventName != null && !eventName.isBlank())
+                        ? eventName + ":reply"
+                        : RealtimeMessage.EVENT_ERROR;
+                RealtimeMessage<Result<Void>> denyMsg = RealtimeMessage.of(
+                        realtimeMessage != null ? realtimeMessage.getId() : IdUtil.nextIdStr(),
+                        replyEvent,
+                        Result.failure(CommonResultCode.FORBIDDEN.getCode(), "当前只读连接端点禁止发送上行业务指令"));
+                session.sendMessage(new TextMessage(JsonUtil.toJsonString(denyMsg)));
+                return;
+            }
+        }
+
+        // 5. 上行业务事件通过 RealtimeMessageDispatcher 统一路由调度
         if (dispatcher != null && realtimeSession != null && realtimeMessage != null) {
             dispatcher.dispatch(realtimeSession, realtimeMessage);
         }
@@ -252,6 +317,11 @@ public class AtengWebSocketHandler extends TextWebSocketHandler {
         RealtimeSession realtimeSession = resolveSession(session);
         if (realtimeSession != null) {
             realtimeSession.updateActiveTime();
+            if (realtimeSession.isReadOnly()) {
+                log.warn("[Realtime] 只读连接端点拦截上行二进制帧: sessionKey={}, endpointId={}",
+                        realtimeSession.getSessionKey(), realtimeSession.getEndpointId());
+                return;
+            }
         }
 
         // 1. 会话级上行流量限制检查与阶梯防御
