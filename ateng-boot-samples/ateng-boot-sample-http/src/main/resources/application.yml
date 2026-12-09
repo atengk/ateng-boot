@@ -76,3 +76,10 @@ ateng:
             key-store: ${sample.mtls-service.key-store:classpath:certs/sample-client-cert.p12}
             key-store-password: ${sample.mtls-service.key-store-password:cert_password}
             key-store-type: PKCS12
+        external-safe-webhook:
+          base-url: ${sample.external-safe.url:http://localhost:8080/mock/provider/external}
+          connect-timeout: 2s
+          read-timeout: 5s
+          propagate-context: false
+          propagate-trace-id: false
+          follow-redirects: false

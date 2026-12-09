@@ -10,14 +10,15 @@
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | **命令式通信** | 全动词 REST 门面 | `HttpTemplate` | `enabled` | `get` / `post` / `postForm` / `put` / `patch` / `delete` / `exchange`，均支持 `Class<T>`、`ParameterizedTypeReference<T>` 与 `RequestOptions` 完整重载组合 | `HttpTemplateSampleTest` / `HttpTemplateScenarioTest` / `HttpTemplateController` |
 | **元数据与空安全** | 探测与响应实体提取 | `HttpTemplate` | - | `head` / `options` / `optionsForAllow` 提取 `HttpHeaders` 与 `Allow` 动词集合；`getOptional` 将 HTTP `404` 自动转换为 `Optional.empty()`；`getEntity` 提取完整 `ResponseEntity<T>` | `HttpTemplateSampleTest` / `HttpTemplateScenarioTest` / `HttpTemplateController` |
-| **流式与异步传输** | 零缓冲流式与异步编排 | `HttpTemplate` | `logging.max-buffer-capacity` | `upload`（支持单 `Resource` 与 `MultiValueMap<String, Object>`）、`download`（直通 `OutputStream` / `Path`）、`consumeStream`（SSE 行流消费）、`executeAsync`（透传四维上下文返回 `CompletableFuture<T>`）、`getClient` / `getStreamingClient` | `HttpTemplateSampleTest` / `HttpTemplateScenarioTest` / `HttpTemplateScenarioService` |
-| **单次动态参数** | 单次超时与请求头治理 | `RequestOptions`<br>`RequestOptionsApplier`<br>`HttpRequestContextHolder` | - | `RequestOptions.of(...)` / `empty()` / `builder().readTimeout(Duration).connectTimeout(Duration).header(...).queryParam(...).uriVariable(...).propagateContext(...).clientName(...).build()`，RFC 3986 转译并在退出时严格恢复线程现场 | `HttpTemplateSampleTest` / `HttpTemplateScenarioTest` / `HttpTemplateScenarioService` |
+| **流式与异步传输** | 零缓冲流式与异步编排 | `HttpTemplate` | `logging.max-buffer-capacity` | `upload`（支持单 `Resource` 与 `MultiValueMap<String, Object>`）、`download`（直通 `OutputStream` / `Path`）、`consumeStream`（SSE 行流消费）、`executeAsync`（透传四维上下文返回 `CompletableFuture<T>`）、`withDefaultOptions` / `getDefaultOptions`、`getClient` / `getStreamingClient` | `HttpTemplateSampleTest` / `HttpTemplateScenarioTest` / `HttpTemplateScenarioService` |
+| **单次动态参数** | 单次超时、重定向与请求头治理 | `RequestOptions`<br>`RequestOptionsApplier`<br>`HttpRequestContextHolder` | `follow-redirects` | `RequestOptions.of(...)` / `empty()` / `externalSafe()` / `merge(...)` / `builder().readTimeout(Duration).connectTimeout(Duration).followRedirects(Boolean).propagateContext(...).propagateTraceId(...).disableContextPropagation().externalSafe().clientName(...).build()`，RFC 3986 转译并在退出时严格恢复线程现场 | `HttpSecurityHardeningTest` / `HttpTemplateSampleTest` / `HttpTemplateScenarioTest` |
 | **方法级超时** | 方法/接口级超时声明 | `@HttpTimeout` | - | `@HttpTimeout(readTimeout = "300ms", connectTimeout = "1s")`，优先级：方法级 `@HttpTimeout` > 接口级 `@HttpTimeout` > `clients.<name>` > 全局默认，异常或退出均对称清理 | `HttpDeclarativeScenarioTest` / `OrderServiceClient` |
 | **声明式客户端** | 契约接口与包扫描降级 | `@EnableHttpInterfaces`<br>`@HttpClient`<br>`HttpInterfaceRegistrar`<br>`HttpInterfaceFactoryBean` | `clients.<name>.*` | `@EnableHttpInterfaces(basePackages / basePackageClasses / clients)` 扫描 `@HttpClient(name, url, fallback, primary)`，结合 `@HttpExchange` 生成动态代理；4xx/5xx/超时自动回落至 `fallback` Bean | `HttpDeclarativeScenarioTest` / `SampleHttpApplication` |
 | **多命名客户端** | 单例注册表与差异隔离 | `RestClientRegistry`<br>`ClientScopedHttpRequestFactory` | `clients.<name>.base-url`<br>`clients.<name>.default-headers`<br>`clients.<name>.connect-timeout`<br>`clients.<name>.read-timeout` | `getClient(name, url)` / `getClient(name)` / `register` / `unregister` / `contains` / `size` / `clear` / `getClientNames` / `resolveBaseUrl`；复用全局连接池并按客户端隔离超时、默认请求头、代理与证书 | `HttpGovernanceScenarioTest` / `HttpGovernanceIntegrationTest` / `HttpGovernanceController` |
-| **物理连接池** | 双模池化连接与虚拟线程安全 | `ClientHttpRequestFactoryBuilder`<br>`ApacheHttpClient5Factory`<br>`JdkHttpClientFactory` | `engine`<br>`pool.*` | 优先装配 Apache HttpClient 5 `PoolingHttpClientConnectionManager`（后台空闲连接驱逐），无驱动时降级 JDK 17 `HttpClient`；依托 `ConcurrentHashMap` 与 `ThreadLocal` 无锁隔离设计，避免重型同步块导致的 JDK 21+ 虚拟线程 Pinning | `DeclarativeClientScenarioTest` / `HttpGovernanceScenarioTest` |
+| **物理连接池** | 双模池化连接、禁重定向与虚拟线程安全 | `ClientHttpRequestFactoryBuilder`<br>`ApacheHttpClient5Factory`<br>`JdkHttpClientFactory` | `engine`<br>`pool.*`<br>`follow-redirects`<br>`clients.<name>.follow-redirects` | 优先装配 Apache HttpClient 5 `PoolingHttpClientConnectionManager`（后台空闲连接驱逐），无驱动时降级 JDK 17 `HttpClient`；支持全局/客户端/单次 `followRedirects=false` 禁 3xx 重定向；依托 `ConcurrentHashMap`、`ReentrantLock` 与 `ThreadLocal` 避免 JDK 21+ 虚拟线程 Pinning | `HttpSecurityHardeningTest` / `DeclarativeClientScenarioTest` / `HttpGovernanceScenarioTest` |
+| **出站 DNS 防卫** | 安全 DNS 解析与防 SSRF 钩子 | `HttpDnsResolver`<br>`HttpHostAddressValidator`<br>`SafeDnsResolver`<br>`SafeApacheDnsResolver`<br>`BlockedHostException` | `block-internal-address`<br>`clients.<name>.block-internal-address` | 联动 `ateng-boot-core` `NetUtil.isInternalOrReservedAddress` 拦截回环、私网、链路本地与保留地址，支持自定义 `HttpDnsResolver` / `HttpHostAddressValidator` 与 Apache `DnsResolver` 自动桥接；触发 `BlockedHostException` 时 `HttpRetryInterceptor` 0 次重试快速失败 | `HttpSecurityHardeningTest` / `HttpGovernanceIntegrationTest` / `HttpGovernanceController` |
 | **安全通道与代理** | 双向 mTLS 证书与正向代理 | `HttpSslUtil`<br>`HttpSslProperties`<br>`HttpProxyProperties` | `ssl.*` / `clients.<name>.ssl.*`<br>`clients.<name>.key-store*`<br>`proxy.*` / `clients.<name>.proxy.*` | `HttpSslUtil.loadKeyStore(ssl)` / `loadKeyManagers(ssl)` 加载 PKCS12/JKS 客户端私钥用于金融级 mTLS；支持全局与客户端级独立 HTTP 正向代理、`username`/`password` 认证及 `non-proxy-hosts` 白名单直连放行 | `HttpGovernanceScenarioTest` / `HttpGovernanceIntegrationTest` / `application.yml` |
-| **全链路上下文** | 四维透传与非信任域隔离 | `TraceContextInterceptor`<br>`HttpInterceptorUtil` | `tracing.*`<br>`clients.<name>.propagate-context` | 出站注入 `traceId`（缺省通过 `IdUtil.fastSimpleUUID()` 生成）、`TenantId`、`UserId`、`IgnoreTenant`；按最长前缀匹配或显式声明，对公网 `propagate-context: false` 客户端物理剥离内网身份头仅保留 `X-Trace-Id` | `HttpGovernanceScenarioTest` / `HttpGovernanceIntegrationTest` / `ExternalPaymentScenarioService` |
+| **全链路上下文** | 四维透传与非信任域隔离 | `TraceContextInterceptor`<br>`HttpInterceptorUtil` | `tracing.*`<br>`tracing.default-propagate-context`<br>`tracing.propagate-trace-id-on-untrusted`<br>`clients.<name>.propagate-context`<br>`clients.<name>.propagate-trace-id` | 出站注入 `traceId`（缺省通过 `IdUtil.fastSimpleUUID()` 生成）、`TenantId`、`UserId`、`IgnoreTenant`；支持零信任默认隔离及显式关闭 TraceId/上下文头透传，对非信任请求物理剥离敏感标识头 | `HttpSecurityHardeningTest` / `HttpGovernanceScenarioTest` / `ExternalPaymentScenarioService` |
 | **出站审计日志** | cURL 日志与敏感字段脱敏 | `HttpLoggingInterceptor`<br>`HttpLoggingLevel` | `logging.enabled`<br>`logging.level` (`NONE`/`BASIC`/`HEADERS`/`FULL`)<br>`logging.mask-headers`<br>`logging.mask-params`<br>`logging.max-body-length`<br>`logging.max-buffer-capacity` | 按日志级别输出结构化摘要或终端可复现 cURL；对 `mask-headers` 与 `mask-params` 命中的凭据打星号掩码；超限大流或流式上传下载自动旁路响应体缓冲防 OOM | `HttpGovernanceScenarioTest` / `HttpGovernanceIntegrationTest` / `HttpGovernanceController` |
 | **弹性指数退避** | 幂等重试与 `Retry-After` 自愈 | `HttpRetryInterceptor` | `retry.*`<br>`clients.<name>.retry.*` | 默认仅对幂等动词（`GET`/`HEAD`）在 `429`/`502`/`503`/`504` 或网络瞬断时接入 Core `RetryUtil` 执行指数退避 + Equal Jitter 抖动重试，自适应解析 `Retry-After` 响应头，每次重试前显式关闭旧响应流 | `HttpGovernanceScenarioTest` / `HttpGovernanceIntegrationTest` / `ExternalPaymentScenarioService` |
 | **因果异常转译** | 状态码映射与错误体提取 | `HttpErrorHandler`<br>`HttpRemoteException`<br>`HttpResultCode` | - | 将 4xx/5xx 响应（提取截断最多 2048 字符且跳过二进制流）封装为受管 `HttpRemoteException`（保留原始 cause），映射 8 个专职 `HttpResultCode`（`40001`~`50004`）并支持 `getResponseBodyAs` 强类型反序列化 | `HttpGovernanceScenarioTest` / `HttpGovernanceIntegrationTest` / `HttpGovernanceController` |
@@ -967,6 +968,58 @@ public ErrorTranslationVO demonstrateErrorTranslation(int statusCode) {
 
 ---
 
+### 5.6 外部出站安全防线（禁 3xx 重定向、安全 DnsResolver 与零内部头外泄）
+
+#### 专属 YAML 配置片段（1:1 提取自 Sample `application.yml`）
+
+```yaml
+ateng:
+  boot:
+    http:
+      # 可选：全局禁用 3xx 自动重定向或开启内网/保留地址建连拦截
+      # follow-redirects: false
+      # block-internal-address: true
+      tracing:
+        enabled: true
+        # default-propagate-context: false          # 零信任默认不透传内网租户与用户头
+        # propagate-trace-id-on-untrusted: false    # 非信任域外呼时连同 X-Trace-Id 一并剥离
+      clients:
+        external-safe-webhook:
+          base-url: ${sample.external-safe.url:http://localhost:8080/mock/provider/external}
+          connect-timeout: 2s
+          read-timeout: 5s
+          propagate-context: false
+          propagate-trace-id: false
+          follow-redirects: false
+```
+
+#### 业务 Java 示例（1:1 提取自 `ExternalPaymentScenarioService.java` & `SafeDnsResolver`）
+
+```java
+// 1. 构建面向外部非信任 URL 的安全模板（禁用 3xx 重定向，剥离 X-Trace-Id/X-Tenant-Id/X-User-Id/X-Ignore-Tenant）
+HttpTemplate externalSafeTemplate = httpTemplate.withDefaultOptions(RequestOptions.externalSafe());
+
+// 请求 3xx 重定向端点：直接返回 301/302/307/308 与 Location 头，绝不跟随跳转
+ResponseEntity<String> redirectResponse = externalSafeTemplate.getEntity(
+        getBaseUrl() + "/mock/provider/external/redirect?statusCode=307",
+        String.class
+);
+
+// 2. 注册安全目标地址校验或自定义 DnsResolver Bean，联动 Core NetUtil 拦截内网/回环/云元数据地址（如 169.254.169.254）
+@Bean
+public HttpHostAddressValidator outboundAddressValidator() {
+    return HttpHostAddressValidator.publicOnly();
+}
+```
+
+#### 核心机制与边界说明
+
+- **Opt-in 禁 3xx 防穿透**：默认保持现有引擎行为（`followRedirects=null` 100% 向后兼容）；当配置为 `false` 时，Apache HttpClient 5 显式调用 `.disableRedirectHandling()` 并将 `RequestConfig.redirectsEnabled` 设为 `false`，JDK 引擎显式配置 `HttpClient.Redirect.NEVER`（支持按全局、命名客户端与单次 `RequestOptions.followRedirects(false)` 控制，且当全局/客户端禁用时采用 Fail-Closed 不允许单次放大）；
+- **DNS 解析与建连同源性防 DNS Rebinding**：Apache HttpClient 5 通过 `PoolingHttpClientConnectionManagerBuilder#setDnsResolver` 直接将 `SafeApacheDnsResolver` 注入连接操作器，确保 DNS 解析与 TCP Socket 建连使用同一批受检 `InetAddress[]`（无二次系统解析窗口）；JDK 17 标准 `java.net.http.HttpClient` 未开放自定义 `DnsResolver` 钩子，因此在 `JdkHttpClientFactory#createRequest` 建连前执行前置 `HttpDnsResolver` 检验并拦截（高精度防 Rebinding 场景推荐保留默认的 Apache HttpClient 5 引擎）；
+- **安全阻断零重试**：遭遇 `BlockedHostException` 时，`HttpRetryInterceptor` 立即 0 次重试快速失败透传，防止对内网探测产生放大请求。
+
+---
+
 ## 6. 生产扩展接管与核心非功能边界 (Extensibility & Production Boundary)
 
 ### 6.1 三种标准扩展 SPI
@@ -1009,6 +1062,8 @@ public ErrorTranslationVO demonstrateErrorTranslation(int statusCode) {
 | :--- | :---: | :---: | :--- |
 | `ateng.boot.http.enabled` | `Boolean` | `true` | 是否启用 HTTP 模块自动装配 |
 | `ateng.boot.http.engine` | `HttpEngineType` | `AUTO` | 通信引擎：`AUTO`（优先 HttpClient 5，缺省回退 JDK 17）、`HTTPCLIENT5`、`JDK` |
+| `ateng.boot.http.follow-redirects` | `Boolean` | `null` | Opt-in 全局 3xx 自动重定向开关；默认 `null` 保留引擎默认行为，设为 `false` 时禁用 3xx 跳转防 SSRF |
+| `ateng.boot.http.block-internal-address` | `Boolean` | `null` | 全局内网/回环/链路本地/保留地址拦截开关；设为 `true` 时自动挂载 `SafeDnsResolver` 联动 `NetUtil` 阻断 SSRF |
 | `ateng.boot.http.pool.max-connections` | `Integer` | `200` | 全局连接池物理最大连接总数 |
 | `ateng.boot.http.pool.max-per-route` | `Integer` | `50` | 每个目标路由（域名+端口）最大并发连接数 |
 | `ateng.boot.http.pool.connect-timeout` | `Duration` | `3s` | TCP 握手建联超时时间 |
@@ -1027,6 +1082,8 @@ public ErrorTranslationVO demonstrateErrorTranslation(int statusCode) {
 | `ateng.boot.http.proxy.password` | `String` | - | 代理认证密码（可选，推荐使用环境变量注入） |
 | `ateng.boot.http.proxy.non-proxy-hosts` | `List<String>` | `[localhost, 127.0.0.1, 10.*, 172.16.*, 192.168.*]` | 不经代理直连放行的主机通配白名单，防止内网流量误走外部代理 |
 | `ateng.boot.http.tracing.enabled` | `Boolean` | `true` | 是否启用四维上下文出站透传拦截器 |
+| `ateng.boot.http.tracing.default-propagate-context` | `boolean` | `true` | 全局默认是否透传业务上下文；设为 `false` 可启用零信任默认隔离（仅显式设 `true` 的客户端透传） |
+| `ateng.boot.http.tracing.propagate-trace-id-on-untrusted` | `boolean` | `true` | 非信任域外呼时是否仍注入 `X-Trace-Id`；设为 `false` 时连同 `X-Trace-Id` 一并剥离 |
 | `ateng.boot.http.tracing.trace-id-header` | `String` | `X-Trace-Id` | 链路追踪标识请求头键名 |
 | `ateng.boot.http.tracing.tenant-id-header` | `String` | `X-Tenant-Id` | 多租户标识请求头键名 |
 | `ateng.boot.http.tracing.user-id-header` | `String` | `X-User-Id` | 当前登录用户标识请求头键名 |
@@ -1049,6 +1106,9 @@ public ErrorTranslationVO demonstrateErrorTranslation(int statusCode) {
 | `ateng.boot.http.clients.<name>.connect-timeout` | `Duration` | - | 命名客户端专属建联超时（缺省继承 `pool.connect-timeout`） |
 | `ateng.boot.http.clients.<name>.read-timeout` | `Duration` | - | 命名客户端专属读取响应超时（缺省继承 `pool.read-timeout`） |
 | `ateng.boot.http.clients.<name>.propagate-context` | `Boolean` | `true` | 是否向该客户端透传四维内网上下文（公网第三方须显式设为 `false`） |
+| `ateng.boot.http.clients.<name>.propagate-trace-id` | `Boolean` | `null` | 是否向该客户端注入 `X-Trace-Id`（`false` 时剥离并禁止注入；`null` 遵循 `tracing.propagate-trace-id-on-untrusted`） |
+| `ateng.boot.http.clients.<name>.follow-redirects` | `Boolean` | `null` | 命名客户端专属 3xx 重定向开关（`false` 禁用跳转；`null` 继承全局） |
+| `ateng.boot.http.clients.<name>.block-internal-address` | `Boolean` | `null` | 命名客户端专属内网/保留地址拦截开关（`true` 启用安全 `DnsResolver`；`null` 继承全局） |
 | `ateng.boot.http.clients.<name>.default-headers` | `Map<String, String>` | - | 命名客户端专属默认请求头映射（支持 `${...}` 占位符解析） |
 | `ateng.boot.http.clients.<name>.key-store` | `String` | - | 命名客户端专属私钥证书路径便捷项（与 `ssl.key-store` 二选一） |
 | `ateng.boot.http.clients.<name>.key-store-password` | `String` | - | 命名客户端专属私钥证书密码便捷项 |
@@ -1059,4 +1119,4 @@ public ErrorTranslationVO demonstrateErrorTranslation(int statusCode) {
 
 ---
 
-> 运行与自验完整 25 端点样例工程请参阅：[ateng-boot-sample-http 体验工程](../ateng-boot-samples/ateng-boot-sample-http/README.md)。
+> 运行与自验完整 26 端点样例工程请参阅：[ateng-boot-sample-http 体验工程](../ateng-boot-samples/ateng-boot-sample-http/README.md)。

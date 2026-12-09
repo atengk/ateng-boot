@@ -72,27 +72,34 @@ public final class RequestOptionsApplier {
             spec.headers(h -> h.addAll(options.getHeaders()));
         }
 
-        // 2. 覆盖单次读取与建联超时
-        if (options.getReadTimeout() != null || options.getConnectTimeout() != null) {
+        // 2. 覆盖单次读取/建联超时与 3xx 重定向行为
+        if (options.getReadTimeout() != null || options.getConnectTimeout() != null || options.getFollowRedirects() != null) {
             if (options.getReadTimeout() != null) {
                 HttpRequestContextHolder.setReadTimeout(options.getReadTimeout());
             }
             if (options.getConnectTimeout() != null) {
                 HttpRequestContextHolder.setConnectTimeout(options.getConnectTimeout());
             }
-            spec.httpRequest(clientRequest -> applyTimeout(
+            if (options.getFollowRedirects() != null) {
+                HttpRequestContextHolder.setFollowRedirects(options.getFollowRedirects());
+            }
+            spec.httpRequest(clientRequest -> applyRequestConfig(
                     clientRequest,
                     options.getReadTimeout(),
-                    options.getConnectTimeout()
+                    options.getConnectTimeout(),
+                    options.getFollowRedirects()
             ));
         }
 
-        // 3. 注入单次请求上下文透传显式控制与客户端标识（供拦截器链路消费并在出站前严格剥离）
+        // 3. 注入单次请求上下文透传显式控制与客户端标识（供拦截器链路消费并在出站前严格剥离；使用 set 明确覆写客户端默认值）
         if (options.getPropagateContext() != null) {
-            spec.header(HttpConstants.HEADER_PROPAGATE_CONTEXT_OVERRIDE, String.valueOf(options.getPropagateContext()));
+            spec.headers(h -> h.set(HttpConstants.HEADER_PROPAGATE_CONTEXT_OVERRIDE, String.valueOf(options.getPropagateContext())));
+        }
+        if (options.getPropagateTraceId() != null) {
+            spec.headers(h -> h.set(HttpConstants.HEADER_PROPAGATE_TRACE_ID_OVERRIDE, String.valueOf(options.getPropagateTraceId())));
         }
         if (options.getClientName() != null && !options.getClientName().isBlank()) {
-            spec.header(HttpConstants.HEADER_CLIENT_NAME_OVERRIDE, options.getClientName());
+            spec.headers(h -> h.set(HttpConstants.HEADER_CLIENT_NAME_OVERRIDE, options.getClientName()));
         }
     }
 
@@ -114,19 +121,35 @@ public final class RequestOptionsApplier {
      * @param connectTimeout 建联超时时间
      */
     public static void applyTimeout(ClientHttpRequest clientRequest, Duration readTimeout, Duration connectTimeout) {
-        if (clientRequest == null || (readTimeout == null && connectTimeout == null)) {
+        applyRequestConfig(clientRequest, readTimeout, connectTimeout, null);
+    }
+
+    /**
+     * 自适应将读取超时、建联超时及 3xx 重定向控制开关应用至底层物理请求
+     *
+     * @param clientRequest   底层 ClientHttpRequest 实例
+     * @param readTimeout     读取超时时间（可为 null）
+     * @param connectTimeout  建联超时时间（可为 null）
+     * @param followRedirects 是否自动跟随 3xx 重定向（可为 null）
+     */
+    public static void applyRequestConfig(ClientHttpRequest clientRequest,
+                                          Duration readTimeout,
+                                          Duration connectTimeout,
+                                          Boolean followRedirects) {
+        if (clientRequest == null || (readTimeout == null && connectTimeout == null && followRedirects == null)) {
             return;
         }
 
         ClientHttpRequest current = clientRequest;
         while (current != null) {
-            // 尝试 HttpClient 5 适配
-            if (HTTPCLIENT5_PRESENT && tryApplyHttpClient5(current, readTimeout, connectTimeout)) {
+            // 尝试 HttpClient 5 适配（支持单次超时与 redirectsEnabled 动态覆盖）
+            if (HTTPCLIENT5_PRESENT && tryApplyHttpClient5(current, readTimeout, connectTimeout, followRedirects)) {
                 return;
             }
 
-            // 尝试 JDK 17 原生 Client 适配（JDK 17 原生 Client 单次请求仅支持设置读取超时，若未指定读取超时则以建联超时保底）
-            if (tryApplyJdkClient(current, readTimeout != null ? readTimeout : connectTimeout)) {
+            // 尝试 JDK 17 原生 Client 适配（JDK 17 原生 Client 仅支持单次读取超时覆盖，重定向由工厂级 Sibling Client 切换保障）
+            if ((readTimeout != null || connectTimeout != null)
+                    && tryApplyJdkClient(current, readTimeout != null ? readTimeout : connectTimeout)) {
                 return;
             }
 
@@ -135,7 +158,10 @@ public final class RequestOptionsApplier {
         }
     }
 
-    private static boolean tryApplyHttpClient5(ClientHttpRequest request, Duration readTimeout, Duration connectTimeout) {
+    private static boolean tryApplyHttpClient5(ClientHttpRequest request,
+                                               Duration readTimeout,
+                                               Duration connectTimeout,
+                                               Boolean followRedirects) {
         if (!request.getClass().getName().contains("HttpComponentsClientHttpRequest")) {
             return false;
         }
@@ -154,7 +180,7 @@ public final class RequestOptionsApplier {
             }
 
             org.apache.hc.client5.http.config.RequestConfig updatedCtxConfig =
-                    buildTimeoutConfig(contextBaseConfig, readTimeout, connectTimeout);
+                    buildRequestConfig(contextBaseConfig, readTimeout, connectTimeout, followRedirects);
             if (adaptedContext != null) {
                 adaptedContext.setRequestConfig(updatedCtxConfig);
             }
@@ -166,20 +192,21 @@ public final class RequestOptionsApplier {
                 if (classicRequest instanceof org.apache.hc.client5.http.classic.methods.HttpUriRequestBase uriRequest) {
                     org.apache.hc.client5.http.config.RequestConfig baseConfig =
                             uriRequest.getConfig() != null ? uriRequest.getConfig() : contextBaseConfig;
-                    uriRequest.setConfig(buildTimeoutConfig(baseConfig, readTimeout, connectTimeout));
+                    uriRequest.setConfig(buildRequestConfig(baseConfig, readTimeout, connectTimeout, followRedirects));
                 }
             }
             return true;
         } catch (Exception ex) {
-            log.warn("应用 Apache HttpClient 5 单次超时覆盖失败: {}", NestedExceptionUtils.getMostSpecificCause(ex).getMessage());
+            log.warn("应用 Apache HttpClient 5 单次请求配置覆盖失败: {}", NestedExceptionUtils.getMostSpecificCause(ex).getMessage());
             return false;
         }
     }
 
-    private static org.apache.hc.client5.http.config.RequestConfig buildTimeoutConfig(
+    private static org.apache.hc.client5.http.config.RequestConfig buildRequestConfig(
             org.apache.hc.client5.http.config.RequestConfig baseConfig,
             Duration readTimeout,
-            Duration connectTimeout) {
+            Duration connectTimeout,
+            Boolean followRedirects) {
         org.apache.hc.client5.http.config.RequestConfig.Builder builder = baseConfig != null
                 ? org.apache.hc.client5.http.config.RequestConfig.copy(baseConfig)
                 : org.apache.hc.client5.http.config.RequestConfig.custom();
@@ -188,6 +215,9 @@ public final class RequestOptionsApplier {
         }
         if (connectTimeout != null) {
             builder.setConnectTimeout(org.apache.hc.core5.util.Timeout.of(connectTimeout));
+        }
+        if (followRedirects != null) {
+            builder.setRedirectsEnabled(followRedirects);
         }
         return builder.build();
     }

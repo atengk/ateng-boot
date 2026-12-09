@@ -28,6 +28,16 @@ public class HttpProperties {
     private HttpEngineType engine = HttpEngineType.AUTO;
 
     /**
+     * 全局 3xx 自动重定向开关（默认：null，保持底层引擎默认跟随行为；显式设为 false 时禁用 3xx 自动跳转以防 SSRF 跳转穿透）
+     */
+    private Boolean followRedirects;
+
+    /**
+     * 全局 SSRF 内网/回环/链路本地/保留地址拦截开关（默认：null，沿用引擎默认解析；设为 true 时强制启用安全 DnsResolver）
+     */
+    private Boolean blockInternalAddress;
+
+    /**
      * 全局连接池核心参数配置
      */
     @NestedConfigurationProperty

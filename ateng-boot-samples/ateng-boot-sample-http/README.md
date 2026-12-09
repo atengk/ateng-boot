@@ -26,9 +26,9 @@
 
 ---
 
-## 3. 核心 Controller 接口与一键体验（共 25 个演示端点）
+## 3. 核心 Controller 接口与一键体验（共 26 个演示端点）
 
-应用启动后，可在终端通过 cURL 命令直接体验三大演示控制器的全部 25 个标准化 `Result<T>` 端点（14 个命令式通信 + 6 个声明式客户端 + 5 个出站治理与异常探针）：
+应用启动后，可在终端通过 cURL 命令直接体验三大演示控制器的全部 26 个标准化 `Result<T>` 端点（14 个命令式通信 + 6 个声明式客户端 + 6 个出站治理与异常探针）：
 
 | # | 功能场景 | Controller 类 | 请求方式与路径 | 快速体验 cURL 命令 |
 | :---: | :--- | :--- | :--- | :--- |
@@ -57,6 +57,7 @@
 | 23 | **出站 cURL 脱敏日志演示** | `HttpGovernanceController` | `GET /sample/http/governance/logging/curl-demo` | `curl -s -X GET "http://localhost:8080/sample/http/governance/logging/curl-demo?token=YOUR_SAMPLE_TOKEN&password=YOUR_SAMPLE_PASSWORD"` |
 | 24 | **结构化错误体因果转译** | `HttpGovernanceController` | `GET /sample/http/governance/error-translate` | `curl -s -X GET "http://localhost:8080/sample/http/governance/error-translate?code=422"` |
 | 25 | **多实例/mTLS/代理自省探针** | `HttpGovernanceController` | `GET /sample/http/governance/registry-inspect` | `curl -s -X GET "http://localhost:8080/sample/http/governance/registry-inspect"` |
+| 26 | **外部出站安全防线演练** | `HttpGovernanceController` | `GET /sample/http/governance/security-hardening` | `curl -s -X GET "http://localhost:8080/sample/http/governance/security-hardening?redirectStatus=307"` |
 
 ---
 

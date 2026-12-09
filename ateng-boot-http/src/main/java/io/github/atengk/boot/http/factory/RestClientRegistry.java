@@ -2,6 +2,7 @@ package io.github.atengk.boot.http.factory;
 
 import io.github.atengk.boot.http.constant.HttpConstants;
 import io.github.atengk.boot.http.customizer.HttpClient5Customizer;
+import io.github.atengk.boot.http.dns.HttpDnsResolver;
 import io.github.atengk.boot.http.error.HttpErrorHandler;
 import io.github.atengk.boot.http.interceptor.HttpLoggingInterceptor;
 import io.github.atengk.boot.http.interceptor.HttpRetryInterceptor;
@@ -19,6 +20,7 @@ import org.springframework.web.client.RestClient;
 import java.time.Duration;
 import java.util.Collections;
 import java.util.List;
+import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
@@ -40,6 +42,7 @@ public class RestClientRegistry {
     private final Environment environment;
     private final HttpLoggingInterceptor loggingInterceptor;
     private final List<HttpClient5Customizer> httpClient5Customizers;
+    private final HttpDnsResolver dnsResolver;
 
     private final ConcurrentMap<String, RestClient> clientCache = new ConcurrentHashMap<>();
 
@@ -48,7 +51,7 @@ public class RestClientRegistry {
                               HttpProperties properties,
                               HttpErrorHandler httpErrorHandler,
                               Environment environment) {
-        this(baseRestClientBuilder, globalRequestFactory, properties, httpErrorHandler, environment, null, Collections.emptyList());
+        this(baseRestClientBuilder, globalRequestFactory, properties, httpErrorHandler, environment, null, Collections.emptyList(), null);
     }
 
     public RestClientRegistry(RestClient.Builder baseRestClientBuilder,
@@ -57,7 +60,7 @@ public class RestClientRegistry {
                               HttpErrorHandler httpErrorHandler,
                               Environment environment,
                               HttpLoggingInterceptor loggingInterceptor) {
-        this(baseRestClientBuilder, globalRequestFactory, properties, httpErrorHandler, environment, loggingInterceptor, Collections.emptyList());
+        this(baseRestClientBuilder, globalRequestFactory, properties, httpErrorHandler, environment, loggingInterceptor, Collections.emptyList(), null);
     }
 
     public RestClientRegistry(RestClient.Builder baseRestClientBuilder,
@@ -67,6 +70,17 @@ public class RestClientRegistry {
                               Environment environment,
                               HttpLoggingInterceptor loggingInterceptor,
                               List<HttpClient5Customizer> httpClient5Customizers) {
+        this(baseRestClientBuilder, globalRequestFactory, properties, httpErrorHandler, environment, loggingInterceptor, httpClient5Customizers, null);
+    }
+
+    public RestClientRegistry(RestClient.Builder baseRestClientBuilder,
+                              ClientHttpRequestFactory globalRequestFactory,
+                              HttpProperties properties,
+                              HttpErrorHandler httpErrorHandler,
+                              Environment environment,
+                              HttpLoggingInterceptor loggingInterceptor,
+                              List<HttpClient5Customizer> httpClient5Customizers,
+                              HttpDnsResolver dnsResolver) {
         Assert.notNull(baseRestClientBuilder, "baseRestClientBuilder must not be null");
         Assert.notNull(globalRequestFactory, "globalRequestFactory must not be null");
         this.baseRestClientBuilder = baseRestClientBuilder;
@@ -76,6 +90,7 @@ public class RestClientRegistry {
         this.environment = environment;
         this.loggingInterceptor = loggingInterceptor;
         this.httpClient5Customizers = httpClient5Customizers != null ? Collections.unmodifiableList(httpClient5Customizers) : Collections.emptyList();
+        this.dnsResolver = dnsResolver;
     }
 
     /**
@@ -236,10 +251,13 @@ public class RestClientRegistry {
             });
         }
 
-        // 6. 四维上下文出站透传与非信任域隔离
+        // 6. 四维上下文出站透传与非信任域隔离（仅当显式配置过 propagateContext 时才覆盖全局默认策略）
         builder.defaultHeader(HttpConstants.HEADER_CLIENT_NAME_OVERRIDE, clientName);
-        if (item != null) {
+        if (item != null && item.isPropagateContextSpecified()) {
             builder.defaultHeader(HttpConstants.HEADER_PROPAGATE_CONTEXT_OVERRIDE, String.valueOf(item.isPropagateContext()));
+        }
+        if (item != null && item.getPropagateTraceId() != null) {
+            builder.defaultHeader(HttpConstants.HEADER_PROPAGATE_TRACE_ID_OVERRIDE, String.valueOf(item.getPropagateTraceId()));
         }
 
         // 7. 专属重试策略隔离
@@ -268,15 +286,20 @@ public class RestClientRegistry {
             builder.defaultStatusHandler(this.httpErrorHandler);
         }
 
-        log.info("Initialized scoped RestClient for clientName '{}' [baseUrl={}, connectTimeout={}, readTimeout={}, propagateContext={}]",
-                clientName, resolvedBaseUrl, item != null ? item.getConnectTimeout() : null, item != null ? item.getReadTimeout() : null, item != null ? item.isPropagateContext() : true);
+        boolean effectivePropagate = (item != null && item.isPropagateContextSpecified())
+                ? item.isPropagateContext()
+                : (this.properties.getTracing() == null || this.properties.getTracing().isDefaultPropagateContext());
+        log.info("Initialized scoped RestClient for clientName '{}' [baseUrl={}, connectTimeout={}, readTimeout={}, propagateContext={}, followRedirects={}]",
+                clientName, resolvedBaseUrl, item != null ? item.getConnectTimeout() : null, item != null ? item.getReadTimeout() : null,
+                effectivePropagate, item != null ? item.getFollowRedirects() : this.properties.getFollowRedirects());
 
         return builder.build();
     }
 
     /**
      * 为命名客户端解析底层 ClientHttpRequestFactory
-     * 若客户端配置了专属 proxy 或专属 ssl (如 mTLS 客户端证书)，则构建专职物理连接工厂；否则默认共享全局连接池，按需应用超时隔离
+     * 若客户端配置了专属 proxy、专属 ssl (如 mTLS 客户端证书)、专属 followRedirects 或专属 blockInternalAddress，则构建专职物理连接工厂；
+     * 否则默认共享全局连接池，按需应用超时隔离
      *
      * @param item 命名客户端配置项（可为 null）
      * @return 适用于该客户端的 ClientHttpRequestFactory
@@ -288,23 +311,32 @@ public class RestClientRegistry {
                 resolvedSsl.isInsecure() != this.properties.getSsl().isInsecure()
                 || resolvedSsl.hasKeyStore()
         );
+        boolean hasCustomFollowRedirects = item != null && item.getFollowRedirects() != null
+                && !Objects.equals(item.getFollowRedirects(), this.properties.getFollowRedirects());
+        boolean hasCustomBlockInternalAddress = item != null && item.getBlockInternalAddress() != null
+                && !Objects.equals(item.getBlockInternalAddress(), this.properties.getBlockInternalAddress());
 
         ClientHttpRequestFactory baseFactory;
-        if (hasCustomProxy || hasCustomSsl) {
+        if (hasCustomProxy || hasCustomSsl || hasCustomFollowRedirects || hasCustomBlockInternalAddress) {
             HttpProperties scopedProperties = new HttpProperties();
             scopedProperties.setEngine(this.properties.getEngine());
             scopedProperties.setPool(this.properties.getPool());
             scopedProperties.setProxy(hasCustomProxy ? item.getProxy() : this.properties.getProxy());
             scopedProperties.setSsl(hasCustomSsl ? resolvedSsl : this.properties.getSsl());
-            baseFactory = ClientHttpRequestFactoryBuilder.build(scopedProperties, this.httpClient5Customizers);
+            scopedProperties.setFollowRedirects(hasCustomFollowRedirects ? item.getFollowRedirects() : this.properties.getFollowRedirects());
+            scopedProperties.setBlockInternalAddress(hasCustomBlockInternalAddress
+                    ? item.getBlockInternalAddress()
+                    : this.properties.getBlockInternalAddress());
+            baseFactory = ClientHttpRequestFactoryBuilder.build(scopedProperties, this.httpClient5Customizers, this.dnsResolver);
         } else {
             baseFactory = this.globalRequestFactory;
         }
 
         Duration connectTimeout = item != null ? item.getConnectTimeout() : null;
         Duration readTimeout = item != null ? item.getReadTimeout() : null;
-        if (connectTimeout != null || readTimeout != null) {
-            return new ClientScopedHttpRequestFactory(baseFactory, readTimeout, connectTimeout);
+        Boolean followRedirects = item != null ? item.getFollowRedirects() : null;
+        if (connectTimeout != null || readTimeout != null || followRedirects != null) {
+            return new ClientScopedHttpRequestFactory(baseFactory, readTimeout, connectTimeout, followRedirects);
         }
         return baseFactory;
     }
