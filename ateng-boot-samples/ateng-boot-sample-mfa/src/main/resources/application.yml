@@ -1,0 +1,51 @@
+server:
+  port: 8080
+
+spring:
+  application:
+    name: ateng-boot-sample-mfa
+  config:
+    import: "optional:classpath:application-local.yml"
+
+ateng:
+  boot:
+    mfa:
+      enabled: true
+      totp:
+        issuer: AtengCloudConsole
+        algorithm: SHA1
+        digits: 6
+        period: 30s
+        allowed-skew: 1
+      recovery:
+        count: 8
+        code-length: 10
+        group-size: 5
+        separator: "-"
+        pbkdf2-iterations: 10000
+      replay:
+        key-prefix: "ateng:sample:mfa:replay:"
+        extra-ttl: 5s
+        max-local-entries: 50000
+        failure-policy: FAIL_CLOSED
+
+---
+spring:
+  config:
+    activate:
+      on-profile: "!local"
+  autoconfigure:
+    exclude:
+      - org.springframework.boot.autoconfigure.data.redis.RedisAutoConfiguration
+      - org.springframework.boot.autoconfigure.data.redis.RedisRepositoriesAutoConfiguration
+
+---
+spring:
+  config:
+    activate:
+      on-profile: "local"
+  data:
+    redis:
+      host: ${REDIS_HOST:localhost}
+      port: ${REDIS_PORT:6379}
+      password: ${REDIS_PASSWORD:}

@@ -224,9 +224,9 @@ mvn help:effective-pom -B
 | `software.amazon.awssdk:bom` | `2.25.70` | `pom` / `import` | 统一对齐 AWS SDK v2 S3 客户端与底层 HTTP / Auth / Regions 子构件版本 |
 
 <details>
-<summary><strong>展开查看全部 72 项显式纳管坐标（37 项 ateng-boot 模块 + 35 项第三方核心依赖）</strong></summary>
+<summary><strong>展开查看全部 73 项显式纳管坐标（38 项 ateng-boot 模块 + 35 项第三方核心依赖）</strong></summary>
 
-#### `ateng-boot` 全部分发构件 (37 项 = 1 聚合 + 36 Starter，版本随 BOM 同步)
+#### `ateng-boot` 全部分发构件 (38 项 = 1 聚合 + 37 Starter，版本随 BOM 同步)
 
 | 领域分组 | 构件坐标 (`io.github.atengk:*`) | 职责定位 | 文档 |
 | :--- | :--- | :--- | :--- |
@@ -258,6 +258,7 @@ mvn help:effective-pom -B
 | **通知触达** | `io.github.atengk:ateng-boot-sms` | 零 SDK 第三方多渠道短信、负载均衡熔断与单日预算硬切断 | [README](../ateng-boot-sms/README.md) |
 | **安全交易** | `io.github.atengk:ateng-boot-pay` | 微信支付 v3 与支付宝官方 SDK 统一/专有收单门面、异步通知防重网关 | [README](../ateng-boot-pay/README.md) |
 | **安全交易** | `io.github.atengk:ateng-boot-social` | OAuth2 社会化登录、两阶段绑定票据与 Sa-Token 多端会话签发 | [README](../ateng-boot-social/README.md) |
+| **安全交易** | `io.github.atengk:ateng-boot-mfa` | 纯 JDK RFC 6238 TOTP 动态口令、安全 `otpauth://` 编解码、高熵恢复码与防重放 | [README](../ateng-boot-mfa/README.md) |
 | **安全交易** | `io.github.atengk:ateng-boot-encrypt` | 配置透明加解密、AES/RSA/SM2/SM4、原地回写 CLI 与 `/env` 掩码 | [README](../ateng-boot-encrypt/README.md) |
 | **调度流程** | `io.github.atengk:ateng-boot-statemachine` | 高性能无状态业务状态机 DSL、CAS 跃迁、事务同步与拓扑图导出 | [README](../ateng-boot-statemachine/README.md) |
 | **调度流程** | `io.github.atengk:ateng-boot-liteflow` | LiteFlow 规则与 DAG 编排、受管并行线程池、静态预检与快照回滚 | [README](../ateng-boot-liteflow/README.md) |

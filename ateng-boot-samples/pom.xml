@@ -54,6 +54,7 @@
         <module>ateng-boot-sample-liteflow</module>
         <module>ateng-boot-sample-ai</module>
         <module>ateng-boot-sample-milvus</module>
+        <module>ateng-boot-sample-mfa</module>
     </modules>
 
     <properties>

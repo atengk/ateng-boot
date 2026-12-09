@@ -1,6 +1,6 @@
 # ateng-boot
 
-> 面向生产就绪的 Spring Boot 3（3.3.13）企业级基础设施与全能中间件 Starter 套件，坚持纯原生、零臃肿依赖与显式强类型契约设计；包含 1 个 BOM、1 个核心聚合全家桶、36 个按需解耦的业务 Starter 与 37 个离线可运行的示例工程。
+> 面向生产就绪的 Spring Boot 3（3.3.13）企业级基础设施与全能中间件 Starter 套件，坚持纯原生、零臃肿依赖与显式强类型契约设计；包含 1 个 BOM、1 个核心聚合全家桶、37 个按需解耦的业务 Starter 与 38 个离线可运行的示例工程。
 
 ## 外部应用集成核心约定 (Consumer Integration Guidelines)
 
@@ -19,7 +19,7 @@
 
 - [ateng-boot-bom](./ateng-boot-bom/README.md): Maven BOM 依赖物料清单、按需组合配方、版本覆盖与冲突排查指南
 - [ateng-boot-all](./ateng-boot-all/README.md) | [全家桶冒烟示例](./ateng-boot-samples/ateng-boot-sample-smoke-test/README.md): 一键聚合 `core` / `web` / `mybatis-plus` / `redis` / `excel` / `satoken` 六大核心底座
-- [ateng-boot-samples](./ateng-boot-samples/README.md): 37 个可独立运行的 Web 示例工程总览（默认离线可跑，支持 `-Dspring-boot.run.profiles=local` 联调真实中间件）
+- [ateng-boot-samples](./ateng-boot-samples/README.md): 38 个可独立运行的 Web 示例工程总览（默认离线可跑，支持 `-Dspring-boot.run.profiles=local` 联调真实中间件）
 
 ## 核心与 Web 运行时底座
 
@@ -39,6 +39,7 @@
 
 - [ateng-boot-satoken](./ateng-boot-satoken/README.md) | [示例](./ateng-boot-samples/ateng-boot-sample-satoken/README.md): Sa-Token 企业级鉴权、`LoginHelper` 强类型载荷、Core/MP 审计贯通、L1+L2 权限缓存、多账号路由与微服务 Same-Token 零信任
 - [ateng-boot-social](./ateng-boot-social/README.md) | [示例](./ateng-boot-samples/ateng-boot-sample-social/README.md): OAuth2 第三方社会化登录、两阶段阅后即焚 `bindTicket` 绑定、开放重定向防御与 Sa-Token 多端会话联动
+- [ateng-boot-mfa](./ateng-boot-mfa/README.md) | [示例](./ateng-boot-samples/ateng-boot-sample-mfa/README.md): 纯 JDK RFC 6238 TOTP 动态口令、安全 `otpauth://` 编解码、高熵 PBKDF2 恢复码与同时间步单调防重放 (`MfaReplayGuard`)
 - [ateng-boot-encrypt](./ateng-boot-encrypt/README.md) | [示例](./ateng-boot-samples/ateng-boot-sample-encrypt/README.md): 全属性源透明配置加解密（AES-GCM/RSA/SM2/SM4）、Nacos 启动期穿透、多密钥轮换、Actuator `/env` 掩码与就地回写
 
 ## 网络通信、实时推送与消息队列
