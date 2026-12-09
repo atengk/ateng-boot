@@ -224,9 +224,9 @@ mvn help:effective-pom -B
 | `software.amazon.awssdk:bom` | `2.25.70` | `pom` / `import` | 统一对齐 AWS SDK v2 S3 客户端与底层 HTTP / Auth / Regions 子构件版本 |
 
 <details>
-<summary><strong>展开查看全部 73 项显式纳管坐标（38 项 ateng-boot 模块 + 35 项第三方核心依赖）</strong></summary>
+<summary><strong>展开查看全部 74 项显式纳管坐标（39 项 ateng-boot 模块 + 35 项第三方核心依赖）</strong></summary>
 
-#### `ateng-boot` 全部分发构件 (38 项 = 1 聚合 + 37 Starter，版本随 BOM 同步)
+#### `ateng-boot` 全部分发构件 (39 项 = 1 聚合 + 38 Starter，版本随 BOM 同步)
 
 | 领域分组 | 构件坐标 (`io.github.atengk:*`) | 职责定位 | 文档 |
 | :--- | :--- | :--- | :--- |
@@ -244,6 +244,7 @@ mvn help:effective-pom -B
 | **存储文档** | `io.github.atengk:ateng-boot-ssh` | SSH/SFTP 会话池、批量巡检、超时防孤儿进程、端口转发与 WebSSH | [README](../ateng-boot-ssh/README.md) |
 | **存储文档** | `io.github.atengk:ateng-boot-document` | Word 模板引擎 (`poi-tl`) 与 PDF 水印/骑缝章/表单治理 (`PDFBox`) | [README](../ateng-boot-document/README.md) |
 | **网络通信** | `io.github.atengk:ateng-boot-http` | Spring 6 `@HttpClient`、多命名客户端、`HttpTemplate`、SSE 与 mTLS | [README](../ateng-boot-http/README.md) |
+| **网络通信** | `io.github.atengk:ateng-boot-webhook` | 物理隔离 HttpClient 5 安全出站 Webhook、双密钥对称签验与 SSRF IP Pinning | [README](../ateng-boot-webhook/README.md) |
 | **网络通信** | `io.github.atengk:ateng-boot-realtime` | WebSocket 与 SSE 双规融合、分布式群组、离线重放与平滑停机 | [README](../ateng-boot-realtime/README.md) |
 | **网络通信** | `io.github.atengk:ateng-boot-tcp` | Netty 4.1 双模长连接服务端/客户端、粘包拆包、mTLS 与跨节点桥接 | [README](../ateng-boot-tcp/README.md) |
 | **网络通信** | `io.github.atengk:ateng-boot-mqtt` | MQTT v5 物联网双向通信、共享订阅、RPC 聚合应答与死信重放 | [README](../ateng-boot-mqtt/README.md) |

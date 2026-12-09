@@ -4,7 +4,7 @@
 
 ---
 
-## 1. 架构定位与解耦矩阵（全量 38 个场景子模块）
+## 1. 架构定位与解耦矩阵（全量 39 个场景子模块）
 
 `ateng-boot-samples` 是 `ateng-boot` 框架的官方自验工程与消费端最佳实践示范矩阵。遵循 [ADR-0028](../docs/adr/0028-samples-modularization-and-incremental-integration-testing.md)，工程全面采用多模块解耦架构：**坚决杜绝胖单体与公共抽离（Zero-Shared-Code），各场景子模块 100% 自包含、开箱即用、一键复制**，并严格满足 `ateng-boot-<module> ↔ ateng-boot-sample-<module>`（及 `ateng-boot-all ↔ ateng-boot-sample-smoke-test`）1:1 映射。
 
@@ -23,6 +23,7 @@
 | **`ateng-boot-sample-mfa`** | **通用多因素认证 (MFA) Demo**<br/>RFC 6238 TOTP 开户与 URI 对称解析、双轨防重放校验、高熵 PBKDF2 恢复码核销、按次策略覆写与零凭据审计 | MFA / Web | **零 DB 依赖** | [查看](./ateng-boot-sample-mfa/README.md) |
 | **`ateng-boot-sample-encrypt`** | **配置安全加解密 Demo**<br/>环境属性透明懒解密、AES/RSA/SM2/SM4 编程式加解密、多 Key 别名路由与 `/env` 掩码防窥探 | Encrypt / Web | **零 DB 依赖** | [查看](./ateng-boot-sample-encrypt/README.md) |
 | **`ateng-boot-sample-http`** | **声明式与命令式 HTTP 客户端 Demo**<br/>`@HttpClient` 声明式代理、`fallback` 降级、`@HttpTimeout`、`RestClientRegistry`、SSE 流消费与 mTLS | Http / Web | **零 DB 依赖** | [查看](./ateng-boot-sample-http/README.md) |
+| **`ateng-boot-sample-webhook`** | **安全出站 Webhook 事件推送 Demo**<br/>双密钥轮换加签验签、端点预检与 3xx/SSRF/16KB 截断演练、抖动退避、死信原文重放与有界并发扇出 | Webhook / Web | **零 DB 依赖** | [查看](./ateng-boot-sample-webhook/README.md) |
 | **`ateng-boot-sample-realtime`** | **WebSocket 与 SSE 实时通信 Demo**<br/>全双工 WebSocket、声明式 `@RealtimeAction` RPC、分布式群组治理、离线重放与平滑停机 | Realtime / Redis / Web | **零 DB 依赖** | [查看](./ateng-boot-sample-realtime/README.md) |
 | **`ateng-boot-sample-tcp`** | **工业物联网 Netty TCP 长连接 Demo**<br/>Server/Client 双模长连接、粘包拆包、双向 RPC、`@TcpMapping`、高低水位背压与跨节点桥接 | Tcp / Redis / Web | **零 DB 依赖** | [查看](./ateng-boot-sample-tcp/README.md) |
 | **`ateng-boot-sample-mqtt`** | **物联网 MQTT 5.0 通信 Demo**<br/>主题通配订阅、`$share` 共享订阅、MQTT 5.0 同步 RPC、死信受控重放与设备上下线观测 | Mqtt / Web | **零 DB 依赖** | [查看](./ateng-boot-sample-mqtt/README.md) |

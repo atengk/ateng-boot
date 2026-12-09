@@ -1,0 +1,18 @@
+# ------------------------------------------------------------------
+# 本地真实外部 Webhook 接收端联调配置模板 (请勿提交包含真实密钥的 application-local.yml)
+# 复制本文件为 application-local.yml 并填入真实 HTTPS 回调端点与密钥，附加 -Dspring-boot.run.profiles=local 启动即可直连测试
+# ------------------------------------------------------------------
+
+ateng:
+  boot:
+    webhook:
+      security:
+        require-https: true
+        block-private-addresses: true
+        allowed-hosts:
+          - "YOUR_WEBHOOK_RECEIVER_HOST"
+
+sample:
+  webhook:
+    receiver-base-url: "https://YOUR_WEBHOOK_RECEIVER_HOST/hooks"
+    default-secret: "YOUR_WEBHOOK_SIGNING_SECRET"

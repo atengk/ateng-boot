@@ -1,6 +1,6 @@
 # ateng-boot
 
-> 面向生产就绪的 Spring Boot 3（3.3.13）企业级基础设施与全能中间件 Starter 套件，坚持纯原生、零臃肿依赖与显式强类型契约设计；包含 1 个 BOM、1 个核心聚合全家桶、37 个按需解耦的业务 Starter 与 38 个离线可运行的示例工程。
+> 面向生产就绪的 Spring Boot 3（3.3.13）企业级基础设施与全能中间件 Starter 套件，坚持纯原生、零臃肿依赖与显式强类型契约设计；包含 1 个 BOM、1 个核心聚合全家桶、38 个按需解耦的业务 Starter 与 39 个离线可运行的示例工程。
 
 ## 外部应用集成核心约定 (Consumer Integration Guidelines)
 
@@ -19,7 +19,7 @@
 
 - [ateng-boot-bom](./ateng-boot-bom/README.md): Maven BOM 依赖物料清单、按需组合配方、版本覆盖与冲突排查指南
 - [ateng-boot-all](./ateng-boot-all/README.md) | [全家桶冒烟示例](./ateng-boot-samples/ateng-boot-sample-smoke-test/README.md): 一键聚合 `core` / `web` / `mybatis-plus` / `redis` / `excel` / `satoken` 六大核心底座
-- [ateng-boot-samples](./ateng-boot-samples/README.md): 38 个可独立运行的 Web 示例工程总览（默认离线可跑，支持 `-Dspring-boot.run.profiles=local` 联调真实中间件）
+- [ateng-boot-samples](./ateng-boot-samples/README.md): 39 个可独立运行的 Web 示例工程总览（默认离线可跑，支持 `-Dspring-boot.run.profiles=local` 联调真实中间件）
 
 ## 核心与 Web 运行时底座
 
@@ -45,6 +45,7 @@
 ## 网络通信、实时推送与消息队列
 
 - [ateng-boot-http](./ateng-boot-http/README.md) | [示例](./ateng-boot-samples/ateng-boot-sample-http/README.md): Spring 6 声明式 `@HttpClient`、`HttpTemplate`、多命名 `RestClient` 池化、SSE 流消费、mTLS 与四维上下文域隔离透传
+- [ateng-boot-webhook](./ateng-boot-webhook/README.md) | [示例](./ateng-boot-samples/ateng-boot-sample-webhook/README.md): 物理隔离 Apache HttpClient 5 安全出站 Webhook、双密钥 HMAC 对称签验、原子 DNS IP Pinning、禁 3xx/16KB 截断、`Retry-After` 退避死信与零内部头并发扇出
 - [ateng-boot-realtime](./ateng-boot-realtime/README.md) | [示例](./ateng-boot-samples/ateng-boot-sample-realtime/README.md): WebSocket 与 SSE 双规实时通信、`@RealtimeAction`、分布式群组、离线消息重放、Redis 集群广播与优雅停机
 - [ateng-boot-tcp](./ateng-boot-tcp/README.md) | [示例](./ateng-boot-samples/ateng-boot-sample-tcp/README.md): Netty 4.1 双模长连接 Server/Client、粘包拆包、mTLS、高低水位背压、全双工 RPC 与跨节点广播桥接
 - [ateng-boot-mqtt](./ateng-boot-mqtt/README.md) | [示例](./ateng-boot-samples/ateng-boot-sample-mqtt/README.md): Eclipse Paho MQTT v5 物联网通信、`@MqttListener`、`$share` 共享订阅、RPC 应答与死信受控重放
