@@ -1,8 +1,10 @@
 package io.github.atengk.boot.notification;
 
+import io.github.atengk.boot.notification.adapter.NotificationPayloadOptions;
 import io.github.atengk.boot.notification.adapter.WeComPayloadBuilder;
 import io.github.atengk.boot.notification.exception.NotificationException;
 import io.github.atengk.boot.notification.exception.NotificationResultCode;
+import io.github.atengk.boot.notification.model.CardActionFallbackStrategy;
 import io.github.atengk.boot.notification.model.CardButton;
 import io.github.atengk.boot.notification.model.CardColor;
 import io.github.atengk.boot.notification.model.CardMessage;
@@ -143,23 +145,29 @@ class WeComPayloadBuilderTest {
     @SuppressWarnings("unchecked")
     void testBuildTemplateCardHeaderColor() {
         CardMessage redCard = CardMessage.of("系统严重故障", "数据库不可用")
-                .headerColor(CardColor.RED);
+                .headerColor(CardColor.RED)
+                .button(CardButton.of("查看详情", "https://oa.example.com/detail"));
         Map<String, Object> redPayload = builder.buildPayload(redCard);
         Map<String, Object> redCardObj = (Map<String, Object>) redPayload.get("template_card");
+        assertNotNull(redCardObj);
         Map<String, Object> redSource = (Map<String, Object>) redCardObj.get("source");
         assertEquals(2, redSource.get("desc_color"));
 
         CardMessage greenCard = CardMessage.of("发布成功", "v1.0 已上线")
-                .headerColor(CardColor.GREEN);
+                .headerColor(CardColor.GREEN)
+                .button(CardButton.of("查看详情", "https://oa.example.com/detail"));
         Map<String, Object> greenPayload = builder.buildPayload(greenCard);
         Map<String, Object> greenCardObj = (Map<String, Object>) greenPayload.get("template_card");
+        assertNotNull(greenCardObj);
         Map<String, Object> greenSource = (Map<String, Object>) greenCardObj.get("source");
         assertEquals(3, greenSource.get("desc_color"));
 
         CardMessage greyCard = CardMessage.of("普通通知", "日终结算已完成")
-                .headerColor(CardColor.GREY);
+                .headerColor(CardColor.GREY)
+                .button(CardButton.of("查看详情", "https://oa.example.com/detail"));
         Map<String, Object> greyPayload = builder.buildPayload(greyCard);
         Map<String, Object> greyCardObj = (Map<String, Object>) greyPayload.get("template_card");
+        assertNotNull(greyCardObj);
         Map<String, Object> greySource = (Map<String, Object>) greyCardObj.get("source");
         assertEquals(0, greySource.get("desc_color"));
     }
@@ -195,19 +203,43 @@ class WeComPayloadBuilderTest {
     }
 
     @Test
-    @DisplayName("验证企微无按钮与多按钮 template_card 强制生成必填 card_action 且 jump_list 裁剪至 3 项")
+    @DisplayName("验证企微无按钮 CardMessage 默认降级为原生 markdown（消除伪造官网链接），并支持多策略切换与 jump_list 3项上限")
     @SuppressWarnings("unchecked")
-    void testBuildTemplateCardRequiredCardActionAndJumpListCap() {
-        // 1. 无按钮卡片仍需生成必填 card_action (type=1 + 合规兜底 url)
-        CardMessage noBtnCard = CardMessage.of("系统预警", "Redis 内存水位达 88%");
-        Map<String, Object> noBtnPayload = builder.buildPayload(noBtnCard);
-        Map<String, Object> noBtnCardObj = (Map<String, Object>) noBtnPayload.get("template_card");
-        Map<String, Object> noBtnAction = (Map<String, Object>) noBtnCardObj.get("card_action");
-        assertNotNull(noBtnAction);
-        assertEquals(1, noBtnAction.get("type"));
-        assertEquals("https://work.weixin.qq.com", noBtnAction.get("url"));
+    void testBuildTemplateCardFallbackStrategiesAndJumpListCap() {
+        // 1. 默认策略 DOWNGRADE_TO_MARKDOWN：无按钮卡片降级为原生 markdown，绝不填入伪造企微官网 URL
+        CardMessage noBtnCard = (CardMessage) CardMessage.of("系统预警", "Redis 内存水位达 88%")
+                .headerColor(CardColor.RED)
+                .atAll();
+        Map<String, Object> downgradedPayload = builder.buildPayload(noBtnCard);
+        assertEquals("markdown", downgradedPayload.get("msgtype"));
+        Map<String, Object> mdNode = (Map<String, Object>) downgradedPayload.get("markdown");
+        String mdContent = (String) mdNode.get("content");
+        assertTrue(mdContent.contains("<font color=\"warning\">系统预警</font>"));
+        assertTrue(mdContent.contains("Redis 内存水位达 88%"));
+        assertTrue(mdContent.contains("<@all>"));
+        assertFalse(mdContent.contains("work.weixin.qq.com"));
 
-        // 2. 多按钮（4 个按钮）自动以首按钮 URL 补齐必填 card_action 且 jump_list 最多保留前 3 项
+        // 2. FALLBACK_DEFAULT_URL：兼容旧行为填入官方默认地址
+        NotificationPayloadOptions fallbackOpts = NotificationPayloadOptions.builder()
+                .cardActionFallbackStrategy(CardActionFallbackStrategy.FALLBACK_DEFAULT_URL)
+                .build();
+        Map<String, Object> fallbackPayload = builder.buildPayload(noBtnCard, fallbackOpts);
+        assertEquals("template_card", fallbackPayload.get("msgtype"));
+        Map<String, Object> fallbackCardObj = (Map<String, Object>) fallbackPayload.get("template_card");
+        Map<String, Object> fallbackAction = (Map<String, Object>) fallbackCardObj.get("card_action");
+        assertEquals(1, fallbackAction.get("type"));
+        assertEquals("https://work.weixin.qq.com", fallbackAction.get("url"));
+
+        // 3. OMIT_ACTION：保留 template_card 结构但省略 card_action
+        NotificationPayloadOptions omitOpts = NotificationPayloadOptions.builder()
+                .cardActionFallbackStrategy(CardActionFallbackStrategy.OMIT_ACTION)
+                .build();
+        Map<String, Object> omitPayload = builder.buildPayload(noBtnCard, omitOpts);
+        assertEquals("template_card", omitPayload.get("msgtype"));
+        Map<String, Object> omitCardObj = (Map<String, Object>) omitPayload.get("template_card");
+        assertNull(omitCardObj.get("card_action"));
+
+        // 4. 多按钮（4 个按钮）自动以首按钮 URL 补齐必填 card_action 且 jump_list 最多保留前 3 项
         CardMessage multiBtnCard = CardMessage.of("发布审批", "请确认生产变更")
                 .button("按钮1", "https://ops.example.com/1")
                 .button("按钮2", "https://ops.example.com/2")
@@ -224,6 +256,27 @@ class WeComPayloadBuilderTest {
         List<Map<String, Object>> jumpList = (List<Map<String, Object>>) multiCardObj.get("jump_list");
         assertEquals(3, jumpList.size());
         assertEquals("按钮3", jumpList.get(2).get("title"));
+    }
+
+    @Test
+    @DisplayName("验证企微 Markdown 与降级卡片正文中的未授权 <@all> 被中和而显式 MentionTarget 保留")
+    @SuppressWarnings("unchecked")
+    void testUnauthorizedMentionSanitizedWhileExplicitMentionPreserved() {
+        MarkdownMessage untrusted = new MarkdownMessage("告警", "恶意输入 <@all> 与 <@zhangsan>");
+        Map<String, Object> sanitizedPayload = builder.buildPayload(untrusted);
+        String content = (String) ((Map<String, Object>) sanitizedPayload.get("markdown")).get("content");
+        assertFalse(content.contains("<@all>"));
+        assertFalse(content.contains("<@zhangsan>"));
+        assertTrue(content.contains("@\u200Ball"));
+        assertTrue(content.contains("@\u200Bzhangsan"));
+
+        MarkdownMessage explicitMention = (MarkdownMessage) new MarkdownMessage("告警", "正文含 <@all>")
+                .atAll()
+                .atUserIds("ops_oncall");
+        Map<String, Object> explicitPayload = builder.buildPayload(explicitMention);
+        String explicitContent = (String) ((Map<String, Object>) explicitPayload.get("markdown")).get("content");
+        assertTrue(explicitContent.contains("@\u200Ball"));
+        assertTrue(explicitContent.endsWith("<@all> <@ops_oncall>"));
     }
 
     @Test

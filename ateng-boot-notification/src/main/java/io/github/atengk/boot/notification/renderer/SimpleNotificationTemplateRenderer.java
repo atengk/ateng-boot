@@ -1,37 +1,70 @@
 package io.github.atengk.boot.notification.renderer;
 
+import io.github.atengk.boot.core.util.TemplateRenderUtil;
+import io.github.atengk.boot.core.util.TemplateRenderUtil.ChannelEscapeMode;
+import io.github.atengk.boot.core.util.TemplateRenderUtil.MissingVariableStrategy;
+import io.github.atengk.boot.core.util.TemplateRenderUtil.RenderOptions;
+import io.github.atengk.boot.notification.exception.NotificationException;
+import io.github.atengk.boot.notification.exception.NotificationResultCode;
+
 import java.util.Map;
-import java.util.regex.Matcher;
-import java.util.regex.Pattern;
 
 /**
  * 纯原生轻量占位符插值渲染器
- * 支持 ${variable} 格式的极简文本安全替换，杜绝第三方重型模板依赖
+ * <p>
+ * 底层收敛委托至 Core 底座 {@link TemplateRenderUtil}，执行单趟线性安全替换（禁止路径反射访问、
+ * 禁止裸输出指令并免疫二阶模板注入），默认采用 {@link MissingVariableStrategy#KEEP} 保持向后兼容，
+ * 并支持按 {@link ChannelEscapeMode} 对 Markdown 等通道变量执行防注入转义。
+ * </p>
  *
  * @author Ateng
  * @since 2026-10-23
  */
 public class SimpleNotificationTemplateRenderer implements NotificationTemplateRenderer {
 
-    private static final Pattern VARIABLE_PATTERN = Pattern.compile("\\$\\{([a-zA-Z0-9_.-]+)\\}");
+    private final MissingVariableStrategy missingVariableStrategy;
+    private final boolean escapeMarkdownMentions;
+    private final boolean sanitizeMarkdownDangerousProtocols;
+
+    public SimpleNotificationTemplateRenderer() {
+        this(MissingVariableStrategy.KEEP, true, true);
+    }
+
+    public SimpleNotificationTemplateRenderer(MissingVariableStrategy missingVariableStrategy) {
+        this(missingVariableStrategy, true, true);
+    }
+
+    public SimpleNotificationTemplateRenderer(MissingVariableStrategy missingVariableStrategy,
+                                              boolean escapeMarkdownMentions,
+                                              boolean sanitizeMarkdownDangerousProtocols) {
+        this.missingVariableStrategy = missingVariableStrategy != null
+                ? missingVariableStrategy : MissingVariableStrategy.KEEP;
+        this.escapeMarkdownMentions = escapeMarkdownMentions;
+        this.sanitizeMarkdownDangerousProtocols = sanitizeMarkdownDangerousProtocols;
+    }
 
     @Override
     public String render(String templateContent, Map<String, Object> variables) {
-        if (templateContent == null || templateContent.isBlank() || variables == null || variables.isEmpty()) {
+        return render(templateContent, variables, ChannelEscapeMode.PLAIN_TEXT);
+    }
+
+    @Override
+    public String render(String templateContent, Map<String, Object> variables, ChannelEscapeMode channelMode) {
+        if (templateContent == null || templateContent.isBlank()) {
             return templateContent;
         }
-
-        Matcher matcher = VARIABLE_PATTERN.matcher(templateContent);
-        StringBuilder sb = new StringBuilder();
-        while (matcher.find()) {
-            String key = matcher.group(1);
-            if (variables.containsKey(key)) {
-                Object val = variables.get(key);
-                String replacement = (val != null) ? Matcher.quoteReplacement(String.valueOf(val)) : "";
-                matcher.appendReplacement(sb, replacement);
-            }
+        ChannelEscapeMode effectiveMode = channelMode != null ? channelMode : ChannelEscapeMode.PLAIN_TEXT;
+        RenderOptions options = RenderOptions.builder()
+                .channelEscapeMode(effectiveMode)
+                .missingVariableStrategy(missingVariableStrategy)
+                .escapeMarkdownMentions(escapeMarkdownMentions)
+                .sanitizeMarkdownDangerousProtocols(sanitizeMarkdownDangerousProtocols)
+                .build();
+        try {
+            return TemplateRenderUtil.render(templateContent, variables, options);
+        } catch (IllegalArgumentException ex) {
+            throw new NotificationException(NotificationResultCode.NOTIFICATION_TEMPLATE_RENDER_ERROR,
+                    "通知模板动态渲染失败: " + ex.getMessage(), ex);
         }
-        matcher.appendTail(sb);
-        return sb.toString();
     }
 }

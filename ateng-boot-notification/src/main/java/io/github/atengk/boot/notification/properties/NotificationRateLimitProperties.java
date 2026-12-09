@@ -19,7 +19,8 @@ public class NotificationRateLimitProperties {
     private boolean enabled = true;
 
     /**
-     * 是否启用基于 Redis 的分布式多节点频控（需引入 spring-boot-starter-data-redis 且存在 StringRedisTemplate Bean），默认关闭（使用单机内存版）
+     * 是否启用基于 Redis 的分布式多节点频控（需引入 spring-boot-starter-data-redis 且存在 StringRedisTemplate Bean），
+     * 默认关闭（保持单机向后兼容）；多 Pod 集群共享同一群机器人 Webhook 时强烈建议设为 true 以防并发击穿企微/钉钉 20条/分 限额
      */
     private boolean distributed = false;
 

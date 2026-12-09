@@ -23,6 +23,17 @@ public interface NotificationPayloadBuilder {
     Map<String, Object> buildPayload(NotificationMessage message);
 
     /**
+     * 依据报文构建行为控制选项将领域消息转译为目标协同平台专属的 Map 报文结构
+     *
+     * @param message 领域通知消息
+     * @param options 报文构建行为控制选项（为空时使用默认选项）
+     * @return 目标平台专属的 JSON 映射结构
+     */
+    default Map<String, Object> buildPayload(NotificationMessage message, NotificationPayloadOptions options) {
+        return buildPayload(message);
+    }
+
+    /**
      * 将统一领域消息转译为目标协同平台专属的 JSON 字符串
      *
      * @param message 领域通知消息
@@ -30,6 +41,18 @@ public interface NotificationPayloadBuilder {
      */
     default String buildJsonPayload(NotificationMessage message) {
         Map<String, Object> payload = buildPayload(message);
+        return JsonUtil.toJsonString(payload);
+    }
+
+    /**
+     * 依据报文构建行为控制选项将领域消息转译为目标协同平台专属的 JSON 字符串
+     *
+     * @param message 领域通知消息
+     * @param options 报文构建行为控制选项
+     * @return 目标平台专属的 JSON 字符串
+     */
+    default String buildJsonPayload(NotificationMessage message, NotificationPayloadOptions options) {
+        Map<String, Object> payload = buildPayload(message, options);
         return JsonUtil.toJsonString(payload);
     }
 

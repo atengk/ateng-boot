@@ -3,6 +3,9 @@ package io.github.atengk.boot.notification.alert;
 import io.github.atengk.boot.core.context.AsyncContext;
 import io.github.atengk.boot.core.util.BusinessAssert;
 import io.github.atengk.boot.core.util.DigestUtil;
+import io.github.atengk.boot.core.util.IdUtil;
+import io.github.atengk.boot.notification.exception.NotificationException;
+import io.github.atengk.boot.notification.exception.NotificationResultCode;
 import io.github.atengk.boot.notification.model.CardColor;
 import io.github.atengk.boot.notification.model.CardMessage;
 import io.github.atengk.boot.notification.properties.NotificationAlertProperties;
@@ -39,31 +42,41 @@ public class AlertStormSuppressor implements DisposableBean {
     private final NotificationAlertProperties alertProperties;
     private final TaskScheduler taskScheduler;
     private final boolean selfManagedScheduler;
+    private final AlertStormWindowStore distributedWindowStore;
 
     private final ConcurrentMap<String, SuppressRecord> activeWindows = new ConcurrentHashMap<>();
 
     public AlertStormSuppressor(NotificationTemplate notificationTemplate, NotificationAlertProperties alertProperties) {
-        this(notificationTemplate, alertProperties, createDefaultManagedScheduler(), true);
+        this(notificationTemplate, alertProperties, createDefaultManagedScheduler(), true, null);
     }
 
     public AlertStormSuppressor(NotificationTemplate notificationTemplate,
                                 NotificationAlertProperties alertProperties,
                                 TaskScheduler taskScheduler) {
-        this(notificationTemplate, alertProperties, requireTaskScheduler(taskScheduler), false);
+        this(notificationTemplate, alertProperties, requireTaskScheduler(taskScheduler), false, null);
+    }
+
+    public AlertStormSuppressor(NotificationTemplate notificationTemplate,
+                                NotificationAlertProperties alertProperties,
+                                TaskScheduler taskScheduler,
+                                AlertStormWindowStore distributedWindowStore) {
+        this(notificationTemplate, alertProperties, requireTaskScheduler(taskScheduler), false, distributedWindowStore);
     }
 
     private AlertStormSuppressor(NotificationTemplate notificationTemplate,
                                  NotificationAlertProperties alertProperties,
                                  TaskScheduler taskScheduler,
-                                 boolean selfManagedScheduler) {
+                                 boolean selfManagedScheduler,
+                                 AlertStormWindowStore distributedWindowStore) {
         this.notificationTemplate = notificationTemplate;
         this.alertProperties = alertProperties != null ? alertProperties : new NotificationAlertProperties();
         this.taskScheduler = taskScheduler;
         this.selfManagedScheduler = selfManagedScheduler;
+        this.distributedWindowStore = distributedWindowStore;
     }
 
     /**
-     * 处理异常告警上下文（执行三阶防风暴抑制算法）
+     * 处理异常告警上下文（执行三阶防风暴抑制算法，支持分布式 Leader-Pod Redis 协同与单机平滑降级）
      *
      * @param alert 结构化告警上下文
      * @return true 若为首发并立即触发了紧急通报；false 若命中窗口期被静默拦截
@@ -81,22 +94,71 @@ public class AlertStormSuppressor implements DisposableBean {
             window = Duration.ofSeconds(60);
         }
 
+        if (isDistributedEnabled()) {
+            return processDistributedAlert(alert, fingerprint, window);
+        }
+        return processLocalAlert(alert, fingerprint, window);
+    }
+
+    private boolean isDistributedEnabled() {
+        return alertProperties.isDistributed() && distributedWindowStore != null;
+    }
+
+    private boolean processDistributedAlert(AlertContext alert, String fingerprint, Duration window) {
+        String windowId = IdUtil.fastSimpleUUID();
+        boolean acquiredLeader;
+        try {
+            acquiredLeader = distributedWindowStore.tryAcquireOrIncrement(fingerprint, windowId, window);
+        } catch (Exception ex) {
+            if (alertProperties.isFailOpenOnRedisError()) {
+                log.warn("分布式防告警风暴 Redis 协同异常，触发 fail-open 降级至本地内存窗口抑制 [fingerprint={}]: {}",
+                        fingerprint, ex.getMessage(), ex);
+                return processLocalAlert(alert, fingerprint, window);
+            }
+            throw new NotificationException(NotificationResultCode.NOTIFICATION_CIRCUIT_BROKEN,
+                    "分布式防告警风暴 Redis 协同异常（fail-closed） [fingerprint=" + fingerprint + "]: " + ex.getMessage(), ex);
+        }
+
+        if (acquiredLeader) {
+            AsyncContext.ContextSnapshot callerSnapshot = AsyncContext.capture();
+            SuppressRecord leaderRecord = new SuppressRecord(alert, window, callerSnapshot, windowId);
+            activeWindows.put(fingerprint, leaderRecord);
+
+            dispatchInitialEmergencyAlert(alert, fingerprint);
+
+            try {
+                ScheduledFuture<?> future = taskScheduler.schedule(
+                        () -> onDistributedWindowExpired(fingerprint, windowId),
+                        Instant.now().plus(window)
+                );
+                leaderRecord.setScheduledFuture(future);
+            } catch (Throwable ex) {
+                activeWindows.remove(fingerprint, leaderRecord);
+                distributedWindowStore.releaseWindow(fingerprint, windowId);
+                log.error("分布式防告警风暴汇总调度提交失败，已回滚清理抑制窗口 [fingerprint={}]: {}",
+                        fingerprint, ex.getMessage(), ex);
+            }
+            return true;
+        }
+
+        SuppressRecord localMirror = activeWindows.get(fingerprint);
+        if (localMirror != null) {
+            localMirror.incrementSuppressed();
+        }
+        if (log.isDebugEnabled()) {
+            log.debug("Suppressing duplicate alert in distributed window [fingerprint={}]", fingerprint);
+        }
+        return false;
+    }
+
+    private boolean processLocalAlert(AlertContext alert, String fingerprint, Duration window) {
         AsyncContext.ContextSnapshot callerSnapshot = AsyncContext.capture();
-        SuppressRecord newRecord = new SuppressRecord(alert, window, callerSnapshot);
+        SuppressRecord newRecord = new SuppressRecord(alert, window, callerSnapshot, null);
         SuppressRecord existing = activeWindows.putIfAbsent(fingerprint, newRecord);
 
         if (existing == null) {
             // 阶段一：首发即时透传
-            if (log.isDebugEnabled()) {
-                log.debug("Dispatching initial emergency alert [fingerprint={}, method={}]",
-                        fingerprint, alert.getMethodSignature());
-            }
-            try {
-                sendEmergencyAlert(alert);
-            } catch (Throwable ex) {
-                log.error("首发即时告警卡片推送失败 [fingerprint={}, channel={}]: {}",
-                        fingerprint, alert.getChannel(), ex.getMessage(), ex);
-            }
+            dispatchInitialEmergencyAlert(alert, fingerprint);
 
             // 依托 Spring 受管 TaskScheduler 调度周期末汇总通报任务；若调度提交被拒绝则立即回滚窗口避免永久静默
             try {
@@ -118,6 +180,19 @@ public class AlertStormSuppressor implements DisposableBean {
                 log.debug("Suppressing duplicate alert [fingerprint={}, count={}]", fingerprint, suppressedCount);
             }
             return false;
+        }
+    }
+
+    private void dispatchInitialEmergencyAlert(AlertContext alert, String fingerprint) {
+        if (log.isDebugEnabled()) {
+            log.debug("Dispatching initial emergency alert [fingerprint={}, method={}]",
+                    fingerprint, alert.getMethodSignature());
+        }
+        try {
+            sendEmergencyAlert(alert);
+        } catch (Throwable ex) {
+            log.error("首发即时告警卡片推送失败 [fingerprint={}, channel={}]: {}",
+                    fingerprint, alert.getChannel(), ex.getMessage(), ex);
         }
     }
 
@@ -220,12 +295,15 @@ public class AlertStormSuppressor implements DisposableBean {
     }
 
     /**
-     * 重置并清空所有抑制窗口与待执行调度任务
+     * 重置并清空所有抑制窗口与待执行调度任务（分布式模式下同步释放本地持有窗口对应的 Redis 键，不使用 KEYS 扫描）
      */
     public void reset() {
-        activeWindows.values().forEach(record -> {
+        activeWindows.forEach((fingerprint, record) -> {
             if (record.getScheduledFuture() != null) {
                 record.getScheduledFuture().cancel(false);
+            }
+            if (distributedWindowStore != null && record.getWindowId() != null) {
+                distributedWindowStore.releaseWindow(fingerprint, record.getWindowId());
             }
         });
         activeWindows.clear();
@@ -269,6 +347,30 @@ public class AlertStormSuppressor implements DisposableBean {
             return;
         }
         int count = record.getSuppressedCount();
+        dispatchSummaryInContext(fingerprint, record, count);
+    }
+
+    private void onDistributedWindowExpired(String fingerprint, String windowId) {
+        SuppressRecord record = activeWindows.get(fingerprint);
+        if (record != null && windowId.equals(record.getWindowId())) {
+            activeWindows.remove(fingerprint, record);
+        }
+        int count = 0;
+        if (distributedWindowStore != null) {
+            try {
+                count = distributedWindowStore.drainWindowCount(fingerprint, windowId);
+            } catch (Exception ex) {
+                log.warn("拉取分布式防告警风暴窗口计数异常 [fingerprint={}, windowId={}]: {}",
+                        fingerprint, windowId, ex.getMessage());
+                count = record != null ? record.getSuppressedCount() : 0;
+            }
+        }
+        if (record != null) {
+            dispatchSummaryInContext(fingerprint, record, count);
+        }
+    }
+
+    private void dispatchSummaryInContext(String fingerprint, SuppressRecord record, int count) {
         if (count <= 0) {
             return;
         }
@@ -414,17 +516,26 @@ public class AlertStormSuppressor implements DisposableBean {
         private final AlertContext alert;
         private final Duration windowDuration;
         private final AsyncContext.ContextSnapshot contextSnapshot;
+        private final String windowId;
         private final AtomicInteger suppressedCount = new AtomicInteger(0);
         private volatile ScheduledFuture<?> scheduledFuture;
 
         SuppressRecord(AlertContext alert, Duration windowDuration) {
-            this(alert, windowDuration, AsyncContext.capture());
+            this(alert, windowDuration, AsyncContext.capture(), null);
         }
 
         SuppressRecord(AlertContext alert, Duration windowDuration, AsyncContext.ContextSnapshot contextSnapshot) {
+            this(alert, windowDuration, contextSnapshot, null);
+        }
+
+        SuppressRecord(AlertContext alert,
+                       Duration windowDuration,
+                       AsyncContext.ContextSnapshot contextSnapshot,
+                       String windowId) {
             this.alert = alert;
             this.windowDuration = windowDuration;
             this.contextSnapshot = contextSnapshot;
+            this.windowId = windowId;
         }
 
         public int incrementSuppressed() {

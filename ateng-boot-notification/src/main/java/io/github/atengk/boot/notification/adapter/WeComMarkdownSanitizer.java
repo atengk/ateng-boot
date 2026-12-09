@@ -19,23 +19,37 @@ public final class WeComMarkdownSanitizer {
     private static final Pattern IMAGE_PATTERN = Pattern.compile("!\\[(.*?)\\]\\((.*?)\\)");
     private static final Pattern HTML_TAG_PATTERN = Pattern.compile("</?(?!(?:font\\b|/font\\b|https?://))[a-zA-Z][a-zA-Z0-9]*(?:\\s+[^>]*)?/?>", Pattern.CASE_INSENSITIVE);
     private static final Pattern TABLE_DIVIDER_PATTERN = Pattern.compile("^\\s*\\|?\\s*[:\\-]+\\s*(\\|\\s*[:\\-]+\\s*)+\\|?\\s*$");
+    private static final Pattern WECOM_MENTION_TAG_PATTERN = Pattern.compile("<@([a-zA-Z0-9_.-]+)>");
 
     private WeComMarkdownSanitizer() {
     }
 
     /**
-     * 对原始 Markdown 文本执行企业微信合规安全清洗
+     * 对原始 Markdown 文本执行企业微信合规安全清洗（默认开启未授权 {@code <@all>} / {@code <@userId>} 提及中和）
      *
      * @param markdown 原始 Markdown 字符串
      * @return 符合企业微信规范的安全 Markdown 字符串
      */
     public static String sanitize(String markdown) {
+        return sanitize(markdown, true);
+    }
+
+    /**
+     * 对原始 Markdown 文本执行企业微信合规安全清洗
+     *
+     * @param markdown                原始 Markdown 字符串
+     * @param sanitizeUntrustedMentions 是否中和正文内未授权的 {@code <@all>} / {@code <@userId>} 提及指令
+     * @return 符合企业微信规范的安全 Markdown 字符串
+     */
+    public static String sanitize(String markdown, boolean sanitizeUntrustedMentions) {
         if (markdown == null || markdown.isBlank()) {
             return markdown;
         }
 
+        String source = sanitizeUntrustedMentions ? sanitizeMentions(markdown) : markdown;
+
         // 1. 将外链图片 ![alt](url) 转换为文本链接 [图片: alt](url)
-        String processed = IMAGE_PATTERN.matcher(markdown).replaceAll(mr -> {
+        String processed = IMAGE_PATTERN.matcher(source).replaceAll(mr -> {
             String alt = mr.group(1);
             String url = mr.group(2);
             String label = (alt != null && !alt.isBlank()) ? "图片: " + alt.trim() : "图片链接";
@@ -49,6 +63,19 @@ public final class WeComMarkdownSanitizer {
         processed = sanitizeTables(processed);
 
         return processed;
+    }
+
+    /**
+     * 中和企业微信正文中可能伪造的 {@code <@all>} 或 {@code <@userId>} 提及指令，保留可读文本并阻断企微提及触发
+     *
+     * @param content 原始文本
+     * @return 中和提及标签后的安全文本
+     */
+    public static String sanitizeMentions(String content) {
+        if (content == null || content.isEmpty()) {
+            return content;
+        }
+        return WECOM_MENTION_TAG_PATTERN.matcher(content).replaceAll("@\u200B$1");
     }
 
     /**

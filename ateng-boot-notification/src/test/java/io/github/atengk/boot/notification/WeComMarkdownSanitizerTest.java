@@ -101,4 +101,19 @@ class WeComMarkdownSanitizerTest {
         String plain = "### 普通标题\n- 列表项 1\n- 列表项 2\n**加粗文字** 与 `行内代码`";
         assertEquals(plain, WeComMarkdownSanitizer.sanitize(plain));
     }
+
+    @Test
+    @DisplayName("验证默认中和企微正文未授权 <@all>/<@userid> 提及指令而保留普通邮箱，且支持关闭开关")
+    void testMentionTagSanitizationAndOptOut() {
+        String md = "告警通知 <@all> 请 <@ops_user_1> 核查，联系人 ops@example.com";
+        String sanitized = WeComMarkdownSanitizer.sanitize(md);
+        assertFalse(sanitized.contains("<@all>"));
+        assertFalse(sanitized.contains("<@ops_user_1>"));
+        assertTrue(sanitized.contains("@\u200Ball"));
+        assertTrue(sanitized.contains("@\u200Bops_user_1"));
+        assertTrue(sanitized.contains("ops@example.com"));
+
+        String unmasked = WeComMarkdownSanitizer.sanitize(md, false);
+        assertEquals(md, unmasked);
+    }
 }

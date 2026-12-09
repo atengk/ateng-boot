@@ -8,12 +8,18 @@ import io.github.atengk.boot.notification.event.NotificationChannelEvictEvent;
 import io.github.atengk.boot.notification.exception.NotificationException;
 import io.github.atengk.boot.notification.exception.NotificationResultCode;
 import io.github.atengk.boot.notification.model.Platform;
+import io.github.atengk.boot.notification.properties.NotificationRegistryProperties;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
+import java.time.Clock;
+import java.time.Duration;
+import java.time.Instant;
+import java.time.ZoneId;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -126,10 +132,13 @@ class NotificationChannelRegistryTest {
         // 初始缓存中无此渠道
         assertThat(registry.has("remote-db-channel")).isFalse();
 
-        // 查询时通过 provider 懒加载并自动存入缓存
+        // 查询时通过 provider 懒加载并自动存入动态缓存（不污染静态 getAll/size）
         NotificationChannel loaded = registry.get("remote-db-channel");
         assertThat(loaded).isEqualTo(remoteChannel);
         assertThat(registry.has("remote-db-channel")).isTrue();
+        assertThat(registry.dynamicSize()).isEqualTo(1);
+        assertThat(registry.size()).isEqualTo(0);
+        assertThat(registry.getAll()).doesNotContainKey("remote-db-channel");
     }
 
     @Test
@@ -225,5 +234,93 @@ class NotificationChannelRegistryTest {
         assertThat(capturedEvents)
                 .extracting(NotificationChannelEvictEvent::getChannelName)
                 .containsExactlyInAnyOrder("clear-channel-1", "clear-channel-2");
+    }
+
+    @Test
+    @DisplayName("测试动态缓存有界 LRU 淘汰、TTL 惰性过期重载及动态驱逐集群广播标记")
+    void testDynamicCacheBoundedLruTtlAndEvictEvents() {
+        NotificationRegistryProperties regProps = new NotificationRegistryProperties();
+        regProps.setDynamicCacheMaxSize(2);
+        regProps.setDynamicCacheTtl(Duration.ofMinutes(5));
+
+        AtomicReference<Instant> nowRef = new AtomicReference<>(Instant.parse("2026-12-10T00:00:00Z"));
+        Clock mutableClock = new Clock() {
+            @Override
+            public ZoneId getZone() {
+                return ZoneId.of("UTC");
+            }
+
+            @Override
+            public Clock withZone(ZoneId zone) {
+                return this;
+            }
+
+            @Override
+            public Instant instant() {
+                return nowRef.get();
+            }
+        };
+
+        NotificationChannelRegistry boundedRegistry = new NotificationChannelRegistry("default-channel", regProps, mutableClock);
+        List<NotificationChannelEvictEvent> events = new ArrayList<>();
+        boundedRegistry.setEventPublisher(e -> {
+            if (e instanceof NotificationChannelEvictEvent evict) {
+                events.add(evict);
+            }
+        });
+
+        AtomicInteger loadCount = new AtomicInteger(0);
+        boundedRegistry.addProvider(name -> {
+            loadCount.incrementAndGet();
+            return NotificationChannel.builder()
+                    .name(name)
+                    .platform(Platform.GENERIC)
+                    .webhook("https://api.example.com/webhook/" + name + "?v=" + loadCount.get())
+                    .build();
+        });
+
+        // 1. 静态注册永远独立于动态缓存，且不随动态驱逐清空
+        boundedRegistry.register(NotificationChannel.builder()
+                .name("static-ops")
+                .platform(Platform.WECOM)
+                .webhook("https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=static1")
+                .build());
+
+        // 2. 加载 3 个动态渠道超出 maxSize=2，最早访问的 dyn-1 被 LRU 淘汰
+        boundedRegistry.get("dyn-1");
+        boundedRegistry.get("dyn-2");
+        boundedRegistry.get("dyn-1"); // 刷新 dyn-1 最近访问
+        boundedRegistry.get("dyn-3"); // 淘汰 dyn-2
+        assertThat(boundedRegistry.dynamicSize()).isEqualTo(2);
+        assertThat(boundedRegistry.has("dyn-1")).isTrue();
+        assertThat(boundedRegistry.has("dyn-2")).isFalse();
+        assertThat(boundedRegistry.has("dyn-3")).isTrue();
+        assertThat(boundedRegistry.size()).isEqualTo(1);
+
+        // 3. TTL 过期后下次 get 自动惰性淘汰并回源重新加载
+        int beforeExpiryLoads = loadCount.get();
+        boundedRegistry.get("dyn-1");
+        assertThat(loadCount.get()).isEqualTo(beforeExpiryLoads);
+
+        nowRef.set(nowRef.get().plus(Duration.ofMinutes(6)));
+        assertThat(boundedRegistry.has("dyn-1")).isFalse();
+        assertThat(boundedRegistry.dynamicSize()).isEqualTo(0);
+        NotificationChannel reloaded = boundedRegistry.get("dyn-1");
+        assertThat(loadCount.get()).isEqualTo(beforeExpiryLoads + 1);
+        assertThat(reloaded.getWebhook()).contains("v=" + loadCount.get());
+
+        // 4. evictDynamic / evictAllDynamic 发布 broadcastCluster=true，而静态池安然无恙
+        events.clear();
+        boundedRegistry.evictDynamic("dyn-1");
+        assertThat(events).hasSize(1);
+        assertThat(events.get(0).isBroadcastCluster()).isTrue();
+        assertThat(events.get(0).isFromCluster()).isFalse();
+        assertThat(events.get(0).isClearAll()).isFalse();
+
+        boundedRegistry.evictAllDynamic();
+        assertThat(events).hasSize(2);
+        assertThat(events.get(1).isClearAll()).isTrue();
+        assertThat(events.get(1).isBroadcastCluster()).isTrue();
+        assertThat(boundedRegistry.size()).isEqualTo(1);
     }
 }

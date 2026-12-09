@@ -5,8 +5,8 @@
 ## Language
 
 **NotificationTemplate**:
-协同通知操作核心门面具体类，提供命令式纯净 API（`send`、`sendAsync`、`sendAfterCommit`、`sendTemplate`、`sendBroadcast`、`sendBroadcastAsync`）、统一领域消息分发、多渠道并发广播、四维跨线程上下文透传及本地事务感知发信。
-_Avoid_: NotificationUtil, RobotHelper, DingTalkClient, WeComSender, FeishuBot, NotificationService
+协同通知操作核心门面具体类，提供命令式纯净 API（`send`、`sendAsync`、`sendAfterCommit`、`sendTemplate`、`sendBroadcast`、`sendBroadcastAsync`，并支持直传 `NotificationChannel` 重载与 `evictChannelCache`/`evictAllChannelCache` 缓存驱逐）、统一领域消息分发、多渠道并发广播、四维跨线程上下文透传及本地事务感知发信。
+_Avoid_: NotificationUtil, RobotHelper, DingTalkClient, WeComSender, FeishuBot, NotificationService, sendWithChannel
 
 **NotificationMessage**:
 协同通知领域消息抽象顶层契约，封装通用目标渠道、@人 目标（`MentionTarget`）及元数据。
@@ -44,6 +44,10 @@ _Avoid_: BtnLayout, ButtonDirection, ActionOrientation
 交互卡片操作按钮实体模型，封装按钮显示文本、跳转链接 URL 与样式类型（`PRIMARY`、`DEFAULT`、`DANGER`）。
 _Avoid_: ActionBtn, CardAction, LinkButton
 
+**CardActionFallbackStrategy**:
+无按钮且无跳转 URL 的 `CardMessage` 在企微/钉钉端降级适配策略枚举（`DOWNGRADE_TO_MARKDOWN` 默认降级为原生 Markdown 消除伪造官网链接、`FALLBACK_DEFAULT_URL` 与 `OMIT_ACTION`）。
+_Avoid_: ButtonlessStrategy, CardDowngradeMode, FallbackActionPolicy
+
 **MentionTarget**:
 @人 目标领域对象，统一封装 `@all` 标识、手机号集合（`atMobiles`）与工号/OpenID 集合（`atUserIds`），底层驱动自动转译为平台专属语法或请求体属性。
 _Avoid_: AtUsers, MentionDTO, AtTarget, RobotAt
@@ -53,8 +57,20 @@ _Avoid_: AtUsers, MentionDTO, AtTarget, RobotAt
 _Avoid_: RobotConfig, ChannelProfile, WebhookSetting
 
 **NotificationChannelRegistry**:
-通知渠道静态注册中心与物理客户端缓存容器，管理预热的渠道配置并提供并发安全存取。
+通知渠道动静隔离注册中心，静态纳管配置渠道（`getAll`/`size` 仅暴露静态池）并以有界 LRU 与 TTL 惰性过期策略隔离缓存 `NotificationChannelProvider` 动态渠道（`evictDynamic`/`evictAllDynamic`/`dynamicSize`），提供并发安全存取。
 _Avoid_: ChannelManager, RobotRegistry, WebhookPool
+
+**NotificationChannelEvictBroadcaster**:
+跨节点通知渠道动态缓存热驱逐集群广播 SPI，解耦集群缓存失效信号向远端实例的扩散传输。
+_Avoid_: ClusterEvictPublisher, RedisEvictSender, ChannelSyncSpi
+
+**RedisNotificationChannelEvictBroadcaster**:
+基于 Redis Pub/Sub 的跨节点渠道动态缓存热驱逐集群广播实现，携带实例唯一 `nodeId` 防回环并发布带 `fromCluster=true` 标记的本地驱逐事件，无 Redis 时平滑降级。
+_Avoid_: RedisChannelSync, RedisEvictSubscriber
+
+**NotificationChannelEvictListener**:
+通知渠道动态缓存驱逐领域事件监听器，同步联动清理本地 `NotificationChannelRegistry` 动态缓存与平台驱动定制 `RestClient` 缓存，并将本节点主动驱逐传播至集群广播器。
+_Avoid_: EvictEventHandler, CacheRefreshListener
 
 **NotificationChannelResolver**:
 通知渠道动态路由解析器 SPI，支持依据多租户上下文（`TenantContextHolder`）或动态业务标签推导渠道名称。
@@ -73,7 +89,7 @@ _Avoid_: RobotSender, NotificationDriver, WebhookClient
 _Avoid_: QywxDriver, WechatRobot, WeComClient
 
 **WeComMarkdownSanitizer**:
-企业微信群机器人 Markdown 标题与表格语法降级清洗器，自动将 GFM 管道表格安全转译为引用块并净化不兼容语法，保障多端排版不崩溃。
+企业微信群机器人 Markdown 语法与提及防注入清洗器，自动将 GFM 管道表格转译为引用块、净化不兼容标签并默认中和正文中未授权的 `<@all>` / `<@userId>` 提及指令，保障多端排版与消息体合规。
 _Avoid_: MarkdownCleaner, WeComTableParser, MarkdownSanitizerUtil
 
 **Cascade Failover**:
@@ -125,7 +141,7 @@ _Avoid_: AlertOnException, ErrorNotify, ExceptionAlarm
 _Avoid_: AlertInterceptor, ErrorNotifyAspect
 
 **AlertStormSuppressor**:
-防告警风暴抑制器，基于 MD5 异常指纹实施“首发即时通报 + 窗口期原子计数拦截 + 周期末聚合通报”抑制算法。
+防告警风暴抑制器，基于 MD5 异常指纹实施“首发即时通报 + 窗口期原子计数拦截 + 周期末聚合通报”抑制算法，支持单机内存窗口与可选的 Redis Leader-Pod 分布式防重协调（单机平滑降级）。
 _Avoid_: AlertAggregator, StormFilter, Deduplicator
 
 **NotificationSendResult**:
@@ -137,13 +153,13 @@ _Avoid_: SendResult, RobotResponse, NotifyResult
 _Avoid_: FailureCallback, NotifyCompensator, ErrorHandler
 
 **NotificationTemplateRenderer**:
-通知模板动态渲染引擎 SPI，解耦具体模板引擎实现，内置极简正则占位符替换保底，条件支持 Thymeleaf 与 Freemarker。
+通知模板动态渲染引擎 SPI，解耦具体模板引擎实现并提供兼容的分通道转义重载（`ChannelEscapeMode`），默认由 `SimpleNotificationTemplateRenderer` 依托 Core `TemplateRenderUtil` 兜底。
 _Avoid_: TemplateEngine, NotifyRenderer, CardTemplateEngine
 
 **SimpleNotificationTemplateRenderer**:
-纯原生轻量占位符插值渲染器，支持 `${variable}` 格式的极简文本安全替换。
+纯原生轻量占位符插值渲染器，底层收敛复用 `ateng-boot-core` 的 `TemplateRenderUtil`（默认 `KEEP` 策略），支持 `${variable}` 线性安全替换、禁路径反射、防二次插值与 Markdown 通道转义。
 _Avoid_: RegexRenderer, StringReplacer
 
 **NotificationSendEvent**:
-Spring 原生通知生命周期事件基类（含 `NotificationSendingEvent`、`NotificationSentEvent`、`NotificationSendFailedEvent` 与 `NotificationChannelEvictEvent`）。
+Spring 原生通知生命周期事件基类（含 `NotificationSendingEvent`、`NotificationSentEvent`、`NotificationSendFailedEvent` 与携带 `fromCluster`/`clearAll` 标记的 `NotificationChannelEvictEvent`）。
 _Avoid_: NotifyEvent, RobotAuditRecord

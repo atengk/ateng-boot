@@ -3,11 +3,13 @@ package io.github.atengk.boot.notification.provider;
 import com.fasterxml.jackson.databind.JsonNode;
 import io.github.atengk.boot.core.util.JsonUtil;
 import io.github.atengk.boot.notification.adapter.FeishuPayloadBuilder;
+import io.github.atengk.boot.notification.adapter.NotificationPayloadOptions;
 import io.github.atengk.boot.notification.channel.NotificationChannel;
 import io.github.atengk.boot.notification.exception.NotificationResultCode;
 import io.github.atengk.boot.notification.exception.NotificationSendException;
 import io.github.atengk.boot.notification.model.NotificationMessage;
 import io.github.atengk.boot.notification.model.Platform;
+import io.github.atengk.boot.notification.properties.NotificationProperties;
 import io.github.atengk.boot.notification.util.NotificationDesensitizeUtil;
 import io.github.atengk.boot.notification.util.NotificationSignUtil;
 import lombok.extern.slf4j.Slf4j;
@@ -28,8 +30,19 @@ import java.util.Map;
 @Slf4j
 public class FeishuNotificationProvider extends AbstractNotificationProvider {
 
+    private final NotificationPayloadOptions payloadOptions;
+
     public FeishuNotificationProvider() {
+        this(NotificationPayloadOptions.defaults());
+    }
+
+    public FeishuNotificationProvider(NotificationProperties properties) {
+        this(NotificationPayloadOptions.from(properties));
+    }
+
+    public FeishuNotificationProvider(NotificationPayloadOptions payloadOptions) {
         super(Platform.FEISHU);
+        this.payloadOptions = payloadOptions != null ? payloadOptions : NotificationPayloadOptions.defaults();
     }
 
     @Override
@@ -43,7 +56,7 @@ public class FeishuNotificationProvider extends AbstractNotificationProvider {
         }
 
         // 1. 转译构建飞书专有 Payload
-        Map<String, Object> payload = FeishuPayloadBuilder.INSTANCE.buildPayload(message);
+        Map<String, Object> payload = FeishuPayloadBuilder.INSTANCE.buildPayload(message, payloadOptions);
 
         // 2. 若配置了加签密钥，自动计算 10 位秒级时间戳与签名并合并注入请求体顶层
         if (channel.getSecret() != null && !channel.getSecret().isBlank()) {

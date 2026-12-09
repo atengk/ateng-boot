@@ -17,6 +17,8 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
  * 飞书群机器人 Webhook 报文构建适配器
@@ -27,21 +29,29 @@ import java.util.Map;
 public class FeishuPayloadBuilder implements NotificationPayloadBuilder {
 
     public static final FeishuPayloadBuilder INSTANCE = new FeishuPayloadBuilder();
+    private static final Pattern FEISHU_AT_PAIR_PATTERN = Pattern.compile("(?is)<at\\b([^>]*)>(.*?)</at>");
+    private static final Pattern FEISHU_AT_OPEN_PATTERN = Pattern.compile("(?is)<at\\b[^>]*>");
 
     @Override
     public Map<String, Object> buildPayload(NotificationMessage message) {
+        return buildPayload(message, NotificationPayloadOptions.defaults());
+    }
+
+    @Override
+    public Map<String, Object> buildPayload(NotificationMessage message, NotificationPayloadOptions options) {
         if (message == null) {
             return Map.of();
         }
         message.validate();
+        NotificationPayloadOptions effectiveOptions = options != null ? options : NotificationPayloadOptions.defaults();
 
         Map<String, Object> root = new LinkedHashMap<>();
 
         switch (message.getMessageType()) {
-            case TEXT -> buildTextPayload(root, (TextMessage) message);
-            case MARKDOWN -> buildMarkdownPayload(root, (MarkdownMessage) message);
-            case CARD -> buildCardPayload(root, (CardMessage) message);
-            case LINK -> buildLinkPayload(root, (LinkMessage) message);
+            case TEXT -> buildTextPayload(root, (TextMessage) message, effectiveOptions);
+            case MARKDOWN -> buildMarkdownPayload(root, (MarkdownMessage) message, effectiveOptions);
+            case CARD -> buildCardPayload(root, (CardMessage) message, effectiveOptions);
+            case LINK -> buildLinkPayload(root, (LinkMessage) message, effectiveOptions);
             case IMAGE -> buildImagePayload(root, (ImageMessage) message);
             case RAW -> buildRawPayload(root, (RawMessage) message);
             default -> throw new UnsupportedOperationException("飞书群机器人暂不支持消息类型: " + message.getMessageType());
@@ -50,10 +60,11 @@ public class FeishuPayloadBuilder implements NotificationPayloadBuilder {
         return root;
     }
 
-    private void buildTextPayload(Map<String, Object> root, TextMessage msg) {
+    private void buildTextPayload(Map<String, Object> root, TextMessage msg, NotificationPayloadOptions options) {
         root.put("msg_type", "text");
 
-        String currentText = msg.getContent() != null ? msg.getContent() : "";
+        String rawText = msg.getContent() != null ? msg.getContent() : "";
+        String currentText = options.isSanitizeUntrustedMentions() ? neutralizeUntrustedAtTags(rawText) : rawText;
         StringBuilder textBuilder = new StringBuilder(currentText);
         MentionTarget mention = msg.getMention();
         if (mention != null && mention.hasMentions()) {
@@ -78,7 +89,7 @@ public class FeishuPayloadBuilder implements NotificationPayloadBuilder {
         root.put("content", contentNode);
     }
 
-    private void buildMarkdownPayload(Map<String, Object> root, MarkdownMessage msg) {
+    private void buildMarkdownPayload(Map<String, Object> root, MarkdownMessage msg, NotificationPayloadOptions options) {
         root.put("msg_type", "interactive");
 
         Map<String, Object> card = createInteractiveCard(
@@ -91,7 +102,9 @@ public class FeishuPayloadBuilder implements NotificationPayloadBuilder {
         Map<String, Object> div = new LinkedHashMap<>();
         div.put("tag", "div");
 
-        StringBuilder mdContent = new StringBuilder(msg.getContent());
+        String rawContent = msg.getContent() != null ? msg.getContent() : "";
+        String safeContent = options.isSanitizeUntrustedMentions() ? neutralizeUntrustedAtTags(rawContent) : rawContent;
+        StringBuilder mdContent = new StringBuilder(safeContent);
         injectMentionTags(mdContent, msg.getMention());
 
         Map<String, String> textObj = new LinkedHashMap<>();
@@ -104,7 +117,7 @@ public class FeishuPayloadBuilder implements NotificationPayloadBuilder {
         root.put("card", card);
     }
 
-    private void buildCardPayload(Map<String, Object> root, CardMessage msg) {
+    private void buildCardPayload(Map<String, Object> root, CardMessage msg, NotificationPayloadOptions options) {
         root.put("msg_type", "interactive");
 
         Map<String, Object> card = createInteractiveCard(
@@ -124,7 +137,10 @@ public class FeishuPayloadBuilder implements NotificationPayloadBuilder {
             contentBuilder.append("![").append(msg.getTitle()).append("](").append(msg.getMainImageUrl()).append(")\n\n");
         }
         if (msg.getContent() != null) {
-            contentBuilder.append(msg.getContent());
+            String safeContent = options.isSanitizeUntrustedMentions()
+                    ? neutralizeUntrustedAtTags(msg.getContent())
+                    : msg.getContent();
+            contentBuilder.append(safeContent);
         }
         injectMentionTags(contentBuilder, msg.getMention());
 
@@ -135,8 +151,13 @@ public class FeishuPayloadBuilder implements NotificationPayloadBuilder {
         elements.add(div);
 
         // 按钮交互组件构建 (action)
-        List<CardButton> effectiveButtons = new ArrayList<>(msg.getButtons());
-        if (effectiveButtons.isEmpty() && msg.isSingleAction() && msg.getSingleActionUrl() != null) {
+        List<CardButton> effectiveButtons = new ArrayList<>();
+        for (CardButton btn : msg.getButtons()) {
+            if (btn != null && btn.getUrl() != null && !btn.getUrl().isBlank()) {
+                effectiveButtons.add(btn);
+            }
+        }
+        if (effectiveButtons.isEmpty() && msg.isSingleAction() && msg.getSingleActionUrl() != null && !msg.getSingleActionUrl().isBlank()) {
             String text = msg.getSingleActionText() != null ? msg.getSingleActionText() : "查看详情";
             effectiveButtons.add(CardButton.primary(text, msg.getSingleActionUrl()));
         }
@@ -170,7 +191,7 @@ public class FeishuPayloadBuilder implements NotificationPayloadBuilder {
         root.put("card", card);
     }
 
-    private void buildLinkPayload(Map<String, Object> root, LinkMessage msg) {
+    private void buildLinkPayload(Map<String, Object> root, LinkMessage msg, NotificationPayloadOptions options) {
         root.put("msg_type", "interactive");
 
         Map<String, Object> card = createInteractiveCard(
@@ -189,7 +210,10 @@ public class FeishuPayloadBuilder implements NotificationPayloadBuilder {
             contentBuilder.append("![").append(msg.getTitle()).append("](").append(msg.getPicUrl()).append(")\n\n");
         }
         if (msg.getText() != null && !msg.getText().isBlank()) {
-            contentBuilder.append(msg.getText());
+            String safeText = options.isSanitizeUntrustedMentions()
+                    ? neutralizeUntrustedAtTags(msg.getText())
+                    : msg.getText();
+            contentBuilder.append(safeText);
         }
         injectMentionTags(contentBuilder, msg.getMention());
 
@@ -219,6 +243,38 @@ public class FeishuPayloadBuilder implements NotificationPayloadBuilder {
 
         card.put("elements", elements);
         root.put("card", card);
+    }
+
+    /**
+     * 中和飞书消息正文中未授权的 {@code <at ...>...</at>} 与裸 {@code <at ...>} 提及标签，防止外部输入伪造 @all 或 @他人
+     *
+     * @param content 原始正文
+     * @return 去标签中和后的可读文本
+     */
+    public static String neutralizeUntrustedAtTags(String content) {
+        if (content == null || content.isEmpty()) {
+            return content;
+        }
+        Matcher pairMatcher = FEISHU_AT_PAIR_PATTERN.matcher(content);
+        StringBuilder sb = new StringBuilder(content.length());
+        while (pairMatcher.find()) {
+            String attrs = pairMatcher.group(1);
+            String inner = pairMatcher.group(2);
+            String replacement;
+            if (inner != null && !inner.isBlank()) {
+                String trimmedInner = inner.trim();
+                String normalized = trimmedInner.startsWith("@") ? trimmedInner.substring(1) : trimmedInner;
+                replacement = "@\u200B" + normalized;
+            } else if (attrs != null && attrs.toLowerCase(java.util.Locale.ROOT).contains("all")) {
+                replacement = "@\u200Ball";
+            } else {
+                replacement = "@\u200Bmention";
+            }
+            pairMatcher.appendReplacement(sb, Matcher.quoteReplacement(replacement));
+        }
+        pairMatcher.appendTail(sb);
+
+        return FEISHU_AT_OPEN_PATTERN.matcher(sb.toString()).replaceAll(mr -> "&lt;at");
     }
 
     private void buildImagePayload(Map<String, Object> root, ImageMessage msg) {

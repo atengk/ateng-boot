@@ -166,9 +166,14 @@ public abstract class AbstractNotificationProvider implements NotificationProvid
 
     @Override
     public void onApplicationEvent(NotificationChannelEvictEvent event) {
-        if (event != null) {
-            evictChannelClient(event.getChannelName());
+        if (event == null) {
+            return;
         }
+        if (event.isClearAll()) {
+            clearCustomClientCache();
+            return;
+        }
+        evictChannelClient(event.getChannelName());
     }
 
     /**

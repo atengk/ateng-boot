@@ -2,8 +2,8 @@ package io.github.atengk.boot.notification.adapter;
 
 import io.github.atengk.boot.notification.exception.NotificationException;
 import io.github.atengk.boot.notification.exception.NotificationResultCode;
+import io.github.atengk.boot.notification.model.CardActionFallbackStrategy;
 import io.github.atengk.boot.notification.model.CardButton;
-import io.github.atengk.boot.notification.model.CardColor;
 import io.github.atengk.boot.notification.model.CardMessage;
 import io.github.atengk.boot.notification.model.ImageMessage;
 import io.github.atengk.boot.notification.model.LinkMessage;
@@ -35,17 +35,23 @@ public class WeComPayloadBuilder implements NotificationPayloadBuilder {
 
     @Override
     public Map<String, Object> buildPayload(NotificationMessage message) {
+        return buildPayload(message, NotificationPayloadOptions.defaults());
+    }
+
+    @Override
+    public Map<String, Object> buildPayload(NotificationMessage message, NotificationPayloadOptions options) {
         if (message == null) {
             return Map.of();
         }
         message.validate();
+        NotificationPayloadOptions effectiveOptions = options != null ? options : NotificationPayloadOptions.defaults();
 
         Map<String, Object> root = new LinkedHashMap<>();
 
         switch (message.getMessageType()) {
-            case TEXT -> buildTextPayload(root, (TextMessage) message);
-            case MARKDOWN -> buildMarkdownPayload(root, (MarkdownMessage) message);
-            case CARD -> buildCardPayload(root, (CardMessage) message);
+            case TEXT -> buildTextPayload(root, (TextMessage) message, effectiveOptions);
+            case MARKDOWN -> buildMarkdownPayload(root, (MarkdownMessage) message, effectiveOptions);
+            case CARD -> buildCardPayload(root, (CardMessage) message, effectiveOptions);
             case IMAGE -> buildImagePayload(root, (ImageMessage) message);
             case LINK -> buildLinkPayload(root, (LinkMessage) message);
             case RAW -> buildRawPayload(root, (RawMessage) message);
@@ -55,10 +61,13 @@ public class WeComPayloadBuilder implements NotificationPayloadBuilder {
         return root;
     }
 
-    private void buildTextPayload(Map<String, Object> root, TextMessage msg) {
+    private void buildTextPayload(Map<String, Object> root, TextMessage msg, NotificationPayloadOptions options) {
         root.put("msgtype", "text");
         Map<String, Object> textNode = new LinkedHashMap<>();
-        textNode.put("content", msg.getContent());
+        String content = options.isSanitizeUntrustedMentions()
+                ? WeComMarkdownSanitizer.sanitizeMentions(msg.getContent())
+                : msg.getContent();
+        textNode.put("content", content);
 
         MentionTarget mention = msg.getMention();
         if (mention != null && mention.hasMentions()) {
@@ -77,32 +86,34 @@ public class WeComPayloadBuilder implements NotificationPayloadBuilder {
         root.put("text", textNode);
     }
 
-    private void buildMarkdownPayload(Map<String, Object> root, MarkdownMessage msg) {
+    private void buildMarkdownPayload(Map<String, Object> root, MarkdownMessage msg, NotificationPayloadOptions options) {
         root.put("msgtype", "markdown");
         Map<String, Object> mdNode = new LinkedHashMap<>();
 
-        String sanitized = WeComMarkdownSanitizer.sanitize(msg.getContent());
-
-        // 处理企微 Markdown 中的 @人 标签注入
-        MentionTarget mention = msg.getMention();
-        if (mention != null && mention.hasMentions()) {
-            StringBuilder atBuilder = new StringBuilder();
-            if (mention.isAtAll()) {
-                atBuilder.append(" <@all>");
-            }
-            for (String userId : mention.getAtUserIds()) {
-                atBuilder.append(" <@").append(userId).append(">");
-            }
-            if (!atBuilder.isEmpty()) {
-                sanitized = sanitized + "\n\n" + atBuilder.toString().trim();
-            }
-        }
+        String sanitized = WeComMarkdownSanitizer.sanitize(msg.getContent(), options.isSanitizeUntrustedMentions());
+        sanitized = appendWeComMarkdownMentions(sanitized, msg.getMention());
 
         mdNode.put("content", sanitized);
         root.put("markdown", mdNode);
     }
 
-    private void buildCardPayload(Map<String, Object> root, CardMessage msg) {
+    private void buildCardPayload(Map<String, Object> root, CardMessage msg, NotificationPayloadOptions options) {
+        List<CardButton> validButtons = extractValidButtons(msg);
+        String actionUrl = resolveCardActionUrl(msg, validButtons);
+
+        if (actionUrl == null) {
+            CardActionFallbackStrategy strategy = options.getCardActionFallbackStrategy() != null
+                    ? options.getCardActionFallbackStrategy()
+                    : CardActionFallbackStrategy.DOWNGRADE_TO_MARKDOWN;
+            if (strategy == CardActionFallbackStrategy.DOWNGRADE_TO_MARKDOWN) {
+                buildDowngradedMarkdownCardPayload(root, msg, options);
+                return;
+            }
+            if (strategy == CardActionFallbackStrategy.FALLBACK_DEFAULT_URL) {
+                actionUrl = DEFAULT_TEMPLATE_CARD_URL;
+            }
+        }
+
         root.put("msgtype", "template_card");
         Map<String, Object> card = new LinkedHashMap<>();
 
@@ -113,7 +124,7 @@ public class WeComPayloadBuilder implements NotificationPayloadBuilder {
         source.put("desc", "系统通知");
         if (msg.getHeaderColor() != null) {
             int descColor = switch (msg.getHeaderColor()) {
-                case RED, CARMINE, ORANGE -> 2;
+                case RED, CARMINE, ORANGE, YELLOW -> 2;
                 case GREEN -> 3;
                 case GREY -> 0;
                 default -> 1;
@@ -140,23 +151,23 @@ public class WeComPayloadBuilder implements NotificationPayloadBuilder {
             card.put("card_image", imageNode);
         }
 
-        // 企业微信 template_card 官方规定 card_action 为 100% 必填：按单跳URL -> 首按钮URL -> 默认官方地址三级推导
-        String actionUrl = resolveCardActionUrl(msg);
-        Map<String, Object> cardAction = new LinkedHashMap<>();
-        cardAction.put("type", 1);
-        cardAction.put("url", actionUrl);
-        card.put("card_action", cardAction);
+        if (actionUrl != null) {
+            Map<String, Object> cardAction = new LinkedHashMap<>();
+            cardAction.put("type", 1);
+            cardAction.put("url", actionUrl);
+            card.put("card_action", cardAction);
+        }
 
         // 多按钮列表跳转 (jump_list 官方限制最多 3 项)
-        if (!msg.getButtons().isEmpty()) {
-            if (msg.getButtons().size() > MAX_JUMP_LIST_SIZE) {
+        if (!validButtons.isEmpty()) {
+            if (validButtons.size() > MAX_JUMP_LIST_SIZE) {
                 log.warn("企业微信 template_card jump_list 官方限制最多 {} 项，当前传入 {} 项，超出部分将被截断",
-                        MAX_JUMP_LIST_SIZE, msg.getButtons().size());
+                        MAX_JUMP_LIST_SIZE, validButtons.size());
             }
             List<Map<String, Object>> jumpList = new ArrayList<>();
-            int limit = Math.min(MAX_JUMP_LIST_SIZE, msg.getButtons().size());
+            int limit = Math.min(MAX_JUMP_LIST_SIZE, validButtons.size());
             for (int i = 0; i < limit; i++) {
-                CardButton btn = msg.getButtons().get(i);
+                CardButton btn = validButtons.get(i);
                 Map<String, Object> j = new LinkedHashMap<>();
                 j.put("type", 1);
                 j.put("title", btn.getText());
@@ -169,17 +180,79 @@ public class WeComPayloadBuilder implements NotificationPayloadBuilder {
         root.put("template_card", card);
     }
 
-    private String resolveCardActionUrl(CardMessage msg) {
-        if (msg.getSingleActionUrl() != null && !msg.getSingleActionUrl().isBlank()) {
-            return msg.getSingleActionUrl();
+    private void buildDowngradedMarkdownCardPayload(Map<String, Object> root,
+                                                    CardMessage msg,
+                                                    NotificationPayloadOptions options) {
+        root.put("msgtype", "markdown");
+        Map<String, Object> mdNode = new LinkedHashMap<>();
+
+        StringBuilder sb = new StringBuilder();
+        String rawTitle = (msg.getTitle() != null && !msg.getTitle().isBlank()) ? msg.getTitle().trim() : "系统通知";
+        String safeTitle = options.isSanitizeUntrustedMentions()
+                ? WeComMarkdownSanitizer.sanitizeMentions(rawTitle)
+                : rawTitle;
+        if (msg.getHeaderColor() != null && msg.getHeaderColor().getWeComColor() != null) {
+            sb.append("### <font color=\"").append(msg.getHeaderColor().getWeComColor()).append("\">")
+                    .append(safeTitle).append("</font>");
+        } else {
+            sb.append("### ").append(safeTitle);
         }
-        if (!msg.getButtons().isEmpty()) {
-            String firstUrl = msg.getButtons().get(0).getUrl();
-            if (firstUrl != null && !firstUrl.isBlank()) {
-                return firstUrl;
+
+        if (msg.getMainImageUrl() != null && !msg.getMainImageUrl().isBlank()) {
+            sb.append("\n\n[图片: ").append(safeTitle).append("](").append(msg.getMainImageUrl().trim()).append(")");
+        }
+
+        if (msg.getContent() != null && !msg.getContent().isBlank()) {
+            String sanitizedContent = WeComMarkdownSanitizer.sanitize(
+                    msg.getContent(), options.isSanitizeUntrustedMentions());
+            sb.append("\n\n").append(sanitizedContent);
+        }
+
+        String finalContent = appendWeComMarkdownMentions(sb.toString(), msg.getMention());
+        mdNode.put("content", finalContent);
+        root.put("markdown", mdNode);
+    }
+
+    private String appendWeComMarkdownMentions(String content, MentionTarget mention) {
+        if (mention == null || !mention.hasMentions()) {
+            return content;
+        }
+        StringBuilder atBuilder = new StringBuilder();
+        if (mention.isAtAll()) {
+            atBuilder.append(" <@all>");
+        }
+        for (String userId : mention.getAtUserIds()) {
+            atBuilder.append(" <@").append(userId).append(">");
+        }
+        if (atBuilder.isEmpty()) {
+            return content;
+        }
+        return (content != null && !content.isEmpty())
+                ? content + "\n\n" + atBuilder.toString().trim()
+                : atBuilder.toString().trim();
+    }
+
+    private List<CardButton> extractValidButtons(CardMessage msg) {
+        if (msg.getButtons().isEmpty()) {
+            return List.of();
+        }
+        List<CardButton> valid = new ArrayList<>();
+        for (CardButton btn : msg.getButtons()) {
+            if (btn != null && btn.getUrl() != null && !btn.getUrl().isBlank()) {
+                valid.add(btn);
             }
         }
-        return DEFAULT_TEMPLATE_CARD_URL;
+        return valid;
+    }
+
+    private String resolveCardActionUrl(CardMessage msg, List<CardButton> validButtons) {
+        if (msg.getSingleActionUrl() != null && !msg.getSingleActionUrl().isBlank()) {
+            return msg.getSingleActionUrl().trim();
+        }
+        if (!validButtons.isEmpty()) {
+            return validButtons.get(0).getUrl().trim();
+        }
+        return null;
     }
 
     private void buildImagePayload(Map<String, Object> root, ImageMessage msg) {

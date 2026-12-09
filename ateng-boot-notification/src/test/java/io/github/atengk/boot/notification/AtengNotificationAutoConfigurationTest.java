@@ -1,13 +1,19 @@
 package io.github.atengk.boot.notification;
 
 import io.github.atengk.boot.notification.alert.AlertStormSuppressor;
+import io.github.atengk.boot.notification.alert.AlertStormWindowStore;
+import io.github.atengk.boot.notification.alert.RedisAlertStormWindowStore;
 import io.github.atengk.boot.notification.aspect.NotifyAlertAspect;
 import io.github.atengk.boot.notification.autoconfigure.AtengNotificationAutoConfiguration;
+import io.github.atengk.boot.notification.channel.NotificationChannelEvictBroadcaster;
+import io.github.atengk.boot.notification.channel.NotificationChannelEvictListener;
 import io.github.atengk.boot.notification.channel.NotificationChannelRegistry;
+import io.github.atengk.boot.notification.channel.RedisNotificationChannelEvictBroadcaster;
 import io.github.atengk.boot.notification.handler.NotificationSendFailureHandler;
 import io.github.atengk.boot.notification.limiter.InMemoryNotificationRateLimiter;
 import io.github.atengk.boot.notification.limiter.NotificationRateLimiter;
 import io.github.atengk.boot.notification.limiter.RedisNotificationRateLimiter;
+import io.github.atengk.boot.notification.model.CardActionFallbackStrategy;
 import io.github.atengk.boot.notification.model.TextMessage;
 import io.github.atengk.boot.notification.properties.NotificationProperties;
 import io.github.atengk.boot.notification.provider.DingTalkNotificationProvider;
@@ -305,6 +311,51 @@ class AtengNotificationAutoConfigurationTest extends BaseNotificationTest {
 
                     registry.unregister("evict-test-channel");
                     assertEquals(0, provider.getCustomClientCacheSize());
+                });
+    }
+
+    @Test
+    @DisplayName("验证动态缓存属性、集群驱逐广播器、分布式防风暴协同器与降级策略条件装配矩阵")
+    void testRegistryEvictBroadcasterAndDistributedAlertStormAssembly() {
+        // 1. 存在 StringRedisTemplate 且 alert.distributed=true 时装配 RedisAlertStormWindowStore 与 RedisNotificationChannelEvictBroadcaster
+        contextRunner
+                .withBean(StringRedisTemplate.class, () -> Mockito.mock(StringRedisTemplate.class))
+                .withPropertyValues(
+                        "ateng.boot.notification.card-action-fallback-strategy=OMIT_ACTION",
+                        "ateng.boot.notification.sanitize-untrusted-mentions=false",
+                        "ateng.boot.notification.registry.dynamic-cache-max-size=256",
+                        "ateng.boot.notification.registry.dynamic-cache-ttl=15m",
+                        "ateng.boot.notification.registry.evict-topic=custom:notify:evict",
+                        "ateng.boot.notification.alert.distributed=true",
+                        "ateng.boot.notification.alert.redis-key-prefix=custom:notify:storm:"
+                )
+                .run(context -> {
+                    NotificationProperties props = context.getBean(NotificationProperties.class);
+                    assertEquals(CardActionFallbackStrategy.OMIT_ACTION, props.getCardActionFallbackStrategy());
+                    assertFalse(props.isSanitizeUntrustedMentions());
+                    assertEquals(256, props.getRegistry().getDynamicCacheMaxSize());
+                    assertEquals(Duration.ofMinutes(15), props.getRegistry().getDynamicCacheTtl());
+
+                    assertThat(context).hasSingleBean(NotificationChannelEvictListener.class);
+                    assertThat(context).hasSingleBean(NotificationChannelEvictBroadcaster.class);
+                    RedisNotificationChannelEvictBroadcaster broadcaster =
+                            context.getBean(RedisNotificationChannelEvictBroadcaster.class);
+                    assertEquals("custom:notify:evict", broadcaster.getTopic());
+
+                    assertThat(context).hasSingleBean(AlertStormWindowStore.class);
+                    RedisAlertStormWindowStore store = context.getBean(RedisAlertStormWindowStore.class);
+                    assertEquals("custom:notify:storm:{fp1}:active", store.buildActiveKey("fp1"));
+                });
+
+        // 2. 缺失 StringRedisTemplate 类路径依赖时，即便开启 alert.distributed=true 仍平滑零报错启动
+        contextRunner
+                .withClassLoader(new FilteredClassLoader(StringRedisTemplate.class))
+                .withPropertyValues("ateng.boot.notification.alert.distributed=true")
+                .run(context -> {
+                    assertThat(context).hasSingleBean(AlertStormSuppressor.class);
+                    assertThat(context).doesNotHaveBean(AlertStormWindowStore.class);
+                    assertThat(context).doesNotHaveBean(NotificationChannelEvictBroadcaster.class);
+                    assertThat(context).hasSingleBean(NotificationChannelEvictListener.class);
                 });
     }
 
