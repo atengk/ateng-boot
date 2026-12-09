@@ -153,7 +153,7 @@ class EncryptTypeHandlerTest {
     @DisplayName("默认 failOnDecryptError=false 时：密钥不匹配或损坏 v1 密文仍平滑回退原值，保持向后兼容")
     void shouldFallbackSilentlyByDefaultOnKeyMismatchAndCorruptedV1Ciphertext() {
         EncryptTypeHandler.setGlobalSecretKey("MockKeyOne1234567890");
-        String cipher = EncryptTypeHandler.encrypt("13800138000");
+        String cipher = EncryptTypeHandler.encryptDeterministic("13800138000");
 
         EncryptTypeHandler.setGlobalSecretKey("MockKeyTwo0987654321");
         assertThat(EncryptTypeHandler.decrypt(cipher)).isEqualTo(cipher);
@@ -165,7 +165,7 @@ class EncryptTypeHandlerTest {
     @DisplayName("开启全局 failOnDecryptError=true 时：v1 密文密钥错配或损坏快速抛出 IllegalStateException 且保留 cause，无前缀历史明文仍放行")
     void shouldFailFastWhenGlobalFailOnDecryptErrorEnabled() {
         EncryptTypeHandler.setGlobalSecretKey("MockNodeKeyA123456");
-        String v1Cipher = EncryptTypeHandler.encrypt("sensitive-value-123");
+        String v1Cipher = EncryptTypeHandler.encryptDeterministic("sensitive-value-123");
 
         EncryptTypeHandler.setGlobalSecretKey("MockNodeKeyB654321");
         EncryptTypeHandler.setGlobalFailOnDecryptError(true);
@@ -221,9 +221,10 @@ class EncryptTypeHandlerTest {
         assertThat(strictHandler.getNullableResult(okRs, "legacy")).isEqualTo("plain-legacy-phone");
 
         // 切换错误密钥后，即使全局开关为 false，Strict* 处理器也必须立即快速报错
+        String wrongKeyPhoneCipher = EncryptTypeHandler.encryptDeterministic("secret-phone");
         EncryptTypeHandler.setGlobalSecretKey("MockColumnKeyB654321");
         ResultSet badRs = mock(ResultSet.class);
-        when(badRs.getString("phone")).thenReturn(randomCipher);
+        when(badRs.getString("phone")).thenReturn(wrongKeyPhoneCipher);
         when(badRs.getString("det_phone")).thenReturn(detCipher);
         when(badRs.getString("corrupt")).thenReturn("v1:AAAA");
 

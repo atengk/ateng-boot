@@ -8,6 +8,8 @@ import org.slf4j.LoggerFactory;
 
 import javax.crypto.Mac;
 import javax.crypto.spec.SecretKeySpec;
+import java.nio.ByteBuffer;
+import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
@@ -269,6 +271,13 @@ public class EncryptTypeHandler extends BaseTypeHandler<String> {
             byte[] cipherBytes = Arrays.copyOfRange(combined, CryptoUtil.DEFAULT_CBC_IV_SIZE, combined.length);
             byte[] keyBytes = cachedSecretKeyBytes;
             byte[] decrypted = CryptoUtil.decryptCbc(cipherBytes, keyBytes, iv);
+            if (failOnDecryptError && hasV1Prefix) {
+                return StandardCharsets.UTF_8.newDecoder()
+                        .onMalformedInput(CodingErrorAction.REPORT)
+                        .onUnmappableCharacter(CodingErrorAction.REPORT)
+                        .decode(ByteBuffer.wrap(decrypted))
+                        .toString();
+            }
             return new String(decrypted, StandardCharsets.UTF_8);
         } catch (Exception e) {
             if (failOnDecryptError && hasV1Prefix) {
