@@ -335,12 +335,22 @@ public class AtengSmsAutoConfiguration {
         String defaultChannel = (properties != null && StringUtils.hasText(properties.getDefaultChannel()))
                 ? properties.getDefaultChannel().trim()
                 : "mock";
+        Map<String, SmsChannelProperties> channels = properties != null ? properties.getChannels() : null;
         if ("mock".equalsIgnoreCase(defaultChannel)) {
+            boolean explicitStaticMockChannel = channels != null && channels.entrySet().stream()
+                    .anyMatch(entry -> entry.getKey() != null
+                            && defaultChannel.equalsIgnoreCase(entry.getKey().trim())
+                            && isMockChannelProperties(entry.getValue()));
+            if (channelProvider != null && !explicitStaticMockChannel) {
+                log.info("[SECURITY-INFO] 生产环境未配置静态默认短信渠道，已检测到动态渠道供给器 [{}]，"
+                        + "保留 MockSmsProvider 禁用并放行纯 DB/动态渠道模式启动。",
+                        channelProvider.getClass().getSimpleName());
+                return;
+            }
             throw new IllegalStateException(
                     "[SECURITY-BLOCK] 生产环境禁止默认短信渠道使用 Mock (ateng.boot.sms.default-channel=mock)，"
-                            + "请配置真实云厂商短信渠道或显式配置 ateng.boot.sms.allow-mock-in-prod=true。");
+                            + "请配置真实云厂商短信渠道、提供 SmsChannelProvider 动态渠道供给器或显式配置 ateng.boot.sms.allow-mock-in-prod=true。");
         }
-        Map<String, SmsChannelProperties> channels = properties != null ? properties.getChannels() : null;
         if ("load-balance".equalsIgnoreCase(defaultChannel)) {
             boolean hasRealChannel = channels != null && channels.values().stream()
                     .anyMatch(ch -> ch != null && !isMockChannelProperties(ch));

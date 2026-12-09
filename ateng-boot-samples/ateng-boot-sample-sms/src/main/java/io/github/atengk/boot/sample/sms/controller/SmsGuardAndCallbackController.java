@@ -4,9 +4,11 @@ import io.github.atengk.boot.core.model.Result;
 import io.github.atengk.boot.sample.sms.dto.BlacklistAddRequest;
 import io.github.atengk.boot.sample.sms.dto.SendSmsRequest;
 import io.github.atengk.boot.sample.sms.service.SmsScenarioService;
+import io.github.atengk.boot.sample.sms.vo.ScopedBudgetStatusVO;
 import io.github.atengk.boot.sample.sms.vo.SmsSendAuditVO;
 import io.github.atengk.boot.sms.model.SmsResult;
 import jakarta.validation.Valid;
+import jakarta.validation.constraints.Min;
 import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.Pattern;
 import lombok.RequiredArgsConstructor;
@@ -149,5 +151,50 @@ public class SmsGuardAndCallbackController {
         log.info("[SmsGuardAndCallbackController] 查询全链路发信审计事件流水");
         List<SmsSendAuditVO> events = smsScenarioService.getAuditEvents();
         return Result.success(events);
+    }
+
+    /**
+     * 按作用域非抛异常尝试扣减单日预算（演示分租户/分业务隔离额度控流）
+     *
+     * @param scope 作用域标识（为空表示全局作用域）
+     * @param count 拟申请条数（>= 1）
+     * @param quota 覆盖配额上限（<= 0 时采用全局 dailyMaxQuota）
+     * @return 作用域预算状态视图
+     */
+    @PostMapping("/budget/acquire")
+    public Result<ScopedBudgetStatusVO> acquireScopedBudget(
+            @RequestParam(name = "scope", required = false) String scope,
+            @RequestParam(name = "count", defaultValue = "1") @Min(value = 1, message = "申请发信条数必须大于 0") long count,
+            @RequestParam(name = "quota", defaultValue = "0") long quota) {
+        log.info("[SmsGuardAndCallbackController] 收到分作用域预算扣减请求 -> scope: {}, count: {}, quota: {}",
+                scope, count, quota);
+        return Result.success(smsScenarioService.tryAcquireScopedBudget(scope, count, quota));
+    }
+
+    /**
+     * 查询指定作用域当日累计发信预算与剩余额度
+     *
+     * @param scope 作用域标识（为空表示全局作用域）
+     * @param quota 参考覆盖上限（<= 0 时采用全局 dailyMaxQuota）
+     * @return 作用域预算状态视图
+     */
+    @GetMapping("/budget/status")
+    public Result<ScopedBudgetStatusVO> getScopedBudgetStatus(
+            @RequestParam(name = "scope", required = false) String scope,
+            @RequestParam(name = "quota", defaultValue = "0") long quota) {
+        return Result.success(smsScenarioService.getScopedBudgetStatus(scope, quota));
+    }
+
+    /**
+     * 重置指定作用域当日发信预算计数器
+     *
+     * @param scope 作用域标识（为空表示全局作用域）
+     * @return 空成功响应
+     */
+    @PostMapping("/budget/reset")
+    public Result<Void> resetScopedBudget(@RequestParam(name = "scope", required = false) String scope) {
+        log.info("[SmsGuardAndCallbackController] 收到分作用域预算重置请求 -> scope: {}", scope);
+        smsScenarioService.resetScopedBudget(scope);
+        return Result.success();
     }
 }

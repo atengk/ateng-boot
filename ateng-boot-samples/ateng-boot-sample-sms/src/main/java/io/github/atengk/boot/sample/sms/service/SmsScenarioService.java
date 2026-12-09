@@ -8,6 +8,7 @@ import io.github.atengk.boot.sample.sms.vo.*;
 import io.github.atengk.boot.sms.delay.SmsScheduledReceipt;
 import io.github.atengk.boot.sms.exception.SmsException;
 import io.github.atengk.boot.sms.exception.SmsResultCode;
+import io.github.atengk.boot.sms.guard.DailyBudgetBreaker;
 import io.github.atengk.boot.sms.guard.SmsChannelCircuitBreaker;
 import io.github.atengk.boot.sms.interceptor.SmsSandboxInterceptor;
 import io.github.atengk.boot.sms.interceptor.SmsSendContext;
@@ -529,6 +530,117 @@ public class SmsScenarioService {
         return context.getShortCircuitResult() != null
                 ? context.getShortCircuitResult()
                 : SmsResult.mock(resolvedChannel.getName(), "DRY_RUN_BIZ", "DRY_RUN_REQ");
+    }
+
+    /**
+     * 使用临时渠道直发短信（管理后台保存凭据前连通性测试，绝不写入注册中心或污染熔断/配额）
+     *
+     * @param req 临时渠道直发测试请求
+     * @return SmsResult 发信结果
+     */
+    public SmsResult testSendWithTransientChannel(TransientChannelSendRequest req) {
+        log.info("[SmsScenarioService] 发起临时渠道凭据直发测试 -> 目标号码: {}, 服务商: {}, 驱动编码: {}, 渠道标识: {}",
+                DesensitizeUtil.mobilePhone(req.getPhone()),
+                req.getSupplier(),
+                req.getProviderCode(),
+                req.getChannelName());
+        SmsChannel transientChannel = SmsChannel.builder()
+                .name(req.getChannelName())
+                .supplier(req.getSupplier())
+                .providerCode(req.getProviderCode())
+                .accessKeyId(req.getAccessKeyId())
+                .accessKeySecret(req.getAccessKeySecret())
+                .signName(req.getSignName())
+                .defaultTemplateId(req.getDefaultTemplateId())
+                .appId(req.getAppId())
+                .region(req.getRegion())
+                .endpoint(req.getEndpoint())
+                .build();
+        SmsRequest smsReq = SmsRequest.builder()
+                .phone(req.getPhone())
+                .templateId(req.getTemplateId())
+                .content(req.getContent())
+                .signName(req.getSignName())
+                .bizId(req.getBizId())
+                .params(toSmsParam(req.getParams()))
+                .build();
+        return smsTemplate.sendWithChannel(transientChannel, smsReq);
+    }
+
+    /**
+     * 按作用域非抛异常尝试扣减单日发信预算
+     *
+     * @param scope 作用域标识（为空代表全局作用域）
+     * @param count 本次拟扣减发信条数
+     * @param quota 覆盖该作用域的日预算上限（<= 0 时采用全局默认 dailyMaxQuota）
+     * @return 作用域预算状态视图
+     */
+    public ScopedBudgetStatusVO tryAcquireScopedBudget(String scope, long count, long quota) {
+        DailyBudgetBreaker breaker = smsTemplate.getDailyBudgetBreaker();
+        String displayScope = (scope != null && !scope.isBlank()) ? scope.trim() : "global";
+        if (breaker == null) {
+            return ScopedBudgetStatusVO.builder()
+                    .scope(displayScope)
+                    .dailyMaxQuota(0L)
+                    .currentDailyCount(0L)
+                    .remainingQuota(-1L)
+                    .acquired(true)
+                    .build();
+        }
+        boolean acquired = quota > 0
+                ? breaker.tryAcquire(scope, count, quota)
+                : breaker.tryAcquire(scope, count);
+        long used = breaker.getCurrentDailyCount(scope);
+        long effectiveMax = quota > 0 ? quota : breaker.getDailyMaxQuota();
+        long remaining = effectiveMax > 0 ? Math.max(0L, effectiveMax - used) : -1L;
+        return ScopedBudgetStatusVO.builder()
+                .scope(displayScope)
+                .dailyMaxQuota(effectiveMax)
+                .currentDailyCount(used)
+                .remainingQuota(remaining)
+                .acquired(acquired)
+                .build();
+    }
+
+    /**
+     * 查询指定作用域当前单日预算消耗统计
+     *
+     * @param scope 作用域标识（为空代表全局作用域）
+     * @param quota 参考覆盖配额上限（<= 0 时采用全局默认 dailyMaxQuota）
+     * @return 作用域预算状态视图
+     */
+    public ScopedBudgetStatusVO getScopedBudgetStatus(String scope, long quota) {
+        DailyBudgetBreaker breaker = smsTemplate.getDailyBudgetBreaker();
+        String displayScope = (scope != null && !scope.isBlank()) ? scope.trim() : "global";
+        if (breaker == null) {
+            return ScopedBudgetStatusVO.builder()
+                    .scope(displayScope)
+                    .dailyMaxQuota(0L)
+                    .currentDailyCount(0L)
+                    .remainingQuota(-1L)
+                    .build();
+        }
+        long used = breaker.getCurrentDailyCount(scope);
+        long effectiveMax = quota > 0 ? quota : breaker.getDailyMaxQuota();
+        long remaining = effectiveMax > 0 ? Math.max(0L, effectiveMax - used) : -1L;
+        return ScopedBudgetStatusVO.builder()
+                .scope(displayScope)
+                .dailyMaxQuota(effectiveMax)
+                .currentDailyCount(used)
+                .remainingQuota(remaining)
+                .build();
+    }
+
+    /**
+     * 重置指定作用域的今日发信预算计数器
+     *
+     * @param scope 作用域标识（为空代表全局作用域）
+     */
+    public void resetScopedBudget(String scope) {
+        DailyBudgetBreaker breaker = smsTemplate.getDailyBudgetBreaker();
+        if (breaker != null) {
+            breaker.reset(scope);
+        }
     }
 
     private SmsRequest buildRequest(SendSmsRequest req) {

@@ -29,12 +29,25 @@ public class SmsBudgetExceededEvent extends ApplicationEvent {
     /**
      * 本次被阻断的拟发条数
      */
+    /**
+     * 当前请求试图发送的条数
+     */
     private final int attemptedCount;
 
+    /**
+     * 触发熔断的预算作用域（为 null 表示全系统全局配额）
+     */
+    private final String scope;
+
     public SmsBudgetExceededEvent(Object source, long dailyQuota, long currentSent, int attemptedCount) {
+        this(source, dailyQuota, currentSent, attemptedCount, null);
+    }
+
+    public SmsBudgetExceededEvent(Object source, long dailyQuota, long currentSent, int attemptedCount, String scope) {
         super(source);
         this.dailyQuota = dailyQuota;
         this.currentSent = currentSent;
         this.attemptedCount = attemptedCount;
+        this.scope = (scope != null && !scope.isBlank()) ? scope.trim() : null;
     }
 }

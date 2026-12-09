@@ -5,7 +5,7 @@
 ## Language
 
 **SmsTemplate**:
-短信操作核心门面具体类，提供命令式纯净 API（`send`、`sendBatch`、`sendAsync`、`sendAfterCommit`、`sendDelayed`/`sendAt`/`cancelScheduled`、`querySendStatus`、`queryBalance`、`evictChannelCache`）、动态渠道路由、四维与渠道上下文透传及本地事务感知发信。
+短信操作核心门面具体类，提供命令式纯净 API（`send`、`sendWithChannel`、`sendWithChannelAsync`、`sendBatch`、`sendBatchWithChannel`、`sendBatchWithChannelAsync`、`sendAsync`、`sendAfterCommit`、`sendDelayed`/`sendAt`/`cancelScheduled`、`querySendStatus`、`queryBalance`、`evictChannelCache`）、临时渠道无污染直发测试、动态渠道路由、四维与渠道上下文透传及本地事务感知发信。
 _Avoid_: SmsUtil, SmsHelper, SmsClient, SmsService
 
 **SmsVerifyCodeTemplate**:
@@ -77,7 +77,7 @@ _Avoid_: RateLimitUtil, SmsThrottle, SmsFlowController
 _Avoid_: BlacklistFilter, BlockedNumberChecker, SmsShield
 
 **DailyBudgetBreaker**:
-短信单日成本预算熔断器，监控全天累计发信总量并在达到配额上限时触发硬熔断。
+短信单日成本预算熔断器，支持全系统全局配额及按 `scope`（租户 ID 或渠道名）维度独立隔离累加、覆盖配额与非抛异常 `tryAcquire` / `reset` 熔断控制。
 _Avoid_: CostGuard, QuotaBreaker, BudgetLimiter
 
 **SmsDeliveryReportEvent**:

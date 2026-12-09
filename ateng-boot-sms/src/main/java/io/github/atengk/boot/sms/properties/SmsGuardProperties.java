@@ -21,6 +21,11 @@ public class SmsGuardProperties implements Serializable {
     private long dailyMaxQuota = 0L;
 
     /**
+     * 是否开启按租户/作用域隔离的短信日预算熔断统计（开启后按租户或渠道独立累计，默认 false 保持全系统统一统计）
+     */
+    private boolean dailyBudgetTenantIsolationEnabled = false;
+
+    /**
      * 是否启用出站黑名单静默前置拦截，默认 true
      */
     private boolean blacklistEnabled = true;

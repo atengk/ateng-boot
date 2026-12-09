@@ -35,6 +35,8 @@
 | 门面 Bean | 方法签名 | 核心行为说明 |
 | :--- | :--- | :--- |
 | **`SmsTemplate`** | `send(SmsRequest)` / `sendAsync(SmsRequest)` | 单条同步 / 受管异步发信（全链路校验、沙箱、防卫、容灾、指标） |
+| **`SmsTemplate`** | `sendWithChannel(SmsChannel, SmsRequest)` / `sendWithChannelAsync(SmsChannel, SmsRequest)` | 临时外部渠道直发（单条及异步四维上下文透传，不写入 `SmsChannelRegistry`、不触发熔断/配额污染与 `failoverChannel` 顺延，适用于后台保存前凭据连通性测试） |
+| **`SmsTemplate`** | `sendBatchWithChannel(SmsChannel, BatchSmsRequest)` / `sendBatchWithChannelAsync(SmsChannel, BatchSmsRequest)` | 临时外部渠道批量分片直发及异步版本（隔离注册中心、熔断器、单渠道配额与容灾切换，保留切片并发与出站防卫） |
 | **`SmsTemplate`** | `sendAfterCommit(SmsRequest)` / `sendAsyncAfterCommit(SmsRequest)` | 绑定 Spring 本地物理事务：仅 `COMMIT` 后投递，`ROLLBACK` 自动撤销防幽灵短信 |
 | **`SmsTemplate`** | `sendBatch(BatchSmsRequest)` / `sendBatchAsync(BatchSmsRequest)` | 同参大批量分片及个性化千人千面群发；事务感知版本 `sendBatchAfterCommit` / `sendBatchAsyncAfterCommit` |
 | **`SmsTemplate`** | `sendByLoadBalance(SmsRequest)` / `sendByLoadBalanceAsync(SmsRequest)` | 基于权重池执行平滑加权轮询（SWRR）选路与熔断避让投递 |
@@ -54,6 +56,7 @@
 | **`SmsVerifyCodeTemplate`** | `check([namespace, ]phone, code, bizType)` / `verify([namespace, ]phone, code, bizType)` / `invalidate([namespace, ]phone, bizType)` | 只读预检（不销毁不扣次）/ 原子核销自毁（超错冻结）/ 主动作废，支持租户与命名空间隔离 |
 | **`SmsChannelRegistry`** | `register(SmsChannel)` / `unregister(String)` / `get(String)` / `getAll()` / `size()` / `dynamicSize()` / `evictDynamic(String)` / `evictAllDynamic()` | 静态 YAML 与动态 LRU 双轨注册管理与集群热驱逐 |
 | **`SmsChannelCircuitBreaker`** | `getState(String)` / `reset(String)` / `resetAll()` / `getConsecutiveFailures(String)` | 查询与重置渠道滑窗熔断状态（`CLOSED` / `OPEN` / `HALF_OPEN`） |
+| **`DailyBudgetBreaker`** | `checkAndIncrement([scope, ]count[, quota])` / `tryAcquire([scope, ]count[, quota])` / `getCurrentDailyCount([scope])` / `reset([scope])` | 全局或按独立 `scope`（租户/渠道）隔离的单日成本预算硬熔断、非抛异常试探扣减及跨日重置 |
 
 ### 0.3 配置属性族速查
 
@@ -63,7 +66,7 @@
 | `ateng.boot.sms.channels.<name>` | `SmsChannelProperties` | 厂商 `supplier` / `provider-code`、凭据、签名/扩展码、`failover-channel`、重试/超时、`international-enabled`、`max-quota` / `quota-reset-cycle`、`proxy.*`、`extras.*`、`templates.*` |
 | `ateng.boot.sms.verify-code` | `SmsVerifyCodeProperties` | 验证码长度、`ttl`、`resend-interval`、`max-retry-attempts`、`char-type`、`default-template-id`、`tenant-isolation-enabled`、`rollback-rate-limit-on-failure` |
 | `ateng.boot.sms.rate-limit` | `SmsRateLimitProperties` | 滑动窗口 `per-minute` / `per-hour` / `per-day` 与独立 IP 限流 `ip-enabled` / `ip-per-minute` / `ip-per-hour` / `ip-per-day` |
-| `ateng.boot.sms.guard` | `SmsGuardProperties` | `daily-max-quota`、黑名单、`circuit-breaker-*`、幂等 `idempotent-*`、免打扰 `quiet-hours-*`、退订自动加黑、`notify-rate-limit-enabled`、`log-desensitize-content` |
+| `ateng.boot.sms.guard` | `SmsGuardProperties` | `daily-max-quota`、`daily-budget-tenant-isolation-enabled`、黑名单、`circuit-breaker-*`、幂等 `idempotent-*`、免打扰 `quiet-hours-*`、退订自动加黑、`notify-rate-limit-enabled`、`log-desensitize-content` |
 | `ateng.boot.sms.sandbox` | `SmsSandboxProperties` | `enabled`、`log-only`、通配符白名单 `allowed-phones`、重定向测试号 `redirect-to` |
 | `ateng.boot.sms.registry` | `SmsRegistryProperties` | 动态渠道有界 LRU `dynamic-cache-*`、Redis Pub/Sub 跨节点热驱逐 `evict-pub-sub-enabled` / `evict-topic` |
 | `ateng.boot.sms.delay` | `SmsDelayProperties` | `mode` (`MEMORY` / `REDIS`)、`pool-size`、`await-termination`、`redis-poll-interval`、`redis-batch-size`、`redis-key-prefix`、`max-status-history` |
@@ -77,7 +80,7 @@
 | **领域事件** | `SmsSendAuditEvent` | 每次单条/批量发信后发布脱敏审计快照（受 `log-desensitize-content` 遮罩） |
 | **领域事件** | `SmsDeliveryReportEvent` | Webhook 接收云厂商异步送达回执后解析并广播 |
 | **领域事件** | `SmsMoMessageEvent` | Webhook 接收用户上行短信回复后广播；含 `TD`/`退订`/`T` 时可自动写入黑名单 |
-| **领域事件** | `SmsBudgetExceededEvent` | 触发单日总预算熔断（`daily-max-quota`）或渠道周期配额耗尽时发布告警事件 |
+| **领域事件** | `SmsBudgetExceededEvent` | 触发单日总预算/分作用域预算熔断（`daily-max-quota` / `scope`）或渠道周期配额耗尽时发布告警事件 |
 | **领域事件** | `SmsChannelEvictEvent` | 调用 `evictDynamic` / `evictAllDynamic` 或收到 Redis Pub/Sub 集群驱逐消息后本地广播 |
 | **异常体系** | `SmsException`（基类） | 承载 `SmsResultCode` 与原始 `cause` 链，归属异常矩阵 `5801~5809` |
 | **异常子类** | `SmsSendException` (`5801`) | 厂商协议拒绝、网络故障或沙箱未配置重定向白名单阻断 |
@@ -95,7 +98,7 @@
 | **渠道解析与供给** | `SmsChannelResolver` / `SmsChannelProvider` | 默认 `TenantSmsChannelResolver`（优先级：请求 -> `SmsContextHolder` -> `TenantContextHolder` -> `defaultChannel`）；支持 DB 动态加载 |
 | **频控与验证码仓储** | `SmsRateLimiter` / `SmsVerifyCodeRepository` / `SmsVerifyCodeNamespaceResolver` | 默认 `InMemory*`；存在 `StringRedisTemplate` 时自动装配分布式 Lua `Redis*`；支持 `acquireWithPermit` / `rollback` 精准退还配额与可选命名空间隔离 SPI |
 | **黑名单与幂等守卫** | `SmsBlacklistProvider` / `SmsIdempotentGuard` | 默认 `InMemory*`（有界防 OOM）；有 Redis 时自动升级为分布式 `Redis*` |
-| **预算与渠道配额** | `DailyBudgetBreaker` / `SmsQuotaGuard` | 全局日配额 + 渠道 `DAILY`/`TOTAL` 周期配额硬熔断 |
+| **预算与渠道配额** | `DailyBudgetBreaker` / `SmsQuotaGuard` | 全局与按 `scope` 租户/渠道维度隔离日预算熔断 + 渠道 `DAILY`/`TOTAL` 周期配额硬熔断 |
 | **拦截与失败回调** | `SmsSendInterceptor` / `SmsSendFailureHandler` | 拦截链含默认顺序的 `SmsSandboxInterceptor`；最终失败回调含 `LoggingSmsSendFailureHandler` |
 | **延迟调度引擎** | `SmsDelayScheduler` | `MemorySmsDelayScheduler`（`ThreadPoolTaskScheduler`）或 `RedisSmsDelayScheduler`（ZSet + Lua） |
 | **Webhook 验签** | `SmsCallbackVerifier` | 默认 `DefaultSmsCallbackVerifier`（支持 CIDR + 恒定时间 Header Token + HMAC 签名） |
@@ -362,7 +365,7 @@ boolean passed = smsVerifyCodeTemplate.verify("tenant-alpha", "13800139099", inp
 - **机制与边界说明**：
   - **租户/命名空间隔离**：未传 `namespace` 且未开启 `tenant-isolation-enabled` 时 100% 保持原 Key 格式（`ateng:sms:code:{phone}:{bizType}` 与 `ateng:sms:rate:verify:{phone}`）；传入 `namespace` 或激活 `SmsVerifyCodeNamespaceResolver` / `tenant-isolation-enabled=true` 时自动切换至隔离键（`ateng:sms:code:{namespace}:{phone}:{bizType}` 与 `ateng:sms:rate:verify:{namespace}:{phone}`）；
   - **独立 IP 限流与失败退还配额**：单手机号阈值与客户端 IP 阈值（`ip-per-minute` / `ip-per-hour` / `ip-per-day` / `ip-enabled`）完全拆分解耦，IP 超限拦截时同步退还当次已预扣的手机号额度；当发信通道失败且 `rollback-rate-limit-on-failure=true` 时，自动清理验证码并按 `SmsRateLimitPermit` 精准退还频控配额；
-  - **生产环境禁 Mock 防呆**：在 `prod` / `production` / `prod-*` / `prod_*` Profile 下且 `allow-mock-in-prod=false`（默认）时，若默认渠道为 `mock` 或开启 `sandbox.enabled=true` 将在启动期 Fail-Fast 拦截，同时禁用 `MockSmsProvider` 与隐式 `mock` 兜底，并与 `ateng-boot-web` `ProductionSanityChecker` 启动巡检联动；
+  - **生产环境禁 Mock 防呆**：在 `prod` / `production` / `prod-*` / `prod_*` Profile 下且 `allow-mock-in-prod=false`（默认）时，若默认渠道为 `mock` 且未提供动态 `SmsChannelProvider`、静态 `channels.mock` 显式绑定 `MOCK` 或开启 `sandbox.enabled=true`，将在启动期 Fail-Fast 拦截；当容器中已提供 `SmsChannelProvider` 且关闭沙箱、未显式静态绑定 `Mock` 渠道时，保留 `MockSmsProvider` 禁用与 `mockFallbackAllowed=false` 并放行纯 DB/动态渠道模式启动，同时与 `ateng-boot-web` `ProductionSanityChecker` 启动巡检联动；
   - 存在 `StringRedisTemplate` 时自动装载基于 Lua 脚本的 `RedisSmsVerifyCodeRepository` 与 `RedisSmsRateLimiter` 保障集群原子性，无 Redis 自动降级至有界内存实现（受 `in-memory-max-entries` 约束）。
 
 ---
@@ -408,10 +411,22 @@ smsTemplate.evictChannelCache("tenant-1001-sms");
 
 // 3. 平滑加权轮询跨多静态渠道均衡投递（自动避让 OPEN 熔断或配额已满渠道）
 SmsResult lbResult = smsTemplate.sendByLoadBalance(singleRequest);
+
+// 4. 管理后台保存凭据前使用临时渠道直发测试（零污染 SmsChannelRegistry / 熔断器 / 配额，不触发容灾顺延）
+SmsChannel transientChannel = SmsChannel.builder()
+        .name("transient-admin-preview")
+        .supplier(SmsSupplier.ALIYUN)
+        .accessKeyId("YOUR_PREVIEW_AK")
+        .accessKeySecret("YOUR_PREVIEW_SK")
+        .signName("测试签名")
+        .defaultTemplateId("SMS_ADMIN_CHECK")
+        .build();
+SmsResult testResult = smsTemplate.sendWithChannel(transientChannel, singleRequest);
 ```
 
 - **机制与边界说明**：
   - 渠道路由解析严格遵从：`SmsRequest#channel` -> `SmsContextHolder` -> `TenantContextHolder` 关联渠道 -> `defaultChannel`；
+  - `sendWithChannel` / `sendWithChannelAsync` / `sendBatchWithChannel` / `sendBatchWithChannelAsync` 允许未命名或任意命名渠道直连对应驱动（含多 `CUSTOM` + `providerCode`），失败直接抛出 `SmsSendException` 而不写入注册中心、不记录熔断失败计数、不消耗 `SmsQuotaGuard` 配额且绝不顺延切换备用渠道；
   - `evict-pub-sub-enabled` 注意中划线拼写（`pub-sub` 之间有连字符），存在 Redis 时自动通过 Pub/Sub 同步广播至全部应用实例，联动广播本地 `SmsChannelEvictEvent`。
 
 ---
@@ -432,6 +447,7 @@ ateng:
         redirect-to: "13900139000"
       guard:
         daily-max-quota: 10000
+        daily-budget-tenant-isolation-enabled: true
         blacklist-enabled: true
         notify-rate-limit-enabled: true
         idempotent-enabled: true
@@ -455,15 +471,21 @@ SmsRequest notifyReq = SmsRequest.builder()
         .build();
 smsTemplate.send(notifyReq);
 
-// 2. 动态黑名单维护与渠道周期配额运维监控
+// 2. 动态黑名单维护、渠道周期配额与分作用域日预算控制
 smsTemplate.addBlacklist("13999998888", "高频投诉号码");
 long usedQuota = smsTemplate.getChannelQuotaUsed("aliyun-primary");
 smsTemplate.resetChannelQuota("aliyun-primary");
+
+// 按租户/业务作用域非抛异常申请预算配额并支持局部重置
+DailyBudgetBreaker budgetBreaker = smsTemplate.getDailyBudgetBreaker();
+boolean acquired = budgetBreaker.tryAcquire("tenant-a", 10L, 500L);
+long tenantUsed = budgetBreaker.getCurrentDailyCount("tenant-a");
+budgetBreaker.reset("tenant-a");
 ```
 
 - **机制与边界说明**：
   - 若 `sandbox.enabled=true` 且目标手机不匹配 `allowed-phones`：当配置了 `redirect-to` 时统一改道测试号投递（同时原发信日志中手机号仍严格脱敏）；若未配置 `redirect-to` 且 `log-only=false` 则直接抛出 `SmsSendException` Fail-Fast 阻断；
-  - 触发单日总预算上限时抛出 `SmsBudgetExceededException`（`5805`）并异步广播 `SmsBudgetExceededEvent`。
+  - 开启 `guard.daily-budget-tenant-isolation-enabled=true` 后，`SmsTemplate` 自动以 `TenantContextHolder.getTenantId()`（无租户上下文时回退至当前渠道名）作为 `scope` 隔离单日预算；`RedisDailyBudgetBreaker` 按 `ateng:sms:guard:budget:{scope}:{YYYY-MM-DD}` 原子计数（全局保持 `ateng:sms:guard:budget:{YYYY-MM-DD}`），`InMemoryDailyBudgetBreaker` 基于 `BoundedLruMap`（`ReentrantLock`）隔离计数，超限抛出 `SmsBudgetExceededException`（`5805`）并广播携带 `scope` 的 `SmsBudgetExceededEvent`。
 
 ---
 
@@ -596,6 +618,7 @@ ateng:
 
       guard:
         daily-max-quota: 0                         # 全系统日发信总上限（0 不限制），默认 0
+        daily-budget-tenant-isolation-enabled: false # 是否按租户/渠道作用域隔离单日预算熔断，默认 false
         blacklist-enabled: true                    # 是否启用黑名单静默拦截，默认 true
         blacklist: []                              # 初始静态黑名单列表
         circuit-breaker-enabled: true              # 渠道健康熔断开关，默认 true

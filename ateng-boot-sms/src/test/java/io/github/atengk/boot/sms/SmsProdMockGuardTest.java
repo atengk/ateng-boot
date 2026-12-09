@@ -1,7 +1,10 @@
 package io.github.atengk.boot.sms;
 
 import io.github.atengk.boot.sms.config.AtengSmsAutoConfiguration;
+import io.github.atengk.boot.sms.model.SmsChannel;
+import io.github.atengk.boot.sms.model.SmsSupplier;
 import io.github.atengk.boot.sms.provider.MockSmsProvider;
+import io.github.atengk.boot.sms.registry.SmsChannelProvider;
 import io.github.atengk.boot.sms.registry.SmsChannelRegistry;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -107,6 +110,64 @@ class SmsProdMockGuardTest {
                 .run(context -> {
                     assertThat(context).hasNotFailed();
                     assertThat(context).doesNotHaveBean(SmsChannelRegistry.class);
+                });
+    }
+
+    @Test
+    @DisplayName("prod Profile 下存在 SmsChannelProvider 且未配置静态 Mock/沙箱时放行纯 DB 动态渠道模式启动")
+    void shouldStartWithPureDatabaseChannelProviderInProdWhenSandboxDisabled() {
+        contextRunner
+                .withPropertyValues("spring.profiles.active=prod")
+                .withBean(SmsChannelProvider.class, () -> channelName -> SmsChannel.builder()
+                        .name(channelName)
+                        .supplier(SmsSupplier.ALIYUN)
+                        .accessKeyId("AK")
+                        .accessKeySecret("SK")
+                        .signName("测试签名")
+                        .defaultTemplateId("SMS_DB_001")
+                        .build())
+                .run(context -> {
+                    assertThat(context).hasNotFailed();
+                    assertThat(context).doesNotHaveBean(MockSmsProvider.class);
+                    SmsChannelRegistry registry = context.getBean(SmsChannelRegistry.class);
+                    assertThat(registry.isMockFallbackAllowed()).isFalse();
+                    assertThat(registry.get("mock")).isNull();
+                    assertThat(registry.contains("mock")).isFalse();
+                    assertThat(registry.get("tenant-db-1")).isNotNull();
+                });
+    }
+
+    @Test
+    @DisplayName("prod Profile 下存在 SmsChannelProvider 但开启 sandbox.enabled=true 时仍执行 Fail-Fast 拦截")
+    void shouldFailFastWhenChannelProviderPresentAndSandboxEnabledInProd() {
+        contextRunner
+                .withPropertyValues(
+                        "spring.profiles.active=production",
+                        "ateng.boot.sms.sandbox.enabled=true"
+                )
+                .withBean(SmsChannelProvider.class, () -> channelName -> null)
+                .run(context -> {
+                    assertThat(context).hasFailed();
+                    assertThat(context.getStartupFailure())
+                            .hasRootCauseInstanceOf(IllegalStateException.class)
+                            .hasStackTraceContaining("sandbox.enabled=true");
+                });
+    }
+
+    @Test
+    @DisplayName("prod Profile 下存在 SmsChannelProvider 但显式配置静态 channels.mock 为 Mock 时仍执行 Fail-Fast 拦截")
+    void shouldFailFastWhenChannelProviderPresentAndStaticMockChannelConfiguredInProd() {
+        contextRunner
+                .withPropertyValues(
+                        "spring.profiles.active=prod",
+                        "ateng.boot.sms.channels.mock.supplier=MOCK"
+                )
+                .withBean(SmsChannelProvider.class, () -> channelName -> null)
+                .run(context -> {
+                    assertThat(context).hasFailed();
+                    assertThat(context.getStartupFailure())
+                            .hasRootCauseInstanceOf(IllegalStateException.class)
+                            .hasStackTraceContaining("SECURITY-BLOCK");
                 });
     }
 }

@@ -48,8 +48,8 @@ mvn -pl ateng-boot-samples/ateng-boot-sample-sms spring-boot:run
 | `SmsSendController` | `/sample/sms/send` | 单条同步、受管异步、`sendAfterCommit` 事务提交后发信/回滚撤销、异步事务感知、异构参数位置映射 |
 | `SmsBatchController` | `/sample/sms/batch` | 海量同参分片群发、千人千面个性化差异批次群发 |
 | `SmsVerifyCodeController` | `/sample/sms/verify-code` | 验证码生成投递、只读预检（不销毁不扣次）、核验自毁、主动作废 |
-| `SmsChannelController` | `/sample/sms/channel` | 渠道脱敏列表、动态注册/注销、平滑加权轮询、熔断状态与重置、缓存热驱逐 `/evict`、配额查询 `/quota` 与重置 |
-| `SmsGuardAndCallbackController` | `/sample/sms/guard` | 出站黑名单 CRUD、`bizId` 幂等防重、夜间免打扰与紧急放行、安全沙箱演练 `/sandbox`、通知频控 `/notify`、审计流水、Webhook 回调 |
+| `SmsChannelController` | `/sample/sms/channel` | 渠道脱敏列表、动态注册/注销、平滑加权轮询、熔断状态与重置、缓存热驱逐 `/evict`、配额查询 `/quota` 与重置、临时渠道直发 `/test-send` |
+| `SmsGuardAndCallbackController` | `/sample/sms/guard` | 出站黑名单 CRUD、`bizId` 幂等防重、夜间免打扰与紧急放行、安全沙箱演练 `/sandbox`、通知频控 `/notify`、分作用域日预算 `/budget/*`、审计流水、Webhook 回调 |
 | `SmsDelayAndQueryController` | `/sample/sms` | 双模延迟 `/delay/schedule`、绝对定时 `/delay/at`、取消调度 `/delay/cancel`、纯文本/国际短信、主动回执查询、只读余额探查、零外发沙箱预演 |
 
 ### 3.1 单条与事务发信领域 (`SmsSendController` -> `/sample/sms/send`)
@@ -214,6 +214,18 @@ curl -X POST "http://localhost:8080/sample/sms/channel/circuit-breaker/reset?cha
 # 7. 查询与重置渠道配额使用状态
 curl -X GET "http://localhost:8080/sample/sms/channel/quota?channelName=mock"
 curl -X POST "http://localhost:8080/sample/sms/channel/quota/reset?channelName=mock"
+
+# 8. 临时渠道凭据直发测试（绝不注册写入 SmsChannelRegistry 或触发容灾顺延）
+curl -X POST "http://localhost:8080/sample/sms/channel/test-send" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "phone": "13800138111",
+    "channelName": "transient-preview-01",
+    "supplier": "MOCK",
+    "signName": "后台预检签名",
+    "templateId": "TPL_TRANSIENT_PREVIEW",
+    "params": { "code": "2468" }
+  }'
 ```
 
 ---
@@ -250,6 +262,11 @@ curl -X GET "http://localhost:8080/sample/sms/guard/audit-events"
 curl -X POST "http://localhost:8080/ateng-sms/callback/mock" \
   -H "Content-Type: application/json" \
   -d '[{"phone_number":"13800088888","send_time":"2026-11-21 12:00:00","report_time":"2026-11-21 12:00:02","success":true,"err_code":"DELIVRD","err_msg":"用户接收成功","sms_size":"1","biz_id":"MOCK_CB_001"}]'
+
+# 5. 分作用域单日预算试探扣减、状态查询与局部重置
+curl -X POST "http://localhost:8080/sample/sms/guard/budget/acquire?scope=tenant-sample-a&count=2&quota=3"
+curl -X GET "http://localhost:8080/sample/sms/guard/budget/status?scope=tenant-sample-a&quota=3"
+curl -X POST "http://localhost:8080/sample/sms/guard/budget/reset?scope=tenant-sample-a"
 ```
 
 ---
