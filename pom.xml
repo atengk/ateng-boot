@@ -74,6 +74,7 @@
         <module>ateng-boot-milvus</module>
         <module>ateng-boot-flyway</module>
         <module>ateng-boot-mfa</module>
+        <module>ateng-boot-webhook</module>
     </modules>
 
     <properties>
@@ -455,6 +456,11 @@
             <dependency>
                 <groupId>io.github.atengk</groupId>
                 <artifactId>ateng-boot-mfa</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>io.github.atengk</groupId>
+                <artifactId>ateng-boot-webhook</artifactId>
                 <version>${project.version}</version>
             </dependency>
             <!-- Milvus 官方原生 Java SDK -->
