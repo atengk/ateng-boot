@@ -3,8 +3,10 @@ package io.github.atengk.boot.web.xss;
 import io.github.atengk.boot.web.properties.WebProperties;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletRequestWrapper;
+import org.springframework.util.StringUtils;
 
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.Enumeration;
 import java.util.LinkedHashMap;
@@ -35,6 +37,21 @@ public class XssHttpServletRequestWrapper extends HttpServletRequestWrapper {
     }
 
     public XssHttpServletRequestWrapper(HttpServletRequest request, XssCleaner cleaner, WebProperties.XssProperties properties) {
+        this(request, cleaner, properties, Collections.emptyList());
+    }
+
+    /**
+     * 构造 XSS 安全清洗请求包装器并合并额外豁免请求头集合（大小写不敏感）
+     *
+     * @param request             原始 HTTP 请求
+     * @param cleaner             XSS 清洗器
+     * @param properties          XSS 配置属性
+     * @param extraExcludeHeaders 额外需要豁免清洗的请求头集合
+     */
+    public XssHttpServletRequestWrapper(HttpServletRequest request,
+                                        XssCleaner cleaner,
+                                        WebProperties.XssProperties properties,
+                                        Collection<String> extraExcludeHeaders) {
         super(request);
         this.cleaner = cleaner != null ? cleaner : new XssCleaner();
         if (properties != null && properties.isCleanHeaders()) {
@@ -42,6 +59,13 @@ public class XssHttpServletRequestWrapper extends HttpServletRequestWrapper {
             Set<String> excludes = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
             if (properties.getExcludeHeaders() != null) {
                 excludes.addAll(properties.getExcludeHeaders());
+            }
+            if (extraExcludeHeaders != null) {
+                for (String extra : extraExcludeHeaders) {
+                    if (StringUtils.hasText(extra)) {
+                        excludes.add(extra.trim());
+                    }
+                }
             }
             this.excludeHeaders = Collections.unmodifiableSet(excludes);
         } else {

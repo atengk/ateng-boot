@@ -321,5 +321,57 @@ class AtengWebAutoConfigurationTest {
                     assertThat(props.getHeader()).isEqualTo("X-Spec-Ver");
                 });
     }
+
+    @Test
+    @DisplayName("XSS 与 ApiSign 同时开启时自动将生效签名请求头并入 XssFilter 豁免列表且不篡改 XssProperties")
+    void shouldMergeEffectiveSignHeadersIntoXssFilterWithoutMutatingProperties() {
+        contextRunner
+                .withUserConfiguration(
+                        io.github.atengk.boot.web.sign.autoconfigure.AtengApiSignAutoConfiguration.class
+                )
+                .withPropertyValues(
+                        "ateng.boot.web.xss.enabled=true",
+                        "ateng.boot.web.xss.clean-headers=true",
+                        "ateng.boot.web.xss.exclude-headers=X-Biz-Keep",
+                        "ateng.boot.web.sign.enabled=true",
+                        "ateng.boot.web.sign.app-id-header=X-Open-App",
+                        "ateng.boot.web.sign.timestamp-header=X-Open-Ts",
+                        "ateng.boot.web.sign.nonce-header=X-Open-Nonce",
+                        "ateng.boot.web.sign.signature-header=X-Open-Sig",
+                        "ateng.boot.web.sign.secret-key=sec-123456"
+                )
+                .run(context -> {
+                    io.github.atengk.boot.web.properties.WebProperties webProperties =
+                            context.getBean(io.github.atengk.boot.web.properties.WebProperties.class);
+                    assertThat(webProperties.getXss().getExcludeHeaders()).containsExactly("X-Biz-Keep");
+
+                    @SuppressWarnings("unchecked")
+                    org.springframework.boot.web.servlet.FilterRegistrationBean<io.github.atengk.boot.web.xss.XssFilter> reg =
+                            context.getBean("xssFilterRegistration", org.springframework.boot.web.servlet.FilterRegistrationBean.class);
+                    io.github.atengk.boot.web.xss.XssFilter filter = reg.getFilter();
+
+                    org.springframework.mock.web.MockHttpServletRequest req =
+                            new org.springframework.mock.web.MockHttpServletRequest("POST", "/api/open");
+                    req.addHeader("X-Open-App", "<app>");
+                    req.addHeader("X-Open-Ts", "17000<00");
+                    req.addHeader("X-Open-Nonce", "n<a>");
+                    req.addHeader("X-Open-Sig", "sig<raw>");
+                    req.addHeader("X-Biz-Keep", "<keep>");
+                    req.addHeader("X-Untrusted", "<script>bad</script>");
+
+                    java.util.concurrent.atomic.AtomicReference<jakarta.servlet.http.HttpServletRequest> wrappedRef =
+                            new java.util.concurrent.atomic.AtomicReference<>();
+                    filter.doFilter(req, new org.springframework.mock.web.MockHttpServletResponse(),
+                            (r, s) -> wrappedRef.set((jakarta.servlet.http.HttpServletRequest) r));
+
+                    jakarta.servlet.http.HttpServletRequest wrapped = wrappedRef.get();
+                    assertThat(wrapped.getHeader("X-Open-App")).isEqualTo("<app>");
+                    assertThat(wrapped.getHeader("X-Open-Ts")).isEqualTo("17000<00");
+                    assertThat(wrapped.getHeader("X-Open-Nonce")).isEqualTo("n<a>");
+                    assertThat(wrapped.getHeader("X-Open-Sig")).isEqualTo("sig<raw>");
+                    assertThat(wrapped.getHeader("X-Biz-Keep")).isEqualTo("<keep>");
+                    assertThat(wrapped.getHeader("X-Untrusted")).isEqualTo("&lt;script&gt;bad&lt;/script&gt;");
+                });
+    }
 }
 

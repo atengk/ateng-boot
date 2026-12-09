@@ -1,5 +1,6 @@
 package io.github.atengk.boot.web.sign.annotation;
 
+import io.github.atengk.boot.web.sign.enums.ScopeMode;
 import io.github.atengk.boot.web.sign.enums.SignAlgorithm;
 
 import java.lang.annotation.Documented;
@@ -46,4 +47,14 @@ public @interface ApiSign {
      * 指定当前接口使用的签名算法（默认 {@link SignAlgorithm#DEFAULT} 表示继承全局配置 ateng.boot.web.sign.algorithm）
      */
     SignAlgorithm algorithm() default SignAlgorithm.DEFAULT;
+
+    /**
+     * 声明访问当前接口所需的开放平台 Scope 权限标识集合（默认空数组表示不校验 Scope；支持 {@code *} 与 {@code prefix:*} 冒号前缀通配）
+     */
+    String[] scopes() default {};
+
+    /**
+     * 多 Scope 组合校验模式（默认 {@link ScopeMode#ALL} 需全部满足；设为 {@link ScopeMode#ANY} 时满足任一即放行）
+     */
+    ScopeMode scopeMode() default ScopeMode.ALL;
 }

@@ -69,11 +69,11 @@ _Avoid_: RedissonLockStore, RedissonStore
 _Avoid_: IdempotentConfig, IdempotentAspectAutoConfiguration
 
 **RateLimiter**:
-Web 接口防刷限流注解，声明于 Controller 方法上，定义时间窗口、请求次数阈值、限流维度与 SpEL 业务键。
+Web 接口防刷限流注解，声明于 Controller 方法上，定义时间窗口、请求次数阈值、限流维度（含 `LimitType.HEADER` 搭配 `headerName`）与 SpEL 业务键。
 _Avoid_: Limit, RateLimit, TrafficControl, FlowControl
 
 **RateLimiterAspect**:
-基于 AOP 环绕拦截的接口限流切面，解析 `@RateLimiter` 契约与全局配置前缀（`RateLimiterProperties.keyPrefix`），调用 `RateLimiterStore` 执行原子令牌判定、管理超限熔断并在 `include-headers=true` 时写入 `X-RateLimit-Limit` / `X-RateLimit-Remaining` 与 `Retry-After` 响应头；默认 `fail-open=false`（Fail-Closed），开启 `fail-open=true` 且分布式存储异常时自动降级回退至进程内 `InMemoryRateLimiterStore` 维持单机限流。
+基于 AOP 环绕拦截的接口限流切面，解析 `@RateLimiter` 契约与全局配置前缀（`RateLimiterProperties.keyPrefix`），支持按 `LimitType` 多维键与安全只读请求头 SpEL 上下文计算限流键，调用 `RateLimiterStore` 执行原子令牌判定、管理超限熔断并在 `include-headers=true` 时写入 `X-RateLimit-Limit` / `X-RateLimit-Remaining` 与 `Retry-After` 响应头；默认 `fail-open=false`（Fail-Closed），开启 `fail-open=true` 且分布式存储异常时自动降级回退至进程内 `InMemoryRateLimiterStore` 维持单机限流。
 _Avoid_: LimitAspect, RateLimitInterceptor, FlowAspect
 
 **RateLimiterStore**:
@@ -85,8 +85,12 @@ _Avoid_: LimitStore, RateLimiterManager, RateLimitStorage
 _Avoid_: OriginValidator, CorsProvider, AllowedOriginProvider
 
 **ApiSign**:
-Web 接口数据签名与防篡改注解，声明于 Controller 方法或类上，提供双向或单向验签与加签控制、防重放时效配置及注解级算法路由属性 `algorithm`（默认 `SignAlgorithm.DEFAULT` 跟随全局配置，可按接口覆盖 `HMAC_SHA256` / `RSA` / `SM2`）；出站响应加签严格遵守 Fail-Closed 语义，失败或缺失私钥时抛出受控异常。
+Web 接口数据签名与防篡改注解，声明于 Controller 方法或类上，提供双向或单向验签与加签控制、防重放时效配置、注解级算法路由属性 `algorithm`（默认 `SignAlgorithm.DEFAULT` 跟随全局配置，可按接口覆盖 `HMAC_SHA256` / `RSA` / `SM2`）以及入站授权范围声明（`scopes` 与 `scopeMode`）；出站响应加签严格遵守 Fail-Closed 语义，失败或缺失私钥时抛出受控异常。
 _Avoid_: Sign, DataSign, Signature, SecureApi
+
+**ScopeMode**:
+`@ApiSign` 注解接口授权 Scope 集合的逻辑校验模式枚举，定义全部满足（`ALL`，默认）与任一满足（`ANY`）两种策略。
+_Avoid_: ScopeLogic, ScopeMatchMode, PermissionMode
 
 **ApiSigner**:
 数字签名生成与验证的通用 SPI 接口，定义明文摘要哈希计算与数字验签契约。
@@ -233,8 +237,12 @@ API 数据签名算法枚举，支持 HMAC_SHA256 对称哈希、RSA 非对称�
 _Avoid_: SignatureType, SignMode, CryptoAlgorithm
 
 **SignKeyProvider**:
-签名密钥对与 SecretKey 动态提供者 SPI 接口，支持根据 `appId` 与目标签名算法（`getVerifyKey(appId, algorithm)` / `getSignKey(appId, algorithm)`，按 RSA / SM2 专属密钥配置优先解析并兼容回退至通用 `public-key` / `private-key`）动态获取加验签密钥。
+签名密钥对、SecretKey 与开放应用主体动态提供者 SPI 接口，支持根据 `appId` 与目标签名算法（`getVerifyKey(appId, algorithm)` / `getSignKey(appId, algorithm)`，按 RSA / SM2 专属密钥配置优先解析并兼容回退至通用 `public-key` / `private-key`）动态获取加验签密钥，并提供默认可选扩展契约 `getPrincipal(appId)` 返回 `SignAppPrincipal`。
 _Avoid_: KeyManager, SecretProvider, ApiKeyStore
+
+**SignAppPrincipal**:
+开放平台应用签名主体不可变契约模型，承载应用标识（`appId`）、主副轮换密钥、启停与有效期状态、IP 白名单、授权 Scope 集合及归属租户/用户上下文。
+_Avoid_: OpenSignPrincipal, SignClientInfo, ApiAppAccount
 
 **DefaultSignKeyProvider**:
 基于本地配置属性（SignProperties）加载密钥的开箱即用默认提供者实现。
@@ -253,7 +261,7 @@ API 签名规范化规约工具，提供 Query 参数与 JSON 请求体字典序
 _Avoid_: CanonicalHelper, SignUtil, UrlParamUtil
 
 **LimitType**:
-接口限流防刷维度枚举，支持默认接口方法级（DEFAULT）、客户端真实 IP（IP）、用户身份（USER）与多租户（TENANT）维度。
+接口限流防刷维度枚举，支持默认接口方法级（DEFAULT）、客户端真实 IP（IP）、用户身份（USER）、多租户（TENANT）与 HTTP 请求头（HEADER）维度。
 _Avoid_: RateLimitType, LimitDimension, FlowRuleType
 
 **InMemoryRateLimiterStore**:
@@ -285,7 +293,7 @@ _Avoid_: PreStopMvcController, ShutdownController
 _Avoid_: StartupCardListener, BannerPrinter, ReadyListener
 
 **ProductionSanityChecker**:
-生产环境（激活 `prod`、`production`、`prod-*` 或 `prod_*` Profile，忽略大小写）高危配置防呆自检器，启动期探测 Swagger 公网暴露、Payload 全量日志与 H2 控制台并输出安全警示。
+生产环境（激活 `prod`、`production`、`prod-*` 或 `prod_*` Profile，忽略大小写）高危配置防呆自检器，启动期探测 Swagger 公网暴露、Payload 全量日志、H2 控制台及 SMS/Mail 测试沙箱与生产 Mock 风险（并感知容器内动态 `SmsChannelProvider` SPI 豁免纯 DB 动态模式误报）后输出安全警示。
 _Avoid_: SecuritySanityChecker, ProductionGuard, StartupChecker
 
 **DynamicCorsConfigurationSource**:
@@ -309,7 +317,7 @@ Jackson 字符串反序列化器，在 JSON 请求体反序列化为对象属性
 _Avoid_: JsonXssCleaner, XssDeserializer, StringCleanDeserializer
 
 **ApiSignAspect**:
-基于 AOP 环绕拦截的 API 数据签名防篡改切面，解析 @ApiSign 契约，调用 ApiSigner 实施双向或单向验签与加签控制；并与 `ApiCryptoFilter` 协同支持 `Encrypt-then-Sign`（入站由过滤器前置对原始密文验签并标记防重复，出站挂起待响应加密完成后对最终密文计算签名）。
+基于 AOP 环绕拦截的 API 数据签名防篡改切面，解析 `@ApiSign` 契约与 `SignAppPrincipal` 主体凭据，依次执行应用回退防卫、主体状态/有效期/IP 白名单校验、防重放、主副双密钥验签、Scope 授权判定、租户/用户归属上下文绑定及双向加签控制；并与 `ApiCryptoFilter` 协同支持 `Encrypt-then-Sign`（入站由过滤器前置对原始密文验签并标记防重复与上下文挂载，出站挂起待响应加密完成后对最终密文计算签名）。
 _Avoid_: SignAspect, SignatureAspect, DataSignAspect
 
 **DocDetectionHelper**:

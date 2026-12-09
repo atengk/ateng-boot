@@ -44,6 +44,13 @@ public @interface RateLimiter {
     LimitType limitType() default LimitType.DEFAULT;
 
     /**
+     * 指定请求头名称（当 {@link #limitType()} 为 {@link LimitType#HEADER} 时生效且不能为空）
+     *
+     * @return 请求头名称（如 "X-Api-Key"、"X-Partner-Id"）
+     */
+    String headerName() default "";
+
+    /**
      * 动态 SpEL 业务表达式（如 "#dto.tenantId" 或 "#userId"）
      * 支持与 limitType 自动级联复合生成租户/用户/业务复合限流键
      *

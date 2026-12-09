@@ -3,15 +3,21 @@ package io.github.atengk.boot.web.ready;
 import io.github.atengk.boot.web.properties.WebProperties;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.BeanFactoryUtils;
 import org.springframework.boot.context.event.ApplicationReadyEvent;
 import org.springframework.context.ApplicationContext;
 import org.springframework.context.ApplicationListener;
 import org.springframework.core.Ordered;
+import org.springframework.core.env.ConfigurableEnvironment;
+import org.springframework.core.env.EnumerablePropertySource;
 import org.springframework.core.env.Environment;
+import org.springframework.core.env.PropertySource;
 import org.springframework.util.ClassUtils;
 
 import java.util.ArrayList;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Set;
 
 /**
  * 生产环境高危配置防呆前置自检器
@@ -108,16 +114,24 @@ public class ProductionSanityChecker implements ApplicationListener<ApplicationR
         }
 
         // 4. 短信基础设施生产环境 Mock 通道与测试沙箱防呆自检
-        checkSmsMockAndSandboxSanity(environment, classLoader, warnings);
+        checkSmsMockAndSandboxSanity(environment, context, classLoader, warnings);
+
+        // 5. 邮件基础设施生产环境测试沙箱防呆自检
+        checkMailSandboxSanity(environment, classLoader, warnings);
 
         return warnings;
     }
 
-    private void checkSmsMockAndSandboxSanity(Environment environment, ClassLoader classLoader, List<String> warnings) {
+    private void checkSmsMockAndSandboxSanity(Environment environment,
+                                              ApplicationContext context,
+                                              ClassLoader classLoader,
+                                              List<String> warnings) {
         boolean smsModulePresent = ClassUtils.isPresent("io.github.atengk.boot.sms.template.SmsTemplate", classLoader)
+                || ClassUtils.isPresent("io.github.atengk.boot.sms.registry.SmsChannelProvider", classLoader)
                 || environment.containsProperty("ateng.boot.sms.enabled")
                 || environment.containsProperty("ateng.boot.sms.default-channel")
                 || environment.containsProperty("ateng.boot.sms.sandbox.enabled")
+                || environment.containsProperty("ateng.boot.sms.sandbox.log-only")
                 || environment.containsProperty("ateng.boot.sms.allow-mock-in-prod");
         if (!smsModulePresent) {
             return;
@@ -127,34 +141,112 @@ public class ProductionSanityChecker implements ApplicationListener<ApplicationR
             return;
         }
         boolean allowMockInProd = environment.getProperty("ateng.boot.sms.allow-mock-in-prod", Boolean.class, false);
+        boolean sandboxEnabled = environment.getProperty("ateng.boot.sms.sandbox.enabled", Boolean.class, false);
+        boolean sandboxLogOnly = environment.getProperty("ateng.boot.sms.sandbox.log-only", Boolean.class, false);
+        boolean hasDynamicProvider = hasBeanOfType(context, classLoader, "io.github.atengk.boot.sms.registry.SmsChannelProvider");
+        boolean canExemptDynamicMode = hasDynamicProvider && !sandboxEnabled && !sandboxLogOnly && !allowMockInProd;
+
         String rawDefaultChannel = environment.getProperty("ateng.boot.sms.default-channel", "mock");
         String defaultChannel = (rawDefaultChannel != null && !rawDefaultChannel.isBlank()) ? rawDefaultChannel.trim() : "mock";
-        String channelSupplier = environment.getProperty("ateng.boot.sms.channels." + defaultChannel + ".supplier", "");
-        String channelProviderCode = environment.getProperty("ateng.boot.sms.channels." + defaultChannel + ".provider-code", "");
-        boolean defaultIsMock = "mock".equalsIgnoreCase(defaultChannel)
-                || "mock".equalsIgnoreCase(channelSupplier != null ? channelSupplier.trim() : "")
-                || "mock".equalsIgnoreCase(channelProviderCode != null ? channelProviderCode.trim() : "")
-                || ("load-balance".equalsIgnoreCase(defaultChannel) && hasOnlyMockOrNoChannels(environment));
+
+        boolean defaultIsMock;
+        if ("mock".equalsIgnoreCase(defaultChannel)) {
+            boolean explicitStaticMockChannel = hasExplicitMockChannel(environment, defaultChannel);
+            defaultIsMock = !canExemptDynamicMode || explicitStaticMockChannel;
+        } else if ("load-balance".equalsIgnoreCase(defaultChannel)) {
+            Set<String> channelNames = collectSmsChannelNames(environment);
+            if (channelNames.isEmpty()) {
+                defaultIsMock = !canExemptDynamicMode;
+            } else {
+                defaultIsMock = areAllChannelsMock(environment, channelNames);
+            }
+        } else {
+            String channelSupplier = environment.getProperty("ateng.boot.sms.channels." + defaultChannel + ".supplier", "");
+            String channelProviderCode = environment.getProperty("ateng.boot.sms.channels." + defaultChannel + ".provider-code", "");
+            defaultIsMock = "mock".equalsIgnoreCase(channelSupplier.trim())
+                    || "mock".equalsIgnoreCase(channelProviderCode.trim());
+        }
+
         if (defaultIsMock) {
             warnings.add("[SECURITY-WARN] 短信默认通道 ('ateng.boot.sms.default-channel=" + defaultChannel
                     + "') 在生产环境中指向 Mock 模拟驱动 (allow-mock-in-prod=" + allowMockInProd
                     + ")！请配置真实云厂商短信渠道以防验证码与业务通知静默空跑。");
         }
-        boolean sandboxEnabled = environment.getProperty("ateng.boot.sms.sandbox.enabled", Boolean.class, false);
+        if (allowMockInProd) {
+            warnings.add("[SECURITY-WARN] 短信生产环境 Mock/沙箱放行开关 ('ateng.boot.sms.allow-mock-in-prod=true') 在生产环境中处于开启状态！请确认仅用于受控演练并及时关闭。");
+        }
+        appendSandboxAndLogOnlyWarnings("短信", "ateng.boot.sms", sandboxEnabled, sandboxLogOnly,
+                "allow-mock-in-prod", String.valueOf(allowMockInProd), "一旦开启沙箱将禁止真实短信外发。", warnings);
+    }
+
+    private void checkMailSandboxSanity(Environment environment, ClassLoader classLoader, List<String> warnings) {
+        boolean mailModulePresent = ClassUtils.isPresent("io.github.atengk.boot.mail.template.MailTemplate", classLoader)
+                || environment.containsProperty("ateng.boot.mail.enabled")
+                || environment.containsProperty("ateng.boot.mail.sandbox.enabled")
+                || environment.containsProperty("ateng.boot.mail.sandbox.log-only");
+        if (!mailModulePresent) {
+            return;
+        }
+        boolean mailEnabled = environment.getProperty("ateng.boot.mail.enabled", Boolean.class, true);
+        if (!mailEnabled) {
+            return;
+        }
+        boolean sandboxEnabled = environment.getProperty("ateng.boot.mail.sandbox.enabled", Boolean.class, false);
+        boolean logOnly = environment.getProperty("ateng.boot.mail.sandbox.log-only", Boolean.class, false);
+        appendSandboxAndLogOnlyWarnings("邮件", "ateng.boot.mail", sandboxEnabled, logOnly,
+                "log-only", String.valueOf(logOnly), "一旦开启沙箱将禁止真实 SMTP 外发。", warnings);
+    }
+
+    private static void appendSandboxAndLogOnlyWarnings(String channelLabel,
+                                                        String propertyPrefix,
+                                                        boolean sandboxEnabled,
+                                                        boolean logOnly,
+                                                        String sandboxContextKey,
+                                                        String sandboxContextVal,
+                                                        String logOnlyImpactHint,
+                                                        List<String> warnings) {
         if (sandboxEnabled) {
-            warnings.add("[SECURITY-WARN] 短信测试安全沙箱 ('ateng.boot.sms.sandbox.enabled=true') 在生产环境中处于开启状态 (allow-mock-in-prod="
-                    + allowMockInProd + ")！可能导致真实客户短信被静默拦截或重定向。");
+            warnings.add("[SECURITY-WARN] " + channelLabel + "测试安全沙箱 ('" + propertyPrefix + ".sandbox.enabled=true') 在生产环境中处于开启状态 ("
+                    + sandboxContextKey + "=" + sandboxContextVal + ")！可能导致真实客户" + channelLabel + "被静默拦截或重定向。");
+        }
+        if (logOnly) {
+            warnings.add("[SECURITY-WARN] " + channelLabel + "沙箱纯日志模拟开关 ('" + propertyPrefix + ".sandbox.log-only=true') 在生产环境中处于开启状态 (sandbox.enabled="
+                    + sandboxEnabled + ")！" + logOnlyImpactHint);
         }
     }
 
-    private static boolean hasOnlyMockOrNoChannels(Environment environment) {
-        if (!(environment instanceof org.springframework.core.env.ConfigurableEnvironment configurableEnv)) {
-            return true;
+    private static boolean hasBeanOfType(ApplicationContext context, ClassLoader classLoader, String typeName) {
+        if (context == null || !ClassUtils.isPresent(typeName, classLoader)) {
+            return false;
         }
-        java.util.Set<String> channelNames = new java.util.LinkedHashSet<>();
+        try {
+            Class<?> targetClass = ClassUtils.forName(typeName, classLoader);
+            String[] beanNames = BeanFactoryUtils.beanNamesForTypeIncludingAncestors(context, targetClass, true, false);
+            return beanNames.length > 0;
+        } catch (Throwable ex) {
+            log.debug("探测容器 Bean 类型 [{}] 失败: {}", typeName, ex.getMessage());
+            return false;
+        }
+    }
+
+    private static boolean hasExplicitMockChannel(Environment environment, String defaultChannel) {
+        Set<String> channelNames = collectSmsChannelNames(environment);
+        for (String name : channelNames) {
+            if (defaultChannel.equalsIgnoreCase(name.trim()) && isMockChannel(environment, name)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static Set<String> collectSmsChannelNames(Environment environment) {
+        Set<String> channelNames = new LinkedHashSet<>();
+        if (!(environment instanceof ConfigurableEnvironment configurableEnv)) {
+            return channelNames;
+        }
         String prefix = "ateng.boot.sms.channels.";
-        for (org.springframework.core.env.PropertySource<?> ps : configurableEnv.getPropertySources()) {
-            if (ps instanceof org.springframework.core.env.EnumerablePropertySource<?> eps) {
+        for (PropertySource<?> ps : configurableEnv.getPropertySources()) {
+            if (ps instanceof EnumerablePropertySource<?> eps) {
                 for (String key : eps.getPropertyNames()) {
                     if (key.startsWith(prefix)) {
                         String rest = key.substring(prefix.length());
@@ -166,18 +258,26 @@ public class ProductionSanityChecker implements ApplicationListener<ApplicationR
                 }
             }
         }
+        return channelNames;
+    }
+
+    private static boolean areAllChannelsMock(Environment environment, Set<String> channelNames) {
         if (channelNames.isEmpty()) {
             return true;
         }
         for (String name : channelNames) {
-            String supplier = environment.getProperty(prefix + name + ".supplier", "");
-            String providerCode = environment.getProperty(prefix + name + ".provider-code", "");
-            boolean isMock = "mock".equalsIgnoreCase(providerCode.trim())
-                    || (providerCode.isBlank() && (supplier.isBlank() || "mock".equalsIgnoreCase(supplier.trim())));
-            if (!isMock) {
+            if (!isMockChannel(environment, name)) {
                 return false;
             }
         }
         return true;
+    }
+
+    private static boolean isMockChannel(Environment environment, String name) {
+        String prefix = "ateng.boot.sms.channels.";
+        String supplier = environment.getProperty(prefix + name + ".supplier", "");
+        String providerCode = environment.getProperty(prefix + name + ".provider-code", "");
+        return "mock".equalsIgnoreCase(providerCode.trim())
+                || (providerCode.isBlank() && (supplier.isBlank() || "mock".equalsIgnoreCase(supplier.trim())));
     }
 }

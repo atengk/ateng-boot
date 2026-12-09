@@ -149,4 +149,38 @@ class XssFilterTest {
         HttpServletRequest wrapped = wrappedRef.get();
         assertThat(wrapped.getHeader("X-Custom-Title")).isEqualTo("<script>alert(1)</script>");
     }
+
+    @Test
+    @DisplayName("追加自定义签名白名单请求头时放行原始值且不修改原 XssProperties 配置集合")
+    void shouldExcludeExtraHeadersWithoutMutatingProperties() throws Exception {
+        WebProperties.XssProperties properties = new WebProperties.XssProperties();
+        properties.setCleanHeaders(true);
+        properties.setExcludeHeaders(List.of("X-Existing-Keep"));
+
+        XssFilter filter = new XssFilter(
+                properties,
+                new XssCleaner(XssMode.ESCAPE),
+                List.of("X-Open-App", "X-Open-Sig")
+        );
+
+        assertThat(properties.getExcludeHeaders()).containsExactly("X-Existing-Keep");
+
+        MockHttpServletRequest request = new MockHttpServletRequest("POST", "/api/open/order");
+        request.addHeader("X-Open-App", "<app>");
+        request.addHeader("X-Open-Sig", "a<b=c&d>");
+        request.addHeader("X-Existing-Keep", "<b>keep</b>");
+        request.addHeader("X-Untrusted-Header", "<script>alert(1)</script>");
+
+        AtomicReference<HttpServletRequest> captured = new AtomicReference<>();
+        FilterChain chain = (req, res) -> captured.set((HttpServletRequest) req);
+        filter.doFilter(request, new MockHttpServletResponse(), chain);
+
+        HttpServletRequest wrapped = captured.get();
+        assertThat(wrapped).isNotNull();
+        assertThat(wrapped.getHeader("X-Open-App")).isEqualTo("<app>");
+        assertThat(wrapped.getHeader("x-open-sig")).isEqualTo("a<b=c&d>");
+        assertThat(wrapped.getHeader("X-Existing-Keep")).isEqualTo("<b>keep</b>");
+        assertThat(wrapped.getHeader("X-Untrusted-Header"))
+                .isEqualTo("&lt;script&gt;alert(1)&lt;/script&gt;");
+    }
 }

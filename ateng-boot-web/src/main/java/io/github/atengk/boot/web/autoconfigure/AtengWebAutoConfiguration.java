@@ -22,6 +22,7 @@ import io.github.atengk.boot.web.jackson.JacksonCustomizer;
 import io.github.atengk.boot.web.properties.WebProperties;
 import io.github.atengk.boot.web.ready.ApplicationReadyCardListener;
 import io.github.atengk.boot.web.ready.ProductionSanityChecker;
+import io.github.atengk.boot.web.sign.aspect.ApiSignAspect;
 import io.github.atengk.boot.web.trace.TraceFilter;
 import io.github.atengk.boot.web.util.IpUtil;
 import org.aspectj.lang.ProceedingJoinPoint;
@@ -38,7 +39,10 @@ import org.springframework.boot.context.properties.EnableConfigurationProperties
 import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Conditional;
+import org.springframework.util.StringUtils;
 import org.springframework.util.unit.DataSize;
+import java.util.Collections;
+import java.util.List;
 import java.util.concurrent.Executor;
 import io.github.atengk.boot.web.cors.CorsOriginProvider;
 import io.github.atengk.boot.web.cors.DefaultCorsOriginProvider;
@@ -217,11 +221,24 @@ public class AtengWebAutoConfiguration {
             WebProperties webProperties,
             XssCleaner xssCleaner,
             ObjectProvider<XssFilter> xssFilterProvider) {
+        List<String> extraSignHeaders = resolveEffectiveSignHeaders(webProperties.getSign());
         XssFilter filter = xssFilterProvider.getIfAvailable(() ->
-                new XssFilter(webProperties.getXss(), xssCleaner));
+                new XssFilter(webProperties.getXss(), xssCleaner, extraSignHeaders));
         FilterRegistrationBean<XssFilter> registration = new FilterRegistrationBean<>(filter);
         registration.setOrder(XssFilter.ORDER);
         return registration;
+    }
+
+    private List<String> resolveEffectiveSignHeaders(WebProperties.SignProperties signProps) {
+        if (signProps == null || !signProps.isEnabled()) {
+            return Collections.emptyList();
+        }
+        return List.of(
+                StringUtils.hasText(signProps.getHeaderAppId()) ? signProps.getHeaderAppId().trim() : ApiSignAspect.HEADER_APP_ID,
+                StringUtils.hasText(signProps.getHeaderTimestamp()) ? signProps.getHeaderTimestamp().trim() : ApiSignAspect.HEADER_TIMESTAMP,
+                StringUtils.hasText(signProps.getHeaderNonce()) ? signProps.getHeaderNonce().trim() : ApiSignAspect.HEADER_NONCE,
+                StringUtils.hasText(signProps.getHeaderSignature()) ? signProps.getHeaderSignature().trim() : ApiSignAspect.HEADER_SIGNATURE
+        );
     }
 
     /**

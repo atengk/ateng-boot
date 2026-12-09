@@ -198,4 +198,29 @@ public class WebTrafficGovernanceController {
         rateLimiterStore.reset(key);
         return Result.success();
     }
+
+    /**
+     * 请求头维度限流示例（按 X-Partner-Key 隔离，未携带请求头时按客户端 IP 兜底隔离）
+     *
+     * @param partnerKey 合作伙伴请求头值（可选，仅用于回显对照）
+     * @return 当前限流放行标记
+     */
+    @RateLimiter(limitType = LimitType.HEADER, headerName = "X-Partner-Key", count = 2, time = 60, timeUnit = TimeUnit.SECONDS)
+    @GetMapping("/ratelimit/header")
+    public Result<String> testHeaderRateLimit(
+            @org.springframework.web.bind.annotation.RequestHeader(value = "X-Partner-Key", required = false) String partnerKey) {
+        return Result.success("HEADER_RATE_OK:" + (partnerKey != null ? partnerKey : "ANONYMOUS"));
+    }
+
+    /**
+     * 请求头 SpEL 动态表达式限流示例（组合 {@code #header('X-Channel')} 与业务订单号）
+     *
+     * @param orderNo 订单号
+     * @return 当前限流放行标记
+     */
+    @RateLimiter(key = "(#header('X-Channel') ?: 'web') + ':' + #orderNo", count = 1, time = 60, timeUnit = TimeUnit.SECONDS)
+    @GetMapping("/ratelimit/header-spel")
+    public Result<String> testHeaderSpelRateLimit(@RequestParam String orderNo) {
+        return Result.success("HEADER_SPEL_OK:" + orderNo);
+    }
 }

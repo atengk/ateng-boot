@@ -96,6 +96,14 @@ public interface RateLimiterStore {
   - 默认策略采用 `max(window * 2, minIdleTtl)`（`minIdleTtl` 默认 `60s`，设为 `0s` 可退化为纯 `window * 2`），既保障长窗口随动回收又防止 1s 短窗口高频重建元数据；通过 `ateng.boot.web.ratelimit.idle-ttl` 支持显式覆写（正值至少保护 `window`，设为 `0s` 或负值关闭）；
   - 对 `expireAsync` 返回的 `RFuture` 判空并将续期失败降噪为非致命日志，绝不逆转已完成的限流判定或干扰 `failOpen` 语义。
 
+### 6. HTTP 请求头限流维度 (`LimitType.HEADER`) 与只读请求头 SpEL 演进 (#1222)
+- **背景与痛点**：开放平台网关、第三方 App 集成场景通常需要按调用方应用标识头（如 `X-App-Key` / `X-App-Id`）实施接入层限流。由于 `RateLimiterAspect`（`ORDER = +200`）早于 `ApiSignAspect`（`ORDER = +400`）执行，此时 `TenantContextHolder` 尚未由验签主体注入，`TENANT` / `USER` 维度无法直接按外部应用键限流，且旧版 SpEL 上下文仅暴露方法参数名而无法读取 HTTP 请求头。
+- **决策**：
+  - **新增 `LimitType.HEADER` 与 `@RateLimiter(headerName)`**：当 `limitType = LimitType.HEADER` 时要求显式声明非空 `headerName`，缺失 `headerName` 属于服务端注解误配，立即 Fail-Fast 抛出 `BusinessException(CommonResultCode.INTERNAL_SERVER_ERROR)`；
+  - **键空间防碰撞与大 Key 安全防御**：正常限流键按 `{prefix}header:{lowercaseHeaderName}:{sanitizedHeaderValue}` 组装，避免不同请求头在相同值域下互相冲突；对请求头值执行 `trim()`、剥离控制字符与替换冒号 `:`，且长度超过 `64` 字符时自动折叠为 `sha256:<hex>` 防 Redis 大 Key 注入与内存膨胀；
+  - **缺失头按客户端 IP 隔离兜底**：当请求缺少目标头或值为空白时，回退为 `anonymous_ip:{clientIp}`（无请求上下文或无法提取 IP 时退化为 `anonymous_header`），防止所有无头/匿名请求共享单一固定桶导致相互连坐或被单个匿名源打满；
+  - **安全只读请求头 SpEL 扩展**：在 `StandardEvaluationContext` 中注册 `#header('Header-Name')` 函数（缺失返回 `null`，可搭配 `?: 'fallback'`）并仅在方法参数名不含 `headers` 时注入只读大小写不敏感 `Map` 变量 `#headers`，100% 兼容既有方法参数绑定且不污染旧参数名；同步联动 `ateng-boot-openapi` `OperationGovernanceCustomizer` 展示 `headerName`。
+
 ---
 
 ## 后果与权衡 (Consequences & Trade-offs)

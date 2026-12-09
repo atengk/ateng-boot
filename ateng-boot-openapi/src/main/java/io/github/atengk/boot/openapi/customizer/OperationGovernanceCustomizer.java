@@ -7,6 +7,7 @@ import org.slf4j.LoggerFactory;
 import org.springdoc.core.customizers.GlobalOperationCustomizer;
 import org.springframework.core.annotation.AnnotatedElementUtils;
 import org.springframework.core.annotation.AnnotationUtils;
+import org.springframework.core.env.Environment;
 import org.springframework.util.ClassUtils;
 import org.springframework.util.StringUtils;
 import org.springframework.web.method.HandlerMethod;
@@ -54,6 +55,7 @@ public class OperationGovernanceCustomizer implements GlobalOperationCustomizer 
     private static final String WEB_API_VERSION = "io.github.atengk.boot.web.version.annotation.ApiVersion";
 
     private final OpenApiProperties properties;
+    private final Environment environment;
     private final Map<String, Optional<Class<? extends Annotation>>> annotationClassCache = new ConcurrentHashMap<>(16);
 
     /**
@@ -62,7 +64,18 @@ public class OperationGovernanceCustomizer implements GlobalOperationCustomizer 
      * @param properties OpenAPI 配置属性
      */
     public OperationGovernanceCustomizer(OpenApiProperties properties) {
+        this(properties, null);
+    }
+
+    /**
+     * 构造支持动态环境配置感知的跨模块治理契约定制器
+     *
+     * @param properties  OpenAPI 配置属性
+     * @param environment Spring 环境配置（可选，用于读取自定义签名请求头等运行时属性，零强依赖 web 模块）
+     */
+    public OperationGovernanceCustomizer(OpenApiProperties properties, Environment environment) {
         this.properties = Objects.requireNonNull(properties, "properties must not be null");
+        this.environment = environment;
     }
 
     @Override
@@ -139,8 +152,17 @@ public class OperationGovernanceCustomizer implements GlobalOperationCustomizer 
 
         Map<String, Object> rateLimiterAttrs = readAnnotationAttributes(handlerMethod, WEB_RATE_LIMITER);
         if (rateLimiterAttrs != null) {
-            notes.add("- **限流策略**: `" + rateLimiterAttrs.get("time") + " " + strAttr(rateLimiterAttrs, "timeUnit")
-                    + "` 内最多允许 `" + rateLimiterAttrs.get("count") + "` 次 (维度: `" + strAttr(rateLimiterAttrs, "limitType") + "`)");
+            String limitType = strAttr(rateLimiterAttrs, "limitType");
+            String headerName = strAttr(rateLimiterAttrs, "headerName");
+            StringBuilder rateLine = new StringBuilder("- **限流策略**: `")
+                    .append(rateLimiterAttrs.get("time")).append(" ").append(strAttr(rateLimiterAttrs, "timeUnit"))
+                    .append("` 内最多允许 `").append(rateLimiterAttrs.get("count"))
+                    .append("` 次 (维度: `").append(limitType).append("`");
+            if ("HEADER".equalsIgnoreCase(limitType) && StringUtils.hasText(headerName)) {
+                rateLine.append(", 请求头: `").append(headerName.trim()).append("`");
+            }
+            rateLine.append(")");
+            notes.add(rateLine.toString());
         }
 
         Map<String, Object> apiSignAttrs = readAnnotationAttributes(handlerMethod, WEB_API_SIGN);
@@ -153,6 +175,15 @@ public class OperationGovernanceCustomizer implements GlobalOperationCustomizer 
             Object expireSeconds = apiSignAttrs.get("expireSeconds");
             if (expireSeconds instanceof Number num && num.longValue() > 0) {
                 line.append(", 防重放窗口=`").append(num.longValue()).append("s`");
+            }
+            String scopes = arrayAttr(apiSignAttrs, "scopes");
+            if (StringUtils.hasText(scopes)) {
+                String scopeMode = strAttr(apiSignAttrs, "scopeMode");
+                line.append(", Scope");
+                if (StringUtils.hasText(scopeMode)) {
+                    line.append("(").append(scopeMode).append(")");
+                }
+                line.append("=`").append(scopes).append("`");
             }
             notes.add(line.toString());
 
@@ -179,14 +210,56 @@ public class OperationGovernanceCustomizer implements GlobalOperationCustomizer 
     }
 
     private void injectApiSignHeaders(Operation operation) {
+        String appIdHeader = resolveSignHeader("X-App-Id",
+                "ateng.boot.web.sign.header-app-id", "ateng.boot.web.sign.app-id-header",
+                "ateng.boot.web.sign.headerAppId", "ateng.boot.web.sign.appIdHeader");
+        String timestampHeader = resolveSignHeader("X-Timestamp",
+                "ateng.boot.web.sign.header-timestamp", "ateng.boot.web.sign.timestamp-header",
+                "ateng.boot.web.sign.headerTimestamp", "ateng.boot.web.sign.timestampHeader");
+        String nonceHeader = resolveSignHeader("X-Nonce",
+                "ateng.boot.web.sign.header-nonce", "ateng.boot.web.sign.nonce-header",
+                "ateng.boot.web.sign.headerNonce", "ateng.boot.web.sign.nonceHeader");
+        String signatureHeader = resolveSignHeader("X-Signature",
+                "ateng.boot.web.sign.header-signature", "ateng.boot.web.sign.signature-header",
+                "ateng.boot.web.sign.headerSignature", "ateng.boot.web.sign.signatureHeader");
+        Boolean allowDefaultFallback = resolveBooleanProperty(
+                "ateng.boot.web.sign.allow-default-fallback", "ateng.boot.web.sign.allowDefaultFallback");
+        boolean appIdRequired = Boolean.FALSE.equals(allowDefaultFallback);
+
         GlobalHeaderCustomizer.addHeaderIfNotPresent(
-                operation, "X-App-Id", "API 签名应用标识 App ID", false, null, null);
+                operation, appIdHeader, "API 签名应用标识 App ID", appIdRequired, null, null);
         GlobalHeaderCustomizer.addHeaderIfNotPresent(
-                operation, "X-Timestamp", "请求毫秒/秒级时间戳（防重放）", true, null, null);
+                operation, timestampHeader, "请求毫秒/秒级时间戳（防重放）", true, null, null);
         GlobalHeaderCustomizer.addHeaderIfNotPresent(
-                operation, "X-Nonce", "单次请求唯一随机串（防重放）", true, null, null);
+                operation, nonceHeader, "单次请求唯一随机串（防重放）", true, null, null);
         GlobalHeaderCustomizer.addHeaderIfNotPresent(
-                operation, "X-Signature", "请求体与规范化参数数字签名", true, null, null);
+                operation, signatureHeader, "请求体与规范化参数数字签名", true, null, null);
+    }
+
+    private String resolveSignHeader(String defaultValue, String... propertyKeys) {
+        if (environment == null || propertyKeys == null) {
+            return defaultValue;
+        }
+        for (String key : propertyKeys) {
+            String value = environment.getProperty(key);
+            if (StringUtils.hasText(value)) {
+                return value.trim();
+            }
+        }
+        return defaultValue;
+    }
+
+    private Boolean resolveBooleanProperty(String... propertyKeys) {
+        if (environment == null || propertyKeys == null) {
+            return null;
+        }
+        for (String key : propertyKeys) {
+            Boolean value = environment.getProperty(key, Boolean.class);
+            if (value != null) {
+                return value;
+            }
+        }
+        return null;
     }
 
     private void appendGovernanceNotes(Operation operation, List<String> notes) {

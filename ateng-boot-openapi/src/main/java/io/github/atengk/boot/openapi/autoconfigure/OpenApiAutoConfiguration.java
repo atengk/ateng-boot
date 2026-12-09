@@ -189,8 +189,10 @@ public class OpenApiAutoConfiguration {
     @Bean
     @ConditionalOnMissingBean
     @ConditionalOnProperty(prefix = "ateng.boot.openapi", name = "enabled", havingValue = "true", matchIfMissing = true)
-    public OperationGovernanceCustomizer operationGovernanceCustomizer(OpenApiProperties properties) {
-        return new OperationGovernanceCustomizer(properties);
+    public OperationGovernanceCustomizer operationGovernanceCustomizer(
+            OpenApiProperties properties,
+            org.springframework.core.env.Environment environment) {
+        return new OperationGovernanceCustomizer(properties, environment);
     }
 
     /**

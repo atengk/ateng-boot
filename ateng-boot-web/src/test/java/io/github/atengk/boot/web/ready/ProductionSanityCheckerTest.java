@@ -153,4 +153,106 @@ class ProductionSanityCheckerTest {
         assertThat(checker.checkSanity(lbMockEnv, null))
                 .anyMatch(w -> w.contains("[SECURITY-WARN]") && w.contains("ateng.boot.sms.default-channel"));
     }
+
+    @Test
+    @DisplayName("生产 Profile 下存在动态 SmsChannelProvider 且未开沙箱与 allowMock 时豁免纯 DB 短信默认通道告警")
+    void shouldExemptPureDbDynamicSmsWhenProviderBeanPresentAndSafe() {
+        WebProperties properties = new WebProperties();
+        ProductionSanityChecker checker = new ProductionSanityChecker(properties);
+
+        Class<?> providerInterface = new net.bytebuddy.ByteBuddy()
+                .makeInterface()
+                .name("io.github.atengk.boot.sms.registry.SmsChannelProvider")
+                .make()
+                .load(getClass().getClassLoader(), net.bytebuddy.dynamic.loading.ClassLoadingStrategy.Default.CHILD_FIRST)
+                .getLoaded();
+        Object providerStub = java.lang.reflect.Proxy.newProxyInstance(
+                providerInterface.getClassLoader(),
+                new Class<?>[]{providerInterface},
+                (proxy, method, args) -> null
+        );
+
+        org.springframework.context.support.GenericApplicationContext context =
+                new org.springframework.context.support.GenericApplicationContext();
+        context.setClassLoader(providerInterface.getClassLoader());
+        context.getBeanFactory().registerSingleton("smsChannelProvider", providerStub);
+        context.refresh();
+
+        // 1. 纯 DB 模式（未配 default-channel 默认为 mock，且无静态 mock 通道、未开沙箱与 allowMock）：应豁免
+        MockEnvironment pureDbEnv = new MockEnvironment();
+        pureDbEnv.setActiveProfiles("prod");
+        pureDbEnv.setProperty("ateng.boot.sms.enabled", "true");
+        assertThat(checker.checkSanity(pureDbEnv, context))
+                .noneMatch(w -> w.contains("ateng.boot.sms"));
+
+        // 2. load-balance + 纯 DB（无静态通道）：应豁免
+        MockEnvironment lbDynamicEnv = new MockEnvironment();
+        lbDynamicEnv.setActiveProfiles("prod");
+        lbDynamicEnv.setProperty("ateng.boot.sms.default-channel", "load-balance");
+        assertThat(checker.checkSanity(lbDynamicEnv, context))
+                .noneMatch(w -> w.contains("ateng.boot.sms"));
+
+        // 3. 即使有 SmsChannelProvider，但显式配置了静态 mock 通道：仍告警
+        MockEnvironment explicitStaticMockEnv = new MockEnvironment();
+        explicitStaticMockEnv.setActiveProfiles("prod");
+        explicitStaticMockEnv.setProperty("ateng.boot.sms.channels.mock.supplier", "mock");
+        assertThat(checker.checkSanity(explicitStaticMockEnv, context))
+                .anyMatch(w -> w.contains("[SECURITY-WARN]") && w.contains("ateng.boot.sms.default-channel"));
+
+        // 4. 有 SmsChannelProvider 但开启了 sandbox.enabled / sandbox.log-only / allow-mock-in-prod：不豁免且明确告警
+        MockEnvironment sandboxEnv = new MockEnvironment();
+        sandboxEnv.setActiveProfiles("prod");
+        sandboxEnv.setProperty("ateng.boot.sms.sandbox.enabled", "true");
+        assertThat(checker.checkSanity(sandboxEnv, context))
+                .anyMatch(w -> w.contains("[SECURITY-WARN]") && w.contains("ateng.boot.sms.sandbox.enabled"));
+
+        MockEnvironment logOnlyEnv = new MockEnvironment();
+        logOnlyEnv.setActiveProfiles("prod");
+        logOnlyEnv.setProperty("ateng.boot.sms.sandbox.log-only", "true");
+        assertThat(checker.checkSanity(logOnlyEnv, context))
+                .anyMatch(w -> w.contains("[SECURITY-WARN]") && w.contains("ateng.boot.sms.sandbox.log-only"));
+
+        MockEnvironment allowMockEnv = new MockEnvironment();
+        allowMockEnv.setActiveProfiles("prod");
+        allowMockEnv.setProperty("ateng.boot.sms.default-channel", "aliyun");
+        allowMockEnv.setProperty("ateng.boot.sms.allow-mock-in-prod", "true");
+        assertThat(checker.checkSanity(allowMockEnv, context))
+                .anyMatch(w -> w.contains("[SECURITY-WARN]") && w.contains("ateng.boot.sms.allow-mock-in-prod"));
+
+        context.close();
+    }
+
+    @Test
+    @DisplayName("生产 Profile 下当 Mail 开启 sandbox.enabled 或 sandbox.log-only 时输出安全警告")
+    void shouldWarnWhenMailSandboxOrLogOnlyEnabledInProd() {
+        WebProperties properties = new WebProperties();
+        ProductionSanityChecker checker = new ProductionSanityChecker(properties);
+
+        MockEnvironment sandboxEnabledEnv = new MockEnvironment();
+        sandboxEnabledEnv.setActiveProfiles("prod");
+        sandboxEnabledEnv.setProperty("ateng.boot.mail.sandbox.enabled", "true");
+        assertThat(checker.checkSanity(sandboxEnabledEnv, null))
+                .anyMatch(w -> w.contains("[SECURITY-WARN]") && w.contains("ateng.boot.mail.sandbox.enabled"));
+
+        MockEnvironment logOnlyEnv = new MockEnvironment();
+        logOnlyEnv.setActiveProfiles("prod");
+        logOnlyEnv.setProperty("ateng.boot.mail.sandbox.log-only", "true");
+        assertThat(checker.checkSanity(logOnlyEnv, null))
+                .anyMatch(w -> w.contains("[SECURITY-WARN]") && w.contains("ateng.boot.mail.sandbox.log-only"));
+
+        MockEnvironment disabledMailEnv = new MockEnvironment();
+        disabledMailEnv.setActiveProfiles("prod");
+        disabledMailEnv.setProperty("ateng.boot.mail.enabled", "false");
+        disabledMailEnv.setProperty("ateng.boot.mail.sandbox.enabled", "true");
+        disabledMailEnv.setProperty("ateng.boot.mail.sandbox.log-only", "true");
+        assertThat(checker.checkSanity(disabledMailEnv, null))
+                .noneMatch(w -> w.contains("ateng.boot.mail"));
+
+        MockEnvironment safeMailEnv = new MockEnvironment();
+        safeMailEnv.setActiveProfiles("prod");
+        safeMailEnv.setProperty("ateng.boot.mail.sandbox.enabled", "false");
+        safeMailEnv.setProperty("ateng.boot.mail.sandbox.log-only", "false");
+        assertThat(checker.checkSanity(safeMailEnv, null))
+                .noneMatch(w -> w.contains("ateng.boot.mail"));
+    }
 }

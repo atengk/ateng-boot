@@ -203,14 +203,16 @@ public class ApiCryptoFilter extends OncePerRequestFilter implements Ordered {
             }
 
             if (!spec.activeEncrypt()) {
-                filterChain.doFilter(requestForChain, response);
+                try (ApiSignAspect.PrincipalContextBinding ignored = ApiSignAspect.bindPrincipalContextFromFilter(requestForChain)) {
+                    filterChain.doFilter(requestForChain, response);
+                }
                 return;
             }
 
             // 2. 出站方向：标记挂起 @ApiSign 响应加签并缓冲响应体，保证 Encrypt-then-Sign
             requestForChain.setAttribute(ApiSignAspect.OUTBOUND_ENCRYPT_ACTIVE_ATTRIBUTE, Boolean.TRUE);
             ApiCryptoResponseWrapper responseWrapper = new ApiCryptoResponseWrapper(response, maxBodyBytes);
-            try {
+            try (ApiSignAspect.PrincipalContextBinding ignored = ApiSignAspect.bindPrincipalContextFromFilter(requestForChain)) {
                 filterChain.doFilter(requestForChain, responseWrapper);
             } catch (BusinessException e) {
                 if (responseWrapper.isPayloadTooLarge()) {

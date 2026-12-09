@@ -1,6 +1,7 @@
 package io.github.atengk.boot.web.sign.spi;
 
 import io.github.atengk.boot.web.sign.enums.SignAlgorithm;
+import io.github.atengk.boot.web.sign.model.SignAppPrincipal;
 
 /**
  * 签名密钥提供者 SPI 契约接口
@@ -59,5 +60,17 @@ public interface SignKeyProvider {
         return (algorithm == SignAlgorithm.RSA || algorithm == SignAlgorithm.SM2)
                 ? getPrivateKey(appId)
                 : getSecretKey(appId);
+    }
+
+    /**
+     * 查询指定签名应用标识对应的认证授权主体模型（用于开放平台多应用管理、双密钥轮换、IP 白名单、Scope 授权及租户上下文绑定）
+     * <p>
+     * 默认返回 {@code null} 以向后兼容仅实现基础密钥读取的存量 Provider。
+     *
+     * @param appId 请求头传递的应用标识
+     * @return 应用主体模型，未找到或未实现 SPI 时返回 {@code null}
+     */
+    default SignAppPrincipal getPrincipal(String appId) {
+        return null;
     }
 }

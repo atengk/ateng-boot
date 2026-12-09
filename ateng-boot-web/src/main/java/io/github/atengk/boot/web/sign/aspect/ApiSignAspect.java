@@ -2,20 +2,26 @@ package io.github.atengk.boot.web.sign.aspect;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.github.atengk.boot.core.code.CommonResultCode;
+import io.github.atengk.boot.core.context.TenantContextHolder;
+import io.github.atengk.boot.core.context.UserContextHolder;
 import io.github.atengk.boot.core.exception.BusinessException;
 import io.github.atengk.boot.core.util.DigestUtil;
+import io.github.atengk.boot.core.util.IdUtil;
+import io.github.atengk.boot.web.filter.CachedBodyHttpServletRequest;
 import io.github.atengk.boot.web.idempotent.store.IdempotentKeyStore;
 import io.github.atengk.boot.web.idempotent.store.InMemoryIdempotentKeyStore;
 import io.github.atengk.boot.web.properties.WebProperties;
 import io.github.atengk.boot.web.sign.annotation.ApiSign;
+import io.github.atengk.boot.web.sign.enums.ScopeMode;
 import io.github.atengk.boot.web.sign.enums.SignAlgorithm;
-import io.github.atengk.boot.web.filter.CachedBodyHttpServletRequest;
+import io.github.atengk.boot.web.sign.model.SignAppPrincipal;
 import io.github.atengk.boot.web.sign.signer.HmacSha256Signer;
 import io.github.atengk.boot.web.sign.signer.RsaSigner;
 import io.github.atengk.boot.web.sign.signer.Sm2Signer;
 import io.github.atengk.boot.web.sign.spi.ApiSigner;
 import io.github.atengk.boot.web.sign.spi.SignKeyProvider;
 import io.github.atengk.boot.web.sign.util.SignCanonicalUtil;
+import io.github.atengk.boot.web.util.IpUtil;
 import io.github.atengk.boot.web.util.ServletUtil;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
@@ -28,15 +34,19 @@ import org.springframework.beans.factory.DisposableBean;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.core.Ordered;
 import org.springframework.core.annotation.AnnotationUtils;
-import io.github.atengk.boot.core.util.IdUtil;
 import org.springframework.util.StringUtils;
 import org.springframework.web.util.WebUtils;
 
 import java.lang.reflect.Method;
 import java.time.Duration;
+import java.time.Instant;
+import java.util.ArrayList;
 import java.util.EnumMap;
+import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -75,6 +85,16 @@ public class ApiSignAspect implements Ordered, DisposableBean {
      * 请求属性载体：由切面挂起的出站延迟加签上下文
      */
     public static final String DEFERRED_OUTBOUND_SIGN_ATTRIBUTE = ApiSignAspect.class.getName() + ".DEFERRED_OUTBOUND_SIGN";
+
+    /**
+     * 请求属性载体：入站验签并放行后已校验的 {@link SignAppPrincipal} 主体对象
+     */
+    public static final String VERIFIED_PRINCIPAL_ATTRIBUTE = ApiSignAspect.class.getName() + ".VERIFIED_PRINCIPAL";
+
+    /**
+     * 请求属性标记：当前请求已由上游 {@code ApiCryptoFilter} 完成 Verified Principal 的租户/用户上下文绑定，避免切面重复入栈出栈
+     */
+    public static final String FILTER_CONTEXT_BOUND_ATTRIBUTE = ApiSignAspect.class.getName() + ".FILTER_CONTEXT_BOUND";
 
     private final ApiSigner apiSigner;
     private final Map<SignAlgorithm, ApiSigner> builtInSigners;
@@ -140,7 +160,7 @@ public class ApiSignAspect implements Ordered, DisposableBean {
         SignAlgorithm effectiveAlgorithm = resolveEffectiveAlgorithm(effectiveSign);
         ApiSigner effectiveSigner = resolveEffectiveSigner(effectiveSign, effectiveAlgorithm);
         HttpServletRequest request = ServletUtil.getRequest();
-        String appId = resolveAppId(request);
+        String appId = resolveAppId(request, effectiveSign);
 
         // 1. 入站请求防篡改验签与防重放校验（若上游 ApiCryptoFilter 已完成对原始密文的验签则直接跳过避免重复消耗 Nonce）
         boolean inboundAlreadyVerified = request != null && Boolean.TRUE.equals(request.getAttribute(INBOUND_VERIFIED_ATTRIBUTE));
@@ -148,8 +168,11 @@ public class ApiSignAspect implements Ordered, DisposableBean {
             verifyInboundRequest(joinPoint, request, effectiveSign, effectiveAlgorithm, effectiveSigner, appId);
         }
 
-        // 2. 执行目标 Controller 业务逻辑（强类型显式返回）
-        Object proceedResult = joinPoint.proceed();
+        // 2. 执行目标 Controller 业务逻辑（强类型显式返回），并在未由过滤器提前绑定时透传已验签 Principal 的租户/用户上下文
+        Object proceedResult;
+        try (PrincipalContextBinding ignored = bindPrincipalContextIfAbsent(request)) {
+            proceedResult = joinPoint.proceed();
+        }
 
         // 3. 出站响应数据加签回写（若激活了 @ApiEncrypt 则延后至响应体加密完成后对最终密文计算签名）
         if (effectiveSign.signResponse()) {
@@ -176,7 +199,7 @@ public class ApiSignAspect implements Ordered, DisposableBean {
         }
         SignAlgorithm effectiveAlgorithm = resolveEffectiveAlgorithm(apiSign);
         ApiSigner effectiveSigner = resolveEffectiveSigner(apiSign, effectiveAlgorithm);
-        String appId = resolveAppId(request);
+        String appId = resolveAppId(request, apiSign);
         verifyInboundRequest(null, request, apiSign, effectiveAlgorithm, effectiveSigner, appId);
         request.setAttribute(INBOUND_VERIFIED_ATTRIBUTE, Boolean.TRUE);
     }
@@ -213,6 +236,12 @@ public class ApiSignAspect implements Ordered, DisposableBean {
                                       SignAlgorithm effectiveAlgorithm,
                                       ApiSigner effectiveSigner,
                                       String appId) {
+        // (1) 解析开放平台应用主体并前置校验启停状态、过期时间与来源 IP/CIDR 白名单
+        SignAppPrincipal principal = signKeyProvider.getPrincipal(appId);
+        if (principal != null) {
+            validatePrincipalAccess(principal, appId, request);
+        }
+
         String headerTimestamp = getHeaderTimestamp();
         String headerNonce = getHeaderNonce();
         String headerSignature = getHeaderSignature();
@@ -221,13 +250,13 @@ public class ApiSignAspect implements Ordered, DisposableBean {
         String nonce = request.getHeader(headerNonce);
         String signature = request.getHeader(headerSignature);
 
-        // (1) 必备安全请求头校验
+        // (2) 必备安全请求头校验
         if (!StringUtils.hasText(timestampStr) || !StringUtils.hasText(nonce) || !StringUtils.hasText(signature)) {
             throw new BusinessException(CommonResultCode.BAD_REQUEST,
                     String.format("缺少签名必要请求头 (%s, %s, %s)", headerTimestamp, headerNonce, headerSignature));
         }
 
-        // (2) 请求时间戳时效性校验
+        // (3) 请求时间戳时效性校验
         long clientTime;
         try {
             clientTime = Long.parseLong(timestampStr);
@@ -245,7 +274,7 @@ public class ApiSignAspect implements Ordered, DisposableBean {
             throw new BusinessException(CommonResultCode.BAD_REQUEST, "请求签名已过期");
         }
 
-        // (3) Nonce 防重放原子排重校验（深度复用 IdempotentKeyStore，支持 fail-open 内存降级）
+        // (4) Nonce 防重放原子排重校验（深度复用 IdempotentKeyStore，支持 fail-open 内存降级）
         IdempotentKeyStore keyStore = idempotentKeyStoreProvider.getIfAvailable();
         if (keyStore != null) {
             String nonceKey = resolveNonceKey(appId, nonce);
@@ -266,14 +295,17 @@ public class ApiSignAspect implements Ordered, DisposableBean {
                 log.warn("ApiSign detected repeated nonce [{}] for appId [{}]", nonce, appId);
                 throw new BusinessException(CommonResultCode.REPEAT_SUBMIT, "请求已被处理或存在重放风险");
             }
+        } else if (webProperties.getSign().isRequireNonceStore()) {
+            throw new BusinessException(CommonResultCode.INTERNAL_SERVER_ERROR,
+                    "已强制启用 Nonce 防重放校验 (requireNonceStore=true)，但未注入 IdempotentKeyStore 实例");
         } else {
             log.warn("ApiSign 未配置 IdempotentKeyStore 实例，已跳过 Nonce 防重放校验: appId=[{}], nonce=[{}]", appId, nonce);
         }
 
-        // (4) 提取并计算请求体摘要
+        // (5) 提取并计算请求体摘要
         String bodySha256 = resolveRequestBodySha256(joinPoint, request);
 
-        // (5) 拼装标准化待签串
+        // (6) 拼装标准化待签串
         String canonicalString = SignCanonicalUtil.buildRequestCanonicalString(
                 request.getMethod(),
                 request.getRequestURI(),
@@ -283,16 +315,28 @@ public class ApiSignAspect implements Ordered, DisposableBean {
                 bodySha256
         );
 
-        // (6) 调用 ApiSigner SPI 执行合法性验证
-        String verifyKey = signKeyProvider.getVerifyKey(appId, effectiveAlgorithm);
-        if (!StringUtils.hasText(verifyKey)) {
-            throw new BusinessException(CommonResultCode.INTERNAL_SERVER_ERROR, "未配置对应应用的验签密钥: " + appId);
+        // (7) 调用 ApiSigner SPI 执行合法性验证（主密钥优先，未命中且存在平滑轮换次密钥时降级校验次密钥）
+        List<String> verifyKeys = resolveCandidateVerifyKeys(principal, appId, effectiveAlgorithm);
+        if (verifyKeys.isEmpty()) {
+            throw new BusinessException(CommonResultCode.UNAUTHORIZED, "未配置对应应用的验签密钥: " + appId);
         }
 
-        boolean valid = effectiveSigner.verify(canonicalString, signature, verifyKey);
+        boolean valid = false;
+        for (String verifyKey : verifyKeys) {
+            if (effectiveSigner.verify(canonicalString, signature, verifyKey)) {
+                valid = true;
+                break;
+            }
+        }
         if (!valid) {
             log.warn("ApiSign verification failed for appId [{}], uri [{}]", appId, request.getRequestURI());
             throw new BusinessException(CommonResultCode.BAD_REQUEST, apiSign.message());
+        }
+
+        // (8) 校验接口所需 Scope 授权并向请求作用域写入已认证主体
+        validateScopes(apiSign, principal, appId);
+        if (principal != null) {
+            request.setAttribute(VERIFIED_PRINCIPAL_ATTRIBUTE, principal);
         }
     }
 
@@ -334,7 +378,11 @@ public class ApiSignAspect implements Ordered, DisposableBean {
         String respNonce = StringUtils.hasText(reqNonce) ? reqNonce : IdUtil.fastSimpleUUID();
 
         String responseCanonical = SignCanonicalUtil.buildResponseCanonicalString(respTimestamp, respNonce, responseBodySha256);
-        String signKey = signKeyProvider.getSignKey(appId, effectiveAlgorithm);
+        SignAppPrincipal principal = resolveVerifiedOrLoadedPrincipal(request, appId);
+        String signKey = principal != null ? principal.resolveSignKey(effectiveAlgorithm) : null;
+        if (!StringUtils.hasText(signKey)) {
+            signKey = signKeyProvider.getSignKey(appId, effectiveAlgorithm);
+        }
         if (!StringUtils.hasText(signKey)) {
             throw new BusinessException(CommonResultCode.INTERNAL_SERVER_ERROR, "未配置对应应用的加签密钥: " + appId);
         }
@@ -446,11 +494,201 @@ public class ApiSignAspect implements Ordered, DisposableBean {
         return apiSign != null && apiSign.algorithm() != null && apiSign.algorithm() != SignAlgorithm.DEFAULT;
     }
 
-    private String resolveAppId(HttpServletRequest request) {
+    /**
+     * 供传输层加解密过滤器在完成前置密文验签后绑定已验证 {@link SignAppPrincipal} 的租户/用户上下文，
+     * 返回的作用域必须在 {@code finally}（或 try-with-resources）中关闭以确保上下文精准恢复。
+     *
+     * @param request 当前 HTTP 请求
+     * @return 上下文绑定作用域句柄
+     */
+    public static PrincipalContextBinding bindPrincipalContextFromFilter(HttpServletRequest request) {
+        return bindPrincipalContext(request, true);
+    }
+
+    private static PrincipalContextBinding bindPrincipalContextIfAbsent(HttpServletRequest request) {
+        if (request != null && Boolean.TRUE.equals(request.getAttribute(FILTER_CONTEXT_BOUND_ATTRIBUTE))) {
+            return PrincipalContextBinding.NOOP;
+        }
+        return bindPrincipalContext(request, false);
+    }
+
+    private static PrincipalContextBinding bindPrincipalContext(HttpServletRequest request, boolean fromFilter) {
+        if (request == null) {
+            return PrincipalContextBinding.NOOP;
+        }
+        Object attr = request.getAttribute(VERIFIED_PRINCIPAL_ATTRIBUTE);
+        if (!(attr instanceof SignAppPrincipal principal)) {
+            return PrincipalContextBinding.NOOP;
+        }
+        if (fromFilter) {
+            request.setAttribute(FILTER_CONTEXT_BOUND_ATTRIBUTE, Boolean.TRUE);
+        }
+        boolean boundTenant = false;
+        TenantContextHolder.TenantSnapshot previousTenant = null;
+        if (StringUtils.hasText(principal.getTenantId())) {
+            previousTenant = TenantContextHolder.capturePrevious();
+            TenantContextHolder.setTenantId(principal.getTenantId().trim());
+            boundTenant = true;
+        }
+        boolean boundUser = false;
+        UserContextHolder.UserSnapshot previousUser = null;
+        if (StringUtils.hasText(principal.getUserId()) && !StringUtils.hasText(UserContextHolder.get())) {
+            previousUser = UserContextHolder.capturePrevious();
+            UserContextHolder.setUserId(principal.getUserId().trim());
+            boundUser = true;
+        }
+        if (!fromFilter && !boundTenant && !boundUser) {
+            return PrincipalContextBinding.NOOP;
+        }
+        return new PrincipalContextBinding(request, fromFilter, boundTenant, previousTenant, boundUser, previousUser);
+    }
+
+    private SignAppPrincipal resolveVerifiedOrLoadedPrincipal(HttpServletRequest request, String appId) {
+        if (request != null) {
+            Object cached = request.getAttribute(VERIFIED_PRINCIPAL_ATTRIBUTE);
+            if (cached instanceof SignAppPrincipal principal && Objects.equals(appId, principal.getAppId())) {
+                return principal;
+            }
+        }
+        return signKeyProvider.getPrincipal(appId);
+    }
+
+    private void validatePrincipalAccess(SignAppPrincipal principal, String appId, HttpServletRequest request) {
+        if (!principal.isEnabled()) {
+            throw new BusinessException(CommonResultCode.FORBIDDEN, "签名应用已被禁用: " + appId);
+        }
+        if (principal.isExpired(Instant.now())) {
+            throw new BusinessException(CommonResultCode.FORBIDDEN, "签名应用凭证已过期: " + appId);
+        }
+        Set<String> allowedIps = principal.getAllowedIps();
+        if (!allowedIps.isEmpty()) {
+            String clientIp = IpUtil.getClientIp(request);
+            if (!StringUtils.hasText(clientIp) || !IpUtil.isInRange(clientIp, allowedIps)) {
+                throw new BusinessException(CommonResultCode.FORBIDDEN, "请求来源 IP 未在签名应用白名单内: " + appId);
+            }
+        }
+    }
+
+    private List<String> resolveCandidateVerifyKeys(SignAppPrincipal principal, String appId, SignAlgorithm algorithm) {
+        LinkedHashSet<String> candidates = new LinkedHashSet<>();
+        String primary = principal != null ? principal.resolvePrimaryVerifyKey(algorithm) : null;
+        if (!StringUtils.hasText(primary)) {
+            primary = signKeyProvider.getVerifyKey(appId, algorithm);
+        }
+        if (StringUtils.hasText(primary)) {
+            candidates.add(primary);
+        }
+        String secondary = principal != null ? principal.resolveSecondaryVerifyKey(algorithm) : null;
+        if (StringUtils.hasText(secondary)) {
+            candidates.add(secondary);
+        }
+        return new ArrayList<>(candidates);
+    }
+
+    private void validateScopes(ApiSign apiSign, SignAppPrincipal principal, String appId) {
+        String[] declaredScopes = apiSign.scopes();
+        if (declaredScopes == null || declaredScopes.length == 0) {
+            return;
+        }
+        List<String> requiredScopes = new ArrayList<>();
+        for (String scope : declaredScopes) {
+            if (StringUtils.hasText(scope)) {
+                requiredScopes.add(scope.trim());
+            }
+        }
+        if (requiredScopes.isEmpty()) {
+            return;
+        }
+        if (principal == null) {
+            throw new BusinessException(CommonResultCode.FORBIDDEN, "签名应用缺少必需的接口 Scope 权限: " + appId);
+        }
+        Set<String> grantedScopes = principal.getScopes();
+        ScopeMode mode = apiSign.scopeMode() != null ? apiSign.scopeMode() : ScopeMode.ALL;
+        boolean matched;
+        if (mode == ScopeMode.ANY) {
+            matched = requiredScopes.stream().anyMatch(req -> hasMatchingScope(grantedScopes, req));
+        } else {
+            matched = requiredScopes.stream().allMatch(req -> hasMatchingScope(grantedScopes, req));
+        }
+        if (!matched) {
+            throw new BusinessException(CommonResultCode.FORBIDDEN, "签名应用 Scope 权限不足: " + appId);
+        }
+    }
+
+    private static boolean hasMatchingScope(Set<String> grantedScopes, String requiredScope) {
+        if (grantedScopes == null || grantedScopes.isEmpty()) {
+            return false;
+        }
+        for (String granted : grantedScopes) {
+            if (!StringUtils.hasText(granted)) {
+                continue;
+            }
+            String g = granted.trim();
+            if ("*".equals(g) || g.equals(requiredScope)) {
+                return true;
+            }
+            if (g.endsWith(":*") && g.length() > 2) {
+                String prefix = g.substring(0, g.length() - 1);
+                if (requiredScope.startsWith(prefix)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    /**
+     * 已验签应用主体上下文透传与确定性归还作用域句柄
+     */
+    public static final class PrincipalContextBinding implements AutoCloseable {
+
+        private static final PrincipalContextBinding NOOP =
+                new PrincipalContextBinding(null, false, false, null, false, null);
+
+        private final HttpServletRequest request;
+        private final boolean fromFilter;
+        private final boolean boundTenant;
+        private final TenantContextHolder.TenantSnapshot previousTenant;
+        private final boolean boundUser;
+        private final UserContextHolder.UserSnapshot previousUser;
+
+        private PrincipalContextBinding(HttpServletRequest request,
+                                        boolean fromFilter,
+                                        boolean boundTenant,
+                                        TenantContextHolder.TenantSnapshot previousTenant,
+                                        boolean boundUser,
+                                        UserContextHolder.UserSnapshot previousUser) {
+            this.request = request;
+            this.fromFilter = fromFilter;
+            this.boundTenant = boundTenant;
+            this.previousTenant = previousTenant;
+            this.boundUser = boundUser;
+            this.previousUser = previousUser;
+        }
+
+        @Override
+        public void close() {
+            if (boundUser) {
+                UserContextHolder.restore(previousUser);
+            }
+            if (boundTenant) {
+                TenantContextHolder.restore(previousTenant);
+            }
+            if (fromFilter && request != null) {
+                request.removeAttribute(FILTER_CONTEXT_BOUND_ATTRIBUTE);
+            }
+        }
+    }
+
+    private String resolveAppId(HttpServletRequest request, ApiSign apiSign) {
         if (request != null) {
             String appId = request.getHeader(getHeaderAppId());
             if (StringUtils.hasText(appId)) {
-                return appId;
+                return appId.trim();
+            }
+            if (apiSign != null && apiSign.verifyRequest() && !webProperties.getSign().isAllowDefaultFallback()) {
+                throw new BusinessException(CommonResultCode.UNAUTHORIZED,
+                        "缺少请求头应用标识且已禁止默认应用回退: " + getHeaderAppId());
             }
         }
         return webProperties.getSign().getAppId();

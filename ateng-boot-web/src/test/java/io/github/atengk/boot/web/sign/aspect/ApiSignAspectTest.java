@@ -2,6 +2,8 @@ package io.github.atengk.boot.web.sign.aspect;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.github.atengk.boot.core.code.CommonResultCode;
+import io.github.atengk.boot.core.context.TenantContextHolder;
+import io.github.atengk.boot.core.context.UserContextHolder;
 import io.github.atengk.boot.core.exception.BusinessException;
 import io.github.atengk.boot.core.model.Result;
 import io.github.atengk.boot.core.util.DigestUtil;
@@ -9,12 +11,15 @@ import io.github.atengk.boot.web.idempotent.store.IdempotentKeyStore;
 import io.github.atengk.boot.web.idempotent.store.InMemoryIdempotentKeyStore;
 import io.github.atengk.boot.web.properties.WebProperties;
 import io.github.atengk.boot.web.sign.annotation.ApiSign;
+import io.github.atengk.boot.web.sign.enums.ScopeMode;
 import io.github.atengk.boot.web.sign.enums.SignAlgorithm;
+import io.github.atengk.boot.web.sign.model.SignAppPrincipal;
 import io.github.atengk.boot.web.sign.provider.DefaultSignKeyProvider;
 import io.github.atengk.boot.web.sign.signer.HmacSha256Signer;
 import io.github.atengk.boot.web.sign.signer.RsaSigner;
 import io.github.atengk.boot.web.sign.signer.Sm2Signer;
 import io.github.atengk.boot.web.sign.spi.ApiSigner;
+import io.github.atengk.boot.web.sign.spi.SignKeyProvider;
 import io.github.atengk.boot.web.sign.util.SignCanonicalUtil;
 import org.aspectj.lang.ProceedingJoinPoint;
 import org.aspectj.lang.reflect.MethodSignature;
@@ -32,9 +37,12 @@ import java.lang.reflect.Method;
 import java.nio.charset.StandardCharsets;
 import java.security.KeyPair;
 import java.security.KeyPairGenerator;
+import java.time.Instant;
 import java.util.Base64;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -109,6 +117,8 @@ class ApiSignAspectTest {
     @AfterEach
     void tearDown() {
         RequestContextHolder.resetRequestAttributes();
+        TenantContextHolder.clear();
+        UserContextHolder.clear();
         idempotentKeyStore.destroy();
     }
 
@@ -380,6 +390,433 @@ class ApiSignAspectTest {
                 .isInstanceOf(BusinessException.class)
                 .extracting("code")
                 .isEqualTo(CommonResultCode.REPEAT_SUBMIT.getCode());
+    }
+
+    @Test
+    @DisplayName("allowDefaultFallback=false 时入站缺失 X-App-Id 拒绝 401，仅出站加签接口仍允许回退")
+    void shouldEnforceAllowDefaultFallbackForInboundAndAllowOutboundOnlyFallback() throws Throwable {
+        webProperties.getSign().setAllowDefaultFallback(false);
+
+        Method hmacMethod = SampleSignEndpoints.class.getMethod("hmacEndpoint");
+        ApiSign hmacAnn = hmacMethod.getAnnotation(ApiSign.class);
+        ProceedingJoinPoint joinPoint = mock(ProceedingJoinPoint.class);
+        MethodSignature signature = mock(MethodSignature.class);
+        when(joinPoint.getSignature()).thenReturn(signature);
+        when(joinPoint.getTarget()).thenReturn(new SampleSignEndpoints());
+
+        // 1. 入站验签未传 X-App-Id -> 401 UNAUTHORIZED
+        MockHttpServletRequest missingAppReq = new MockHttpServletRequest("GET", "/api/open/order");
+        RequestContextHolder.setRequestAttributes(new ServletRequestAttributes(missingAppReq, new MockHttpServletResponse()));
+        when(signature.getMethod()).thenReturn(hmacMethod);
+        assertThatThrownBy(() -> aspect.around(joinPoint, hmacAnn))
+                .isInstanceOf(BusinessException.class)
+                .extracting("code")
+                .isEqualTo(CommonResultCode.UNAUTHORIZED.getCode());
+
+        // 2. 入站携带有效 X-App-Id=default 放行
+        String timestamp = String.valueOf(System.currentTimeMillis());
+        String nonce = UUID.randomUUID().toString().replace("-", "");
+        String canonical = SignCanonicalUtil.buildRequestCanonicalString(
+                "GET", "/api/open/order", timestamp, nonce, Map.of(), DigestUtil.sha256Hex("")
+        );
+        String sig = hmacSigner.sign(canonical, HMAC_SECRET);
+        MockHttpServletRequest validAppReq = new MockHttpServletRequest("GET", "/api/open/order");
+        validAppReq.addHeader(ApiSignAspect.HEADER_APP_ID, "default");
+        validAppReq.addHeader(ApiSignAspect.HEADER_TIMESTAMP, timestamp);
+        validAppReq.addHeader(ApiSignAspect.HEADER_NONCE, nonce);
+        validAppReq.addHeader(ApiSignAspect.HEADER_SIGNATURE, sig);
+        RequestContextHolder.setRequestAttributes(new ServletRequestAttributes(validAppReq, new MockHttpServletResponse()));
+        Result<String> expectedInbound = Result.success("ok-hmac");
+        when(joinPoint.proceed()).thenReturn(expectedInbound);
+        assertThat(aspect.around(joinPoint, hmacAnn)).isEqualTo(expectedInbound);
+
+        // 3. 仅出站加签（verifyRequest=false, signResponse=true）未传 X-App-Id 仍允许回退默认 appId
+        Method outboundMethod = SampleSignEndpoints.class.getMethod("rsaOutboundOnlyEndpoint");
+        ApiSign outboundAnn = outboundMethod.getAnnotation(ApiSign.class);
+        when(signature.getMethod()).thenReturn(outboundMethod);
+        Result<String> expectedOutbound = Result.success("ok-rsa-outbound");
+        when(joinPoint.proceed()).thenReturn(expectedOutbound);
+        MockHttpServletRequest outboundReq = new MockHttpServletRequest("GET", "/api/open/outbound");
+        MockHttpServletResponse outboundResp = new MockHttpServletResponse();
+        RequestContextHolder.setRequestAttributes(new ServletRequestAttributes(outboundReq, outboundResp));
+        assertThat(aspect.around(joinPoint, outboundAnn)).isEqualTo(expectedOutbound);
+        assertThat(outboundResp.getHeader(ApiSignAspect.HEADER_SIGNATURE)).isNotBlank();
+    }
+
+    @Test
+    @DisplayName("requireNonceStore=true 且无 IdempotentKeyStore 时失败抛 500，未知应用缺少入站验签密钥返回 401")
+    void shouldFailOnMissingRequiredNonceStoreAndReturn401OnMissingVerifyKey() throws Throwable {
+        // 1. requireNonceStore=true 且未注入 IdempotentKeyStore -> 500
+        webProperties.getSign().setRequireNonceStore(true);
+        StaticListableBeanFactory emptyFactory = new StaticListableBeanFactory();
+        ApiSignAspect strictAspect = new ApiSignAspect(
+                hmacSigner,
+                new DefaultSignKeyProvider(webProperties.getSign()),
+                emptyFactory.getBeanProvider(IdempotentKeyStore.class),
+                objectMapper,
+                webProperties
+        );
+
+        String timestamp = String.valueOf(System.currentTimeMillis());
+        String nonce = UUID.randomUUID().toString().replace("-", "");
+        String canonical = SignCanonicalUtil.buildRequestCanonicalString(
+                "GET", "/api/orders/strict", timestamp, nonce, Map.of(), DigestUtil.sha256Hex("")
+        );
+        MockHttpServletRequest req1 = new MockHttpServletRequest("GET", "/api/orders/strict");
+        req1.addHeader(ApiSignAspect.HEADER_TIMESTAMP, timestamp);
+        req1.addHeader(ApiSignAspect.HEADER_NONCE, nonce);
+        req1.addHeader(ApiSignAspect.HEADER_SIGNATURE, hmacSigner.sign(canonical, HMAC_SECRET));
+        RequestContextHolder.setRequestAttributes(new ServletRequestAttributes(req1, new MockHttpServletResponse()));
+
+        Method hmacMethod = SampleSignEndpoints.class.getMethod("hmacEndpoint");
+        ApiSign apiSign = hmacMethod.getAnnotation(ApiSign.class);
+        ProceedingJoinPoint joinPoint = mock(ProceedingJoinPoint.class);
+        MethodSignature signature = mock(MethodSignature.class);
+        when(joinPoint.getSignature()).thenReturn(signature);
+        when(signature.getMethod()).thenReturn(hmacMethod);
+        when(joinPoint.getTarget()).thenReturn(new SampleSignEndpoints());
+
+        assertThatThrownBy(() -> strictAspect.around(joinPoint, apiSign))
+                .isInstanceOf(BusinessException.class)
+                .extracting("code")
+                .isEqualTo(CommonResultCode.INTERNAL_SERVER_ERROR.getCode());
+
+        // 2. 未知应用 / 无可用验签密钥 -> 401 UNAUTHORIZED（非 500）
+        SignKeyProvider emptyKeyProvider = mock(SignKeyProvider.class);
+        ApiSignAspect unknownKeyAspect = new ApiSignAspect(
+                hmacSigner,
+                emptyKeyProvider,
+                beanFactory.getBeanProvider(IdempotentKeyStore.class),
+                objectMapper,
+                webProperties
+        );
+        MockHttpServletRequest req2 = new MockHttpServletRequest("GET", "/api/orders/strict");
+        req2.addHeader(ApiSignAspect.HEADER_APP_ID, "unknown-app");
+        req2.addHeader(ApiSignAspect.HEADER_TIMESTAMP, timestamp);
+        req2.addHeader(ApiSignAspect.HEADER_NONCE, UUID.randomUUID().toString().replace("-", ""));
+        req2.addHeader(ApiSignAspect.HEADER_SIGNATURE, "dummy-sig");
+        RequestContextHolder.setRequestAttributes(new ServletRequestAttributes(req2, new MockHttpServletResponse()));
+
+        assertThatThrownBy(() -> unknownKeyAspect.around(joinPoint, apiSign))
+                .isInstanceOf(BusinessException.class)
+                .extracting("code")
+                .isEqualTo(CommonResultCode.UNAUTHORIZED.getCode());
+    }
+
+    @Test
+    @DisplayName("SignAppPrincipal 集合字段对外部可变入参实施构造期深拷贝隔离，防止构造后外部篡改穿透")
+    void shouldDefensivelyCopyPrincipalSetsOnBuild() {
+        Set<String> mutableIps = new java.util.HashSet<>(Set.of("10.0.0.1"));
+        Set<String> mutableScopes = new java.util.HashSet<>(Set.of("order:read"));
+
+        SignAppPrincipal principal = SignAppPrincipal.builder()
+                .appId("app-immutable")
+                .allowedIps(mutableIps)
+                .scopes(mutableScopes)
+                .build();
+
+        mutableIps.add("192.168.1.1");
+        mutableScopes.add("*");
+
+        assertThat(principal.getAllowedIps()).containsExactly("10.0.0.1");
+        assertThat(principal.getScopes()).containsExactly("order:read");
+        assertThatThrownBy(() -> principal.getScopes().add("admin:*"))
+                .isInstanceOf(UnsupportedOperationException.class);
+    }
+
+    @Test
+    @DisplayName("SignAppPrincipal 校验启停/过期/IP白名单/双密钥平滑轮换、Scope通配/ALL-ANY及仅出站豁免")
+    void shouldEnforcePrincipalLifecycleIpDualKeysAndScopes() throws Throwable {
+        String primarySecret = "primary-hmac-secret-123456";
+        String secondarySecret = "secondary-hmac-secret-654321";
+
+        Map<String, SignAppPrincipal> principals = new java.util.concurrent.ConcurrentHashMap<>();
+        principals.put("app-active", SignAppPrincipal.builder()
+                .appId("app-active")
+                .enabled(true)
+                .expiresAt(Instant.now().plusSeconds(300))
+                .secretKey(primarySecret)
+                .secondarySecretKey(secondarySecret)
+                .allowedIps(Set.of("10.20.0.0/16"))
+                .scopes(Set.of("order:*", "audit:read"))
+                .tenantId("tenant-open-1")
+                .userId("bot-open-1")
+                .build());
+        principals.put("app-disabled", SignAppPrincipal.builder()
+                .appId("app-disabled")
+                .enabled(false)
+                .secretKey(primarySecret)
+                .scopes(Set.of("*"))
+                .build());
+        principals.put("app-expired", SignAppPrincipal.builder()
+                .appId("app-expired")
+                .enabled(true)
+                .expiresAt(Instant.now().minusSeconds(10))
+                .secretKey(primarySecret)
+                .scopes(Set.of("*"))
+                .build());
+        principals.put("app-partial-scope", SignAppPrincipal.builder()
+                .appId("app-partial-scope")
+                .enabled(true)
+                .secretKey(primarySecret)
+                .scopes(Set.of("orders:*", "order:read"))
+                .build());
+
+        SignKeyProvider spiProvider = new SignKeyProvider() {
+            @Override
+            public String getSecretKey(String appId) {
+                return "legacy-fallback-secret";
+            }
+
+            @Override
+            public String getPublicKey(String appId) {
+                return null;
+            }
+
+            @Override
+            public String getPrivateKey(String appId) {
+                return null;
+            }
+
+            @Override
+            public SignAppPrincipal getPrincipal(String appId) {
+                return principals.get(appId);
+            }
+        };
+
+        ApiSignAspect spiAspect = new ApiSignAspect(
+                hmacSigner,
+                spiProvider,
+                beanFactory.getBeanProvider(IdempotentKeyStore.class),
+                objectMapper,
+                webProperties
+        );
+
+        Method scopedAllMethod = ScopedClassController.class.getMethod("allScopesEndpoint");
+        ApiSign scopedAllAnn = scopedAllMethod.getAnnotation(ApiSign.class);
+        Method scopedAnyMethod = ScopedClassController.class.getMethod("anyScopeEndpoint");
+        ApiSign scopedAnyAnn = scopedAnyMethod.getAnnotation(ApiSign.class);
+        Method classLevelMethod = ScopedClassController.class.getMethod("inheritClassScope");
+        ApiSign classLevelAnn = ScopedClassController.class.getAnnotation(ApiSign.class);
+
+        ProceedingJoinPoint joinPoint = mock(ProceedingJoinPoint.class);
+        MethodSignature signature = mock(MethodSignature.class);
+        when(joinPoint.getSignature()).thenReturn(signature);
+        when(joinPoint.getTarget()).thenReturn(new ScopedClassController());
+        Result<String> okRes = Result.success("scoped-ok");
+        when(joinPoint.proceed()).thenReturn(okRes);
+
+        // 1. 禁用应用在 Step2 即拦截返回 403（早于头部/签名校验）
+        when(signature.getMethod()).thenReturn(scopedAllMethod);
+        MockHttpServletRequest disabledReq = new MockHttpServletRequest("GET", "/api/open/orders");
+        disabledReq.addHeader(ApiSignAspect.HEADER_APP_ID, "app-disabled");
+        RequestContextHolder.setRequestAttributes(new ServletRequestAttributes(disabledReq, new MockHttpServletResponse()));
+        assertThatThrownBy(() -> spiAspect.around(joinPoint, scopedAllAnn))
+                .isInstanceOf(BusinessException.class)
+                .extracting("code")
+                .isEqualTo(CommonResultCode.FORBIDDEN.getCode());
+
+        // 2. 过期应用拦截返回 403
+        MockHttpServletRequest expiredReq = new MockHttpServletRequest("GET", "/api/open/orders");
+        expiredReq.addHeader(ApiSignAspect.HEADER_APP_ID, "app-expired");
+        RequestContextHolder.setRequestAttributes(new ServletRequestAttributes(expiredReq, new MockHttpServletResponse()));
+        assertThatThrownBy(() -> spiAspect.around(joinPoint, scopedAllAnn))
+                .isInstanceOf(BusinessException.class)
+                .extracting("code")
+                .isEqualTo(CommonResultCode.FORBIDDEN.getCode());
+
+        // 3. IP 白名单越界返回 403
+        MockHttpServletRequest badIpReq = new MockHttpServletRequest("GET", "/api/open/orders");
+        badIpReq.addHeader(ApiSignAspect.HEADER_APP_ID, "app-active");
+        badIpReq.setRemoteAddr("192.168.1.10");
+        RequestContextHolder.setRequestAttributes(new ServletRequestAttributes(badIpReq, new MockHttpServletResponse()));
+        assertThatThrownBy(() -> spiAspect.around(joinPoint, scopedAllAnn))
+                .isInstanceOf(BusinessException.class)
+                .extracting("code")
+                .isEqualTo(CommonResultCode.FORBIDDEN.getCode());
+
+        // 4. 次密钥入站平滑轮换通过，且出站始终使用主密钥加签，order:* 匹配 order:read 与 order:write
+        MockHttpServletResponse secResp = new MockHttpServletResponse();
+        MockHttpServletRequest secReq = buildSignedHttpRequest(
+                "GET", "/api/open/orders", "app-active", "10.20.8.8", secondarySecret);
+        RequestContextHolder.setRequestAttributes(new ServletRequestAttributes(secReq, secResp));
+        assertThat(spiAspect.around(joinPoint, scopedAllAnn)).isEqualTo(okRes);
+
+        String respCanonical = SignCanonicalUtil.buildResponseCanonicalString(
+                secResp.getHeader(ApiSignAspect.HEADER_TIMESTAMP),
+                secResp.getHeader(ApiSignAspect.HEADER_NONCE),
+                DigestUtil.sha256Hex(objectMapper.writeValueAsString(okRes).getBytes(StandardCharsets.UTF_8))
+        );
+        String respSig = secResp.getHeader(ApiSignAspect.HEADER_SIGNATURE);
+        assertThat(hmacSigner.verify(respCanonical, respSig, primarySecret)).isTrue();
+        assertThat(hmacSigner.verify(respCanonical, respSig, secondarySecret)).isFalse();
+
+        // 5. ScopeMode.ALL 不满足（仅拥有 orders:* 与 order:read，orders:* 不应匹配 order:write）-> 403；ScopeMode.ANY -> 放行
+        MockHttpServletRequest partialAllReq = buildSignedHttpRequest(
+                "GET", "/api/open/orders", "app-partial-scope", "10.20.8.8", primarySecret);
+        RequestContextHolder.setRequestAttributes(new ServletRequestAttributes(partialAllReq, new MockHttpServletResponse()));
+        assertThatThrownBy(() -> spiAspect.around(joinPoint, scopedAllAnn))
+                .isInstanceOf(BusinessException.class)
+                .extracting("code")
+                .isEqualTo(CommonResultCode.FORBIDDEN.getCode());
+
+        when(signature.getMethod()).thenReturn(scopedAnyMethod);
+        MockHttpServletRequest partialAnyReq = buildSignedHttpRequest(
+                "GET", "/api/open/orders-any", "app-partial-scope", "10.20.8.8", primarySecret);
+        RequestContextHolder.setRequestAttributes(new ServletRequestAttributes(partialAnyReq, new MockHttpServletResponse()));
+        assertThat(spiAspect.around(joinPoint, scopedAnyAnn)).isEqualTo(okRes);
+
+        // 6. 方法级无 @ApiSign 继承类级 @ApiSign(scopes = {"class:admin"})，无 principal 返回 403
+        when(signature.getMethod()).thenReturn(classLevelMethod);
+        MockHttpServletRequest noPrincipalReq = buildSignedHttpRequest(
+                "GET", "/api/open/class-scope", "legacy-no-principal", "10.20.8.8", "legacy-fallback-secret");
+        RequestContextHolder.setRequestAttributes(new ServletRequestAttributes(noPrincipalReq, new MockHttpServletResponse()));
+        assertThatThrownBy(() -> spiAspect.around(joinPoint, classLevelAnn))
+                .isInstanceOf(BusinessException.class)
+                .extracting("code")
+                .isEqualTo(CommonResultCode.FORBIDDEN.getCode());
+
+        // 7. 仅出站加签（verifyRequest=false）豁免状态/IP/Scope 校验
+        Method outboundOnlyMethod = ScopedClassController.class.getMethod("outboundOnlyBypassStatus");
+        when(signature.getMethod()).thenReturn(outboundOnlyMethod);
+        MockHttpServletRequest outboundReq = new MockHttpServletRequest("GET", "/api/open/outbound-only");
+        outboundReq.addHeader(ApiSignAspect.HEADER_APP_ID, "app-disabled");
+        MockHttpServletResponse outboundResp = new MockHttpServletResponse();
+        RequestContextHolder.setRequestAttributes(new ServletRequestAttributes(outboundReq, outboundResp));
+        assertThat(spiAspect.around(joinPoint, outboundOnlyMethod.getAnnotation(ApiSign.class))).isEqualTo(okRes);
+        assertThat(outboundResp.getHeader(ApiSignAspect.HEADER_SIGNATURE)).isNotBlank();
+    }
+
+    @Test
+    @DisplayName("验签通过后强制注入 Principal 租户上下文、仅在空白时补全用户上下文，并在 finally 精确恢复现场")
+    void shouldBindTenantForcefullyAndFillBlankUserAndRestoreInFinally() throws Throwable {
+        SignAppPrincipal principal = SignAppPrincipal.builder()
+                .appId("app-ctx")
+                .enabled(true)
+                .secretKey(HMAC_SECRET)
+                .tenantId("partner-tenant")
+                .userId("partner-bot")
+                .build();
+
+        SignKeyProvider ctxProvider = new SignKeyProvider() {
+            @Override
+            public String getSecretKey(String appId) {
+                return HMAC_SECRET;
+            }
+
+            @Override
+            public String getPublicKey(String appId) {
+                return null;
+            }
+
+            @Override
+            public String getPrivateKey(String appId) {
+                return null;
+            }
+
+            @Override
+            public SignAppPrincipal getPrincipal(String appId) {
+                return "app-ctx".equals(appId) ? principal : null;
+            }
+        };
+
+        ApiSignAspect ctxAspect = new ApiSignAspect(
+                hmacSigner,
+                ctxProvider,
+                beanFactory.getBeanProvider(IdempotentKeyStore.class),
+                objectMapper,
+                webProperties
+        );
+
+        Method method = SampleSignEndpoints.class.getMethod("hmacEndpoint");
+        ApiSign apiSign = method.getAnnotation(ApiSign.class);
+        ProceedingJoinPoint joinPoint = mock(ProceedingJoinPoint.class);
+        MethodSignature signature = mock(MethodSignature.class);
+        when(joinPoint.getSignature()).thenReturn(signature);
+        when(signature.getMethod()).thenReturn(method);
+        when(joinPoint.getTarget()).thenReturn(new SampleSignEndpoints());
+
+        AtomicReference<String> seenTenant = new AtomicReference<>();
+        AtomicReference<String> seenUser = new AtomicReference<>();
+        when(joinPoint.proceed()).thenAnswer(inv -> {
+            seenTenant.set(TenantContextHolder.getTenantId());
+            seenUser.set(UserContextHolder.get());
+            return Result.success("ok");
+        });
+
+        // 1. 已有用户会话不覆盖 userId，但强制覆盖 tenantId；退出后恢复旧值
+        TenantContextHolder.setTenantId("old-tenant");
+        UserContextHolder.setUserId("existing-login-user");
+        MockHttpServletRequest req1 = buildSignedHttpRequest("GET", "/api/ctx", "app-ctx", "127.0.0.1", HMAC_SECRET);
+        RequestContextHolder.setRequestAttributes(new ServletRequestAttributes(req1, new MockHttpServletResponse()));
+        ctxAspect.around(joinPoint, apiSign);
+
+        assertThat(seenTenant.get()).isEqualTo("partner-tenant");
+        assertThat(seenUser.get()).isEqualTo("existing-login-user");
+        assertThat(req1.getAttribute(ApiSignAspect.VERIFIED_PRINCIPAL_ATTRIBUTE)).isSameAs(principal);
+        assertThat(TenantContextHolder.getTenantId()).isEqualTo("old-tenant");
+        assertThat(UserContextHolder.get()).isEqualTo("existing-login-user");
+
+        // 2. 用户上下文为空白时自动补全 principal.userId；业务抛异常时 finally 仍必须清理恢复
+        UserContextHolder.clear();
+        TenantContextHolder.clear();
+        when(joinPoint.proceed()).thenAnswer(inv -> {
+            seenTenant.set(TenantContextHolder.getTenantId());
+            seenUser.set(UserContextHolder.get());
+            throw new IllegalStateException("downstream error");
+        });
+        MockHttpServletRequest req2 = buildSignedHttpRequest("GET", "/api/ctx", "app-ctx", "127.0.0.1", HMAC_SECRET);
+        RequestContextHolder.setRequestAttributes(new ServletRequestAttributes(req2, new MockHttpServletResponse()));
+        assertThatThrownBy(() -> ctxAspect.around(joinPoint, apiSign))
+                .isInstanceOf(IllegalStateException.class);
+
+        assertThat(seenTenant.get()).isEqualTo("partner-tenant");
+        assertThat(seenUser.get()).isEqualTo("partner-bot");
+        assertThat(TenantContextHolder.getTenantId()).isNull();
+        assertThat(UserContextHolder.get()).isNull();
+    }
+
+    private MockHttpServletRequest buildSignedHttpRequest(String method,
+                                                        String uri,
+                                                        String appId,
+                                                        String remoteAddr,
+                                                        String hmacKey) {
+        String timestamp = String.valueOf(System.currentTimeMillis());
+        String nonce = UUID.randomUUID().toString().replace("-", "");
+        String canonical = SignCanonicalUtil.buildRequestCanonicalString(
+                method, uri, timestamp, nonce, Map.of(), DigestUtil.sha256Hex("")
+        );
+        String sig = hmacSigner.sign(canonical, hmacKey);
+        MockHttpServletRequest req = new MockHttpServletRequest(method, uri);
+        req.setRemoteAddr(remoteAddr);
+        req.addHeader(ApiSignAspect.HEADER_APP_ID, appId);
+        req.addHeader(ApiSignAspect.HEADER_TIMESTAMP, timestamp);
+        req.addHeader(ApiSignAspect.HEADER_NONCE, nonce);
+        req.addHeader(ApiSignAspect.HEADER_SIGNATURE, sig);
+        return req;
+    }
+
+    @ApiSign(scopes = {"class:admin"})
+    static class ScopedClassController {
+
+        public Result<String> inheritClassScope() {
+            return Result.success("class");
+        }
+
+        @ApiSign(scopes = {"order:read", "order:write"}, scopeMode = ScopeMode.ALL)
+        public Result<String> allScopesEndpoint() {
+            return Result.success("all");
+        }
+
+        @ApiSign(scopes = {"order:read", "order:delete"}, scopeMode = ScopeMode.ANY)
+        public Result<String> anyScopeEndpoint() {
+            return Result.success("any");
+        }
+
+        @ApiSign(verifyRequest = false, signResponse = true, scopes = {"order:read"})
+        public Result<String> outboundOnlyBypassStatus() {
+            return Result.success("outbound");
+        }
     }
 
     static class SampleSignEndpoints {
