@@ -33,8 +33,24 @@ _Avoid_: AuthHelper, SessionManager, SecurityUtils, TokenHelper
 _Avoid_: CompositeIdParts, LoginIdTuple, TenantUserId
 
 **TempTokenHelper**:
-面向短效一次性或限时业务凭据场景（如大文件私有下载短链、跨系统回调 Ticket、敏感操作扫码确认、密码重置凭据）的强类型临时令牌对称门面。底层基于 `SaTempUtil` 与 `JsonUtil` 纯净 JSON 封包构建，提供 `createTempToken`（支持 `Duration` 与任意强类型载荷，零 `@class` 污染）、`parseTempToken`、`getTempTokenTimeout` 与 `deleteTempToken` 完整读写销毁闭环。
+面向短效一次性或限时业务凭据场景（如大文件私有下载短链、跨系统回调 Ticket、敏感操作扫码确认、一次性握手票据）的强类型临时令牌对称门面。底层基于 `SaTempUtil` 与 `JsonUtil` 纯净 JSON 封包构建，提供 `createTempToken`（支持 `Duration` 与任意强类型载荷，零 `@class` 污染）、`parseTempToken`、`consumeTempToken`（Redis Lua `GET+DEL` 单次原子消费及非 Redis 分段 `ReentrantLock` 防并发双花）、`getTempTokenTimeout` 与 `deleteTempToken` 完整读写消费销毁闭环。
 _Avoid_: SaTempUtil, TicketHelper, ShortTokenUtil, OneTimeTokenManager
+
+**ChallengeTokenHelper**:
+通用防并发双花与带试错上限的挑战令牌原语（受 `@ConditionalOnMissingBean` 自动装配管理，支持独立实例化）。底层在 Redis 环境下依托单键 Hash + Lua 脚本原子实现创建、只读探查（`inspect` / `getMetadata`）、单次消费核销（`consume` / `consumeIfValid` / `consumeSnapshotIfValid`）与失败计数满 `maxAttempts` 同一原子事务自毁（`recordFailureAndConsumeIfExhausted`）；无 Redis 时自动降级为 64 分段 `ReentrantLock` + 有界容量本地容器防 OOM。
+_Avoid_: MfaChallengeService, OtpTokenManager, ChallengeStore
+
+**ChallengeTokenSnapshot**:
+承载挑战令牌业务载荷、只读不可变扩展元数据（`metadata`）、最大失败上限（`maxAttempts`）、当前已失败次数（`failedAttempts`）、剩余试错次数（`remainingAttempts`）与剩余 TTL 的强类型不可变状态快照 Record。
+_Avoid_: ChallengeContext, ChallengeStateDTO
+
+**ChallengeFailureResult**:
+承载挑战令牌原子失败记录结果状态的不可变 Record（含 `ChallengeFailureStatus`：`RECORDED`、`EXHAUSTED_DESTROYED`、`NOT_FOUND_OR_EXPIRED`，以及 `failedAttempts`、`maxAttempts`、`remainingAttempts`、`destroyed`）。
+_Avoid_: AttemptResult, VerifyFailureVO
+
+**ChallengeFailureStatus**:
+表征挑战令牌原子记错处理结果的强类型枚举（`RECORDED` 累计仍有效、`EXHAUSTED_DESTROYED` 满次数已自毁、`NOT_FOUND_OR_EXPIRED` 不存在或已失效）。
+_Avoid_: ChallengeErrorCode, AttemptStatusEnum
 
 **LoginUser**:
 企业级强类型会话载荷标准模型，封装 `userId`、`userAccount`、`userName`、`userType`、`deptId`、`tenantId`、`roles`（角色编码集）、`permissions`（细粒度权限码集）及安全扩展字典 `extraData`。在会话持久化与网络传输中始终保持规范自洽。

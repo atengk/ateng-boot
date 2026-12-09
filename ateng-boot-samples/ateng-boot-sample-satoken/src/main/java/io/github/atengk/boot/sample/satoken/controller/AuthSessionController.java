@@ -6,16 +6,26 @@ import cn.dev33.satoken.stp.StpUtil;
 import io.github.atengk.boot.core.code.CommonResultCode;
 import io.github.atengk.boot.core.context.TenantContextHolder;
 import io.github.atengk.boot.core.model.Result;
+import io.github.atengk.boot.core.util.CryptoUtil;
+import io.github.atengk.boot.sample.satoken.dto.ChallengeTokenIssueDTO;
+import io.github.atengk.boot.sample.satoken.dto.ChallengeTokenVerifyDTO;
 import io.github.atengk.boot.sample.satoken.dto.LoginRequestDTO;
 import io.github.atengk.boot.sample.satoken.dto.OrderCreateDTO;
 import io.github.atengk.boot.sample.satoken.dto.TempTokenIssueDTO;
 import io.github.atengk.boot.sample.satoken.service.SaTokenSampleService;
+import io.github.atengk.boot.sample.satoken.vo.ChallengeTicketPayloadVO;
+import io.github.atengk.boot.sample.satoken.vo.ChallengeTokenInspectVO;
+import io.github.atengk.boot.sample.satoken.vo.ChallengeTokenIssueVO;
+import io.github.atengk.boot.sample.satoken.vo.ChallengeTokenVerifyVO;
 import io.github.atengk.boot.sample.satoken.vo.TempTokenTicketVO;
 import io.github.atengk.boot.sample.satoken.vo.TempTokenVO;
 import io.github.atengk.boot.sample.satoken.vo.TenantOrderVO;
 import io.github.atengk.boot.sample.satoken.vo.TokenPolicySnapshotVO;
 import io.github.atengk.boot.satoken.annotation.Anonymous;
+import io.github.atengk.boot.satoken.model.ChallengeFailureResult;
+import io.github.atengk.boot.satoken.model.ChallengeTokenSnapshot;
 import io.github.atengk.boot.satoken.model.LoginUser;
+import io.github.atengk.boot.satoken.util.ChallengeTokenHelper;
 import io.github.atengk.boot.satoken.util.LoginHelper;
 import io.github.atengk.boot.satoken.util.TempTokenHelper;
 import jakarta.validation.Valid;
@@ -50,6 +60,7 @@ import java.time.Duration;
 public class AuthSessionController {
 
     private final SaTokenSampleService sampleService;
+    private final ChallengeTokenHelper challengeTokenHelper;
 
     /**
      * 免鉴权健康探针接口（演示方法级 @Anonymous）
@@ -311,5 +322,133 @@ public class AuthSessionController {
         LoginHelper.checkLogin();
         TempTokenHelper.deleteTempToken(token);
         return Result.success();
+    }
+
+    /**
+     * 单次原子消费临时业务令牌（读取与销毁合并为原子步骤，防并发双花）
+     *
+     * @param token 待消费的临时业务令牌凭据
+     * @return 消费成功返回强类型载荷；不存在、已过期或已被并发消费时返回 401
+     */
+    @PostMapping("/temp-token/consume")
+    @Anonymous
+    public Result<TempTokenVO> consumeTempToken(
+            @NotBlank(message = "临时令牌不能为空") @RequestParam("token") String token) {
+        TempTokenTicketVO payload = TempTokenHelper.consumeTempToken(token, TempTokenTicketVO.class);
+        if (payload == null) {
+            return Result.fail(CommonResultCode.UNAUTHORIZED.getCode(), "临时业务令牌无效、已过期或已被消费");
+        }
+        return Result.success(TempTokenVO.builder()
+                .token(token.trim())
+                .ttlSeconds(0L)
+                .payload(payload)
+                .build());
+    }
+
+    /**
+     * 签发带最大试错上限的通用挑战令牌（支撑二次校验、一次性握手或换票场景）
+     *
+     * @param request 挑战令牌签发请求传输对象
+     * @return 生成的挑战令牌、上限次数及元数据
+     */
+    @PostMapping("/challenge-token/issue")
+    public Result<ChallengeTokenIssueVO> issueChallengeToken(@Valid @RequestBody ChallengeTokenIssueDTO request) {
+        LoginHelper.checkLogin();
+        int maxAttempts = (request.getMaxAttempts() != null && request.getMaxAttempts() > 0)
+                ? request.getMaxAttempts() : 3;
+        long ttlSeconds = (request.getTimeoutSeconds() != null && request.getTimeoutSeconds() > 0)
+                ? request.getTimeoutSeconds() : 300L;
+        ChallengeTicketPayloadVO payload = ChallengeTicketPayloadVO.builder()
+                .bizScene(request.getBizScene().trim())
+                .targetId(request.getTargetId().trim())
+                .expectedCode(request.getExpectedCode().trim())
+                .requesterId(LoginHelper.getUserId())
+                .build();
+        String token = challengeTokenHelper.create(
+                payload, maxAttempts, Duration.ofSeconds(ttlSeconds), request.getMetadata());
+        long remainingTtl = challengeTokenHelper.getRemainingTimeout(token);
+        return Result.success(ChallengeTokenIssueVO.builder()
+                .token(token)
+                .maxAttempts(maxAttempts)
+                .ttlSeconds(remainingTtl)
+                .metadata(challengeTokenHelper.getMetadata(token))
+                .build());
+    }
+
+    /**
+     * 只读探查通用挑战令牌状态与元数据（脱敏隐藏服务端期望核验码，不消耗试错次数）
+     *
+     * @param token 挑战令牌
+     * @return 脱敏后的挑战令牌状态快照
+     */
+    @GetMapping("/challenge-token/inspect")
+    @Anonymous
+    public Result<ChallengeTokenInspectVO> inspectChallengeToken(
+            @NotBlank(message = "挑战令牌不能为空") @RequestParam("token") String token) {
+        ChallengeTokenSnapshot<ChallengeTicketPayloadVO> snapshot =
+                challengeTokenHelper.inspect(token, ChallengeTicketPayloadVO.class);
+        if (snapshot == null || snapshot.payload() == null) {
+            return Result.fail(CommonResultCode.UNAUTHORIZED.getCode(), "挑战令牌无效、已过期或已销毁");
+        }
+        return Result.success(ChallengeTokenInspectVO.builder()
+                .token(token.trim())
+                .bizScene(snapshot.payload().getBizScene())
+                .targetId(snapshot.payload().getTargetId())
+                .maxAttempts(snapshot.maxAttempts())
+                .failedAttempts(snapshot.failedAttempts())
+                .remainingAttempts(snapshot.remainingAttempts())
+                .remainingTtlSeconds(snapshot.remainingTtlSeconds())
+                .metadata(snapshot.metadata())
+                .build());
+    }
+
+    /**
+     * 核验并消费通用挑战令牌（核验通过原子核销；核验失败原子累加试错计数，满上限立即自毁）
+     *
+     * @param request 挑战核验请求传输对象
+     * @return 核验消费或失败累加自毁状态视图
+     */
+    @PostMapping("/challenge-token/verify")
+    @Anonymous
+    public Result<ChallengeTokenVerifyVO> verifyChallengeToken(@Valid @RequestBody ChallengeTokenVerifyDTO request) {
+        String token = request.getToken().trim();
+        ChallengeTokenSnapshot<ChallengeTicketPayloadVO> current =
+                challengeTokenHelper.inspect(token, ChallengeTicketPayloadVO.class);
+        if (current == null || current.payload() == null) {
+            return Result.fail(CommonResultCode.UNAUTHORIZED.getCode(), "挑战令牌无效、已过期或已销毁");
+        }
+        String expectedCode = current.payload().getExpectedCode();
+        if (!CryptoUtil.constantTimeEquals(expectedCode, request.getSubmittedCode().trim())) {
+            ChallengeFailureResult failure = challengeTokenHelper.recordFailureAndConsumeIfExhausted(token);
+            return Result.success(ChallengeTokenVerifyVO.builder()
+                    .verified(false)
+                    .consumed(false)
+                    .failureStatus(failure.status().name())
+                    .failedAttempts(failure.failedAttempts())
+                    .maxAttempts(failure.maxAttempts())
+                    .remainingAttempts(failure.remainingAttempts())
+                    .destroyed(failure.destroyed())
+                    .bizScene(current.payload().getBizScene())
+                    .targetId(current.payload().getTargetId())
+                    .metadata(current.metadata())
+                    .build());
+        }
+        ChallengeTokenSnapshot<ChallengeTicketPayloadVO> consumed =
+                challengeTokenHelper.consumeSnapshotIfValid(token, ChallengeTicketPayloadVO.class);
+        if (consumed == null) {
+            return Result.fail(CommonResultCode.UNAUTHORIZED.getCode(), "挑战令牌已被并发消费或已失效");
+        }
+        return Result.success(ChallengeTokenVerifyVO.builder()
+                .verified(true)
+                .consumed(true)
+                .failureStatus(null)
+                .failedAttempts(consumed.failedAttempts())
+                .maxAttempts(consumed.maxAttempts())
+                .remainingAttempts(consumed.remainingAttempts())
+                .destroyed(true)
+                .bizScene(consumed.payload().getBizScene())
+                .targetId(consumed.payload().getTargetId())
+                .metadata(consumed.metadata())
+                .build());
     }
 }

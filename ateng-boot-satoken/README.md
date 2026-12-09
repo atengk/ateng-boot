@@ -11,7 +11,8 @@
 | **会话登录** | 强类型登录与端隔离 | `LoginHelper` | `enabled`<br>`token.timeout`<br>`token.active-timeout`<br>`token.is-concurrent`<br>`token.is-share`<br>`token.max-login-count`<br>`token.token-style` | `login(LoginUser)` / `login(loginType, LoginUser)` / `login(LoginUser, deviceType)` / `login(loginType, LoginUser, deviceType)` / `login(LoginUser, SaLoginParameter)` / `login(loginType, LoginUser, SaLoginParameter)`（自动嗅探固化 `loginIp`） | `LoginHelperTest` / `AuthSessionController` |
 | **会话注销** | 会话与设备注销 | `LoginHelper` | - | `logout([loginType])` / `logoutByTokenValue([loginType,] tokenValue)` / `logoutByDevice([loginType,] deviceType)` / `logoutByLoginId(loginId[, deviceType])` / `logoutByLoginType(loginType, loginId[, deviceType])` | `LoginHelperTest` / `AuthSessionController` |
 | **状态与续签** | 状态校验与有效期续期 | `LoginHelper` | `token.timeout`<br>`token.active-timeout` | `isLogin([loginType])` / `checkLogin([loginType])` / `getTokenValue([loginType])` / `getTokenValueByLoginId(loginId[, deviceType])` / `getTokenValueByLoginType(loginType, loginId[, deviceType])` / `getTokenTimeout([loginType])` / `getSessionTimeout([loginType])` / `getLoginDeviceType([loginType])` / `renewTimeout([loginType,] Duration)` / `renewTimeoutByToken([loginType,] tokenValue, Duration)` | `LoginHelperTest` / `SaTokenPropertiesTest` / `AuthSessionController` / `SampleSaTokenTokenPropertiesIntegrationTest` |
-| **短效凭据** | 强类型临时业务令牌 | `TempTokenHelper`<br>`LoginHelper` | - | `createTempToken(Object, Duration)` / `parseTempToken(String)` / `parseTempToken(String, Class<T>)` / `getTempTokenTimeout(String)` / `deleteTempToken(String)`（零 `@class` 纯 JSON） | `TempTokenHelperTest` / `AuthSessionController` |
+| **短效凭据** | 强类型临时业务令牌（含单次原子消费） | `TempTokenHelper`<br>`LoginHelper` | - | `createTempToken(Object, Duration)` / `parseTempToken(String)` / `parseTempToken(String, Class<T>)` / `consumeTempToken(String)` / `consumeTempToken(String, Class<T>)`（Redis Lua `GET+DEL` 或分段 `ReentrantLock` 原子阅后即焚，零 `@class` 纯 JSON） / `getTempTokenTimeout(String)` / `deleteTempToken(String)` | `TempTokenHelperTest` / `AuthSessionController` |
+| **挑战令牌** | 带试错上限自毁的通用挑战令牌 | `ChallengeTokenHelper`<br>`ChallengeTokenSnapshot<T>`<br>`ChallengeFailureResult`<br>`ChallengeFailureStatus` | `ateng.boot.redis.enabled` | `create(payload, maxAttempts, ttl[, metadata])` / `consume([token, Class<T>])` / `consumeIfValid(token, Class<T>)` / `consumeSnapshotIfValid(token, Class<T>)` / `recordFailureAndConsumeIfExhausted(token)`（Redis Lua 单键原子递增与满次数自毁，非 Redis 64 分段 `ReentrantLock` 有界内存回退） / `inspect(token, Class<T>)` / `getMetadata(token)` / `getRemainingTimeout(token)` / `delete(token)` | `ChallengeTokenHelperTest` / `AuthSessionController` / `SampleSaTokenIntegrationTest` |
 | **设备治理** | 踢人下线与同端顶替 | `LoginHelper` | `token.is-concurrent`<br>`token.is-share`<br>`token.max-login-count` | `kickout(loginId[, deviceType])` / `kickoutByLoginType(loginType, loginId[, deviceType])` / `kickoutByToken([loginType,] tokenValue)` / `kickoutDevice([loginType,] loginId, deviceType)` / `kickoutByDevice([loginType,] loginId, deviceType)` / `replaced(loginId[, deviceType])` / `replacedByLoginType(loginType, loginId[, deviceType])` | `LoginHelperOnlineUserTest` / `OnlineSessionController` |
 | **账号封禁** | 阶梯封禁与受限校验 | `LoginHelper`<br>`@SaCheckDisable` | - | `disable(loginId, [service,] Duration)` / `disableByLoginType(loginType, loginId, [service,] Duration)` / `untieDisable(loginId[, service])` / `untieDisableByLoginType(...)` / `isDisable(...)` / `isDisableByLoginType(...)` / `checkDisable(...)` / `checkDisableByLoginType(...)` / `getDisableTime(...)` / `getDisableTimeByLoginType(...)` | `LoginHelperTest` / `OnlineSessionController` |
 | **二级认证** | 敏感操作二次安全窗 | `LoginHelper`<br>`@SaCheckSafe` | - | `openSafe([service,] Duration)` / `openSafeByLoginType(...)` / `isSafe([service])` / `isSafeByLoginType(...)` / `checkSafe([service])` / `checkSafeByLoginType(...)` / `closeSafe([service])` / `closeSafeByLoginType(...)` | `LoginHelperTest` / `AccessControlController` |
@@ -337,6 +338,75 @@ public class AuthSessionController {
     }
 
     /**
+     * 单次原子消费临时业务令牌（读取与销毁合并为原子步骤，并发场景仅首次成功）
+     */
+    @PostMapping("/temp-token/consume")
+    @Anonymous
+    public Result<TempTokenVO> consumeTempToken(
+            @NotBlank(message = "临时令牌不能为空") @RequestParam("token") String token) {
+        TempTokenTicketVO payload = TempTokenHelper.consumeTempToken(token, TempTokenTicketVO.class);
+        if (payload == null) {
+            return Result.fail(CommonResultCode.UNAUTHORIZED.getCode(), "临时业务令牌无效、已过期或已被消费");
+        }
+        return Result.success(TempTokenVO.builder()
+                .token(token.trim())
+                .ttlSeconds(0L)
+                .payload(payload)
+                .build());
+    }
+
+    /**
+     * 签发并核验带最大试错上限的通用挑战令牌（支撑二次校验、一次性握手或换票）
+     */
+    @PostMapping("/challenge-token/issue")
+    public Result<ChallengeTokenIssueVO> issueChallengeToken(@Valid @RequestBody ChallengeTokenIssueDTO request) {
+        LoginHelper.checkLogin();
+        ChallengeTicketPayloadVO payload = ChallengeTicketPayloadVO.builder()
+                .bizScene(request.getBizScene().trim())
+                .targetId(request.getTargetId().trim())
+                .expectedCode(request.getExpectedCode().trim())
+                .requesterId(LoginHelper.getUserId())
+                .build();
+        String token = challengeTokenHelper.create(
+                payload, 3, Duration.ofSeconds(300L), request.getMetadata());
+        return Result.success(ChallengeTokenIssueVO.builder()
+                .token(token)
+                .maxAttempts(3)
+                .ttlSeconds(challengeTokenHelper.getRemainingTimeout(token))
+                .metadata(challengeTokenHelper.getMetadata(token))
+                .build());
+    }
+
+    @PostMapping("/challenge-token/verify")
+    @Anonymous
+    public Result<ChallengeTokenVerifyVO> verifyChallengeToken(@Valid @RequestBody ChallengeTokenVerifyDTO request) {
+        String token = request.getToken().trim();
+        ChallengeTokenSnapshot<ChallengeTicketPayloadVO> current =
+                challengeTokenHelper.inspect(token, ChallengeTicketPayloadVO.class);
+        if (current == null || current.payload() == null) {
+            return Result.fail(CommonResultCode.UNAUTHORIZED.getCode(), "挑战令牌无效、已过期或已销毁");
+        }
+        if (!CryptoUtil.constantTimeEquals(current.payload().getExpectedCode(), request.getSubmittedCode().trim())) {
+            ChallengeFailureResult failure = challengeTokenHelper.recordFailureAndConsumeIfExhausted(token);
+            return Result.success(ChallengeTokenVerifyVO.builder()
+                    .verified(false).consumed(false)
+                    .failureStatus(failure.status().name())
+                    .failedAttempts(failure.failedAttempts())
+                    .maxAttempts(failure.maxAttempts())
+                    .remainingAttempts(failure.remainingAttempts())
+                    .destroyed(failure.destroyed())
+                    .build());
+        }
+        ChallengeTokenSnapshot<ChallengeTicketPayloadVO> consumed =
+                challengeTokenHelper.consumeSnapshotIfValid(token, ChallengeTicketPayloadVO.class);
+        if (consumed == null) {
+            return Result.fail(CommonResultCode.UNAUTHORIZED.getCode(), "挑战令牌已被并发消费或已失效");
+        }
+        return Result.success(ChallengeTokenVerifyVO.builder()
+                .verified(true).consumed(true).destroyed(true).build());
+    }
+
+    /**
      * 指定设备端注销 / 当前会话注销
      */
     @PostMapping("/logout-device")
@@ -390,7 +460,7 @@ public class AuthSessionController {
 }
 ```
 
-> 补充门面：`LoginHelper` 同时提供按指定 Token 续期方法 `renewTimeoutByToken(tokenValue, Duration)` 及 `renewTimeoutByToken(loginType, tokenValue, Duration)`，以及 `TempTokenHelper` 全量静态委托入口。
+> 补充门面：`LoginHelper` 同时提供按指定 Token 续期方法 `renewTimeoutByToken(tokenValue, Duration)` 及 `renewTimeoutByToken(loginType, tokenValue, Duration)`，以及 `TempTokenHelper` 全量静态委托入口（含原子消费 `consumeTempToken`）；`ChallengeTokenHelper` 通过 `@ConditionalOnMissingBean` 自动装配，在 Redis 环境下依托单键 Hash + Lua 原子保障并发消费仅一次成功与试错满 `maxAttempts` 立即自毁，无 Redis 时自动降级为 64 分段 `ReentrantLock` + 有界本地内存防 OOM 容器。
 
 ---
 

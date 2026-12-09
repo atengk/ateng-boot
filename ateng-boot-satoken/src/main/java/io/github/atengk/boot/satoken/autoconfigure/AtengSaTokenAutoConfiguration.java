@@ -38,6 +38,7 @@ import io.github.atengk.boot.satoken.spi.SaTokenWhitelistProvider;
 import io.github.atengk.boot.satoken.spi.TenantHeaderSwitchValidator;
 import io.github.atengk.boot.satoken.stp.DefaultStpInterface;
 import io.github.atengk.boot.satoken.strategy.SaTokenAnnotationAutoRouteRegistrar;
+import io.github.atengk.boot.satoken.util.ChallengeTokenHelper;
 import io.github.atengk.boot.satoken.util.LoginHelper;
 import java.time.Duration;
 import java.util.List;
@@ -589,6 +590,24 @@ public class AtengSaTokenAutoConfiguration implements SmartInitializingSingleton
             return new LoginFailureLockService(null, properties);
         }
         return new LoginFailureLockService(redisTemplateProvider, properties);
+    }
+
+    /**
+     * 注册通用带试错上限的挑战令牌原语门面
+     *
+     * @param environment           Spring 环境配置
+     * @param redisTemplateProvider RedisTemplate 可选提供者
+     * @return ChallengeTokenHelper 实例
+     */
+    @Bean
+    @ConditionalOnMissingBean
+    public ChallengeTokenHelper challengeTokenHelper(
+            Environment environment,
+            ObjectProvider<StringRedisTemplate> redisTemplateProvider) {
+        if (!isRedisEnabled(environment)) {
+            return new ChallengeTokenHelper();
+        }
+        return new ChallengeTokenHelper(redisTemplateProvider);
     }
 
     /**

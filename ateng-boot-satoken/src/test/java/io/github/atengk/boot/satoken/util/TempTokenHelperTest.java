@@ -1,18 +1,35 @@
 package io.github.atengk.boot.satoken.util;
 
+import cn.dev33.satoken.SaManager;
+import cn.dev33.satoken.dao.SaTokenDao;
 import cn.dev33.satoken.temp.SaTempUtil;
+import io.github.atengk.boot.core.concurrent.NamedThreadFactory;
 import io.github.atengk.boot.core.exception.BusinessException;
+import io.github.atengk.boot.satoken.dao.SaTokenRedisDao;
 import lombok.AllArgsConstructor;
 import lombok.Data;
 import lombok.NoArgsConstructor;
 import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.data.redis.core.ValueOperations;
+import org.springframework.data.redis.core.script.RedisScript;
 
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Future;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -28,6 +45,12 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 class TempTokenHelperTest {
 
     private final List<String> createdTokens = new ArrayList<>();
+    private SaTokenDao originalDao;
+
+    @BeforeEach
+    void setUp() {
+        originalDao = SaManager.getSaTokenDao();
+    }
 
     @Data
     @NoArgsConstructor
@@ -47,6 +70,10 @@ class TempTokenHelperTest {
             }
         }
         createdTokens.clear();
+        TempTokenHelper.resetRedisConsumeAdapter();
+        if (originalDao != null) {
+            SaManager.setSaTokenDao(originalDao);
+        }
     }
 
     @Test
@@ -148,5 +175,158 @@ class TempTokenHelperTest {
                 .isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> TempTokenHelper.deleteTempToken("  "))
                 .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> TempTokenHelper.consumeTempToken(null))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> TempTokenHelper.consumeTempToken("  "))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
+    @DisplayName("5. 单次原子消费：首次消费返回载荷并销毁，二次消费返回 null 且空类型校验不误删令牌")
+    void testAtomicConsumeSingleThreadAndValidationGuard() {
+        String strToken = TempTokenHelper.createTempToken("once-secret-payload", Duration.ofMinutes(5));
+        createdTokens.add(strToken);
+
+        // 入参 clazz 为 null 时先 Fail-Fast，不得误销毁有效令牌
+        assertThatThrownBy(() -> TempTokenHelper.consumeTempToken(strToken, null))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThat(TempTokenHelper.parseTempToken(strToken)).isEqualTo("once-secret-payload");
+
+        assertThat(TempTokenHelper.consumeTempToken(strToken)).isEqualTo("once-secret-payload");
+        assertThat(TempTokenHelper.consumeTempToken(strToken)).isNull();
+        assertThat(TempTokenHelper.parseTempToken(strToken)).isNull();
+
+        FileDownloadTicket ticket = new FileDownloadTicket("FILE-77", "user-77", "合同.pdf");
+        String pojoToken = LoginHelper.createTempToken(ticket, Duration.ofMinutes(5));
+        createdTokens.add(pojoToken);
+
+        FileDownloadTicket consumed = LoginHelper.consumeTempToken(pojoToken, FileDownloadTicket.class);
+        assertThat(consumed).isNotNull();
+        assertThat(consumed.getFileId()).isEqualTo("FILE-77");
+        assertThat(LoginHelper.consumeTempToken(pojoToken, FileDownloadTicket.class)).isNull();
+    }
+
+    @Test
+    @DisplayName("6. 100 线程并发争抢消费同一个临时令牌：严格仅 1 次成功、其余 99 次返回 null")
+    void testConcurrentConsumeOnlySucceedsOnce() throws Exception {
+        FileDownloadTicket ticket = new FileDownloadTicket("FILE-RACE", "user-race", "竞态测试.pdf");
+        String token = TempTokenHelper.createTempToken(ticket, Duration.ofMinutes(5));
+        createdTokens.add(token);
+
+        int threads = 100;
+        AtomicInteger successCount = new AtomicInteger();
+        AtomicInteger nullCount = new AtomicInteger();
+        runConcurrentRace(threads, () -> {
+            FileDownloadTicket result = TempTokenHelper.consumeTempToken(token, FileDownloadTicket.class);
+            if (result != null) {
+                assertThat(result.getFileId()).isEqualTo("FILE-RACE");
+                successCount.incrementAndGet();
+            } else {
+                nullCount.incrementAndGet();
+            }
+        });
+
+        assertThat(successCount.get()).isEqualTo(1);
+        assertThat(nullCount.get()).isEqualTo(99);
+        assertThat(TempTokenHelper.parseTempToken(token)).isNull();
+    }
+
+    @Test
+    @DisplayName("7. Redis Lua 模式：SaTokenRedisDao 下 100 线程并发消费经 Lua GET+DEL 仅 1 次成功")
+    void testRedisLuaConcurrentConsume() throws Exception {
+        Map<String, String> redisKv = new ConcurrentHashMap<>();
+        StringRedisTemplate stubRedis = new InMemoryLuaTempTokenRedisTemplate(redisKv);
+        SaManager.setSaTokenDao(new SaTokenRedisDao(stubRedis));
+
+        FileDownloadTicket ticket = new FileDownloadTicket("FILE-LUA-01", "user-lua", "分布式票据.pdf");
+        String token = TempTokenHelper.createTempToken(ticket, Duration.ofMinutes(5));
+        createdTokens.add(token);
+
+        int threads = 100;
+        AtomicInteger successCount = new AtomicInteger();
+        AtomicInteger nullCount = new AtomicInteger();
+        runConcurrentRace(threads, () -> {
+            FileDownloadTicket result = TempTokenHelper.consumeTempToken(token, FileDownloadTicket.class);
+            if (result != null) {
+                assertThat(result.getFileId()).isEqualTo("FILE-LUA-01");
+                assertThat(result.getRequesterId()).isEqualTo("user-lua");
+                successCount.incrementAndGet();
+            } else {
+                nullCount.incrementAndGet();
+            }
+        });
+
+        assertThat(successCount.get()).isEqualTo(1);
+        assertThat(nullCount.get()).isEqualTo(99);
+        assertThat(redisKv).isEmpty();
+    }
+
+    private static void runConcurrentRace(int threads, Runnable task) throws Exception {
+        ExecutorService executor = new ThreadPoolExecutor(
+                threads, threads, 0L, TimeUnit.MILLISECONDS,
+                new LinkedBlockingQueue<>(), new NamedThreadFactory("temp-token-race-"));
+        CountDownLatch ready = new CountDownLatch(threads);
+        CountDownLatch start = new CountDownLatch(1);
+        List<Future<?>> futures = new ArrayList<>(threads);
+        try {
+            for (int i = 0; i < threads; i++) {
+                futures.add(executor.submit(() -> {
+                    ready.countDown();
+                    try {
+                        start.await();
+                    } catch (InterruptedException ex) {
+                        Thread.currentThread().interrupt();
+                        throw new IllegalStateException(ex);
+                    }
+                    task.run();
+                }));
+            }
+            ready.await(10, TimeUnit.SECONDS);
+            start.countDown();
+            for (Future<?> future : futures) {
+                future.get(15, TimeUnit.SECONDS);
+            }
+        } finally {
+            executor.shutdownNow();
+        }
+    }
+
+    private static final class InMemoryLuaTempTokenRedisTemplate extends StringRedisTemplate {
+        private final Map<String, String> kv;
+        private final ValueOperations<String, String> ops;
+
+        private InMemoryLuaTempTokenRedisTemplate(Map<String, String> kv) {
+            this.kv = kv;
+            this.ops = (ValueOperations<String, String>) java.lang.reflect.Proxy.newProxyInstance(
+                    ValueOperations.class.getClassLoader(),
+                    new Class<?>[]{ValueOperations.class},
+                    (proxy, method, args) -> {
+                        if ("get".equals(method.getName())) {
+                            return kv.get(String.valueOf(args[0]));
+                        }
+                        if ("set".equals(method.getName())) {
+                            kv.put(String.valueOf(args[0]), String.valueOf(args[1]));
+                            return null;
+                        }
+                        return null;
+                    });
+        }
+
+        @Override
+        public ValueOperations<String, String> opsForValue() {
+            return ops;
+        }
+
+        @Override
+        public Boolean delete(String key) {
+            return kv.remove(key) != null;
+        }
+
+        @Override
+        public <T> T execute(RedisScript<T> script, List<String> keys, Object... args) {
+            assertThat(script.getScriptAsString()).contains("GET").contains("DEL");
+            String removed = kv.remove(keys.get(0));
+            return removed == null ? null : script.getResultType().cast(removed);
+        }
     }
 }
