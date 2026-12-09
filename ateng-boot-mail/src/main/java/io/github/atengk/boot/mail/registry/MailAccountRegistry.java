@@ -252,12 +252,10 @@ public class MailAccountRegistry {
             MailAccount managed = entry.account();
             if (managed != null && managed.getSender() != null) {
                 String fingerprint = managed.toFingerprint();
-                // 同步刷新底层指纹 LRU 访问序，防止热点账号仅靠名称查询时被提前逐出
+                // 同步刷新或补齐底层指纹 LRU 条目，防止共享指纹早期条目过期后误删仍处于存活期的兄弟别名
                 CachedDynamicAccount fpEntry = dynamicAccountLruCache.get(fingerprint);
-                if (fpEntry != null && isExpired(fpEntry, now, ttlMillis)) {
-                    dynamicAccountByNameCache.remove(name);
-                    dynamicAccountLruCache.remove(fingerprint);
-                    return null;
+                if (fpEntry == null || isExpired(fpEntry, now, ttlMillis)) {
+                    dynamicAccountLruCache.put(fingerprint, new CachedDynamicAccount(managed, entry.cachedAtMillis()));
                 }
             }
             return managed;
@@ -286,6 +284,8 @@ public class MailAccountRegistry {
      */
     public MailAccount getOrCreateDynamic(String accountName, MailAccount dynamicAccount, MailProperties globalProps) {
         Objects.requireNonNull(dynamicAccount, "dynamicAccount must not be null");
+        boolean hasExplicitName = (accountName != null && !accountName.isBlank())
+                || (dynamicAccount.getName() != null && !dynamicAccount.getName().isBlank());
         String effectiveName = (accountName != null && !accountName.isBlank())
                 ? accountName
                 : (dynamicAccount.getName() != null && !dynamicAccount.getName().isBlank() ? dynamicAccount.getName() : "dynamic");
@@ -315,6 +315,8 @@ public class MailAccountRegistry {
                 if (cached != null && !isExpired(cached, now, ttlMillis)
                         && cached.account() != null && cached.account().getSender() != null) {
                     managed = copyWithSender(dynamicAccount, cached.account().getSender());
+                    // 延续共享物理 Sender 的指纹缓存租期，确保新近注册的别名不被早期别名时间戳连带过期
+                    dynamicAccountLruCache.put(fingerprint, new CachedDynamicAccount(cached.account(), now));
                 } else {
                     if (cached != null) {
                         dynamicAccountLruCache.remove(fingerprint);
@@ -328,7 +330,7 @@ public class MailAccountRegistry {
             CachedDynamicAccount previousByName = dynamicAccountByNameCache.get(effectiveName);
             String newFingerprint = managed.toFingerprint();
             dynamicAccountByNameCache.put(effectiveName, new CachedDynamicAccount(managed, now));
-            if (previousByName != null && previousByName.account() != null) {
+            if (hasExplicitName && previousByName != null && previousByName.account() != null) {
                 String oldFingerprint = previousByName.account().toFingerprint();
                 if (!Objects.equals(oldFingerprint, newFingerprint)) {
                     cleanupOrphanOrExpiredFingerprintLocked(oldFingerprint, now, ttlMillis);

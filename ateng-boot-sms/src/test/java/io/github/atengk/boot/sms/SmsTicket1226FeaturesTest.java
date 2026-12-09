@@ -54,6 +54,7 @@ import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
@@ -458,8 +459,8 @@ class SmsTicket1226FeaturesTest {
         when(redisTemplate.execute(any(), anyList(), any(), any())).thenAnswer(invocation -> {
             List<String> keys = invocation.getArgument(1);
             String key = keys.get(0);
-            long count = Long.parseLong(String.valueOf(invocation.getArgument(2)));
-            long quota = Long.parseLong(String.valueOf(invocation.getArgument(3)));
+            long count = Long.parseLong(String.valueOf(invocation.<Object>getArgument(2)));
+            long quota = Long.parseLong(String.valueOf(invocation.<Object>getArgument(3)));
             long current = store.containsKey(key) ? Long.parseLong(store.get(key)) : 0L;
             if (quota > 0 && current + count > quota) {
                 return -1L;
@@ -503,7 +504,7 @@ class SmsTicket1226FeaturesTest {
         assertEquals(2L, breaker.getCurrentDailyCount());
 
         // 验证 Redis 通信异常 Fail-Open 降级放行不阻塞主发信链路
-        when(redisTemplate.execute(any(), anyList(), any(), any())).thenThrow(new RuntimeException("Redis down"));
+        doThrow(new RuntimeException("Redis down")).when(redisTemplate).execute(any(), anyList(), any(), any());
         assertTrue(breaker.tryAcquire("tenant-fail-open", 1L));
         verify(redisTemplate, times(1)).delete("ateng:sms:guard:budget:tenant-alpha:2026-12-09");
         ArgumentCaptor<List<String>> keysCaptor = ArgumentCaptor.forClass(List.class);
@@ -523,8 +524,8 @@ class SmsTicket1226FeaturesTest {
         when(redisTemplate.execute(any(), anyList(), any(), any())).thenAnswer(invocation -> {
             List<String> keys = invocation.getArgument(1);
             String key = keys.get(0);
-            long count = Long.parseLong(String.valueOf(invocation.getArgument(2)));
-            long quota = Long.parseLong(String.valueOf(invocation.getArgument(3)));
+            long count = Long.parseLong(String.valueOf(invocation.<Object>getArgument(2)));
+            long quota = Long.parseLong(String.valueOf(invocation.<Object>getArgument(3)));
             luaAtomicLock.lock();
             try {
                 long current = store.getOrDefault(key, 0L);

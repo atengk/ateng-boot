@@ -92,8 +92,13 @@ class Base32UtilTest {
     @DisplayName("大小写不敏感、空白与连字符容错及严格模式控制")
     void shouldHandleWhitespaceHyphenAndStrictMode() {
         // 小写与混合连字符/空白容错解码
-        byte[] decoded = Base32Util.decode("  jbsw-y3dp\nehpk 3pxp  ");
-        assertThat(new String(decoded, StandardCharsets.UTF_8)).isEqualTo("Hello!");
+        assertThat(new String(Base32Util.decode("  jbsw-y3dp\nee======  "), StandardCharsets.UTF_8))
+                .isEqualTo("Hello!");
+        byte[] binaryDecoded = Base32Util.decode("  jbsw-y3dp\nehpk 3pxp  ");
+        assertThat(binaryDecoded).containsExactly(
+                'H', 'e', 'l', 'l', 'o', '!',
+                (byte) 0xDE, (byte) 0xAD, (byte) 0xBE, (byte) 0xEF
+        );
 
         String lowerPadded = "mzxw6ytboi======";
         assertThat(Base32Util.decodeToUtf8(lowerPadded)).isEqualTo("foobar");

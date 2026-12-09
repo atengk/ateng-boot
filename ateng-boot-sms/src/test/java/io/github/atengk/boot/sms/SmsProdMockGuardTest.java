@@ -118,14 +118,19 @@ class SmsProdMockGuardTest {
     void shouldStartWithPureDatabaseChannelProviderInProdWhenSandboxDisabled() {
         contextRunner
                 .withPropertyValues("spring.profiles.active=prod")
-                .withBean(SmsChannelProvider.class, () -> channelName -> SmsChannel.builder()
-                        .name(channelName)
-                        .supplier(SmsSupplier.ALIYUN)
-                        .accessKeyId("AK")
-                        .accessKeySecret("SK")
-                        .signName("测试签名")
-                        .defaultTemplateId("SMS_DB_001")
-                        .build())
+                .withBean(SmsChannelProvider.class, () -> channelName -> {
+                    if (!"tenant-db-1".equals(channelName)) {
+                        return null;
+                    }
+                    return SmsChannel.builder()
+                            .name(channelName)
+                            .supplier(SmsSupplier.ALIYUN)
+                            .accessKeyId("AK")
+                            .accessKeySecret("SK")
+                            .signName("测试签名")
+                            .defaultTemplateId("SMS_DB_001")
+                            .build();
+                })
                 .run(context -> {
                     assertThat(context).hasNotFailed();
                     assertThat(context).doesNotHaveBean(MockSmsProvider.class);

@@ -129,11 +129,12 @@ class MailDynamicCacheTtlAndClusterEvictTest {
         MailAccount managedB = registry.getOrCreateDynamic("alias-b", aliasB, props);
         assertThat(managedB.getSender()).isSameAs(managedA.getSender());
 
-        // +5 分钟（alias-a 经过 11m 过期，alias-b 仅经过 5m 未过期），alias-b 继续存活
+        // +5 分钟（alias-a 经过 11m 过期，alias-b 仅经过 5m 未过期），先查 alias-b 再查 alias-a 仍互不误删
         clock.advance(Duration.ofMinutes(5));
-        assertThat(registry.getDynamic("alias-a")).isNull();
         assertThat(registry.getDynamic("alias-b")).isNotNull();
         assertThat(registry.getDynamic("alias-b").getSender()).isSameAs(managedB.getSender());
+        assertThat(registry.getDynamic("alias-a")).isNull();
+        assertThat(registry.getDynamic("alias-b")).isNotNull();
 
         // 验证 TTL=0 表示不按时长过期
         MailProperties zeroTtlProps = new MailProperties();

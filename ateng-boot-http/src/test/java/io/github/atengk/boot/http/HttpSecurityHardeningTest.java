@@ -71,7 +71,7 @@ class HttpSecurityHardeningTest {
     @BeforeEach
     void setUp() throws IOException {
         server = new MockWebServer();
-        server.start();
+        server.start(InetAddress.getLoopbackAddress(), 0);
         String raw = server.url("/").toString();
         baseUrl = raw.endsWith("/") ? raw.substring(0, raw.length() - 1) : raw;
     }
