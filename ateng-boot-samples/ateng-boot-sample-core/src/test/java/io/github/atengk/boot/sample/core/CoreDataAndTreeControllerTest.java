@@ -17,9 +17,11 @@ import java.time.LocalDate;
 import java.util.Collections;
 import java.util.List;
 
+import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.hasLength;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.is;
+import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.notNullValue;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
@@ -257,6 +259,58 @@ class CoreDataAndTreeControllerTest {
                 """;
 
         mockMvc.perform(post("/sample/core/data/json-and-bean")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(invalidJson))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code", is(400)))
+                .andExpect(jsonPath("$.success", is(false)));
+    }
+
+    @Test
+    @DisplayName("POST /sample/core/data/template-render - 零依赖防注入模板渲染与多通道转义验证")
+    void testTemplateRender_Success() throws Exception {
+        String jsonBody = """
+                {
+                  "template": "<p>您好 ${userName}，订单 ${orderNo} 状态：${status}</p>",
+                  "variables": {
+                    "userName": "<b>张三</b>",
+                    "orderNo": "ORD-20261209-01"
+                  },
+                  "channelMode": "HTML",
+                  "missingStrategy": "KEEP"
+                }
+                """;
+
+        mockMvc.perform(post("/sample/core/data/template-render")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(jsonBody))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code", is(200)))
+                .andExpect(jsonPath("$.success", is(true)))
+                .andExpect(jsonPath("$.data.extractedVariables", hasSize(3)))
+                .andExpect(jsonPath("$.data.renderedContent",
+                        is("<p>您好 &lt;b&gt;张三&lt;/b&gt;，订单 ORD-20261209-01 状态：${status}</p>")))
+                .andExpect(jsonPath("$.data.htmlSafeDemo",
+                        is("<p>用户：&lt;script&gt;alert(&#39;xss&#39;)&lt;/script&gt;</p>")))
+                .andExpect(jsonPath("$.data.markdownSafeDemo", not(containsString("@all"))))
+                .andExpect(jsonPath("$.data.markdownSafeDemo", not(containsString("javascript:"))))
+                .andExpect(jsonPath("$.data.smsSafeDemo", is("【阿腾科技】验证码（123456） 请勿泄露")))
+                .andExpect(jsonPath("$.data.crlfInjectionBlocked", is(true)))
+                .andExpect(jsonPath("$.data.dotReflectionBlocked", is(true)))
+                .andExpect(jsonPath("$.data.rawOutputDirectiveBlocked", is(true)));
+    }
+
+    @Test
+    @DisplayName("POST /sample/core/data/template-render - 空模板内容触发 JSR-303 校验拦截")
+    void testTemplateRender_ValidationFail() throws Exception {
+        String invalidJson = """
+                {
+                  "template": "",
+                  "variables": {}
+                }
+                """;
+
+        mockMvc.perform(post("/sample/core/data/template-render")
                         .contentType(MediaType.APPLICATION_JSON)
                         .content(invalidJson))
                 .andExpect(status().isOk())

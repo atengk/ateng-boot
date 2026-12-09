@@ -4,11 +4,13 @@ import io.github.atengk.boot.core.model.Result;
 import io.github.atengk.boot.sample.core.dto.BatchAndCacheRequest;
 import io.github.atengk.boot.sample.core.dto.JsonAndBeanRequest;
 import io.github.atengk.boot.sample.core.dto.SpelAndPrimitivesRequest;
+import io.github.atengk.boot.sample.core.dto.TemplateRenderRequest;
 import io.github.atengk.boot.sample.core.service.CoreDataProcessingScenarioService;
 import io.github.atengk.boot.sample.core.vo.BatchAndCacheVO;
 import io.github.atengk.boot.sample.core.vo.CategoryTreeVO;
 import io.github.atengk.boot.sample.core.vo.JsonAndBeanVO;
 import io.github.atengk.boot.sample.core.vo.SpelAndPrimitivesVO;
+import io.github.atengk.boot.sample.core.vo.TemplateRenderVO;
 import jakarta.validation.Valid;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -101,5 +103,18 @@ public class CoreDataAndTreeController {
         log.info("接收 JsonAndBean 二进制载荷解析请求: userCount={}, metadataKeys={}",
                 request.getUsers().size(), request.getMetadata().keySet());
         return Result.success(dataProcessingService.processJsonAndBeanScenario(request));
+    }
+
+    /**
+     * 5. 零依赖防注入占位符模板渲染与多通道安全转义演示端点
+     *
+     * @param request 模板渲染请求对象
+     * @return 变量提取、安全渲染结果及注入拦截状态视图
+     */
+    @PostMapping("/template-render")
+    public Result<TemplateRenderVO> renderTemplate(@RequestBody @Valid TemplateRenderRequest request) {
+        log.info("接收防注入模板渲染请求: channelMode={}, missingStrategy={}",
+                request.getChannelMode(), request.getMissingStrategy());
+        return Result.success(dataProcessingService.processTemplateRenderScenario(request));
     }
 }

@@ -397,4 +397,35 @@ class CoreSystemAndAuditControllerTest {
                 .andExpect(jsonPath("$.data.springBootVersion", is("3.3.13")))
                 .andExpect(jsonPath("$.data.jacksonVersion", notNullValue()));
     }
+
+    @Test
+    @DisplayName("测试 NetUtil 出站 SSRF 内网、云元数据、IPv4-mapped IPv6 与公网判定端点")
+    void testCheckSsrfAddress_Success() throws Exception {
+        // 1. 默认云元数据地址 169.254.169.254 -> 拦截
+        mockMvc.perform(get("/sample/core/system/ssrf-address-check"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code", is(200)))
+                .andExpect(jsonPath("$.success", is(true)))
+                .andExpect(jsonPath("$.data.targetAddress", is("169.254.169.254")))
+                .andExpect(jsonPath("$.data.internalOrReserved", is(true)))
+                .andExpect(jsonPath("$.data.publicAddress", is(false)))
+                .andExpect(jsonPath("$.data.probeMatrix['::ffff:127.0.0.1']", is(true)))
+                .andExpect(jsonPath("$.data.probeMatrix['8.8.8.8']", is(false)));
+
+        // 2. IPv4-mapped IPv6 回环映射地址 -> 拦截
+        mockMvc.perform(get("/sample/core/system/ssrf-address-check")
+                        .param("address", "::ffff:127.0.0.1"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code", is(200)))
+                .andExpect(jsonPath("$.data.internalOrReserved", is(true)))
+                .andExpect(jsonPath("$.data.publicAddress", is(false)));
+
+        // 3. 公网单播地址 -> 放行
+        mockMvc.perform(get("/sample/core/system/ssrf-address-check")
+                        .param("address", "8.8.8.8"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code", is(200)))
+                .andExpect(jsonPath("$.data.internalOrReserved", is(false)))
+                .andExpect(jsonPath("$.data.publicAddress", is(true)));
+    }
 }

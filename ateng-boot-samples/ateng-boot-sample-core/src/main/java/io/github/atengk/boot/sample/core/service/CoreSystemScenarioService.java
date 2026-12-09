@@ -29,6 +29,7 @@ import io.github.atengk.boot.sample.core.vo.AuditAndDiagnoseVO;
 import io.github.atengk.boot.sample.core.vo.FrameworkVersionVO;
 import io.github.atengk.boot.sample.core.vo.SlowAlertAndFileVO;
 import io.github.atengk.boot.sample.core.vo.SlowAlertSampleVO;
+import io.github.atengk.boot.sample.core.vo.SsrfAddressCheckVO;
 import io.github.atengk.boot.sample.core.vo.SystemBaselineAndNetVO;
 import lombok.RequiredArgsConstructor;
 import org.slf4j.Logger;
@@ -46,6 +47,7 @@ import java.nio.file.Path;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
@@ -398,6 +400,41 @@ public class CoreSystemScenarioService {
                         "com.fasterxml.jackson.core",
                         "jackson-databind",
                         VersionUtil.UNKNOWN_VERSION))
+                .build();
+    }
+
+    /**
+     * 校验出站 Webhook / 外呼目标 IP 地址是否命中 SSRF 内网或保留地址段
+     *
+     * @param address 待判定目标 IP 地址字面量
+     * @return SSRF 地址判定结果与典型高危网段探针矩阵视图
+     */
+    public SsrfAddressCheckVO checkSsrfAddress(String address) {
+        String target = address != null ? address.trim() : "";
+        boolean internalOrReserved = NetUtil.isInternalOrReservedAddress(target);
+        boolean publicAddress = NetUtil.isPublicAddress(target);
+
+        Map<String, Boolean> probeMatrix = new LinkedHashMap<>();
+        probeMatrix.put("127.0.0.1", NetUtil.isInternalOrReservedAddress("127.0.0.1"));
+        probeMatrix.put("10.0.0.1", NetUtil.isInternalOrReservedAddress("10.0.0.1"));
+        probeMatrix.put("172.16.0.1", NetUtil.isInternalOrReservedAddress("172.16.0.1"));
+        probeMatrix.put("192.168.1.1", NetUtil.isInternalOrReservedAddress("192.168.1.1"));
+        probeMatrix.put("169.254.169.254", NetUtil.isInternalOrReservedAddress("169.254.169.254"));
+        probeMatrix.put("100.64.0.1", NetUtil.isInternalOrReservedAddress("100.64.0.1"));
+        probeMatrix.put("fc00::1", NetUtil.isInternalOrReservedAddress("fc00::1"));
+        probeMatrix.put("fe80::1", NetUtil.isInternalOrReservedAddress("fe80::1"));
+        probeMatrix.put("::ffff:127.0.0.1", NetUtil.isInternalOrReservedAddress("::ffff:127.0.0.1"));
+        probeMatrix.put("8.8.8.8", NetUtil.isInternalOrReservedAddress("8.8.8.8"));
+        probeMatrix.put("2001:4860:4860::8888", NetUtil.isInternalOrReservedAddress("2001:4860:4860::8888"));
+
+        log.info("SSRF 地址安全判定完成: target={}, internalOrReserved={}, publicAddress={}",
+                target, internalOrReserved, publicAddress);
+
+        return SsrfAddressCheckVO.builder()
+                .targetAddress(target)
+                .internalOrReserved(internalOrReserved)
+                .publicAddress(publicAddress)
+                .probeMatrix(probeMatrix)
                 .build();
     }
 }

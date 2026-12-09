@@ -290,7 +290,7 @@ _Avoid_: WindowLimiter, SlidingCounter, RateLimiterUtil
 _Avoid_: TimeWatcher, CostTimer, ProfilerUtil
 
 **NetUtil**:
-网络与内网通信地址识别通用工具类，提供多物理网卡内网非回环 IPv4 智能探测、本地空闲端口安全校验与远程服务端口连通性探针。
+网络与内网通信地址识别通用工具类，提供多物理网卡内网非回环 IPv4 智能探测、本地空闲端口安全校验、远程服务端口连通性探针及零 DNS 阻塞的 SSRF 内网/保留地址段判定（`isInternalOrReservedAddress` / `isPublicAddress`，全覆盖 IPv4/IPv6/CGNAT/ULA/Benchmark 与 IPv4-mapped/NAT64/6to4 内嵌校验）。
 _Avoid_: NetworkUtil, IpUtil, PortUtil
 
 **ConvertUtil**:
@@ -508,6 +508,14 @@ _Avoid_: KdfUtil, KeyDeriveUtil, KeyDerivationUtil, HkdfHelper
 **VersionUtil**:
 纯 JDK 原生框架与构件版本号解析门面，采用“Maven 精确坐标元数据（`pom.properties`）优先、JAR 清单 `Implementation-Version` 回退”双级策略安全解析构件真实版本，并统一提供 `UNKNOWN_VERSION` 占位常量与防路径穿越坐标校验。
 _Avoid_: AppVersionUtil, FrameworkVersionHelper, ManifestVersionUtil, PomVersionUtil
+
+**Base32Util**:
+纯 JDK 17 原生 RFC 4648 Base32 编解码工具类，支持标准填充与无填充（`encodeWithoutPadding`）、大小写不敏感与空白/连字符容错解码，以及非法字符、错误填充与 RFC 4648 §3.5 非零尾位严格 Fail-Fast 校验，面向 TOTP 多因素认证密钥编码场景。
+_Avoid_: Base32Codec, Base32Helper, TotpBase32Util
+
+**TemplateRenderUtil**:
+纯 JDK 17 零外部依赖防注入占位符模板渲染门面，提供单趟线性扁平 `${var}` 替换与有序变量提取（`extractVariables`），严格禁止 `.` 路径反射与 `$!{}` 默认裸输出，支持 `STRICT`/`EMPTY`/`KEEP` 缺失策略与 `PLAIN_TEXT`/`EMAIL_HEADER`/`HTML`/`MARKDOWN`/`SMS` 五大分通道安全转义预设（`ChannelEscapeMode`、`MissingVariableStrategy`、`RenderOptions`）。
+_Avoid_: StringTemplateUtil, PlaceholderRenderUtil, SafeTemplateRenderer, TemplateEngineUtil
 
 
 

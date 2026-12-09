@@ -14,6 +14,7 @@ import io.github.atengk.boot.sample.core.vo.AuditAndDiagnoseVO;
 import io.github.atengk.boot.sample.core.vo.FrameworkVersionVO;
 import io.github.atengk.boot.sample.core.vo.SlowAlertAndFileVO;
 import io.github.atengk.boot.sample.core.vo.SlowAlertSampleVO;
+import io.github.atengk.boot.sample.core.vo.SsrfAddressCheckVO;
 import io.github.atengk.boot.sample.core.vo.SystemBaselineAndNetVO;
 import jakarta.validation.Valid;
 import lombok.RequiredArgsConstructor;
@@ -130,5 +131,17 @@ public class CoreSystemAndAuditController {
     @GetMapping("/framework-version")
     public Result<FrameworkVersionVO> getFrameworkVersion() {
         return Result.success(systemScenarioService.getFrameworkVersionInfo());
+    }
+
+    /**
+     * 外呼 Webhook / HTTP 客户端目标 IP SSRF 内网与保留地址段判定端点
+     *
+     * @param address 待判定的 IPv4 / IPv6 / IPv4-mapped IPv6 地址（默认云元数据地址 169.254.169.254）
+     * @return SSRF 安全判定结果与探针矩阵视图
+     */
+    @GetMapping("/ssrf-address-check")
+    public Result<SsrfAddressCheckVO> checkSsrfAddress(
+            @RequestParam(required = false, defaultValue = "169.254.169.254") String address) {
+        return Result.success(systemScenarioService.checkSsrfAddress(address));
     }
 }

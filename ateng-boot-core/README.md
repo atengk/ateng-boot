@@ -38,7 +38,7 @@
 | **持久层无侵入 SQL 审计** | SQL 审计结构体与语法类型判定 | `SqlLogModel`, `SqlTypeEnum` | - | `SqlLogModel.builder()`, `model.getSql()`, `model.getCostTime()`, `SqlTypeEnum.of(code)`, `SqlTypeEnum.fromValue(value)`, `isDml()`, `isQuery()` 识别 SELECT/INSERT/UPDATE/DELETE/OTHER | `SqlLogModelTest.java`, `CoreSystemAndAuditControllerTest.java` |
 | **进程内滑动窗口流控** | 高性能单机内存滑动窗口限流器 | `SlidingWindowCounter` | - | `SlidingWindowCounter(duration, sliceCount)`, `incrementAndGet(delta)`, `tryAcquire(delta, threshold)`, `getCount()`, `reset()` (基于环形时间切片，零外部中间件平滑限流与防刷) | `SlidingWindowCounterTest.java`, `CoreResilienceScenarioServiceTest.java`, `CoreResilienceAndPipelineControllerTest.java` |
 | **纳秒级任务秒表** | 阶梯多任务秒表与函数剖析门面 | `StopWatch` | - | `new StopWatch(id)`, `start(taskName)`, `stop()`, `getTotalTimeMillis()`, `prettyPrint()`, `measureMillis(runnable)`, `measure(supplier)` | `StopWatchTest.java`, `CoreDataProcessingScenarioServiceTest.java`, `CoreSystemAndAuditControllerTest.java` |
-| **网络通信地址与网段匹配** | 内核路由嗅探、CIDR 网段匹配与虚拟网卡过滤 | `NetUtil`, `CidrMatcher`, `NetProperties` | `ateng.boot.core.net.preferred-ip`, `ateng.boot.core.net.preferred-networks`, `ateng.boot.core.net.ignored-interfaces` | `NetUtil.getLocalIpv4()` 智能解析最佳内网 IP（五级决策链）, `NetUtil.getLocalMacBytes()`, `isPortAvailable(port)`, `findAvailablePort(min, max)`; `new CidrMatcher(patterns).matches(ip)`, `CidrMatcher.matches(ip, cidr)`, `stripPort(rawIp)` | `NetUtilTest.java`, `CidrMatcherTest.java`, `CoreDataProcessingScenarioServiceTest.java`, `CoreSystemScenarioServiceTest.java`, `CoreSystemAndAuditControllerTest.java` |
+| **网络通信地址与网段匹配** | 内核路由嗅探、CIDR 网段匹配、虚拟网卡过滤与 SSRF 内网/保留地址判定 | `NetUtil`, `CidrMatcher`, `NetProperties` | `ateng.boot.core.net.preferred-ip`, `ateng.boot.core.net.preferred-networks`, `ateng.boot.core.net.ignored-interfaces` | `NetUtil.getLocalIpv4()` 智能解析最佳内网 IP（五级决策链）, `NetUtil.getLocalMacBytes()`, `isPortAvailable(port)`, `findAvailablePort(min, max)`, `isInternalOrReservedAddress(InetAddress/String)` / `isPublicAddress(...)` (覆盖 IPv4/IPv6/IPv4-mapped/NAT64/6to4/CGNAT/ULA/Benchmark); `new CidrMatcher(patterns).matches(ip)`, `CidrMatcher.matches(ip, cidr)`, `stripPort(rawIp)` | `NetUtilTest.java`, `CidrMatcherTest.java`, `CoreDataProcessingScenarioServiceTest.java`, `CoreSystemScenarioServiceTest.java`, `CoreSystemAndAuditControllerTest.java` (`GET /sample/core/system/ssrf-address-check`) |
 | **安全类型转换** | 纯原生强类型安全转换与集合/迭代解包 | `ConvertUtil` | - | `ConvertUtil.toLong(obj, defaultVal)`, `toInt(obj, defaultVal)`, `toDouble(obj, defaultVal)`, `toBoolean(obj, defaultVal)`, `toBigDecimal(obj, defaultVal)`, `toStr(obj, defaultVal)`, `toList(obj)` / `toList(obj, type)`, `toSet(obj)` / `toSet(obj, type)`（兼容 `Iterable` / `Iterator` / 数组安全解包，杜绝 NPE 与 `ClassCastException`） | `ConvertUtilTest.java`, `CoreDataProcessingScenarioServiceTest.java`, `CoreDataAndTreeControllerTest.java` |
 | **异常分析与堆栈截断** | 因果链深度分析与有界堆栈序列化 | `ExceptionUtil` | - | `ExceptionUtil.getRootCause(throwable)` (内置循环依赖防护), `getMessage(throwable)`, `stackTraceToString(throwable, maxLen)` (防日志/数据库撑爆优雅截断) | `ExceptionUtilTest.java`, `CoreDataProcessingScenarioServiceTest.java`, `CoreSystemAndAuditControllerTest.java` |
 | **通用字符串算法** | 高性能占位符替换、驼峰下划线互转与安全截断 | `StringUtil` | - | `StringUtil.format(template, args)`, `toCamelCase(str)`, `toUnderlineCase(str)`, `containsAny(...)`, `containsIgnoreCase(...)`, `truncate(...)`, `mask(...)` | `StringUtilTest.java`, `CoreDataProcessingScenarioServiceTest.java`, `CoreDataAndTreeControllerTest.java` |
@@ -51,6 +51,7 @@
 | **原生 RSA 非对称原语** | 纯 JDK 2048/3072/4096 位 `RSA-OAEP-SHA256` 与双模数字签名 | `RsaUtil` | -（`DEFAULT_KEY_SIZE=2048`, `OAEP_SHA256_OVERHEAD=66`） | `RsaUtil.generateKeyPair([2048/3072/4096])`, `encodePublicKeyBase64/ToPem`, `encodePrivateKeyBase64/ToPem`, `parsePublicKey`, `parsePrivateKey`（仅 PKCS#8，检出 PKCS#1 立即引导转换）, `getOaepMaxPlaintextBytes`, `encryptOaep/encryptOaepBase64`, `decryptOaep/decryptOaepBase64`（显式 `MGF1-SHA256`）, `signSha256/Base64`, `verifySha256/Base64`, `signPss/Base64`, `verifyPss/Base64`（`RSASSA-PSS`, `saltLen=32`） | `RsaUtilTest.java`, `CoreSecurityControllerTest.java` (`POST /sample/core/security/asymmetric-crypto`), `CoreSecurityScenarioServiceTest.java` |
 | **原生国密 SM2 原语** | 纯 JDK 雅可比坐标 GB/T 32918 国密椭圆曲线加解密与 SM2/SM3 签验 | `Sm2Util`, `Sm2Util.Sm2Point`, `Sm2Util.Sm2KeyPair` | -（推荐 256 位常量 `P/A/B/N/GX/GY/G`, `DEFAULT_USER_ID="1234567812345678"`） | `Sm2Util.generateKeyPair()`（拒绝采样 `[1, N-2]`）, `defaultUserId()`, `isValidPrivateKey`, `isOnCurve`, `add`, `multiply`, `toFixedBytes/toBytes32`, `kdf`, `parsePrivateKey`, `parsePublicKey`（Hex/压缩/Base64/PEM/DER）, `encodePublicKeyToPem/encodePrivateKeyToPem`, `encrypt/Base64/ToDer/ToDerBase64`, `decrypt/Base64`（兼容 `C1C3C2` 65B/64B 与 ASN.1 DER，恒定时间 `C3` 校验）, `derToC1c3c2/c1c3c2ToDer`（多字节 DER 长度 >64KB）, `sign/signRaw/signBase64`, `verify/verifyBase64`（兼容 DER 与 Raw 64B）, `derSignatureToRaw/rawSignatureToDer`, `computeZa` | `Sm2UtilTest.java`, `CoreSecurityControllerTest.java` (`POST /sample/core/security/asymmetric-crypto`), `CoreSecurityScenarioServiceTest.java` |
 | **RFC 5869 密钥派生** | 纯原生 `HKDF-SHA256` 与国密 `HKDF-SM3` 提取-扩展多域密钥派生 | `HkdfUtil` | -（`SHA256_HASH_LEN=32`, `SM3_HASH_LEN=32`, `MAX_EXPAND_FACTOR=255`） | `HkdfUtil.extract(salt, ikm)`, `expand(prk, info, length)`, `deriveKey(ikm, salt, info, length)`, `extractSm3`, `expandSm3`, `deriveKeySm3`（空盐自动填充 32B `0x00`，所有 `PRK`/`T(i)` 瞬态数组在 `finally` 清零） | `HkdfUtilTest.java`, `CoreSecurityControllerTest.java` (`POST /sample/core/security/kdf-and-stream`), `CoreSecurityScenarioServiceTest.java` |
+| **RFC 4648 Base32 编解码** | 纯 JDK 17 原生 Base32 编码/解码（支持无填充与 TOTP 容错校验） | `Base32Util` | -（`ALPHABET="ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"`, `PADDING_CHAR='='`） | `Base32Util.encode(byte[, padding])`, `encodeWithoutPadding`, `encodeUtf8`, `encodeUtf8WithoutPadding`, `decode(str[, ignoreWhitespaceAndHyphen])`, `decodeToUtf8`, `isValid`（严格校验字母表、填充、余数长度与 RFC 4648 §3.5 非零尾位） | `Base32UtilTest.java`, `CoreSecurityControllerTest.java` (`POST /sample/core/security/base32`) |
 | **数据传输与硬件校验和** | 纯原生数据传输与硬件报文校验和计算 | `ChecksumUtil` | - | `ChecksumUtil.crc32(data)`, `crc32Hex(data)`, `crc32c(data)`, `crc32cHex(data)`, `adler32(data)`, `adler32Hex(data)`, `verifyCrc32`, `verifyCrc32c`, `verifyAdler32`，支持 `InputStream` 流式计算 | `ChecksumUtilTest.java`, `CoreSecurityControllerTest.java`, `CoreSecurityScenarioServiceTest.java` |
 | **单机流量整形与限流** | 纯无锁 CAS 纳秒级平滑令牌桶限流器 | `TokenBucketLimiter` | - | `new TokenBucketLimiter(capacity, refillRatePerSecond)`, `tryAcquire()`, `tryAcquire(permits)`, `tryAcquire(permits, timeout)`, `acquire()`, `acquire(permits)`, `getAvailableTokens()` | `TokenBucketLimiterTest.java`, `CoreResilienceScenarioServiceTest.java`, `CoreResilienceAndPipelineControllerTest.java` |
 | **核心配置外置化与发号器装配** | Core 配置属性绑定、受管雪花发号器与缓存自动装配 | `CoreProperties`, `SnowflakeProperties`, `CacheProperties`, `AtengCoreAutoConfiguration`, `CoreCacheInitializer`, `CoreSnowflakeInitializer`, `Snowflake` | `ateng.boot.core.snowflake.enabled`, `worker-id`, `datacenter-id`, `epoch`, `clock-backoff-tolerance`, `ateng.boot.core.cache.default-max-capacity`, `default-ttl` | 自动装配 `@Bean Snowflake`，自适应网卡/IP推导；时钟回拨熔断转译；`CoreSnowflakeInitializer` 同步受管 `Snowflake` 至 `IdUtil` 并在销毁时对称解绑；`CoreCacheInitializer` 自动将 `cache` 配置绑定至 `SpelUtil` 与 `LambdaUtil` | `AtengCoreAutoConfigurationTest.java`, `SnowflakeTest.java`, `CoreSecurityControllerTest.java`, `CoreResilienceScenarioServiceTest.java` |
@@ -60,6 +61,7 @@
 | **慢 Bean 初始化耗时诊断** | Spring 容器启动期慢 Bean 耗时精准诊断定位与运行时快照回溯 | `SlowBeanDiagnosticPostProcessor`, `SlowBeanDiagnosticPostProcessor.SlowBeanInfo` | `ateng.boot.core.system.slow-bean-threshold` | 监听 Spring 容器 Bean 初始化耗时，超阈值（默认 500ms）输出 `[SLOW-BEAN]` 告警，并支持通过 `getRecordedSlowBeans()` / `getSlowBeans()` 获取不可变耗时快照 | `SlowBeanDiagnosticPostProcessorTest.java`, `CoreSystemScenarioServiceTest.java`, `CoreSystemAndAuditControllerTest.java` (`POST /sample/core/system/slow-alert`) |
 | **受管临时目录与生命周期治理** | 应用专属隔离临时目录、安全递归清理与关机存活时长摘要 | `FileUtil`, `AppTempDirCleanupListener`, `AppShutdownListener` | `ateng.boot.core.system.shutdown-uptime-enabled` | `FileUtil.getAppTempDirectory(appName)` 生成受管隔离临时目录，`cleanDirectorySafely(dir)` 递归安全清理，JVM 关闭钩子自动清理临时目录并输出优雅关机 Uptime 摘要 | `FileUtilTest.java`, `AppTempDirCleanupListenerTest.java`, `AppShutdownListenerTest.java`, `CoreSystemScenarioServiceTest.java`, `CoreSystemAndAuditControllerTest.java` |
 | **构件版本号动态解析** | 基于 `pom.properties` 与 `MANIFEST.MF` 的双级构件版本嗅探与安全回退 | `VersionUtil` | - | `VersionUtil.getVersion(anchorClass)`, `getVersion(anchorClass, groupId, artifactId)`, `getVersionOrDefault(anchorClass, defaultVersion)`, `getVersionOrDefault(anchorClass, groupId, artifactId, defaultVersion)`, `VersionUtil.UNKNOWN_VERSION`（`"unknown"`）；优先读取坐标专属 `pom.properties`（抗 Shade 覆写），缺失时回退 JAR 清单 `Implementation-Version` | `VersionUtilTest.java`, `CoreSystemAndAuditControllerTest.java` (`GET /sample/core/system/framework-version`) |
+| **零依赖防注入模板渲染** | 扁平 `${var}` 占位符单趟替换、变量提取、缺失策略与五大分通道转义器 | `TemplateRenderUtil`, `ChannelEscapeMode`, `MissingVariableStrategy`, `RenderOptions` | - | `TemplateRenderUtil.render(tpl, vars[, channelMode/missingStrategy/options])`, `extractVariables(tpl)`, `escapeValue(val, channelMode/options)`（禁 `.` 反射与 `$!{}` 裸输出；覆盖 `PLAIN_TEXT`, `EMAIL_HEADER`, `HTML`, `MARKDOWN`, `SMS` 转义预设） | `TemplateRenderUtilTest.java`, `CoreDataAndTreeControllerTest.java` (`POST /sample/core/data/template-render`) |
 
 ---
 
@@ -1254,6 +1256,29 @@ try {
   "success": true,
   "traceId": "91a0c841bb2f4e3c9c64be630c71049c"
 }
+```
+
+---
+
+### 4.8 RFC 4648 Base32 编解码 (`Base32Util`)
+
+#### 业务场景与痛点
+在 TOTP 多因素认证种子分发、紧凑设备激活码以及区分度敏感的人工录入编码中，需严格遵循 RFC 4648 Base32 大写字母表（`A-Z` 与 `2-7`），同时兼顾无填充紧凑格式、连字符分组容错与畸形输入防伪校验。`Base32Util` 基于纯 JDK 17 实现零外部依赖编解码：
+- **双模填充与大小写/分隔符容错**：支持标准 `=` 填充（`encode`/`encodeUtf8`）与去填充（`encodeWithoutPadding`/`encodeUtf8WithoutPadding`），解码默认支持大小写混合并忽略空白与连字符（`-`），也可显式传入 `ignoreWhitespaceAndHyphen = false` 开启严格校验；
+- **RFC 4648 §3.5 规范尾位校验**：严格拦截非法字符、非法长度（有效字符数 `mod 8` 为 `1/3/6`）、非法填充位置及未使用填充位非零的高危变形串，统一 Fail-Fast 抛出 `IllegalArgumentException`。
+
+#### 核心代码范式
+代码锚定样例：[`Base32CodecRequest.java`](../ateng-boot-samples/ateng-boot-sample-core/src/main/java/io/github/atengk/boot/sample/core/dto/Base32CodecRequest.java)、[`CoreSecurityController.java`](../ateng-boot-samples/ateng-boot-sample-core/src/main/java/io/github/atengk/boot/sample/core/controller/CoreSecurityController.java)（`POST /sample/core/security/base32`）、[`CoreSecurityScenarioService.java`](../ateng-boot-samples/ateng-boot-sample-core/src/main/java/io/github/atengk/boot/sample/core/service/CoreSecurityScenarioService.java)
+
+```java
+import io.github.atengk.boot.core.util.Base32Util;
+
+String standard = Base32Util.encodeUtf8("12345678901234567890");
+String unpadded = Base32Util.encodeUtf8WithoutPadding("12345678901234567890");
+
+// 兼容小写、空格与连字符的格式化 TOTP 种子解码
+String plain = Base32Util.decodeToUtf8("gezd-gnbv gy3t-qojq gezd-gnbv gy3t-qojq");
+boolean valid = Base32Util.isValid(standard); // true
 ```
 
 ---
@@ -2775,6 +2800,42 @@ String jacksonVersion = VersionUtil.getVersionOrDefault(
         VersionUtil.UNKNOWN_VERSION);
 ```
 
+### 7.21 零依赖分通道防注入模板渲染 (`TemplateRenderUtil`)
+
+#### 场景痛点与特性
+多端通知、邮件模板与业务文案渲染场景中，各模块重复手写正则替换不仅容易产生嵌套二次插值漏洞与反射越权风险（如 `${user.class.classLoader}`），还缺乏针对邮件头、HTML、Markdown 与短信通道的差异化注入防护。`TemplateRenderUtil` 提供纯 JDK 17 单趟线性安全模板引擎：
+- **严格安全边界锁定**：仅支持扁平命名占位符 `${var}`（`[a-zA-Z0-9_-]+`），彻底禁止 `.` 路径反射与 `$!{}` 默认裸输出指令；单趟前向扫描永不二次插值变量值，并提供有序变量提取 `extractVariables(template)` 与转义字面量 `\${var}`；
+- **三态缺失策略 (`MissingVariableStrategy`)**：支持 `STRICT`（默认缺失/null 报错）、`EMPTY`（置空）与 `KEEP`（保留原占位符）；
+- **五大分通道防注入转义 (`ChannelEscapeMode`)**：覆盖 `PLAIN_TEXT`、`EMAIL_HEADER`（默认拦截 `\r`/`\n`/`\0` 防 CRLF 注入，可通过 `RenderOptions.builder().rejectEmailHeaderCrlf(false)` 改为清洗空格）、`HTML`（实体转义防 XSS）、`MARKDOWN`（转义控制符、行首列表防护、危险协议链接净化与可选群提及中和）及 `SMS`（签名括号替换与控制换行清洗）。
+
+#### 核心代码范式
+代码锚定样例：[`TemplateRenderRequest.java`](../ateng-boot-samples/ateng-boot-sample-core/src/main/java/io/github/atengk/boot/sample/core/dto/TemplateRenderRequest.java)、[`CoreDataAndTreeController.java`](../ateng-boot-samples/ateng-boot-sample-core/src/main/java/io/github/atengk/boot/sample/core/controller/CoreDataAndTreeController.java)（`POST /sample/core/data/template-render`）、[`CoreDataProcessingScenarioService.java`](../ateng-boot-samples/ateng-boot-sample-core/src/main/java/io/github/atengk/boot/sample/core/service/CoreDataProcessingScenarioService.java)
+
+```java
+import io.github.atengk.boot.core.util.TemplateRenderUtil;
+import io.github.atengk.boot.core.util.TemplateRenderUtil.ChannelEscapeMode;
+import io.github.atengk.boot.core.util.TemplateRenderUtil.MissingVariableStrategy;
+
+import java.util.Map;
+import java.util.Set;
+
+String template = "<p>您好 ${userName}，订单 ${orderNo} 状态：${status}</p>";
+Set<String> vars = TemplateRenderUtil.extractVariables(template); // ["userName", "orderNo", "status"]
+
+// HTML 防 XSS 转义 + 缺失变量保留原占位符
+String html = TemplateRenderUtil.render(
+        template,
+        Map.of("userName", "<b>张三</b>", "orderNo", "ORD-20261209-01"),
+        ChannelEscapeMode.HTML,
+        MissingVariableStrategy.KEEP);
+
+// Markdown 防控制符、危险协议（javascript:/data:）与 @all 提及注入
+String md = TemplateRenderUtil.render(
+        "工单告警：${msg}",
+        Map.of("msg", "通知 @all 查看 [链接](javascript:alert(1)) *高危*"),
+        ChannelEscapeMode.MARKDOWN);
+```
+
 ---
 
 ## 8. 系统基线防卫、零 XML 工业级日志引擎与运行时诊断
@@ -2859,10 +2920,15 @@ boolean isIpv6Match = CidrMatcher.matches("fe80::1", "fe80::/10");           // 
 ZoneId zoneId = ZoneId.systemDefault(); // Asia/Shanghai
 String connectTimeout = System.getProperty("sun.net.client.defaultConnectTimeout"); // 10000
 String activeProfile = SpringUtil.getActiveProfile(); // "default"
+
+// 6. 出站 Webhook / HTTP 客户端 SSRF 内网与保留地址段判定（0 DNS 查询，Fail-Closed）
+boolean blockMetadata = NetUtil.isInternalOrReservedAddress("169.254.169.254"); // true
+boolean blockMappedLoopback = NetUtil.isInternalOrReservedAddress("::ffff:127.0.0.1"); // true
+boolean allowPublic = NetUtil.isPublicAddress("8.8.8.8"); // true
 ```
 
 #### 核心生产边界与非功能语义
-- **0 DNS 解析安全防卫**：`CidrMatcher` 严格执行数值点分十进制与冒号十六进制前置格式校验，遇到非法字符串立即快速失败返回 `false`，坚决杜绝因错误入参触发底层网络 DNS 解析导致请求线程挂起；
+- **0 DNS 解析安全防卫**：`CidrMatcher` 严格执行数值点分十进制与冒号十六进制前置格式校验，遇到非法字符串立即快速失败返回 `false`，坚决杜绝因错误入参触发底层网络 DNS 解析导致请求线程挂起；`NetUtil.isInternalOrReservedAddress` 同样仅执行零 DNS 阻塞的纯字面量解析与 Fail-Closed 防御（空串、非 IP 域名与畸形串直接判定为不可信阻断，完整覆盖 Loopback、AnyLocal、RFC1918、Link-Local 含云元数据、CGNAT `100.64.0.0/10`、IPv6 ULA/Site-Local/Multicast/Benchmark 及 IPv4-mapped/NAT64/6to4 内嵌 IPv4 同口径校验）；
 - **UDP Socket Dummy Probe 机制**：`NetUtil` 路由嗅探仅借由内核路由表确定最佳出口网卡，不产生任何真实网络 I/O 报文，耗时低于 1 微秒；
 - **逃生舱最高优先级**：在多虚拟网卡或复杂云混合网络环境下，若自动嗅探受阻，可通过 `ateng.boot.core.net.preferred-ip` 显式硬编码指定内网 IP。
 
