@@ -49,10 +49,24 @@
             <optional>true</optional>
         </dependency>
 
+        <!-- Micrometer 低基数指标支持（可选依赖，缺席时不触发装配且不向调用方传递） -->
+        <dependency>
+            <groupId>io.micrometer</groupId>
+            <artifactId>micrometer-core</artifactId>
+            <optional>true</optional>
+        </dependency>
+
         <!-- 单元测试依赖 -->
         <dependency>
             <groupId>org.springframework.boot</groupId>
             <artifactId>spring-boot-starter-test</artifactId>
+            <scope>test</scope>
+        </dependency>
+
+        <!-- Spring 事务同步测试支持（仅用于 deliverAfterCommit 提交/回滚离线单测） -->
+        <dependency>
+            <groupId>org.springframework</groupId>
+            <artifactId>spring-tx</artifactId>
             <scope>test</scope>
         </dependency>
 

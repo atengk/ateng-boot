@@ -1,6 +1,7 @@
 package io.github.atengk.boot.webhook.properties;
 
 import io.github.atengk.boot.core.exception.BusinessException;
+import io.github.atengk.boot.webhook.enums.WebhookJitterMode;
 import io.github.atengk.boot.webhook.exception.WebhookResultCode;
 import lombok.Data;
 import lombok.ToString;
@@ -52,6 +53,30 @@ public class WebhookProperties {
     private ProxyProperties proxy = new ProxyProperties();
 
     /**
+     * 外部补偿退避与重试治理配置
+     */
+    @NestedConfigurationProperty
+    private RetryProperties retry = new RetryProperties();
+
+    /**
+     * 多端点并发批量扇出治理配置
+     */
+    @NestedConfigurationProperty
+    private BatchProperties batch = new BatchProperties();
+
+    /**
+     * Spring 领域事件发布治理配置
+     */
+    @NestedConfigurationProperty
+    private EventsProperties events = new EventsProperties();
+
+    /**
+     * Micrometer 低基数指标度量治理配置
+     */
+    @NestedConfigurationProperty
+    private MetricsProperties metrics = new MetricsProperties();
+
+    /**
      * 启动期或手工构造期主动校验全部配置边界（Fail-Fast）
      */
     public void validate() {
@@ -77,6 +102,20 @@ public class WebhookProperties {
             throw new BusinessException(WebhookResultCode.CONFIG_INVALID, "ateng.boot.webhook.proxy 配置不能为空");
         }
         proxy.validate();
+        if (retry == null) {
+            throw new BusinessException(WebhookResultCode.CONFIG_INVALID, "ateng.boot.webhook.retry 配置不能为空");
+        }
+        retry.validate();
+        if (batch == null) {
+            throw new BusinessException(WebhookResultCode.CONFIG_INVALID, "ateng.boot.webhook.batch 配置不能为空");
+        }
+        batch.validate();
+        if (events == null) {
+            throw new BusinessException(WebhookResultCode.CONFIG_INVALID, "ateng.boot.webhook.events 配置不能为空");
+        }
+        if (metrics == null) {
+            throw new BusinessException(WebhookResultCode.CONFIG_INVALID, "ateng.boot.webhook.metrics 配置不能为空");
+        }
     }
 
     /**
@@ -386,6 +425,155 @@ public class WebhookProperties {
             }
             return false;
         }
+    }
+
+    /**
+     * 外部补偿退避与最大重试次数治理配置
+     */
+    @Data
+    public static class RetryProperties {
+
+        /**
+         * 允许的最大物理投递尝试总次数（含首次投递，默认 8）
+         */
+        private int maxAttempts = 8;
+
+        /**
+         * 首次失败后的初始退避基准延迟（默认 15s）
+         */
+        private Duration initialDelay = Duration.ofSeconds(15);
+
+        /**
+         * 指数退避倍率（默认 3.0）
+         */
+        private double multiplier = 3.0;
+
+        /**
+         * 指数退避单次延迟封顶上限（默认 1h）
+         */
+        private Duration maxDelay = Duration.ofHours(1);
+
+        /**
+         * 远端 Retry-After 限流提示的硬钳位封顶上限（为空时自动回退采用 maxDelay）
+         */
+        private Duration maxRetryAfterDelay;
+
+        /**
+         * 退避时间随机抖动模式（默认 EQUAL 半区间平滑抖动）
+         */
+        private WebhookJitterMode jitterMode = WebhookJitterMode.EQUAL;
+
+        /**
+         * 可选显式离散退避时间阶梯（非空时覆盖指数退避公式，超长尝试封顶取末项）
+         */
+        private List<Duration> schedule = new ArrayList<>();
+
+        /**
+         * 解析实际生效的 Retry-After 上界上限（优先显式配置，否则回退 maxDelay）
+         *
+         * @return Retry-After 硬钳位上限
+         */
+        public Duration resolveMaxRetryAfterDelay() {
+            return maxRetryAfterDelay != null ? maxRetryAfterDelay : maxDelay;
+        }
+
+        /**
+         * 校验退避重试子配置边界
+         */
+        public void validate() {
+            if (maxAttempts < 1) {
+                throw new BusinessException(WebhookResultCode.CONFIG_INVALID,
+                        "ateng.boot.webhook.retry.max-attempts 必须大于或等于 1");
+            }
+            if (initialDelay == null || initialDelay.isZero() || initialDelay.isNegative()) {
+                throw new BusinessException(WebhookResultCode.CONFIG_INVALID,
+                        "ateng.boot.webhook.retry.initial-delay 必须为正数");
+            }
+            if (!Double.isFinite(multiplier) || multiplier < 1.0) {
+                throw new BusinessException(WebhookResultCode.CONFIG_INVALID,
+                        "ateng.boot.webhook.retry.multiplier 必须为大于或等于 1.0 的有限浮点数");
+            }
+            if (maxDelay == null || maxDelay.isZero() || maxDelay.isNegative()) {
+                throw new BusinessException(WebhookResultCode.CONFIG_INVALID,
+                        "ateng.boot.webhook.retry.max-delay 必须为正数");
+            }
+            if (maxDelay.compareTo(initialDelay) < 0) {
+                throw new BusinessException(WebhookResultCode.CONFIG_INVALID,
+                        "ateng.boot.webhook.retry.max-delay 不得小于 initial-delay");
+            }
+            if (maxRetryAfterDelay != null && maxRetryAfterDelay.isNegative()) {
+                throw new BusinessException(WebhookResultCode.CONFIG_INVALID,
+                        "ateng.boot.webhook.retry.max-retry-after-delay 不能为负数");
+            }
+            if (jitterMode == null) {
+                throw new BusinessException(WebhookResultCode.CONFIG_INVALID,
+                        "ateng.boot.webhook.retry.jitter-mode 不能为空");
+            }
+            if (schedule != null) {
+                for (int i = 0; i < schedule.size(); i++) {
+                    Duration step = schedule.get(i);
+                    if (step == null || step.isNegative()) {
+                        throw new BusinessException(WebhookResultCode.CONFIG_INVALID,
+                                "ateng.boot.webhook.retry.schedule[" + i + "] 不能为空且不能为负数");
+                    }
+                }
+            }
+        }
+    }
+
+    /**
+     * 多端点并发批量扇出治理配置
+     */
+    @Data
+    public static class BatchProperties {
+
+        /**
+         * 单次 batch 投递允许的最大订阅端点总数（默认 200，超限 Fail-Fast）
+         */
+        private int maxEndpoints = 200;
+
+        /**
+         * 单次 batch 投递允许的最大并发出站数（默认 16）
+         */
+        private int maxConcurrency = 16;
+
+        /**
+         * 校验批量投递子配置边界
+         */
+        public void validate() {
+            if (maxEndpoints < 1) {
+                throw new BusinessException(WebhookResultCode.CONFIG_INVALID,
+                        "ateng.boot.webhook.batch.max-endpoints 必须大于或等于 1");
+            }
+            if (maxConcurrency < 1) {
+                throw new BusinessException(WebhookResultCode.CONFIG_INVALID,
+                        "ateng.boot.webhook.batch.max-concurrency 必须大于或等于 1");
+            }
+        }
+    }
+
+    /**
+     * Spring 领域事件发布开关配置
+     */
+    @Data
+    public static class EventsProperties {
+
+        /**
+         * 是否发布 WebhookDeliveredEvent 与 WebhookDeadLetterEvent 领域事件（默认 true）
+         */
+        private boolean enabled = true;
+    }
+
+    /**
+     * Micrometer 低基数指标采集开关配置
+     */
+    @Data
+    public static class MetricsProperties {
+
+        /**
+         * 当类路径存在 MeterRegistry 且容器存在指标注册中心时是否启用 Webhook 指标采集（默认 true）
+         */
+        private boolean enabled = true;
     }
 
     private static boolean containsWhitespace(String text) {
