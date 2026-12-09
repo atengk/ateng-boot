@@ -80,7 +80,7 @@ class WebhookGovernanceAndFanoutTest {
     void setUp() throws IOException {
         server = new MockWebServer();
         server.start(InetAddress.getLoopbackAddress(), 0);
-        callbackUrl = server.url("/webhook/hook?token=url_secret_abc").toString();
+        callbackUrl = loopbackUrl("/webhook/hook?token=url_secret_abc");
 
         properties = new WebhookProperties();
         properties.getPool().setConnectTimeout(Duration.ofSeconds(1));
@@ -455,7 +455,7 @@ class WebhookGovernanceAndFanoutTest {
         // 超过 batch.max-endpoints 立即 Fail-Fast 且 0 序列化
         List<WebhookEndpoint> tooMany = new ArrayList<>();
         for (int i = 0; i < 7; i++) {
-            tooMany.add(WebhookEndpoint.of(server.url("/batch/" + i).toString(), "whsec_b"));
+            tooMany.add(WebhookEndpoint.of(loopbackUrl("/batch/" + i), "whsec_b"));
         }
         assertThatThrownBy(() -> template.deliverBatch(tooMany, envelope))
                 .isInstanceOf(BusinessException.class)
@@ -468,12 +468,16 @@ class WebhookGovernanceAndFanoutTest {
         server.setDispatcher(new Dispatcher() {
             @Override
             public MockResponse dispatch(RecordedRequest request) throws InterruptedException {
+                String path = request.getPath();
+                if (path != null && path.contains("/timeout")) {
+                    Thread.sleep(250L);
+                    return new MockResponse().setResponseCode(200).setBody("too-late");
+                }
                 int current = inFlight.incrementAndGet();
                 maxObserved.accumulateAndGet(current, Math::max);
                 try {
-                    String path = request.getPath();
                     if (path != null && path.contains("/slow-ok")) {
-                        Thread.sleep(120L);
+                        Thread.sleep(100L);
                         return new MockResponse().setResponseCode(200).setBody("slow-ok");
                     }
                     if (path != null && path.contains("/fast-ok")) {
@@ -482,31 +486,43 @@ class WebhookGovernanceAndFanoutTest {
                     if (path != null && path.contains("/server-err")) {
                         return new MockResponse().setResponseCode(500).setBody("err-500");
                     }
-                    if (path != null && path.contains("/timeout")) {
-                        Thread.sleep(250L);
-                        return new MockResponse().setResponseCode(200).setBody("too-late");
-                    }
                     return new MockResponse().setResponseCode(202).setBody("accepted");
                 } finally {
+                    // 在返回 MockResponse 给客户端前严格递减，建立严格的因果偏序，消除收尾并发假象
                     inFlight.decrementAndGet();
                 }
             }
         });
 
+        // 1. 纯并发上限实证：5 个 100ms 慢端点扇出，真实在途并发数严格受限且真实并发达到 maxConcurrency=2
+        List<WebhookEndpoint> concurrentEndpoints = List.of(
+                WebhookEndpoint.builder().endpointId("conc-0").url(loopbackUrl("/slow-ok?i=0")).secret("whsec_c0").build(),
+                WebhookEndpoint.builder().endpointId("conc-1").url(loopbackUrl("/slow-ok?i=1")).secret("whsec_c1").build(),
+                WebhookEndpoint.builder().endpointId("conc-2").url(loopbackUrl("/slow-ok?i=2")).secret("whsec_c2").build(),
+                WebhookEndpoint.builder().endpointId("conc-3").url(loopbackUrl("/slow-ok?i=3")).secret("whsec_c3").build(),
+                WebhookEndpoint.builder().endpointId("conc-4").url(loopbackUrl("/slow-ok?i=4")).secret("whsec_c4").build()
+        );
+        List<WebhookDeliveryResult> concurrentResults = template.deliverBatch(concurrentEndpoints, envelope);
+        assertThat(serializeCount.get()).isEqualTo(1);
+        assertThat(maxObserved.get()).isEqualTo(2);
+        assertThat(concurrentResults).extracting(WebhookDeliveryResult::getEndpointId)
+                .containsExactly("conc-0", "conc-1", "conc-2", "conc-3", "conc-4");
+        assertThat(concurrentResults).allMatch(WebhookDeliveryResult::isSuccess);
+
+        // 2. 混合故障隔离与严格保序验证：单次序列化 + 慢/快/SSRF/500/超时混合互不传染
+        serializeCount.set(0);
         List<WebhookEndpoint> endpoints = List.of(
-                WebhookEndpoint.builder().endpointId("ep-0").url(server.url("/slow-ok").toString()).secret("whsec_0").build(),
-                WebhookEndpoint.builder().endpointId("ep-1").url(server.url("/fast-ok").toString()).secret("whsec_1").build(),
+                WebhookEndpoint.builder().endpointId("ep-0").url(loopbackUrl("/slow-ok")).secret("whsec_0").build(),
+                WebhookEndpoint.builder().endpointId("ep-1").url(loopbackUrl("/fast-ok")).secret("whsec_1").build(),
                 WebhookEndpoint.builder().endpointId("ep-2").url("http://forbidden.example.com/hook").secret("whsec_2").build(),
-                WebhookEndpoint.builder().endpointId("ep-3").url(server.url("/server-err").toString()).secret("whsec_3").build(),
-                WebhookEndpoint.builder().endpointId("ep-4").url(server.url("/timeout").toString()).secret("whsec_4").readTimeout(Duration.ofMillis(60)).build(),
-                WebhookEndpoint.builder().endpointId("ep-5").url(server.url("/accepted-ok").toString()).secret("whsec_5").build()
+                WebhookEndpoint.builder().endpointId("ep-3").url(loopbackUrl("/server-err")).secret("whsec_3").build(),
+                WebhookEndpoint.builder().endpointId("ep-4").url(loopbackUrl("/timeout")).secret("whsec_4").readTimeout(Duration.ofMillis(60)).build(),
+                WebhookEndpoint.builder().endpointId("ep-5").url(loopbackUrl("/accepted-ok")).secret("whsec_5").build()
         );
 
         List<WebhookDeliveryResult> results = template.deliverBatch(endpoints, envelope);
 
-        // 仅序列化一次 + 严格并发度 <= 2 + 返回顺序与入参一致 + 单端点故障完全隔离
         assertThat(serializeCount.get()).isEqualTo(1);
-        assertThat(maxObserved.get()).isLessThanOrEqualTo(2);
         assertThat(results).hasSize(6);
         assertThat(results).extracting(WebhookDeliveryResult::getEndpointId)
                 .containsExactly("ep-0", "ep-1", "ep-2", "ep-3", "ep-4", "ep-5");
@@ -528,5 +544,9 @@ class WebhookGovernanceAndFanoutTest {
 
         assertThat(results.get(5).isSuccess()).isTrue();
         assertThat(results.get(5).getHttpStatus()).isEqualTo(202);
+    }
+
+    private String loopbackUrl(String path) {
+        return "http://127.0.0.1:" + server.getPort() + path;
     }
 }

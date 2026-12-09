@@ -65,7 +65,7 @@ class WebhookTemplateDeliveryTest {
     void setUp() throws IOException {
         server = new MockWebServer();
         server.start(InetAddress.getLoopbackAddress(), 0);
-        callbackUrl = server.url("/webhook/receiver").toString();
+        callbackUrl = "http://127.0.0.1:" + server.getPort() + "/webhook/receiver";
 
         properties = new WebhookProperties();
         properties.getPool().setConnectTimeout(Duration.ofSeconds(1));

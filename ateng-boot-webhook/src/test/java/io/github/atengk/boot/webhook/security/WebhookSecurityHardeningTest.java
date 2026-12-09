@@ -322,15 +322,21 @@ class WebhookSecurityHardeningTest {
         // 验证 ProxyProperties.toString 不泄漏代理密码
         assertThat(props.getProxy().toString()).doesNotContain("proxy-secret");
 
-        // 1. 合规目标经由本地测试代理发送并附带 Proxy-Authorization 凭据
+        // 1. 合规目标经由本地测试代理发送，按 RFC 7235 响应 407 Proxy-Authenticate 质询后附带 Proxy-Authorization 重发通过
+        server.enqueue(new MockResponse()
+                .setResponseCode(407)
+                .addHeader("Proxy-Authenticate", "Basic realm=\"ateng-proxy\""));
         server.enqueue(new MockResponse().setResponseCode(200).setBody("proxied-ok"));
         WebhookEndpoint allowedTarget = WebhookEndpoint.of("http://hooks.public-partner.example/callback", "whsec_proxy");
         WebhookDeliveryResult result = template.deliver(allowedTarget, WebhookEventEnvelope.of("proxy.ok", "1"));
         assertThat(result.isSuccess()).isTrue();
+        assertThat(result.getResponseBodySnippet()).isEqualTo("proxied-ok");
 
-        RecordedRequest recorded = server.takeRequest(2, TimeUnit.SECONDS);
-        assertThat(recorded).isNotNull();
-        assertThat(recorded.getHeader("Proxy-Authorization")).startsWith("Basic ");
+        RecordedRequest challengeRequest = server.takeRequest(2, TimeUnit.SECONDS);
+        RecordedRequest authenticatedRequest = server.takeRequest(2, TimeUnit.SECONDS);
+        assertThat(challengeRequest).isNotNull();
+        assertThat(authenticatedRequest).isNotNull();
+        assertThat(authenticatedRequest.getHeader("Proxy-Authorization")).startsWith("Basic ");
 
         // 2. 即使开启正向代理，字面量私网云元数据与 userinfo 目标依然被前置阻断
         int countBefore = server.getRequestCount();

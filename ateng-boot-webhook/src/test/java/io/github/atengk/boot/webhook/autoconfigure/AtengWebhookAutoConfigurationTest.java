@@ -200,7 +200,7 @@ class AtengWebhookAutoConfigurationTest {
 
                         WebhookEndpoint ep = WebhookEndpoint.builder()
                                 .endpointId("ep-metrics-1")
-                                .url(server.url("/metrics/hook?token=secret").toString())
+                                .url("http://127.0.0.1:" + server.getPort() + "/metrics/hook?token=secret")
                                 .secret("whsec_metrics_secret")
                                 .build();
                         WebhookEventEnvelope<String> evt = WebhookEventEnvelope.<String>builder()
