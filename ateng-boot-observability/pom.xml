@@ -125,6 +125,13 @@
             <optional>true</optional>
         </dependency>
 
+        <!-- 可选依赖：Notification 协同通知底座 (用于编译与装配 NotificationSafeHealthIndicator) -->
+        <dependency>
+            <groupId>io.github.atengk</groupId>
+            <artifactId>ateng-boot-notification</artifactId>
+            <optional>true</optional>
+        </dependency>
+
         <!-- 可选依赖：AI 大模型底座 (用于编译与装配 AiSafeHealthIndicator，严格单向零循环依赖) -->
         <dependency>
             <groupId>io.github.atengk</groupId>

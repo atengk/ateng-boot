@@ -85,16 +85,24 @@ _Avoid_: BlockAttackInterceptor, SafeDeleteInterceptor, TableAttackBlocker
 _Avoid_: OptimisticLockerInterceptor, VersionInterceptor, ConcurrencyInterceptor
 
 **FieldEncrypt**:
-声明在实体敏感属性上的持久化透明加密注解，在落盘写入数据库时自动加密为 AES 密文，在查询读取时自动解密为真实明文；支持声明确定性加密模式以支撑等值索引检索，配合 `EncryptTypeHandler` 或 `DeterministicEncryptTypeHandler` 使用。
+声明在实体敏感属性上的持久化透明加密注解，在落盘写入数据库时自动加密为 AES 密文，在查询读取时自动解密为真实明文；支持 `deterministic` 确定性加密检索与 `failOnDecryptError` 严格报错语义，配合 `EncryptTypeHandler`、`DeterministicEncryptTypeHandler`、`StrictEncryptTypeHandler` 或 `StrictDeterministicEncryptTypeHandler` 使用。
 _Avoid_: SecretField, CryptoField, EncryptField
 
 **EncryptTypeHandler**:
-继承 MyBatis `BaseTypeHandler<String>` 的概率性透明加解密类型处理器，采用 AES-CBC 对称算法，前置 16 字节随机 IV 并进行 Base64 组合编码，具备自包含解密与防御性历史明文兼容能力。
+继承 MyBatis `BaseTypeHandler<String>` 的概率性透明加解密类型处理器，采用 AES-CBC 对称算法，前置 16 字节随机 IV 并进行 Base64 组合编码，支持全局 `ateng.boot.mybatis-plus.crypto.fail-on-decrypt-error` 与构造期列级严格开关，对带 `v1:` 前缀且密钥不匹配或损坏的密文按开关执行历史兼容回退或抛出 `IllegalStateException` 快速失败，并始终保持无前缀历史明文平滑兼容。
 _Avoid_: AesTypeHandler, SecretHandler, CryptoHandler
 
 **DeterministicEncryptTypeHandler**:
-继承 `EncryptTypeHandler` 的确定性透明加解密类型处理器，采用基于 HMAC-SHA256 合成初始化向量（SIV）的 AES-CBC 对称算法，保障相同明文生成恒定密文以支持数据库等值（`=` / `IN`）精确检索，并与 `EncryptTypeHandler` 双向解密兼容。
+继承 `EncryptTypeHandler` 的确定性透明加解密类型处理器，采用基于 HMAC-SHA256 合成初始化向量（SIV）的 AES-CBC 对称算法，保障相同明文生成恒定密文以支持数据库等值（`=` / `IN`）精确检索，并与 `EncryptTypeHandler` 双向解密兼容、同步遵循 `failOnDecryptError` 策略。
 _Avoid_: SearchableEncryptHandler, FixedIvTypeHandler, HashEncryptHandler
+
+**StrictEncryptTypeHandler**:
+继承 `EncryptTypeHandler` 的列级严格模式加解密类型处理器，在全局 `fail-on-decrypt-error=false` 时对特定高敏列强制开启解密失败快速报错（检测到 `v1:` 密文损坏或密钥错配立即抛出 `IllegalStateException`）。
+_Avoid_: FailFastEncryptTypeHandler, HardEncryptTypeHandler
+
+**StrictDeterministicEncryptTypeHandler**:
+继承 `DeterministicEncryptTypeHandler` 的列级严格模式确定性加解密类型处理器，兼具确定性等值密文检索与单列强制 `failOnDecryptError=true` 解密失败快速报错能力。
+_Avoid_: StrictSearchableEncryptHandler, FailFastDeterministicTypeHandler
 
 **FieldSensitive**:
 声明在实体或 VO 属性上的出库数据动态脱敏注解，定义于 `ateng-boot-core`，基于 Jackson `SensitiveJsonSerializer` 在序列化为 JSON 响应时动态掩码，确保 Java 内存中始终保持 100% 原始真实明文。

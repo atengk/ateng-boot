@@ -60,6 +60,59 @@ public class EncryptTypeHandler extends BaseTypeHandler<String> {
     private static volatile byte[] cachedSecretKeyBytes = DEFAULT_SECRET_KEY_BYTES;
 
     /**
+     * 全局解密失败快速报错开关（默认 false，支持通过 ateng.boot.mybatis-plus.crypto.fail-on-decrypt-error 注入）
+     */
+    private static volatile boolean globalFailOnDecryptError = false;
+
+    /**
+     * 当前处理器实例的列级解密失败快速报错覆盖配置（null 表示继承全局开关）
+     */
+    private final Boolean failOnDecryptErrorOverride;
+
+    /**
+     * 默认构造器（遵循全局 failOnDecryptError 配置）
+     */
+    public EncryptTypeHandler() {
+        this.failOnDecryptErrorOverride = null;
+    }
+
+    /**
+     * 受保护构造器（支持列级严格模式处理器显式覆写 failOnDecryptError 策略）
+     *
+     * @param failOnDecryptError 检测到 v1 前缀密文解密失败时是否快速报错
+     */
+    protected EncryptTypeHandler(boolean failOnDecryptError) {
+        this.failOnDecryptErrorOverride = failOnDecryptError;
+    }
+
+    /**
+     * 配置全局解密失败快速报错开关
+     *
+     * @param failOnDecryptError true 时针对 v1 前缀密文解密失败快速抛出 {@link IllegalStateException}；false 时保持 WARN 降级返回原值
+     */
+    public static void setGlobalFailOnDecryptError(boolean failOnDecryptError) {
+        globalFailOnDecryptError = failOnDecryptError;
+    }
+
+    /**
+     * 获取当前全局解密失败快速报错开关状态
+     *
+     * @return true 若已开启全局解密失败快速报错
+     */
+    public static boolean isGlobalFailOnDecryptError() {
+        return globalFailOnDecryptError;
+    }
+
+    /**
+     * 解析当前 TypeHandler 实例实际生效的解密失败快速报错策略
+     *
+     * @return true 若应快速报错
+     */
+    protected boolean resolveFailOnDecryptError() {
+        return failOnDecryptErrorOverride != null ? failOnDecryptErrorOverride : globalFailOnDecryptError;
+    }
+
+    /**
      * 配置全局加解密密钥
      *
      * @param secretKey 密钥字符串；若为 null 或空串则回退至自适应派生默认密钥
@@ -90,17 +143,17 @@ public class EncryptTypeHandler extends BaseTypeHandler<String> {
 
     @Override
     public String getNullableResult(ResultSet rs, String columnName) throws SQLException {
-        return decrypt(rs.getString(columnName));
+        return decrypt(rs.getString(columnName), resolveFailOnDecryptError());
     }
 
     @Override
     public String getNullableResult(ResultSet rs, int columnIndex) throws SQLException {
-        return decrypt(rs.getString(columnIndex));
+        return decrypt(rs.getString(columnIndex), resolveFailOnDecryptError());
     }
 
     @Override
     public String getNullableResult(CallableStatement cs, int columnIndex) throws SQLException {
-        return decrypt(cs.getString(columnIndex));
+        return decrypt(cs.getString(columnIndex), resolveFailOnDecryptError());
     }
 
     /**
@@ -166,31 +219,63 @@ public class EncryptTypeHandler extends BaseTypeHandler<String> {
     }
 
     /**
-     * 对 Base64 组合密文进行 AES 解密（兼容带 v1: 前缀与无前缀历史密文）
+     * 对 Base64 组合密文进行 AES 解密（兼容带 v1: 前缀与无前缀历史密文，遵循全局快速报错开关）
      *
      * @param ciphertext 密文字符串
      * @return 解密后的真实明文；若密文为 null 或空串则原样返回
      */
     public static String decrypt(String ciphertext) {
+        return decrypt(ciphertext, globalFailOnDecryptError);
+    }
+
+    /**
+     * 对 Base64 组合密文进行 AES 解密（显式控制 v1 前缀密文解密失败时的快速报错策略）
+     *
+     * @param ciphertext         密文字符串
+     * @param failOnDecryptError true 时检测到带 "v1:" 前缀的密文发生 Base64 非法、截断或 AES 解密异常立即抛出 {@link IllegalStateException}；
+     *                           false 时按历史兼容策略 WARN 降级返回原值
+     * @return 解密后的真实明文；若密文为 null、空串或无 "v1:" 前缀的合法历史明文则安全原样返回
+     */
+    public static String decrypt(String ciphertext, boolean failOnDecryptError) {
         if (ciphertext == null || ciphertext.isEmpty()) {
             return ciphertext;
         }
-        String rawCiphertext = ciphertext;
-        if (ciphertext.startsWith(CIPHER_PREFIX_V1)) {
-            rawCiphertext = ciphertext.substring(CIPHER_PREFIX_V1.length());
-        }
+        boolean hasV1Prefix = ciphertext.startsWith(CIPHER_PREFIX_V1);
+        String rawCiphertext = hasV1Prefix ? ciphertext.substring(CIPHER_PREFIX_V1.length()) : ciphertext;
+
+        byte[] combined;
         try {
-            byte[] combined = CryptoUtil.decodeBase64(rawCiphertext);
-            if (combined == null || combined.length <= CryptoUtil.DEFAULT_CBC_IV_SIZE) {
-                // 长度不足 IV 长度，判定为历史未加密数据，安全原样返回
-                return ciphertext;
+            combined = CryptoUtil.decodeBase64(rawCiphertext);
+        } catch (Exception e) {
+            if (failOnDecryptError && hasV1Prefix) {
+                throw new IllegalStateException(
+                        "数据持久化密文解密失败：检测到 v1 密文前缀但 Base64 格式非法（可能存在密文损坏）", e);
             }
+            log.warn("密文解密失败或数据为明文，安全回退至原始值: {}", e.getMessage());
+            return ciphertext;
+        }
+
+        if (combined == null || combined.length <= CryptoUtil.DEFAULT_CBC_IV_SIZE) {
+            if (failOnDecryptError && hasV1Prefix) {
+                throw new IllegalStateException(
+                        "数据持久化密文解密失败：检测到 v1 密文前缀但密文载荷长度不足（可能发生截断或损坏）");
+            }
+            // 无 v1 前缀且长度不足 IV 长度，判定为历史未加密数据，安全原样返回
+            return ciphertext;
+        }
+
+        try {
             byte[] iv = Arrays.copyOfRange(combined, 0, CryptoUtil.DEFAULT_CBC_IV_SIZE);
             byte[] cipherBytes = Arrays.copyOfRange(combined, CryptoUtil.DEFAULT_CBC_IV_SIZE, combined.length);
             byte[] keyBytes = cachedSecretKeyBytes;
             byte[] decrypted = CryptoUtil.decryptCbc(cipherBytes, keyBytes, iv);
             return new String(decrypted, StandardCharsets.UTF_8);
         } catch (Exception e) {
+            if (failOnDecryptError && hasV1Prefix) {
+                throw new IllegalStateException(
+                        "数据持久化密文解密失败：检测到 v1 密文前缀但 AES 解密异常（请检查 ateng.boot.mybatis-plus.crypto.secret-key 配置是否跨节点一致或密文是否损坏）",
+                        e);
+            }
             // 历史明文数据或非标准密文解密失败时做防御性降级，记录日志并返回原值，杜绝系统崩溃
             log.warn("密文解密失败或数据为明文，安全回退至原始值: {}", e.getMessage());
             return ciphertext;

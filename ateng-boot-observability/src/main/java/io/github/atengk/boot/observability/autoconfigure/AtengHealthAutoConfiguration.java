@@ -5,10 +5,12 @@ import io.github.atengk.boot.ai.registry.AiModelRegistry;
 import io.github.atengk.boot.core.concurrent.NamedThreadFactory;
 import io.github.atengk.boot.mail.registry.MailAccountRegistry;
 import io.github.atengk.boot.mybatisplus.guard.DynamicDatasourceGuard;
+import io.github.atengk.boot.notification.channel.NotificationChannelRegistry;
 import io.github.atengk.boot.observability.health.AiSafeHealthIndicator;
 import io.github.atengk.boot.observability.health.DynamicDatasourceHealthIndicator;
 import io.github.atengk.boot.observability.health.KafkaSafeHealthIndicator;
 import io.github.atengk.boot.observability.health.MailSafeHealthIndicator;
+import io.github.atengk.boot.observability.health.NotificationSafeHealthIndicator;
 import io.github.atengk.boot.observability.health.RabbitmqSafeHealthIndicator;
 import io.github.atengk.boot.observability.health.RealtimeHealthIndicator;
 import io.github.atengk.boot.observability.health.RedisSafeHealthIndicator;
@@ -287,6 +289,24 @@ public class AtengHealthAutoConfiguration {
                     properties,
                     executorProvider.getIfAvailable()
             );
+        }
+    }
+
+    /**
+     * ateng-boot-notification 专属通知渠道安全健康探针装配
+     */
+    @Configuration(proxyBeanMethods = false)
+    @ConditionalOnClass(NotificationChannelRegistry.class)
+    @ConditionalOnProperty(prefix = "ateng.boot.observability.health.notification", name = "enabled", havingValue = "true", matchIfMissing = true)
+    public static class NotificationHealthIndicatorConfiguration {
+
+        @Bean(name = {"notificationHealthIndicator", "notificationHealthContributor"})
+        @ConditionalOnMissingBean(name = "notificationHealthIndicator")
+        public NotificationSafeHealthIndicator notificationHealthIndicator(
+                ObjectProvider<NotificationChannelRegistry> registryProvider,
+                ObservabilityProperties properties,
+                @Qualifier(HEALTH_PROBE_EXECUTOR_BEAN_NAME) ObjectProvider<Executor> executorProvider) {
+            return new NotificationSafeHealthIndicator(registryProvider, properties, executorProvider.getIfAvailable());
         }
     }
 

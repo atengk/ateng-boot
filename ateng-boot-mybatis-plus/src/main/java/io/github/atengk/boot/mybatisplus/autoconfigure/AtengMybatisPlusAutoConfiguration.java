@@ -92,8 +92,11 @@ public class AtengMybatisPlusAutoConfiguration {
      */
     @PostConstruct
     public void initGlobalConfig() {
-        if (properties.getCrypto() != null && properties.getCrypto().getSecretKey() != null) {
-            EncryptTypeHandler.setGlobalSecretKey(properties.getCrypto().getSecretKey());
+        if (properties.getCrypto() != null) {
+            if (properties.getCrypto().getSecretKey() != null) {
+                EncryptTypeHandler.setGlobalSecretKey(properties.getCrypto().getSecretKey());
+            }
+            EncryptTypeHandler.setGlobalFailOnDecryptError(properties.getCrypto().isFailOnDecryptError());
         }
         if (properties.getDynamicQuery() != null) {
             io.github.atengk.boot.mybatisplus.dynamicquery.DynamicQueryHelper.setEnabled(

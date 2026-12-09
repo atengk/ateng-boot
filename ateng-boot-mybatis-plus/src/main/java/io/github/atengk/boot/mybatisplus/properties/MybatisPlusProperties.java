@@ -435,12 +435,29 @@ public class MybatisPlusProperties {
          */
         private String secretKey;
 
+        /**
+         * 当检测到带 "v1:" 版本前缀的密文解密失败（如多节点密钥不一致、密文截断或损坏）时是否快速抛出异常（默认 false）。
+         * <ul>
+         *     <li>{@code false}（默认）：打印 WARN 日志并降级返回原始值，兼容存量过渡与历史明文场景；</li>
+         *     <li>{@code true}：立即抛出 {@link IllegalStateException} 快速失败，严防未解密密文流入业务明文链路。</li>
+         * </ul>
+         */
+        private boolean failOnDecryptError = false;
+
         public String getSecretKey() {
             return secretKey;
         }
 
         public void setSecretKey(String secretKey) {
             this.secretKey = secretKey;
+        }
+
+        public boolean isFailOnDecryptError() {
+            return failOnDecryptError;
+        }
+
+        public void setFailOnDecryptError(boolean failOnDecryptError) {
+            this.failOnDecryptError = failOnDecryptError;
         }
     }
 

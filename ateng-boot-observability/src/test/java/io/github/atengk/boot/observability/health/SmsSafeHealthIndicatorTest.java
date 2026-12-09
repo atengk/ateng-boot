@@ -252,4 +252,42 @@ class SmsSafeHealthIndicatorTest {
         Map<String, Object> chInfo = (Map<String, Object>) channelsMap.get("custom-missing");
         assertThat(chInfo).containsEntry("configValid", false).containsEntry("status", "DOWN");
     }
+
+    @Test
+    @DisplayName("静态渠道列表为空且配置 ignore-when-empty=true 时零外呼返回 UP 与 mode=dynamic-only")
+    void shouldReturnUpWithDynamicOnlyModeWhenStaticChannelsEmptyAndIgnoreWhenEmptyTrue() {
+        SmsProperties smsProps = new SmsProperties();
+        SmsChannelProvider dynProvider = name -> SmsChannel.builder()
+                .name(name)
+                .supplier(SmsSupplier.MOCK)
+                .build();
+        SmsChannelRegistry registry = new SmsChannelRegistry(smsProps, dynProvider);
+        assertThat(registry.get("tenant-dynamic-only")).isNotNull();
+
+        MockSmsProvider mockProvider = new MockSmsProvider(smsProps.getGuard());
+        SmsTemplate template = new SmsTemplate(smsProps, List.of(mockProvider), registry,
+                null, null, null, null, null, null, null, null, null, null, null, null, null, null, null);
+
+        StaticApplicationContext ctx = new StaticApplicationContext();
+        ctx.registerBean(SmsChannelRegistry.class, () -> registry);
+        ctx.registerBean(SmsTemplate.class, () -> template);
+        ctx.refresh();
+
+        ObservabilityProperties obsProps = new ObservabilityProperties();
+        obsProps.getHealth().getSms().setIgnoreWhenEmpty(true);
+        SmsSafeHealthIndicator indicator = new SmsSafeHealthIndicator(
+                ctx.getBeanProvider(SmsChannelRegistry.class),
+                ctx.getBeanProvider(SmsChannelCircuitBreaker.class),
+                ctx.getBeanProvider(SmsTemplate.class),
+                obsProps
+        );
+
+        Health health = indicator.health();
+        assertThat(health.getStatus()).isEqualTo(Status.UP);
+        assertThat(health.getDetails())
+                .containsEntry("mode", "dynamic-only")
+                .containsEntry("staticChannelCount", 0)
+                .containsEntry("dynamicChannelCount", 1);
+        assertThat(mockProvider.getSentCount()).isZero();
+    }
 }

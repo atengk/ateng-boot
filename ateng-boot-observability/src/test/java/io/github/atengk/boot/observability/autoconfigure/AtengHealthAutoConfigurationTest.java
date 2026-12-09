@@ -3,10 +3,12 @@ package io.github.atengk.boot.observability.autoconfigure;
 import io.github.atengk.boot.ai.registry.AiModelRegistry;
 import io.github.atengk.boot.core.autoconfigure.AtengAsyncAutoConfiguration;
 import io.github.atengk.boot.mail.registry.MailAccountRegistry;
+import io.github.atengk.boot.notification.channel.NotificationChannelRegistry;
 import io.github.atengk.boot.observability.health.AiSafeHealthIndicator;
 import io.github.atengk.boot.observability.health.DynamicDatasourceHealthIndicator;
 import io.github.atengk.boot.observability.health.KafkaSafeHealthIndicator;
 import io.github.atengk.boot.observability.health.MailSafeHealthIndicator;
+import io.github.atengk.boot.observability.health.NotificationSafeHealthIndicator;
 import io.github.atengk.boot.observability.health.RabbitmqSafeHealthIndicator;
 import io.github.atengk.boot.observability.health.RealtimeHealthIndicator;
 import io.github.atengk.boot.observability.health.RedisSafeHealthIndicator;
@@ -139,6 +141,30 @@ class AtengHealthAutoConfigurationTest {
                 .run(context -> {
                     assertThat(context).hasSingleBean(AtengHealthAutoConfiguration.class);
                     assertThat(context).doesNotHaveBean(AiSafeHealthIndicator.class);
+                });
+    }
+
+    @Test
+    @DisplayName("默认装配 NotificationSafeHealthIndicator，并在缺少 NotificationChannelRegistry 或关闭开关时跳过装配")
+    void testNotificationHealthIndicatorAutoConfiguredAndFiltered() {
+        contextRunner.run(context -> {
+            assertThat(context).hasSingleBean(NotificationSafeHealthIndicator.class);
+            assertThat(context).hasBean("notificationHealthIndicator");
+        });
+
+        contextRunner
+                .withPropertyValues("ateng.boot.observability.health.notification.enabled=false")
+                .run(context -> {
+                    assertThat(context).doesNotHaveBean(NotificationSafeHealthIndicator.class);
+                    assertThat(context).doesNotHaveBean("notificationHealthIndicator");
+                });
+
+        contextRunner
+                .withClassLoader(new FilteredClassLoader(NotificationChannelRegistry.class))
+                .run(context -> {
+                    assertThat(context).hasSingleBean(AtengHealthAutoConfiguration.class);
+                    assertThat(context).doesNotHaveBean(NotificationSafeHealthIndicator.class);
+                    assertThat(context).doesNotHaveBean("notificationHealthIndicator");
                 });
     }
 

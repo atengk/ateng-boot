@@ -301,4 +301,39 @@ class MailSafeHealthIndicatorTest {
         assertThat(health.getStatus()).isEqualTo(Status.UNKNOWN);
         assertThat(health.getDetails()).containsEntry("status", "TIMEOUT");
     }
+
+    @Test
+    @DisplayName("静态账号列表为空且配置 ignore-when-empty=true 时零外呼返回 UP 与 mode=dynamic-only")
+    void testEmptyStaticAccountsWithIgnoreWhenEmptyReturnsUpAndDynamicOnlyMode() throws Exception {
+        MailAccountRegistry registry = new MailAccountRegistry("default");
+
+        JavaMailSenderImpl brokenDynamicSender = mock(JavaMailSenderImpl.class);
+        doThrow(new MailAuthenticationException("dynamic failure")).when(brokenDynamicSender).testConnection();
+        MailAccount dynamicAccount = MailAccount.builder()
+                .name("tenant-offline")
+                .host("smtp.offline.local")
+                .port(465)
+                .sender(brokenDynamicSender)
+                .build();
+        registry.getOrCreateDynamic("tenant-offline", dynamicAccount, null);
+
+        StaticApplicationContext context = new StaticApplicationContext();
+        context.registerBean(MailAccountRegistry.class, () -> registry);
+        context.refresh();
+
+        ObservabilityProperties props = new ObservabilityProperties();
+        props.getHealth().getMail().setIgnoreWhenEmpty(true);
+        MailSafeHealthIndicator indicator = new MailSafeHealthIndicator(
+                context.getBeanProvider(MailAccountRegistry.class),
+                props
+        );
+
+        Health health = indicator.health();
+        assertThat(health.getStatus()).isEqualTo(Status.UP);
+        assertThat(health.getDetails())
+                .containsEntry("mode", "dynamic-only")
+                .containsEntry("staticAccountCount", 0)
+                .containsEntry("dynamicAccountCount", 1);
+        verify(brokenDynamicSender, times(0)).testConnection();
+    }
 }
