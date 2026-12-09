@@ -2,6 +2,9 @@ package io.github.atengk.boot.satoken.util;
 
 import cn.dev33.satoken.SaManager;
 import cn.dev33.satoken.dao.SaTokenDao;
+import cn.dev33.satoken.json.SaJsonTemplate;
+import cn.dev33.satoken.json.SaJsonTemplateForJackson;
+import cn.dev33.satoken.serializer.SaSerializerTemplate;
 import cn.dev33.satoken.temp.SaTempUtil;
 import io.github.atengk.boot.core.concurrent.NamedThreadFactory;
 import io.github.atengk.boot.core.exception.BusinessException;
@@ -46,10 +49,14 @@ class TempTokenHelperTest {
 
     private final List<String> createdTokens = new ArrayList<>();
     private SaTokenDao originalDao;
+    private SaJsonTemplate originalJsonTemplate;
+    private SaSerializerTemplate originalSerializerTemplate;
 
     @BeforeEach
     void setUp() {
         originalDao = SaManager.getSaTokenDao();
+        originalJsonTemplate = SaManager.getSaJsonTemplate();
+        originalSerializerTemplate = SaManager.getSaSerializerTemplate();
     }
 
     @Data
@@ -73,6 +80,12 @@ class TempTokenHelperTest {
         TempTokenHelper.resetRedisConsumeAdapter();
         if (originalDao != null) {
             SaManager.setSaTokenDao(originalDao);
+        }
+        if (originalJsonTemplate != null) {
+            SaManager.setSaJsonTemplate(originalJsonTemplate);
+        }
+        if (originalSerializerTemplate != null) {
+            SaManager.setSaSerializerTemplate(originalSerializerTemplate);
         }
     }
 
@@ -236,6 +249,7 @@ class TempTokenHelperTest {
     void testRedisLuaConcurrentConsume() throws Exception {
         Map<String, String> redisKv = new ConcurrentHashMap<>();
         StringRedisTemplate stubRedis = new InMemoryLuaTempTokenRedisTemplate(redisKv);
+        SaManager.setSaJsonTemplate(new SaJsonTemplateForJackson());
         SaManager.setSaTokenDao(new SaTokenRedisDao(stubRedis));
 
         FileDownloadTicket ticket = new FileDownloadTicket("FILE-LUA-01", "user-lua", "分布式票据.pdf");
