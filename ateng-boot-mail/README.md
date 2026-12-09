@@ -11,7 +11,7 @@
 | **基础收发与 DSL** | 同步文本 / HTML / DSL 极简发信 | `MailTemplate`<br>`MailMessage`<br>`MailSendResult` | `enabled`<br>`default-account`<br>`allow-empty-accounts`<br>`host` / `port` / `accounts.*` | `send(MailMessage)` / `send(Consumer<MailMessage>)`<br>`sendText(...)` / `sendHtml(...)`<br>同步返回含 `messageId`、`recipients`、`duration` 的 `MailSendResult` | `MailTemplateGreenMailTest`<br>`SampleMailIntegrationTest`<br>`MailBasicController`<br>`MailGovernanceController` |
 | **多语言模板渲染** | 多引擎模板 SPI 与 `Locale` 级联寻址 | `MailTemplate`<br>`MailTemplateRenderer`<br>`ThymeleafMailTemplateRenderer`<br>`FreemarkerMailTemplateRenderer`<br>`SimpleMailTemplateRenderer`<br>`MailTemplateResourceUtil` | `template.html-escape` | `renderTemplate(templateName, model, [Locale])`<br>`sendTemplate(...)` / `sendTemplateAsync(...)`<br>`MailTemplateResourceUtil.buildLocaleCandidateNames(...)` / `resolveExistingTemplateName(...)` / `validateSafeTemplateName(...)`<br>支持 `_en_US` $\rightarrow$ `_en` $\rightarrow$ 基础模板级联探测与目录穿越防御；开启 `html-escape` 时 `${var}` 自动转义，`$!{rawVar}` 原文透传 | `ThymeleafMailTemplateRendererTest`<br>`FreemarkerMailTemplateRendererTest`<br>`SimpleMailTemplateRendererTest`<br>`MailTemplateRendererI18nTest`<br>`MailTemplateResourceUtilTest`<br>`MailBasicController`<br>`MailGovernanceController` |
 | **流式附件与内联** | RFC 6266 流式防爆附件与正交 Inline CID | `MailMessage`<br>`MailAttachment`<br>`MailInlineResource` | `max-attachment-size`（默认 `20MB`）<br>`max-total-size`（默认 `50MB`） | `MailAttachment.of(...)` / `MailAttachment.ofBuffered(...)`<br>`MailInlineResource.of(...)` / `MailInlineResource.ofBuffered(...)`<br>`message.attach(...)` / `message.inline(...)`<br>RFC 2231/5987 文件名防乱码、双重前置容量 Fail-Fast、一次性流禁用重试与 `close()` 确定性清理 | `MailAttachmentTest`<br>`MailInlineResourceTest`<br>`MailMessageTest`<br>`MailTemplateGreenMailTest`<br>`SampleMailIntegrationTest`<br>`MailMediaController` |
-| **静态与动态账号** | 多账号隔离注册表与外部懒加载 LRU 池 | `MailAccountRegistry`<br>`MailAccountResolver`<br>`TenantMailAccountResolver`<br>`MailAccountProvider`<br>`DynamicMailSession`<br>`MailAccount` | `max-dynamic-accounts`（默认 `100`）<br>`accounts.<name>.*` | `MailTemplate.forDynamicAccount(MailAccount)`<br>`evictDynamicAccount(accountName)` / `clearDynamicAccounts()`<br>`MailAccountRegistry`: `register` / `unregister` / `getDynamic` / `getOrCreateDynamic` / `evictDynamic` / `clearDynamic`<br>结合 `TenantContextHolder` 透明路由租户账号，LRU 池化与 `ReentrantLock` 并发防 Pinning | `MailAccountRegistryTest`<br>`MailAccountResolverTest`<br>`MailTemplateGreenMailTest`<br>`SampleMailIntegrationTest`<br>`MailAccountController`<br>`MailGovernanceController` |
+| **静态与动态账号** | 多账号隔离注册表与有界 LRU+TTL 跨节点驱逐 | `MailAccountRegistry`<br>`MailAccountResolver`<br>`TenantMailAccountResolver`<br>`MailAccountProvider`<br>`MailAccountEvictBroadcaster`<br>`RedisMailAccountEvictBroadcaster`<br>`DynamicMailSession`<br>`MailAccount` | `max-dynamic-accounts`（默认 `100`）<br>`dynamic-cache-max-size` / `dynamic-cache-ttl`（默认 `30m`）<br>`registry.dynamic-cache-enabled`<br>`registry.evict-pub-sub-enabled`<br>`registry.evict-topic`<br>`accounts.<name>.*` | `MailTemplate.forDynamicAccount(MailAccount)`<br>`evictDynamicAccount(accountName)` / `clearDynamicAccounts()`<br>`MailAccountRegistry`: `register` / `unregister` / `getDynamic` / `getOrCreateDynamic` / `evictDynamic` / `clearDynamic`<br>支持 TTL 超期惰性淘汰回源与 Redis Pub/Sub 跨节点广播驱逐（`nodeId` 防回环），`ReentrantLock` 并发防 Pinning | `MailAccountRegistryTest`<br>`MailDynamicCacheTtlAndClusterEvictTest`<br>`MailAccountResolverTest`<br>`MailTemplateGreenMailTest`<br>`SampleMailIntegrationTest`<br>`SampleMailTicket1227IntegrationTest`<br>`MailAccountController`<br>`MailGovernanceController` |
 | **认证扩展与探活** | `AUTO`/`PASSWORD`/`NONE`/`XOAUTH2` 认证与物理探针 | `AuthMode`<br>`MailAccessTokenProvider`<br>`MailTemplate`<br>`DynamicMailSession`<br>`MailAccountRegistry` | `auth-mode` / `accounts.*.auth-mode`<br>`access-token` / `ssl-trust`<br>`connection-timeout` / `read-timeout` / `write-timeout` | `AuthMode`: `AUTO`、`PASSWORD`、`NONE`、`XOAUTH2`<br>`MailAccessTokenProvider`: `getAccessToken` / `refreshAccessToken`（鉴权失败单次刷新重试）<br>`boolean testConnection([String\|MailAccount])` / `void testConnectionOrThrow([String\|MailAccount])`<br>零测试邮件真实握手与 `sslTrust` 自签名网关校验控制 | `MailAccountRegistryTest`<br>`AtengMailAutoConfigurationTest`<br>`MailTemplateGreenMailTest`<br>`SampleMailIntegrationTest`<br>`MailAccountController` |
 | **批量合并与事务** | 分片并发、片内 `Transport` 复用与事务同步 | `MailTemplate`<br>`DynamicMailSession`<br>`BatchMailSendResult`<br>`MailSendResultItem` | `batch.concurrency`（默认 `4`）<br>`batch.slice-size`（默认 `50`）<br>`batch.reuse-transport`（默认 `true`）<br>`batch.timeout`（默认 `5m`）<br>`async.*` | `MailTemplate` & `DynamicMailSession` 对称提供 `sendBatch` / `sendBatchAsync` / `sendBatchAfterCommit` / `sendBatchAsyncAfterCommit`<br>`sendBatchWithAccount(...)` / `sendAfterCommit(...)` / `sendAsyncAfterCommit(...)`<br>基于 `BatchSliceUtil` 切片与 `Semaphore` 控流，Fail-Safe 聚合回执与事务回滚防幽灵撤销 | `BatchMailSendResultTest`<br>`MailTemplateGreenMailTest`<br>`SampleMailIntegrationTest`<br>`MailAccountController`<br>`MailReliableController`<br>`MailGovernanceController` |
 | **受管异步执行器** | 平台/虚拟双模线程池与四维上下文透传 | `MailTemplate`<br>`mailTaskExecutor`<br>`AsyncPoolProperties` | `async.enabled` / `async.mode`<br>`async.core-pool-size` / `async.max-pool-size`<br>`async.queue-capacity` / `async.keep-alive`<br>`async.thread-name-prefix` / `async.virtual-thread-name-prefix`<br>`async.concurrency-limit` / `async.rejected-policy` | `sendAsync(MailMessage)` / `sendAsync(Consumer<MailMessage>)`<br>`sendTextAsync(...)` / `sendHtmlAsync(...)`<br>基于 `ContextCopyingTaskDecorator` 透传 `<MDC, User, TenantId, IgnoreTenant>` 四维上下文并在 `finally` 清理 | `AtengMailAutoConfigurationTest`<br>`MailTemplateGreenMailTest`<br>`SampleMailIntegrationTest`<br>`MailReliableController` |
@@ -362,7 +362,12 @@ ateng:
   boot:
     mail:
       default-account: default
-      max-dynamic-accounts: 100    # 动态账号配置及 JavaMailSenderImpl LRU 池上限
+      dynamic-cache-max-size: 100    # 动态账号配置及 JavaMailSenderImpl LRU 池上限（别名 max-dynamic-accounts）
+      dynamic-cache-ttl: 30m         # 动态账号缓存过期时长，超时后惰性淘汰并回源重载（0s 表示不过期）
+      registry:
+        dynamic-cache-enabled: true  # 是否启用动态账号缓存，默认 true
+        evict-pub-sub-enabled: true  # 存在 Redis 时启用 Pub/Sub 跨节点集群驱逐广播，默认 true
+        evict-topic: ateng:mail:account:evict
       accounts:
         default:
           host: 127.0.0.1
@@ -388,15 +393,15 @@ public MailSendResult sendWithTenantContext(TenantRouteMailRequest request) {
     }
 }
 
-// 2. 动态账号精细驱逐、事件集群广播驱逐与全量缓存清理
-mailTemplate.evictDynamicAccount(accountName);                        // 单机移除指定账号
+// 2. 动态账号精细驱逐、事件集群广播驱逐与全量缓存清理（存在 StringRedisTemplate 时自动触发跨节点 Pub/Sub 同步）
+mailTemplate.evictDynamicAccount(accountName);                        // 本地及集群同步移除指定账号
 eventPublisher.publishEvent(new MailAccountEvictEvent(this, name));   // 广播集群事件（空则全清）
-mailTemplate.clearDynamicAccounts();                                  // 清空全部动态账号 LRU 缓存
+mailTemplate.clearDynamicAccounts();                                  // 清空全部动态账号并同步集群广播
 ```
 
 #### 机制与边界说明
 - **双轨张冠李戴防线**：显式调用 `sendText(accountName, ...)` 或 `message.account(name)` 且未命中静态注册表与 `MailAccountProvider` 时，立即 Fail-Fast 抛出 `MAIL_ACCOUNT_NOT_FOUND`（`52005`），绝不静默降级；未显式指定账号时，经 `TenantMailAccountResolver` 按 `TenantContextHolder` 寻址，未配置租户账号时平滑回退 `default-account`；
-- **并发与 LRU 容量守卫**：`MailAccountRegistry` 内部使用 `ReentrantLock` 保护双层 LRU 缓存（按逻辑名与连接指纹），超出 `max-dynamic-accounts` 时自动淘汰最久未使用条目。
+- **并发、TTL 惰性淘汰与集群热驱逐守卫**：`MailAccountRegistry` 内部使用 `ReentrantLock` 保护双层有界 LRU 缓存（按逻辑名与连接指纹），超出 `dynamic-cache-max-size` 优先淘汰已过期条目，超过 `dynamic-cache-ttl`（默认 `30m`）在下次读取时惰性淘汰并回源 `MailAccountProvider` 重新加载；容器中存在 `StringRedisTemplate` 且开启 `registry.evict-pub-sub-enabled=true` 时，自动装配 `RedisMailAccountEvictBroadcaster` 将 `evictDynamicAccount` / `clearDynamicAccounts` / `MailAccountEvictEvent` 同步至集群其它 Pod（附带唯一 `nodeId` 忽略回环，远端标 `fromCluster=true` 防二次广播风暴），无 Redis 时零报错平滑降级为单机本地事件驱逐。
 
 ---
 
@@ -809,7 +814,14 @@ public void onMailSent(MailSentEvent event) {
 | **`write-timeout`** | `Duration` | `10s` | SMTP 服务器网络写入超时时长 |
 | **`max-attachment-size`** | `DataSize` | `20MB` | 单个邮件附件容量上限 |
 | **`max-total-size`** | `DataSize` | `50MB` | 全部附件与正文内联资源合计容量上限 |
-| **`max-dynamic-accounts`** | `int` | `100` | 动态账号与 `JavaMailSenderImpl` LRU 缓存最大容量（`>= 1`） |
+| **`max-dynamic-accounts`** | `int` | `100` | 动态账号与 `JavaMailSenderImpl` LRU 缓存最大容量（`>= 1`，与 `dynamic-cache-max-size` 双向同步） |
+| **`dynamic-cache-max-size`** | `Integer` | `100` | 动态账号与 `JavaMailSenderImpl` LRU 缓存最大容量上限（顶级便捷别名，双向同步至 `registry.dynamic-cache-max-size`） |
+| **`dynamic-cache-ttl`** | `Duration` | `30m` | 动态账号缓存过期 TTL，超时后惰性淘汰并回源 `MailAccountProvider` 重载（`0s` 或 `null` 表示永不过期） |
+| **`registry.dynamic-cache-enabled`** | `boolean` | `true` | 是否开启基于 `MailAccountRegistry` 的动态发信账号有界 LRU+TTL 缓存 |
+| **`registry.dynamic-cache-max-size`** | `int` | `100` | 动态账号有界 LRU 缓存最大条目容量上限（`>= 1`） |
+| **`registry.dynamic-cache-ttl`** | `Duration` | `30m` | 动态账号缓存有效期时长，超期自动惰性清理并回源加载（`0s` 表示永不过期） |
+| **`registry.evict-pub-sub-enabled`** | `boolean` | `true` | 存在 `StringRedisTemplate` 时是否开启 Redis Pub/Sub 跨节点动态账号驱逐广播 |
+| **`registry.evict-topic`** | `String` | `"ateng:mail:account:evict"` | Redis Pub/Sub 集群动态账号驱逐广播频道名称 |
 | **`archive-bcc`** | `String` | `null` | 全局合规审计归档密送邮箱（支持逗号或分号分隔多个邮箱） |
 | **`host`** / **`port`** / **`username`** / **`password`** / **`auth-mode`** / **`access-token`** / **`ssl-trust`** / **`protocol`** / **`ssl`** / **`starttls`** / **`from`** (`default-from`) / **`from-name`** (`default-from-name`) / **`properties.*`** / **`backup-accounts`** | 与 `accounts.<name>.*` 一致 | 见下方对应字段 | 顶级单账号快捷扁平配置（未配置 `accounts` 时直接作为默认账号注册） |
 | **`accounts.<name>.host`** | `String` | `null` | SMTP 服务器主机地址 |

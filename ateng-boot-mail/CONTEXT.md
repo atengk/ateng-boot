@@ -25,7 +25,7 @@ _Avoid_: Attachment, EmailFile, FileAttachment
 _Avoid_: InlineAttachment, EmbeddedImage, CidResource
 
 **MailAccountRegistry**:
-发信账号静态注册中心与底层 `JavaMailSenderImpl` 配置及物理发信器 LRU 缓存容器（基于 `ReentrantLock` 并发安全纳管静态与动态账号，并提供 `testConnection` 探活与 `XOAUTH2` 令牌刷新重载辅助；不同于批量发信期间按分片临时借还的 `Transport` 长连接复用）。
+发信账号静态注册中心与底层 `JavaMailSenderImpl` 配置及物理发信器有界 LRU+TTL 缓存容器（基于 `ReentrantLock` 并发安全纳管静态与动态账号，支持 `dynamicCacheTtl` 与 `Clock` 超期惰性淘汰回源、容量开关控制、`testConnection` 探活与 `XOAUTH2` 令牌刷新重载辅助；不同于批量发信期间按分片临时借还的 `Transport` 长连接复用）。
 _Avoid_: AccountManager, MailSenderPool, EmailRegistry
 
 **MailAccountResolver**:
@@ -57,8 +57,16 @@ Spring 原生邮件发信生命周期事件基类（含 `MailSendingEvent`、`Ma
 _Avoid_: EmailEvent, MailAuditRecord, SendCallback
 
 **MailAccountEvictEvent**:
-Spring 原生发信账号缓存驱逐领域事件，支持单机或分布式集群（通过消息总线广播）联动清理动态加载的 `MailAccount` 及其物理 Sender 缓存。
+Spring 原生发信账号缓存驱逐领域事件（含 `fromCluster` 集群广播来源标识），支持单机或分布式集群（联动 `RedisMailAccountEvictBroadcaster`）清理动态加载的 `MailAccount` 及其物理 Sender 缓存并防范二次广播风暴。
 _Avoid_: AccountCacheClearEvent, MailAccountInvalidateEvent, AccountEvictEvent
+
+**MailAccountEvictBroadcaster**:
+动态发信账号热驱逐集群广播 SPI（`@FunctionalInterface`），隔离可选 Redis Pub/Sub 传递依赖并在非 Redis 环境下平滑降级为单机事件清理。
+_Avoid_: MailCacheSync, EvictPublisher, ClusterInvalidator
+
+**RedisMailAccountEvictBroadcaster**:
+基于 Redis Pub/Sub（默认主题 `ateng:mail:account:evict`）的跨节点动态账号驱逐广播器与消息监听器，附带实例唯一 `nodeId` 忽略本节点自发回环并转换远端指令为 `fromCluster=true` 本地 `MailAccountEvictEvent`。
+_Avoid_: RedisAccountSync, MailRedisSubscriber, PubSubEvictor
 
 **MailSendInterceptor**:
 物理发信拦截器 SPI，支持发信前置黑名单过滤、标头动态改写与频控配额拦截。

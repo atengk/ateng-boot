@@ -9,6 +9,10 @@ import io.github.atengk.boot.mail.model.MailInlineResource;
 import io.github.atengk.boot.mail.model.MailMessage;
 import io.github.atengk.boot.mail.model.MailPriority;
 import io.github.atengk.boot.mail.model.MailSendResult;
+import io.github.atengk.boot.mail.properties.MailProperties;
+import io.github.atengk.boot.mail.properties.MailRegistryProperties;
+import io.github.atengk.boot.mail.registry.MailAccountEvictBroadcaster;
+import io.github.atengk.boot.mail.registry.MailAccountRegistry;
 import io.github.atengk.boot.mail.template.MailTemplate;
 import io.github.atengk.boot.mail.template.renderer.SimpleMailTemplateRenderer;
 import io.github.atengk.boot.sample.mail.dto.AttachmentMailRequest;
@@ -19,9 +23,12 @@ import io.github.atengk.boot.sample.mail.dto.SalarySlipBatchRequest;
 import io.github.atengk.boot.sample.mail.dto.SalarySlipItemRequest;
 import io.github.atengk.boot.sample.mail.dto.SimpleTextMailRequest;
 import io.github.atengk.boot.sample.mail.dto.SystemAlertMailRequest;
+import io.github.atengk.boot.sample.mail.vo.DynamicCacheStatusVO;
 import lombok.RequiredArgsConstructor;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -55,6 +62,8 @@ public class MailScenarioService {
 
     private final MailTemplate mailTemplate;
     private final ApplicationEventPublisher eventPublisher;
+    @Autowired(required = false)
+    private ObjectProvider<MailAccountEvictBroadcaster> evictBroadcasterProvider;
 
     /**
      * 发送简单纯文本邮件（默认通道）
@@ -241,6 +250,29 @@ public class MailScenarioService {
     public void publishEvictEvent(String accountName) {
         log.info("Publishing MailAccountEvictEvent for accountName: [{}]", accountName);
         eventPublisher.publishEvent(new MailAccountEvictEvent(this, accountName));
+    }
+
+    /**
+     * 查询当前动态账号 LRU+TTL 缓存及 Redis Pub/Sub 集群驱逐广播状态快照
+     *
+     * @return 动态缓存与广播状态视图对象
+     */
+    public DynamicCacheStatusVO getDynamicCacheStatus() {
+        MailAccountRegistry registry = mailTemplate.getAccountRegistry();
+        MailProperties props = mailTemplate.getProperties();
+        MailRegistryProperties regProps = props != null ? props.getRegistry() : null;
+        java.time.Duration ttl = registry.getDynamicCacheTtl();
+        long ttlSeconds = (ttl != null && !ttl.isNegative() && !ttl.isZero()) ? ttl.toSeconds() : 0L;
+        boolean broadcasterActive = evictBroadcasterProvider != null && evictBroadcasterProvider.getIfAvailable() != null;
+        return DynamicCacheStatusVO.builder()
+                .dynamicCacheEnabled(registry.isDynamicCacheEnabled())
+                .maxDynamicAccounts(registry.getMaxDynamicAccounts())
+                .dynamicSize(registry.dynamicSize())
+                .dynamicCacheTtlSeconds(ttlSeconds)
+                .evictPubSubEnabled(regProps == null || regProps.isEvictPubSubEnabled())
+                .evictTopic(regProps != null ? regProps.getEvictTopic() : "ateng:mail:account:evict")
+                .clusterBroadcasterActive(broadcasterActive)
+                .build();
     }
 
     /**

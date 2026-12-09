@@ -9,6 +9,7 @@ import io.github.atengk.boot.core.util.DigestUtil;
 import io.github.atengk.boot.core.util.FileUtil;
 import io.github.atengk.boot.core.util.IdUtil;
 import io.github.atengk.boot.core.util.RetryUtil;
+import io.github.atengk.boot.mail.event.MailAccountEvictEvent;
 import io.github.atengk.boot.mail.event.MailQuotaExceededEvent;
 import io.github.atengk.boot.mail.event.MailSendEvent;
 import io.github.atengk.boot.mail.event.MailSendFailedEvent;
@@ -113,6 +114,7 @@ public class MailTemplate implements DisposableBean {
 
     @Getter
     private final MailAccountRegistry accountRegistry;
+    @Getter
     private final MailProperties properties;
 
     @Getter
@@ -1093,20 +1095,27 @@ public class MailTemplate implements DisposableBean {
     }
 
     /**
-     * 精准驱逐指定逻辑名称的动态账号缓存及其底层物理 Sender
+     * 精准驱逐指定逻辑名称的动态账号缓存及其底层物理 Sender（同步触发本地与跨节点 Redis Pub/Sub 集群驱逐广播）
      *
      * @param accountName 动态账号逻辑标识
      * @return 被移除的动态账号实例，若不存在返回 null
      */
     public MailAccount evictDynamicAccount(String accountName) {
-        return accountRegistry.evictDynamic(accountName);
+        MailAccount removed = accountRegistry.evictDynamic(accountName);
+        if (eventPublisher != null && accountName != null && !accountName.isBlank()) {
+            eventPublisher.publishEvent(new MailAccountEvictEvent(this, accountName.trim()));
+        }
+        return removed;
     }
 
     /**
-     * 清空全部动态发件账号缓存并释放底层所有物理 Sender
+     * 清空全部动态发件账号缓存并释放底层所有物理 Sender（同步触发本地与跨节点 Redis Pub/Sub 集群驱逐广播）
      */
     public void clearDynamicAccounts() {
         accountRegistry.clearDynamic();
+        if (eventPublisher != null) {
+            eventPublisher.publishEvent(new MailAccountEvictEvent(this));
+        }
     }
 
     // ==================== 纯文本邮件发送快捷门面 ====================

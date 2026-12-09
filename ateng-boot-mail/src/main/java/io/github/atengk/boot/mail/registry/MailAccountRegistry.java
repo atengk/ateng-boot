@@ -13,6 +13,8 @@ import org.springframework.mail.MailAuthenticationException;
 import org.springframework.mail.javamail.JavaMailSenderImpl;
 
 import java.nio.charset.StandardCharsets;
+import java.time.Clock;
+import java.time.Duration;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.LinkedHashMap;
@@ -44,38 +46,78 @@ public class MailAccountRegistry {
     @Getter
     private final int maxDynamicAccounts;
 
+    @Getter
+    private final Duration dynamicCacheTtl;
+
+    @Getter
+    private final boolean dynamicCacheEnabled;
+
     private final MailProperties globalMailProperties;
 
     @Getter
     private final MailAccessTokenProvider accessTokenProvider;
 
+    private final Clock clock;
+
     private final ReentrantLock dynamicLock = new ReentrantLock();
     private final ReentrantLock oauthExecutionLock = new ReentrantLock();
-    private final Map<String, MailAccount> dynamicAccountLruCache;
-    private final Map<String, MailAccount> dynamicAccountByNameCache;
+    private final Map<String, CachedDynamicAccount> dynamicAccountLruCache;
+    private final Map<String, CachedDynamicAccount> dynamicAccountByNameCache;
 
     public MailAccountRegistry(String defaultAccountName) {
-        this(defaultAccountName, 100, null, null);
+        this(defaultAccountName, 100, null, null, null);
     }
 
     public MailAccountRegistry(String defaultAccountName, int maxDynamicAccounts) {
-        this(defaultAccountName, maxDynamicAccounts, null, null);
+        this(defaultAccountName, maxDynamicAccounts, null, null, null);
     }
 
     public MailAccountRegistry(String defaultAccountName, int maxDynamicAccounts, MailProperties globalMailProperties) {
-        this(defaultAccountName, maxDynamicAccounts, globalMailProperties, null);
+        this(defaultAccountName, maxDynamicAccounts, globalMailProperties, null, null);
     }
 
     public MailAccountRegistry(String defaultAccountName, int maxDynamicAccounts,
                                MailProperties globalMailProperties, MailAccessTokenProvider accessTokenProvider) {
+        this(defaultAccountName, maxDynamicAccounts, globalMailProperties, accessTokenProvider, null);
+    }
+
+    public MailAccountRegistry(String defaultAccountName, int maxDynamicAccounts,
+                               MailProperties globalMailProperties, MailAccessTokenProvider accessTokenProvider,
+                               Clock clock) {
+        this(defaultAccountName, maxDynamicAccounts, resolveTtlFromProps(globalMailProperties),
+                globalMailProperties, accessTokenProvider, clock);
+    }
+
+    public MailAccountRegistry(String defaultAccountName, int maxDynamicAccounts, Duration dynamicCacheTtl,
+                               MailProperties globalMailProperties, MailAccessTokenProvider accessTokenProvider,
+                               Clock clock) {
         this.defaultAccountName = (defaultAccountName != null && !defaultAccountName.isBlank())
                 ? defaultAccountName
                 : "default";
         this.maxDynamicAccounts = maxDynamicAccounts > 0 ? maxDynamicAccounts : 100;
         this.globalMailProperties = globalMailProperties != null ? globalMailProperties : new MailProperties();
+        this.dynamicCacheTtl = normalizeDuration(dynamicCacheTtl);
+        this.dynamicCacheEnabled = globalMailProperties == null
+                || globalMailProperties.getRegistry() == null
+                || globalMailProperties.getRegistry().isDynamicCacheEnabled();
         this.accessTokenProvider = accessTokenProvider;
+        this.clock = clock != null ? clock : Clock.systemDefaultZone();
         this.dynamicAccountLruCache = createLruMap(this.maxDynamicAccounts);
         this.dynamicAccountByNameCache = createLruMap(this.maxDynamicAccounts);
+    }
+
+    private static Duration resolveTtlFromProps(MailProperties props) {
+        if (props != null) {
+            return props.getDynamicCacheTtl();
+        }
+        return Duration.ofMinutes(30);
+    }
+
+    private static Duration normalizeDuration(Duration ttl) {
+        if (ttl == null || ttl.isNegative() || ttl.isZero()) {
+            return Duration.ZERO;
+        }
+        return ttl;
     }
 
     private static <K, V> Map<K, V> createLruMap(int maxCapacity) {
@@ -185,20 +227,38 @@ public class MailAccountRegistry {
     // ==================== 编程式动态账号与 LRU 缓存 ====================
 
     /**
-     * 根据账号逻辑名称获取已缓存的动态账号
+     * 根据账号逻辑名称获取已缓存的动态账号（超过 TTL 时惰性淘汰并返回 null 触发回源重载）
      *
      * @param name 账号逻辑名称
-     * @return 动态账号实体，若未缓存返回 null
+     * @return 动态账号实体，若未缓存或已过期返回 null
      */
     public MailAccount getDynamic(String name) {
-        if (name == null || name.isBlank()) {
+        if (!dynamicCacheEnabled || name == null || name.isBlank()) {
             return null;
         }
+        long ttlMillis = resolveTtlMillis();
+        long now = clock.millis();
         return withDynamicLock(() -> {
-            MailAccount managed = dynamicAccountByNameCache.get(name);
+            CachedDynamicAccount entry = dynamicAccountByNameCache.get(name);
+            if (entry == null) {
+                return null;
+            }
+            if (isExpired(entry, now, ttlMillis)) {
+                dynamicAccountByNameCache.remove(name);
+                cleanupOrphanOrExpiredFingerprintLocked(
+                        entry.account() != null ? entry.account().toFingerprint() : null, now, ttlMillis);
+                return null;
+            }
+            MailAccount managed = entry.account();
             if (managed != null && managed.getSender() != null) {
+                String fingerprint = managed.toFingerprint();
                 // 同步刷新底层指纹 LRU 访问序，防止热点账号仅靠名称查询时被提前逐出
-                dynamicAccountLruCache.get(managed.toFingerprint());
+                CachedDynamicAccount fpEntry = dynamicAccountLruCache.get(fingerprint);
+                if (fpEntry != null && isExpired(fpEntry, now, ttlMillis)) {
+                    dynamicAccountByNameCache.remove(name);
+                    dynamicAccountLruCache.remove(fingerprint);
+                    return null;
+                }
             }
             return managed;
         });
@@ -217,7 +277,7 @@ public class MailAccountRegistry {
     }
 
     /**
-     * 获取或创建编程式动态账号并按指定逻辑名称纳管（依托 LRU 缓存并发复用底层 Sender，防范内存泄漏与重复握手）
+     * 获取或创建编程式动态账号并按指定逻辑名称纳管（依托有界 TTL + LRU 缓存并发复用底层 Sender，防范内存泄漏与重复握手）
      *
      * @param accountName    账号逻辑标识
      * @param dynamicAccount 动态发信账号配置实体
@@ -234,22 +294,46 @@ public class MailAccountRegistry {
         }
 
         MailProperties effectiveProps = globalProps != null ? globalProps : this.globalMailProperties;
+        if (!dynamicCacheEnabled) {
+            if (dynamicAccount.getSender() != null) {
+                return dynamicAccount;
+            }
+            return copyWithSender(dynamicAccount, createSender(dynamicAccount, effectiveProps));
+        }
+
+        long ttlMillis = resolveTtlMillis();
+        long now = clock.millis();
         return withDynamicLock(() -> {
+            purgeExpiredLocked(now, ttlMillis);
+
             MailAccount managed;
             if (dynamicAccount.getSender() != null) {
                 managed = dynamicAccount;
             } else {
                 String fingerprint = dynamicAccount.toFingerprint();
-                MailAccount cached = dynamicAccountLruCache.get(fingerprint);
-                if (cached != null && cached.getSender() != null) {
-                    managed = copyWithSender(dynamicAccount, cached.getSender());
+                CachedDynamicAccount cached = dynamicAccountLruCache.get(fingerprint);
+                if (cached != null && !isExpired(cached, now, ttlMillis)
+                        && cached.account() != null && cached.account().getSender() != null) {
+                    managed = copyWithSender(dynamicAccount, cached.account().getSender());
                 } else {
+                    if (cached != null) {
+                        dynamicAccountLruCache.remove(fingerprint);
+                    }
                     JavaMailSenderImpl sender = createSender(dynamicAccount, effectiveProps);
                     managed = copyWithSender(dynamicAccount, sender);
-                    dynamicAccountLruCache.put(fingerprint, managed);
+                    dynamicAccountLruCache.put(fingerprint, new CachedDynamicAccount(managed, now));
                 }
             }
-            dynamicAccountByNameCache.put(effectiveName, managed);
+
+            CachedDynamicAccount previousByName = dynamicAccountByNameCache.get(effectiveName);
+            String newFingerprint = managed.toFingerprint();
+            dynamicAccountByNameCache.put(effectiveName, new CachedDynamicAccount(managed, now));
+            if (previousByName != null && previousByName.account() != null) {
+                String oldFingerprint = previousByName.account().toFingerprint();
+                if (!Objects.equals(oldFingerprint, newFingerprint)) {
+                    cleanupOrphanOrExpiredFingerprintLocked(oldFingerprint, now, ttlMillis);
+                }
+            }
             return managed;
         });
     }
@@ -264,43 +348,86 @@ public class MailAccountRegistry {
         if (name == null || name.isBlank()) {
             return null;
         }
+        long ttlMillis = resolveTtlMillis();
+        long now = clock.millis();
         return withDynamicLock(() -> {
-            MailAccount removed = dynamicAccountByNameCache.remove(name);
+            CachedDynamicAccount removedEntry = dynamicAccountByNameCache.remove(name);
+            MailAccount removed = removedEntry != null ? removedEntry.account() : null;
             if (removed != null) {
-                String fingerprint = removed.toFingerprint();
-                if (!hasDynamicAliasWithFingerprint(fingerprint)) {
-                    dynamicAccountLruCache.remove(fingerprint);
-                }
+                cleanupOrphanOrExpiredFingerprintLocked(removed.toFingerprint(), now, ttlMillis);
             } else {
                 // 防御性补偿：若 nameCache 已被淘汰但指纹缓存仍残留该名称且无其他别名引用，清理对应指纹缓存
                 dynamicAccountLruCache.entrySet().removeIf(entry -> {
-                    MailAccount acc = entry.getValue();
-                    return acc != null && name.equals(acc.getName()) && !hasDynamicAliasWithFingerprint(entry.getKey());
+                    CachedDynamicAccount cached = entry.getValue();
+                    MailAccount acc = cached != null ? cached.account() : null;
+                    return cached == null || isExpired(cached, now, ttlMillis)
+                            || (acc != null && name.equals(acc.getName())
+                            && !hasLiveDynamicAliasWithFingerprint(entry.getKey(), now, ttlMillis));
                 });
             }
             return removed;
         });
     }
 
-    private boolean hasDynamicAliasWithFingerprint(String fingerprint) {
+    private void cleanupOrphanOrExpiredFingerprintLocked(String fingerprint, long nowMillis, long ttlMillis) {
+        if (fingerprint == null) {
+            return;
+        }
+        CachedDynamicAccount fpEntry = dynamicAccountLruCache.get(fingerprint);
+        if (fpEntry == null) {
+            return;
+        }
+        if (isExpired(fpEntry, nowMillis, ttlMillis) || !hasLiveDynamicAliasWithFingerprint(fingerprint, nowMillis, ttlMillis)) {
+            dynamicAccountLruCache.remove(fingerprint);
+        }
+    }
+
+    private boolean hasLiveDynamicAliasWithFingerprint(String fingerprint, long nowMillis, long ttlMillis) {
         if (fingerprint == null) {
             return false;
         }
-        for (MailAccount account : dynamicAccountByNameCache.values()) {
-            if (account != null && fingerprint.equals(account.toFingerprint())) {
+        for (CachedDynamicAccount entry : dynamicAccountByNameCache.values()) {
+            if (entry != null && !isExpired(entry, nowMillis, ttlMillis)
+                    && entry.account() != null && fingerprint.equals(entry.account().toFingerprint())) {
                 return true;
             }
         }
         return false;
     }
 
+    private void purgeExpiredLocked(long nowMillis, long ttlMillis) {
+        if (ttlMillis <= 0L) {
+            return;
+        }
+        dynamicAccountByNameCache.entrySet().removeIf(entry -> isExpired(entry.getValue(), nowMillis, ttlMillis));
+        dynamicAccountLruCache.entrySet().removeIf(entry -> isExpired(entry.getValue(), nowMillis, ttlMillis));
+    }
+
+    private long resolveTtlMillis() {
+        return (dynamicCacheTtl != null && !dynamicCacheTtl.isNegative() && !dynamicCacheTtl.isZero())
+                ? dynamicCacheTtl.toMillis()
+                : 0L;
+    }
+
+    private boolean isExpired(CachedDynamicAccount entry, long nowMillis, long ttlMillis) {
+        return entry == null || (ttlMillis > 0L && (nowMillis - entry.cachedAtMillis()) >= ttlMillis);
+    }
+
     /**
-     * 获取当前处于受管状态的动态账号 LRU 缓存条目数
+     * 获取当前处于受管状态的动态账号 LRU 缓存条目数（已过滤过期条目）
      *
      * @return 动态缓存条目数
      */
     public int dynamicSize() {
-        return withDynamicLock(() -> Math.max(dynamicAccountByNameCache.size(), dynamicAccountLruCache.size()));
+        long ttlMillis = resolveTtlMillis();
+        long now = clock.millis();
+        return withDynamicLock(() -> {
+            purgeExpiredLocked(now, ttlMillis);
+            return Math.max(dynamicAccountByNameCache.size(), dynamicAccountLruCache.size());
+        });
+    }
+
+    private record CachedDynamicAccount(MailAccount account, long cachedAtMillis) {
     }
 
     /**

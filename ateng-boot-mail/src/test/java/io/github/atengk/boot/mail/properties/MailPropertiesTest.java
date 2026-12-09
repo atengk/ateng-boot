@@ -29,6 +29,14 @@ class MailPropertiesTest {
         assertEquals(DataSize.ofMegabytes(20), properties.getMaxAttachmentSize());
         assertEquals(DataSize.ofMegabytes(50), properties.getMaxTotalSize());
         assertEquals(100, properties.getMaxDynamicAccounts());
+        assertEquals(Integer.valueOf(100), properties.getDynamicCacheMaxSize());
+        assertEquals(Duration.ofMinutes(30), properties.getDynamicCacheTtl());
+        assertNotNull(properties.getRegistry());
+        assertTrue(properties.getRegistry().isDynamicCacheEnabled());
+        assertEquals(100, properties.getRegistry().getDynamicCacheMaxSize());
+        assertEquals(Duration.ofMinutes(30), properties.getRegistry().getDynamicCacheTtl());
+        assertTrue(properties.getRegistry().isEvictPubSubEnabled());
+        assertEquals("ateng:mail:account:evict", properties.getRegistry().getEvictTopic());
         assertFalse(properties.isAllowEmptyAccounts());
         assertNotNull(properties.getBatch());
         assertEquals(4, properties.getBatch().getConcurrency());
@@ -113,5 +121,39 @@ class MailPropertiesTest {
         assertEquals("system@example.com", props.getDefaultFrom());
         assertEquals("系统告警", props.getFromName());
         assertEquals("系统告警", props.getDefaultFromName());
+    }
+
+    @Test
+    @DisplayName("测试 dynamicCacheMaxSize/maxDynamicAccounts/dynamicCacheTtl 与 registry 双向同步及空值兜底")
+    void testRegistryPropertiesBidirectionalSync() {
+        MailProperties props = new MailProperties();
+        props.setMaxDynamicAccounts(64);
+        assertEquals(64, props.getRegistry().getDynamicCacheMaxSize());
+
+        props.setDynamicCacheMaxSize(128);
+        assertEquals(128, props.getMaxDynamicAccounts());
+        assertEquals(128, props.getRegistry().getDynamicCacheMaxSize());
+
+        props.setDynamicCacheTtl(Duration.ofMinutes(15));
+        assertEquals(Duration.ofMinutes(15), props.getRegistry().getDynamicCacheTtl());
+
+        MailRegistryProperties customRegistry = new MailRegistryProperties();
+        customRegistry.setDynamicCacheEnabled(false);
+        customRegistry.setDynamicCacheMaxSize(256);
+        customRegistry.setDynamicCacheTtl(Duration.ofMinutes(5));
+        customRegistry.setEvictPubSubEnabled(false);
+        customRegistry.setEvictTopic("custom:mail:evict");
+        props.setRegistry(customRegistry);
+
+        assertEquals(256, props.getMaxDynamicAccounts());
+        assertEquals(Integer.valueOf(256), props.getDynamicCacheMaxSize());
+        assertEquals(Duration.ofMinutes(5), props.getDynamicCacheTtl());
+        assertFalse(props.getRegistry().isDynamicCacheEnabled());
+        assertFalse(props.getRegistry().isEvictPubSubEnabled());
+        assertEquals("custom:mail:evict", props.getRegistry().getEvictTopic());
+
+        props.setRegistry(null);
+        assertNotNull(props.getRegistry());
+        assertEquals(100, props.getMaxDynamicAccounts());
     }
 }

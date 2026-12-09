@@ -49,6 +49,12 @@ ateng:
         max-attempts: 3
         delay: 50ms
         multiplier: 2.0
+      registry:
+        dynamic-cache-enabled: true
+        dynamic-cache-max-size: 100
+        dynamic-cache-ttl: 30m
+        evict-pub-sub-enabled: true
+        evict-topic: ateng:mail:account:evict
       async:
         core-pool-size: 2
         max-pool-size: 8
