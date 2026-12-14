@@ -1,0 +1,84 @@
+server:
+  port: 8080
+
+spring:
+  application:
+    name: ateng-boot-sample-workflow
+  config:
+    import: "optional:classpath:application-local.yml"
+
+mybatis-plus:
+  configuration:
+    map-underscore-to-camel-case: true
+    log-impl: org.apache.ibatis.logging.slf4j.Slf4jImpl
+
+ateng:
+  boot:
+    web:
+      enabled: true
+    mybatis-plus:
+      tenant:
+        enabled: true
+    flyway:
+      enabled: true
+      vendor:
+        resolve-h2-compatibility-mode: true
+    workflow:
+      enabled: true
+      table-prefix: oa_
+      storage-mode: AUTO
+      max-auto-steps: 64
+      max-condition-depth: 16
+      field-permission-mode: REJECT
+      default-empty-assignee-policy: FAIL_FAST
+      default-fallback-assignees:
+        - mgr_zhang
+      in-memory-max-entries: 10000
+      condition:
+        spel-enabled: false
+        max-spel-length: 512
+        max-spel-ast-depth: 32
+        max-spel-ast-nodes: 128
+      lock:
+        wait-timeout: 5s
+        lease-time: 30s
+        key-prefix: "ateng:wf:lock:"
+      flyway:
+        enabled: true
+        module-name: workflow
+        history-table: flyway_schema_history_workflow
+      metrics:
+        enabled: true
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,metrics
+
+logging:
+  level:
+    io.github.atengk.boot.workflow: INFO
+    io.github.atengk.boot.sample.workflow: DEBUG
+
+---
+spring:
+  config:
+    activate:
+      on-profile: "!local"
+  datasource:
+    url: jdbc:h2:mem:sample_workflow_db;MODE=MySQL;DATABASE_TO_LOWER=TRUE;DB_CLOSE_DELAY=-1
+    driver-class-name: org.h2.Driver
+    username: sa
+    password: ""
+
+---
+spring:
+  config:
+    activate:
+      on-profile: "local"
+  datasource:
+    url: jdbc:mysql://${WORKFLOW_MYSQL_HOST:YOUR_MYSQL_HOST}:${WORKFLOW_MYSQL_PORT:3306}/${WORKFLOW_DB_NAME:YOUR_WORKFLOW_DB}?useUnicode=true&characterEncoding=utf8&useSSL=false&serverTimezone=Asia/Shanghai&allowPublicKeyRetrieval=true
+    driver-class-name: com.mysql.cj.jdbc.Driver
+    username: ${WORKFLOW_DB_USERNAME:YOUR_DB_USERNAME}
+    password: ${WORKFLOW_DB_PASSWORD:YOUR_DB_PASSWORD}

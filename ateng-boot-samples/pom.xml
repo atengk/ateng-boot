@@ -56,6 +56,7 @@
         <module>ateng-boot-sample-milvus</module>
         <module>ateng-boot-sample-mfa</module>
         <module>ateng-boot-sample-webhook</module>
+        <module>ateng-boot-sample-workflow</module>
     </modules>
 
     <properties>
