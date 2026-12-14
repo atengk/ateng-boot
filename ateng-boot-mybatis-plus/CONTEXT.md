@@ -141,8 +141,12 @@ _Avoid_: DataFilter, PermissionScope, DataAuth
 _Avoid_: PermissionHandler, DataScopeHandler
 
 **DataPermissionContextHolder**:
-细粒度数据权限上下文持有者，维护当前线程忽略标志与超管标志，提供受控编程式闭包（`runWithoutPermission` 与 `runAsSuperAdmin`）。
+细粒度数据权限上下文持有者，维护当前线程忽略标志与超管标志重入深度，提供受控编程式闭包（`runWithoutPermission` 与 `runAsSuperAdmin`）与跨线程深度快照捕获还原能力（`capture` / `capturePrevious` / `restore`）。
 _Avoid_: DataScopeContextHolder, PermissionContext
+
+**DataPermissionAsyncContextSnapshotProvider**:
+细粒度数据权限上下文异步全链路快照提供者，实现 Core `AsyncContextSnapshotProvider` SPI 并自动装配至受管线程池，跨线程精确传播并还原 `DataPermissionContextHolder` 免检与超管重入深度，杜绝异步查询权限退化及池化线程污染。
+_Avoid_: PermissionSnapshotProvider, DataScopeAsyncProvider, DataAuthPropagator
 
 **AtengDataPermissionInnerInterceptor**:
 增强型细粒度数据权限拦截器，继承 MyBatis-Plus `DataPermissionInterceptor`，集成 `@DataScope` 纳秒级元数据缓存、多表别名校验、超管/闭包秒级短路放行、`OrExpression` AST 自动括号优先级防卫与基于 `DataPermissionFailureStrategy` 的可配置异常失败策略（透传显式 `BusinessException`）。

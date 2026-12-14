@@ -11,8 +11,11 @@ import com.baomidou.mybatisplus.extension.plugins.handler.TenantLineHandler;
 import com.baomidou.mybatisplus.extension.plugins.inner.BlockAttackInnerInterceptor;
 import com.baomidou.mybatisplus.extension.plugins.inner.OptimisticLockerInnerInterceptor;
 import com.baomidou.mybatisplus.extension.plugins.inner.PaginationInnerInterceptor;
+import io.github.atengk.boot.core.autoconfigure.AtengAsyncAutoConfiguration;
+import io.github.atengk.boot.core.context.AsyncContextSnapshotProvider;
 import io.github.atengk.boot.core.spi.CurrentUserProvider;
 import io.github.atengk.boot.core.spi.TenantIgnoreTableProvider;
+import io.github.atengk.boot.mybatisplus.context.DataPermissionAsyncContextSnapshotProvider;
 import io.github.atengk.boot.mybatisplus.handler.DefaultMetaObjectHandler;
 import io.github.atengk.boot.mybatisplus.handler.EncryptTypeHandler;
 import io.github.atengk.boot.mybatisplus.permission.AtengDataPermissionInnerInterceptor;
@@ -72,7 +75,10 @@ import java.util.List;
  * @since 2026-10-15
  */
 @AutoConfiguration
-@AutoConfigureBefore(name = "com.baomidou.mybatisplus.autoconfigure.MybatisPlusAutoConfiguration")
+@AutoConfigureBefore(
+        value = AtengAsyncAutoConfiguration.class,
+        name = "com.baomidou.mybatisplus.autoconfigure.MybatisPlusAutoConfiguration"
+)
 @AutoConfigureAfter(name = "org.springframework.boot.autoconfigure.jdbc.DataSourceTransactionManagerAutoConfiguration")
 @ConditionalOnClass({MybatisPlusInterceptor.class, MetaObjectHandler.class})
 @ConditionalOnProperty(prefix = "ateng.boot.mybatis-plus", name = "enabled", havingValue = "true", matchIfMissing = true)
@@ -215,6 +221,19 @@ public class AtengMybatisPlusAutoConfiguration {
     @ConditionalOnProperty(prefix = "ateng.boot.mybatis-plus.data-permission", name = "enabled", havingValue = "true")
     public DataPermissionHandler dataPermissionHandler() {
         return new DefaultDataPermissionHandler();
+    }
+
+    /**
+     * 注册数据权限异步上下文快照提供者 Bean
+     * 接入 Core 模块 {@link AtengAsyncAutoConfiguration}，实现异步线程中数据权限忽略与超管深度快照的透明传播与现场还原
+     *
+     * @return 数据权限异步上下文快照提供者实例
+     */
+    @Bean
+    @ConditionalOnClass(AsyncContextSnapshotProvider.class)
+    @ConditionalOnMissingBean(DataPermissionAsyncContextSnapshotProvider.class)
+    public DataPermissionAsyncContextSnapshotProvider dataPermissionAsyncContextSnapshotProvider() {
+        return new DataPermissionAsyncContextSnapshotProvider();
     }
 
     /**
