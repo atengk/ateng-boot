@@ -217,6 +217,11 @@
                 <artifactId>ateng-boot-webhook</artifactId>
                 <version>${project.version}</version>
             </dependency>
+            <dependency>
+                <groupId>io.github.atengk</groupId>
+                <artifactId>ateng-boot-workflow</artifactId>
+                <version>${project.version}</version>
+            </dependency>
             <!-- Milvus 官方原生 Java SDK -->
             <dependency>
                 <groupId>io.milvus</groupId>
