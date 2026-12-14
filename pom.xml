@@ -77,6 +77,7 @@
         <module>ateng-boot-webhook</module>
         <module>ateng-boot-workflow</module>
         <module>ateng-boot-audit-diff</module>
+        <module>ateng-boot-oauth2-server</module>
     </modules>
 
     <properties>
@@ -473,6 +474,11 @@
             <dependency>
                 <groupId>io.github.atengk</groupId>
                 <artifactId>ateng-boot-audit-diff</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>io.github.atengk</groupId>
+                <artifactId>ateng-boot-oauth2-server</artifactId>
                 <version>${project.version}</version>
             </dependency>
             <!-- Milvus 官方原生 Java SDK -->
