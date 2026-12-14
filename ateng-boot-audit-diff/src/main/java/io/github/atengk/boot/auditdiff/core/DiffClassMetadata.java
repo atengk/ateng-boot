@@ -12,7 +12,9 @@ import java.lang.annotation.Annotation;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
+import java.lang.reflect.ParameterizedType;
 import java.lang.reflect.RecordComponent;
+import java.lang.reflect.Type;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
@@ -47,6 +49,7 @@ final class DiffClassMetadata {
     private final boolean classIgnored;
     private final DiffFieldMeta idField;
     private final List<DiffFieldMeta> fields;
+    private final Map<String, DiffFieldMeta> fieldIndex;
 
     private DiffClassMetadata(Class<?> targetClass,
                               String bizType,
@@ -54,7 +57,8 @@ final class DiffClassMetadata {
                               DiffScanMode scanMode,
                               boolean classIgnored,
                               DiffFieldMeta idField,
-                              List<DiffFieldMeta> fields) {
+                              List<DiffFieldMeta> fields,
+                              Map<String, DiffFieldMeta> fieldIndex) {
         this.targetClass = targetClass;
         this.bizType = bizType;
         this.bizName = bizName;
@@ -62,6 +66,7 @@ final class DiffClassMetadata {
         this.classIgnored = classIgnored;
         this.idField = idField;
         this.fields = fields;
+        this.fieldIndex = fieldIndex;
     }
 
     /**
@@ -72,6 +77,16 @@ final class DiffClassMetadata {
      */
     static DiffClassMetadata resolve(Class<?> type) {
         return CACHE.get(type);
+    }
+
+    /**
+     * 按属性名 O(1) 查找字段元数据（忽略或未纳入时仍可基于全声明索引查询主键属性）
+     *
+     * @param fieldName 字段属性名
+     * @return 匹配的字段元数据，不存在返回 null
+     */
+    DiffFieldMeta findField(String fieldName) {
+        return fieldName != null ? fieldIndex.get(fieldName) : null;
     }
 
     private static DiffClassMetadata inspect(Class<?> type) {
@@ -86,7 +101,8 @@ final class DiffClassMetadata {
         boolean classIgnored = type.isAnnotationPresent(DiffIgnore.class);
 
         if (classIgnored) {
-            return new DiffClassMetadata(type, bizType, bizName, scanMode, true, null, Collections.emptyList());
+            return new DiffClassMetadata(type, bizType, bizName, scanMode, true,
+                    null, Collections.emptyList(), Collections.emptyMap());
         }
 
         Map<String, DiffFieldMeta> collected = new LinkedHashMap<>();
@@ -101,7 +117,8 @@ final class DiffClassMetadata {
         sorted.sort(Comparator.comparingInt(DiffFieldMeta::getOrder)
                 .thenComparingInt(DiffFieldMeta::getDeclarationIndex));
 
-        return new DiffClassMetadata(type, bizType, bizName, scanMode, false, idField, Collections.unmodifiableList(sorted));
+        return new DiffClassMetadata(type, bizType, bizName, scanMode, false,
+                idField, Collections.unmodifiableList(sorted), Collections.unmodifiableMap(collected));
     }
 
     private static void collectRecordComponents(Class<?> recordType, Map<String, DiffFieldMeta> collected) {
@@ -114,7 +131,8 @@ final class DiffClassMetadata {
             Field backingField = findDeclaredFieldQuietly(recordType, component.getName());
             DiffField diffField = resolveAnnotation(component, backingField, DiffField.class);
             boolean ignored = hasAnnotation(component, backingField, DiffIgnore.class);
-            DiffFieldMeta meta = buildFieldMeta(component.getName(), component.getType(),
+            Class<?> elementType = resolveCollectionElementType(component.getGenericType(), component.getType());
+            DiffFieldMeta meta = buildFieldMeta(component.getName(), component.getType(), elementType,
                     null, component.getAccessor(), diffField, ignored, i);
             collected.put(component.getName(), meta);
         }
@@ -139,7 +157,8 @@ final class DiffClassMetadata {
                 }
                 DiffField diffField = field.getAnnotation(DiffField.class);
                 boolean ignored = field.isAnnotationPresent(DiffIgnore.class);
-                DiffFieldMeta meta = buildFieldMeta(field.getName(), field.getType(),
+                Class<?> elementType = resolveCollectionElementType(field.getGenericType(), field.getType());
+                DiffFieldMeta meta = buildFieldMeta(field.getName(), field.getType(), elementType,
                         field, null, diffField, ignored, index++);
                 collected.put(field.getName(), meta);
             }
@@ -148,6 +167,7 @@ final class DiffClassMetadata {
 
     private static DiffFieldMeta buildFieldMeta(String name,
                                                 Class<?> fieldType,
+                                                Class<?> collectionElementType,
                                                 Field field,
                                                 Method accessor,
                                                 DiffField diffField,
@@ -156,14 +176,30 @@ final class DiffClassMetadata {
         boolean annotated = diffField != null;
         String label = (diffField != null && hasText(diffField.label())) ? diffField.label().trim() : name;
         int order = diffField != null ? diffField.order() : 0;
+        String dictType = (diffField != null && hasText(diffField.dictType())) ? diffField.dictType().trim() : "";
         Class<?> enumClass = (diffField != null && diffField.enumClass() != DiffField.None.class)
                 ? diffField.enumClass()
                 : null;
-        String datePattern = (diffField != null && hasText(diffField.datePattern()))
-                ? diffField.datePattern().trim()
-                : "";
-        return new DiffFieldMeta(name, label, order, fieldType, field, accessor,
-                annotated, ignored, enumClass, datePattern, declarationIndex);
+        boolean nested = diffField != null && diffField.nested();
+        boolean ordered = diffField != null && diffField.ordered();
+        String elementKey = (diffField != null && hasText(diffField.elementKey())) ? diffField.elementKey().trim() : "";
+        String datePattern = (diffField != null && hasText(diffField.datePattern())) ? diffField.datePattern().trim() : "";
+        int maxLength = diffField != null ? diffField.maxLength() : -1;
+        return new DiffFieldMeta(name, label, order, fieldType, collectionElementType, field, accessor,
+                annotated, ignored, dictType, enumClass, nested, ordered, elementKey, datePattern, maxLength, declarationIndex);
+    }
+
+    private static Class<?> resolveCollectionElementType(Type genericType, Class<?> rawType) {
+        if (rawType != null && rawType.isArray()) {
+            return rawType.getComponentType();
+        }
+        if (genericType instanceof ParameterizedType pt) {
+            Type[] args = pt.getActualTypeArguments();
+            if (args.length == 1 && args[0] instanceof Class<?> cls) {
+                return cls;
+            }
+        }
+        return null;
     }
 
     private static Field findDeclaredFieldQuietly(Class<?> clazz, String name) {
@@ -199,35 +235,53 @@ final class DiffClassMetadata {
         private final String fieldLabel;
         private final int order;
         private final Class<?> fieldType;
+        private final Class<?> collectionElementType;
         private final Field field;
         private final Method accessor;
         private final boolean annotated;
         private final boolean ignored;
+        private final String dictType;
         private final Class<?> enumClass;
+        private final boolean nested;
+        private final boolean ordered;
+        private final String elementKey;
         private final String datePattern;
+        private final int maxLength;
         private final int declarationIndex;
 
         private DiffFieldMeta(String fieldName,
                               String fieldLabel,
                               int order,
                               Class<?> fieldType,
+                              Class<?> collectionElementType,
                               Field field,
                               Method accessor,
                               boolean annotated,
                               boolean ignored,
+                              String dictType,
                               Class<?> enumClass,
+                              boolean nested,
+                              boolean ordered,
+                              String elementKey,
                               String datePattern,
+                              int maxLength,
                               int declarationIndex) {
             this.fieldName = fieldName;
             this.fieldLabel = fieldLabel;
             this.order = order;
             this.fieldType = fieldType;
+            this.collectionElementType = collectionElementType;
             this.field = field;
             this.accessor = accessor;
             this.annotated = annotated;
             this.ignored = ignored;
+            this.dictType = dictType;
             this.enumClass = enumClass;
+            this.nested = nested;
+            this.ordered = ordered;
+            this.elementKey = elementKey;
             this.datePattern = datePattern;
+            this.maxLength = maxLength;
             this.declarationIndex = declarationIndex;
         }
 

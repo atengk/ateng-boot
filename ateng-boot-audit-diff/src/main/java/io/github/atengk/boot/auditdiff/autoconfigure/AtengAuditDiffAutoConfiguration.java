@@ -3,10 +3,12 @@ package io.github.atengk.boot.auditdiff.autoconfigure;
 import io.github.atengk.boot.auditdiff.core.AuditDiffEngine;
 import io.github.atengk.boot.auditdiff.properties.AuditDiffProperties;
 import io.github.atengk.boot.auditdiff.spi.DefaultDiffSummaryFormatter;
+import io.github.atengk.boot.auditdiff.spi.DiffDictResolver;
 import io.github.atengk.boot.auditdiff.spi.DiffSummaryFormatter;
 import io.github.atengk.boot.auditdiff.template.AuditDiffTemplate;
 import lombok.RequiredArgsConstructor;
 import org.springframework.beans.factory.InitializingBean;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.boot.autoconfigure.AutoConfiguration;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
@@ -47,15 +49,17 @@ public class AtengAuditDiffAutoConfiguration implements InitializingBean {
     }
 
     /**
-     * 注册纯无状态对象级字段比对计算引擎
+     * 注册纯无状态对象级字段比对计算引擎（自动装配可选的批量字典解析 SPI）
      *
-     * @param summaryFormatter 摘要格式化器
+     * @param summaryFormatter     摘要格式化器
+     * @param dictResolverProvider 可选动态字典解析 SPI 提供者
      * @return 比对计算引擎实例
      */
     @Bean
     @ConditionalOnMissingBean(AuditDiffEngine.class)
-    public AuditDiffEngine auditDiffEngine(DiffSummaryFormatter summaryFormatter) {
-        return new AuditDiffEngine(properties, summaryFormatter);
+    public AuditDiffEngine auditDiffEngine(DiffSummaryFormatter summaryFormatter,
+                                           ObjectProvider<DiffDictResolver> dictResolverProvider) {
+        return new AuditDiffEngine(properties, summaryFormatter, dictResolverProvider.getIfAvailable());
     }
 
     /**

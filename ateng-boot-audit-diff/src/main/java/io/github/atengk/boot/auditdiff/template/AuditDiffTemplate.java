@@ -1,5 +1,6 @@
 package io.github.atengk.boot.auditdiff.template;
 
+import io.github.atengk.boot.auditdiff.core.AuditDiffBuilder;
 import io.github.atengk.boot.auditdiff.core.AuditDiffEngine;
 import io.github.atengk.boot.auditdiff.exception.AuditDiffException;
 import io.github.atengk.boot.auditdiff.exception.AuditDiffResultCode;
@@ -89,6 +90,44 @@ public class AuditDiffTemplate {
                 .operateType(operateType)
                 .build();
         return engine.diff(oldObj, newObj, options);
+    }
+
+    /**
+     * 创建多表/多来源显式聚合变更构建器
+     *
+     * @return 聚合构建器实例
+     */
+    public AuditDiffBuilder builder() {
+        return new AuditDiffBuilder(engine);
+    }
+
+    /**
+     * 创建绑定指定业务对象类型与主键的聚合变更构建器
+     *
+     * @param bizType 业务对象类型编码（不可为空白）
+     * @param bizId   业务主键标识（可为空）
+     * @return 聚合构建器实例
+     */
+    public AuditDiffBuilder builder(String bizType, String bizId) {
+        return builder(bizType, bizId, null);
+    }
+
+    /**
+     * 创建绑定指定业务对象类型、主键与操作动作的聚合变更构建器
+     *
+     * @param bizType     业务对象类型编码（不可为空白）
+     * @param bizId       业务主键标识（可为空）
+     * @param operateType 操作动作类型（可为 null）
+     * @return 聚合构建器实例
+     */
+    public AuditDiffBuilder builder(String bizType, String bizId, OperateTypeEnum operateType) {
+        if (bizType == null || bizType.isBlank()) {
+            throw new AuditDiffException(AuditDiffResultCode.INVALID_PARAMETER, "bizType 不能为空");
+        }
+        return new AuditDiffBuilder(engine)
+                .bizType(bizType.trim())
+                .bizId(bizId)
+                .operateType(operateType);
     }
 
     /**
