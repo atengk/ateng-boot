@@ -1,6 +1,6 @@
 # ateng-boot
 
-> 面向生产就绪的 Spring Boot 3（3.3.13）企业级基础设施与全能中间件 Starter 套件，坚持纯原生、零臃肿依赖与显式强类型契约设计；包含 1 个 BOM、1 个核心聚合全家桶、38 个按需解耦的业务 Starter 与 39 个离线可运行的示例工程。
+> 面向生产就绪的 Spring Boot 3（3.3.13）企业级基础设施与全能中间件 Starter 套件，坚持纯原生、零臃肿依赖与显式强类型契约设计；包含 1 个 BOM、1 个核心聚合全家桶、39 个按需解耦的业务 Starter 与 40 个离线可运行的示例工程。
 
 ## 外部应用集成核心约定 (Consumer Integration Guidelines)
 
@@ -19,7 +19,7 @@
 
 - [ateng-boot-bom](./ateng-boot-bom/README.md): Maven BOM 依赖物料清单、按需组合配方、版本覆盖与冲突排查指南
 - [ateng-boot-all](./ateng-boot-all/README.md) | [全家桶冒烟示例](./ateng-boot-samples/ateng-boot-sample-smoke-test/README.md): 一键聚合 `core` / `web` / `mybatis-plus` / `redis` / `excel` / `satoken` 六大核心底座
-- [ateng-boot-samples](./ateng-boot-samples/README.md): 39 个可独立运行的 Web 示例工程总览（默认离线可跑，支持 `-Dspring-boot.run.profiles=local` 联调真实中间件）
+- [ateng-boot-samples](./ateng-boot-samples/README.md): 40 个可独立运行的 Web 示例工程总览（默认离线可跑，支持 `-Dspring-boot.run.profiles=local` 联调真实中间件）
 
 ## 核心与 Web 运行时底座
 
@@ -68,6 +68,7 @@
 - [ateng-boot-job-snail](./ateng-boot-job-snail/README.md) | [示例](./ateng-boot-samples/ateng-boot-sample-job-snail/README.md): SnailJob 调度与分布式重试双引擎加固、MapReduce 切片、看门狗熔断与脱网单元测试助手
 - [ateng-boot-statemachine](./ateng-boot-statemachine/README.md) | [示例](./ateng-boot-samples/ateng-boot-sample-statemachine/README.md): 无状态单例业务状态机 Fluent DSL、只读预检、CAS 前置并发跃迁、`performAfterCommit` 与拓扑图导出
 - [ateng-boot-liteflow](./ateng-boot-liteflow/README.md) | [示例](./ateng-boot-samples/ateng-boot-sample-liteflow/README.md): LiteFlow 规则与 DAG 流程编排、受管 `WHEN` 并行线程池透传、静态 EL 预检、历史回滚与 Saga 补偿
+- [ateng-boot-workflow](./ateng-boot-workflow/README.md) | [示例](./ateng-boot-samples/ateng-boot-sample-workflow/README.md): 轻量持久化 JSON 审批工作流引擎（`WorkflowTemplate`）、嵌套平衡 Fork-Join、会签阈值短路、退回重提、`ConditionGroup`/`ConditionRule` 零反射路由、字段权限防越权与 7 表动态表前缀 Flyway 双库迁移
 
 ## 商业交易、多端通知、AI 与运维观测
 

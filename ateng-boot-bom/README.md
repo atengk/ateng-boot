@@ -224,9 +224,9 @@ mvn help:effective-pom -B
 | `software.amazon.awssdk:bom` | `2.25.70` | `pom` / `import` | 统一对齐 AWS SDK v2 S3 客户端与底层 HTTP / Auth / Regions 子构件版本 |
 
 <details>
-<summary><strong>展开查看全部 74 项显式纳管坐标（39 项 ateng-boot 模块 + 35 项第三方核心依赖）</strong></summary>
+<summary><strong>展开查看全部 75 项显式纳管坐标（40 项 ateng-boot 模块 + 35 项第三方核心依赖）</strong></summary>
 
-#### `ateng-boot` 全部分发构件 (39 项 = 1 聚合 + 38 Starter，版本随 BOM 同步)
+#### `ateng-boot` 全部分发构件 (40 项 = 1 聚合 + 39 Starter，版本随 BOM 同步)
 
 | 领域分组 | 构件坐标 (`io.github.atengk:*`) | 职责定位 | 文档 |
 | :--- | :--- | :--- | :--- |
@@ -263,6 +263,7 @@ mvn help:effective-pom -B
 | **安全交易** | `io.github.atengk:ateng-boot-encrypt` | 配置透明加解密、AES/RSA/SM2/SM4、原地回写 CLI 与 `/env` 掩码 | [README](../ateng-boot-encrypt/README.md) |
 | **调度流程** | `io.github.atengk:ateng-boot-statemachine` | 高性能无状态业务状态机 DSL、CAS 跃迁、事务同步与拓扑图导出 | [README](../ateng-boot-statemachine/README.md) |
 | **调度流程** | `io.github.atengk:ateng-boot-liteflow` | LiteFlow 规则与 DAG 编排、受管并行线程池、静态预检与快照回滚 | [README](../ateng-boot-liteflow/README.md) |
+| **调度流程** | `io.github.atengk:ateng-boot-workflow` | 轻量持久化 JSON 审批工作流引擎、Fork-Join、会签短路与动态表前缀双库迁移 | [README](../ateng-boot-workflow/README.md) |
 | **调度流程** | `io.github.atengk:ateng-boot-job-local` | 单机定时任务、四阶重叠防卫、硬超时中断与轻量集群互斥锁 | [README](../ateng-boot-job-local/README.md) |
 | **调度流程** | `io.github.atengk:ateng-boot-job-xxl` | XXL-Job 执行器加固、受管线程池与四维透传、大数据分片与排空治理 | [README](../ateng-boot-job-xxl/README.md) |
 | **调度流程** | `io.github.atengk:ateng-boot-job-snail` | SnailJob 调度与分布式重试加固、本地看门狗熔断与脱网测试辅助 | [README](../ateng-boot-job-snail/README.md) |
