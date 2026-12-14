@@ -36,11 +36,26 @@ public class OAuth2ProtocolException extends BusinessException {
      */
     private final String wwwAuthenticate;
 
+    /**
+     * 可选 RFC 6749 §4.1.2.1 授权端点错误回跳目标回调地址（非空时异常处理器将执行 302 重定向而非 400 JSON）
+     */
+    private final String redirectUri;
+
+    /**
+     * 与 {@link #redirectUri} 配套原样回传的防 CSRF 状态参数
+     */
+    private final String state;
+
+    /**
+     * 当前异常对应的授权服务器专属结果码
+     */
+    private final OAuth2ServerResultCode serverResultCode;
+
     public OAuth2ProtocolException(OAuth2ServerResultCode resultCode,
                                    String error,
                                    String errorDescription,
                                    int httpStatus) {
-        this(resultCode, error, errorDescription, httpStatus, null, null);
+        this(resultCode, error, errorDescription, httpStatus, null, null, null, null);
     }
 
     public OAuth2ProtocolException(OAuth2ServerResultCode resultCode,
@@ -48,7 +63,7 @@ public class OAuth2ProtocolException extends BusinessException {
                                    String errorDescription,
                                    int httpStatus,
                                    String wwwAuthenticate) {
-        this(resultCode, error, errorDescription, httpStatus, wwwAuthenticate, null);
+        this(resultCode, error, errorDescription, httpStatus, wwwAuthenticate, null, null, null);
     }
 
     public OAuth2ProtocolException(OAuth2ServerResultCode resultCode,
@@ -57,11 +72,23 @@ public class OAuth2ProtocolException extends BusinessException {
                                    int httpStatus,
                                    String wwwAuthenticate,
                                    Throwable cause) {
+        this(resultCode, error, errorDescription, httpStatus, wwwAuthenticate, null, null, cause);
+    }
+
+    public OAuth2ProtocolException(OAuth2ServerResultCode resultCode,
+                                   String error,
+                                   String errorDescription,
+                                   int httpStatus,
+                                   String wwwAuthenticate,
+                                   String redirectUri,
+                                   String state,
+                                   Throwable cause) {
         super(resultCode != null ? resultCode : OAuth2ServerResultCode.INVALID_REQUEST,
                 errorDescription != null && !errorDescription.isBlank()
                         ? errorDescription
                         : (resultCode != null ? resultCode.getMsg() : error),
                 cause);
+        this.serverResultCode = resultCode != null ? resultCode : OAuth2ServerResultCode.INVALID_REQUEST;
         this.error = (error != null && !error.isBlank()) ? error.trim() : "invalid_request";
         this.errorDescription = errorDescription != null && !errorDescription.isBlank()
                 ? errorDescription
@@ -69,6 +96,41 @@ public class OAuth2ProtocolException extends BusinessException {
         this.httpStatus = httpStatus;
         this.wwwAuthenticate = (wwwAuthenticate != null && !wwwAuthenticate.isBlank())
                 ? wwwAuthenticate.trim() : null;
+        this.redirectUri = (redirectUri != null && !redirectUri.isBlank())
+                ? redirectUri.trim() : null;
+        this.state = (state != null && !state.isEmpty()) ? state : null;
+    }
+
+    /**
+     * 判断当前异常是否携带已校验通过的授权回调地址（用于触发 302 错误重定向）
+     *
+     * @return true 表示应执行 302 重定向回客户端
+     */
+    public boolean hasRedirectUri() {
+        return redirectUri != null;
+    }
+
+    /**
+     * 派生携带已通过校验 {@code redirect_uri} 与 {@code state} 的 302 重定向协议异常
+     *
+     * @param validatedRedirectUri 已精确匹配且安全校验通过的回调地址
+     * @param requestState         客户端原始 state（可为 null）
+     * @return 携带重定向上下文的新异常实例
+     */
+    public OAuth2ProtocolException withRedirect(String validatedRedirectUri, String requestState) {
+        if (validatedRedirectUri == null || validatedRedirectUri.isBlank()) {
+            return this;
+        }
+        return new OAuth2ProtocolException(
+                this.serverResultCode,
+                this.error,
+                this.errorDescription,
+                302,
+                this.wwwAuthenticate,
+                validatedRedirectUri,
+                requestState,
+                this.getCause()
+        );
     }
 
     public static OAuth2ProtocolException invalidRequest(String description) {
@@ -121,6 +183,71 @@ public class OAuth2ProtocolException extends BusinessException {
                 description,
                 401,
                 "Bearer error=\"invalid_token\"");
+    }
+
+    public static OAuth2ProtocolException invalidRedirectUri(String description) {
+        return new OAuth2ProtocolException(
+                OAuth2ServerResultCode.INVALID_REDIRECT_URI,
+                "invalid_request",
+                description,
+                400);
+    }
+
+    public static OAuth2ProtocolException unsupportedResponseType(String description) {
+        return new OAuth2ProtocolException(
+                OAuth2ServerResultCode.UNSUPPORTED_RESPONSE_TYPE,
+                "unsupported_response_type",
+                description,
+                400);
+    }
+
+    public static OAuth2ProtocolException pkceInvalidRequest(String description) {
+        return new OAuth2ProtocolException(
+                OAuth2ServerResultCode.PKCE_VERIFICATION_FAILED,
+                "invalid_request",
+                description,
+                400);
+    }
+
+    public static OAuth2ProtocolException pkceInvalidGrant(String description) {
+        return new OAuth2ProtocolException(
+                OAuth2ServerResultCode.PKCE_VERIFICATION_FAILED,
+                "invalid_grant",
+                description,
+                400);
+    }
+
+    public static OAuth2ProtocolException authorizationRequestInvalid(String description) {
+        return new OAuth2ProtocolException(
+                OAuth2ServerResultCode.AUTHORIZATION_REQUEST_INVALID,
+                "invalid_request",
+                description,
+                400);
+    }
+
+    public static OAuth2ProtocolException invalidAuthorizationCode(String description) {
+        return new OAuth2ProtocolException(
+                OAuth2ServerResultCode.INVALID_AUTHORIZATION_CODE,
+                "invalid_grant",
+                description,
+                400);
+    }
+
+    public static OAuth2ProtocolException accessDenied(String description) {
+        return new OAuth2ProtocolException(
+                OAuth2ServerResultCode.ACCESS_DENIED,
+                "access_denied",
+                description,
+                400);
+    }
+
+    public static OAuth2ProtocolException interactionRequired(String error, String description) {
+        String effectiveError = (error != null && !error.isBlank()) ? error.trim() : "interaction_required";
+        return new OAuth2ProtocolException(
+                OAuth2ServerResultCode.INTERACTION_REQUIRED,
+                effectiveError,
+                description,
+                400);
     }
 
     public static OAuth2ProtocolException signingKeyUnavailable(String description, Throwable cause) {

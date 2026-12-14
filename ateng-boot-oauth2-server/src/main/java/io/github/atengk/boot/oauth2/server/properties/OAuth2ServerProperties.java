@@ -68,6 +68,11 @@ public class OAuth2ServerProperties {
     private String consentPageUrl;
 
     /**
+     * 自定义 Scope 到 Claim 名称列表映射字典（与 OIDC Core 标准映射合并生效）
+     */
+    private Map<String, List<String>> customScopeClaims = new LinkedHashMap<>();
+
+    /**
      * 协议端点路径与装配开关配置
      */
     @NestedConfigurationProperty

@@ -1,14 +1,22 @@
 package io.github.atengk.boot.oauth2.server.autoconfigure;
 
+import io.github.atengk.boot.core.context.TenantContextHolder;
+import io.github.atengk.boot.core.context.UserContextHolder;
 import io.github.atengk.boot.oauth2.server.client.InMemoryOAuth2ClientLoader;
 import io.github.atengk.boot.oauth2.server.client.OAuth2ClientAuthenticator;
 import io.github.atengk.boot.oauth2.server.crypto.LocalRsaJwsKeyManager;
+import io.github.atengk.boot.oauth2.server.model.OAuth2AuthenticatedSubject;
 import io.github.atengk.boot.oauth2.server.model.OAuth2SigningKey;
+import io.github.atengk.boot.oauth2.server.model.OAuth2UserClaims;
 import io.github.atengk.boot.oauth2.server.properties.OAuth2ServerProperties;
 import io.github.atengk.boot.oauth2.server.spi.OAuth2ClientLoader;
+import io.github.atengk.boot.oauth2.server.spi.OAuth2ConsentStore;
 import io.github.atengk.boot.oauth2.server.spi.OAuth2JwkSetProvider;
 import io.github.atengk.boot.oauth2.server.spi.OAuth2JwsSigner;
+import io.github.atengk.boot.oauth2.server.spi.OAuth2SubjectResolver;
 import io.github.atengk.boot.oauth2.server.spi.OAuth2TokenStore;
+import io.github.atengk.boot.oauth2.server.spi.OAuth2UserClaimsProvider;
+import io.github.atengk.boot.oauth2.server.store.InMemoryOAuth2ConsentStore;
 import io.github.atengk.boot.oauth2.server.store.InMemoryOAuth2TokenStore;
 import io.github.atengk.boot.oauth2.server.template.OAuth2ServerTemplate;
 import lombok.RequiredArgsConstructor;
@@ -126,6 +134,35 @@ public class AtengOAuth2ServerAutoConfiguration implements InitializingBean {
     }
 
     @Bean
+    @ConditionalOnMissingBean(OAuth2ConsentStore.class)
+    public OAuth2ConsentStore oauth2ConsentStore(ObjectProvider<Clock> clockProvider) {
+        Clock clock = clockProvider.getIfAvailable(Clock::systemUTC);
+        return new InMemoryOAuth2ConsentStore(properties.getStore().getMaxLocalEntries(), clock);
+    }
+
+    @Bean
+    @ConditionalOnMissingBean(OAuth2SubjectResolver.class)
+    public OAuth2SubjectResolver oauth2SubjectResolver() {
+        return request -> {
+            String userId = UserContextHolder.getUserId();
+            if (userId == null || userId.isBlank()) {
+                return null;
+            }
+            return OAuth2AuthenticatedSubject.builder()
+                    .subjectId(userId)
+                    .tenantId(TenantContextHolder.getTenantId())
+                    .build();
+        };
+    }
+
+    @Bean
+    @ConditionalOnMissingBean(OAuth2UserClaimsProvider.class)
+    public OAuth2UserClaimsProvider oauth2UserClaimsProvider() {
+        return (subjectId, tenantId, grantedScopes, clientId) ->
+                OAuth2UserClaims.builder().subjectId(subjectId).build();
+    }
+
+    @Bean
     @ConditionalOnMissingBean(OAuth2ClientAuthenticator.class)
     public OAuth2ClientAuthenticator oauth2ClientAuthenticator(OAuth2ClientLoader clientLoader) {
         return new OAuth2ClientAuthenticator(clientLoader);
@@ -137,12 +174,24 @@ public class AtengOAuth2ServerAutoConfiguration implements InitializingBean {
                                                      OAuth2JwsSigner jwsSigner,
                                                      OAuth2JwkSetProvider jwkSetProvider,
                                                      OAuth2TokenStore tokenStore,
+                                                     OAuth2ConsentStore consentStore,
+                                                     OAuth2SubjectResolver subjectResolver,
+                                                     OAuth2UserClaimsProvider userClaimsProvider,
                                                      ObjectProvider<Clock> clockProvider,
                                                      ObjectProvider<ApplicationEventPublisher> eventPublisherProvider) {
         Clock clock = clockProvider.getIfAvailable(Clock::systemUTC);
         ApplicationEventPublisher eventPublisher = eventPublisherProvider.getIfAvailable();
         return new OAuth2ServerTemplate(
-                properties, clientLoader, jwsSigner, jwkSetProvider, tokenStore, clock, eventPublisher
+                properties,
+                clientLoader,
+                jwsSigner,
+                jwkSetProvider,
+                tokenStore,
+                consentStore,
+                subjectResolver,
+                userClaimsProvider,
+                clock,
+                eventPublisher
         );
     }
 }

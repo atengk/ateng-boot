@@ -1,8 +1,10 @@
 package io.github.atengk.boot.oauth2.server.autoconfigure;
 
+import io.github.atengk.boot.oauth2.server.endpoint.OAuth2AuthorizeEndpoint;
 import io.github.atengk.boot.oauth2.server.endpoint.OAuth2DiscoveryEndpoint;
 import io.github.atengk.boot.oauth2.server.endpoint.OAuth2ProtocolExceptionHandler;
 import io.github.atengk.boot.oauth2.server.endpoint.OAuth2TokenEndpoint;
+import io.github.atengk.boot.oauth2.server.endpoint.OAuth2UserInfoEndpoint;
 import io.github.atengk.boot.oauth2.server.client.OAuth2ClientAuthenticator;
 import io.github.atengk.boot.oauth2.server.properties.OAuth2ServerProperties;
 import io.github.atengk.boot.oauth2.server.template.OAuth2ServerTemplate;
@@ -46,9 +48,21 @@ public class OAuth2ServerWebConfiguration {
     }
 
     @Bean
+    @ConditionalOnMissingBean(OAuth2AuthorizeEndpoint.class)
+    public OAuth2AuthorizeEndpoint oauth2AuthorizeEndpoint(OAuth2ServerTemplate serverTemplate) {
+        return new OAuth2AuthorizeEndpoint(serverTemplate);
+    }
+
+    @Bean
     @ConditionalOnMissingBean(OAuth2TokenEndpoint.class)
     public OAuth2TokenEndpoint oauth2TokenEndpoint(OAuth2ClientAuthenticator clientAuthenticator,
                                                    OAuth2ServerTemplate serverTemplate) {
         return new OAuth2TokenEndpoint(clientAuthenticator, serverTemplate);
+    }
+
+    @Bean
+    @ConditionalOnMissingBean(OAuth2UserInfoEndpoint.class)
+    public OAuth2UserInfoEndpoint oauth2UserInfoEndpoint(OAuth2ServerTemplate serverTemplate) {
+        return new OAuth2UserInfoEndpoint(serverTemplate);
     }
 }

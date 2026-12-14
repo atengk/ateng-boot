@@ -3,10 +3,12 @@ package io.github.atengk.boot.oauth2.server.endpoint;
 import io.github.atengk.boot.oauth2.server.exception.OAuth2ProtocolException;
 import io.github.atengk.boot.oauth2.server.model.OAuth2ErrorResponse;
 import io.github.atengk.boot.oauth2.server.support.OAuth2ProtocolJsonSupport;
+import io.github.atengk.boot.oauth2.server.support.OAuth2RedirectUriValidator;
 import lombok.extern.slf4j.Slf4j;
 import org.slf4j.MDC;
 import org.springframework.core.Ordered;
 import org.springframework.core.annotation.Order;
+import org.springframework.http.HttpHeaders;
 import org.springframework.http.ResponseEntity;
 import org.springframework.http.converter.HttpMessageNotReadableException;
 import org.springframework.web.HttpMediaTypeNotSupportedException;
@@ -16,6 +18,9 @@ import org.springframework.web.bind.ServletRequestBindingException;
 import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.RestControllerAdvice;
 import org.springframework.web.method.annotation.MethodArgumentTypeMismatchException;
+
+import java.util.LinkedHashMap;
+import java.util.Map;
 
 /**
  * OAuth 2.0 / OIDC 协议端点专属高优先级异常处理器
@@ -32,6 +37,24 @@ public class OAuth2ProtocolExceptionHandler {
 
     @ExceptionHandler(OAuth2ProtocolException.class)
     public ResponseEntity<String> handleOAuth2ProtocolException(OAuth2ProtocolException ex) {
+        if (ex.hasRedirectUri()) {
+            log.warn("OAuth2 授权端点重定向错误回跳: error={}, code={}, description={}",
+                    ex.getError(), ex.getCode(), ex.getErrorDescription());
+            Map<String, String> params = new LinkedHashMap<>();
+            params.put("error", ex.getError());
+            if (ex.getErrorDescription() != null && !ex.getErrorDescription().isBlank()) {
+                params.put("error_description", ex.getErrorDescription());
+            }
+            if (ex.getState() != null && !ex.getState().isEmpty()) {
+                params.put("state", ex.getState());
+            }
+            String location = OAuth2RedirectUriValidator.appendQueryParams(ex.getRedirectUri(), params);
+            HttpHeaders headers = new HttpHeaders();
+            headers.set(HttpHeaders.LOCATION, location);
+            headers.set(HttpHeaders.CACHE_CONTROL, OAuth2ProtocolJsonSupport.CACHE_CONTROL_NO_STORE);
+            headers.set(HttpHeaders.PRAGMA, OAuth2ProtocolJsonSupport.PRAGMA_NO_CACHE);
+            return ResponseEntity.status(302).headers(headers).build();
+        }
         if (ex.getHttpStatus() >= 500 || ex.getCause() != null) {
             log.error("[TraceId: {}] OAuth2 协议服务端异常: error={}, code={}, msg={}",
                     MDC.get("traceId"), ex.getError(), ex.getCode(), ex.getErrorDescription(), ex);

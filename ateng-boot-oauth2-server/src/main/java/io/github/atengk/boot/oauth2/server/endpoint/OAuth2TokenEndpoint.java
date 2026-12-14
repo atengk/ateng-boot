@@ -14,6 +14,7 @@ import org.springframework.util.LinkedMultiValueMap;
 import org.springframework.util.MultiValueMap;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RestController;
+import org.springframework.web.servlet.support.ServletUriComponentsBuilder;
 
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
@@ -67,7 +68,16 @@ public class OAuth2TokenEndpoint implements OAuth2ProtocolEndpoint {
                 OAuth2TokenResponse response = serverTemplate.issueClientCredentialsToken(authentication, scope, null);
                 yield OAuth2ProtocolJsonSupport.noStoreJson(200, response, null);
             }
-            case AUTHORIZATION_CODE, REFRESH_TOKEN ->
+            case AUTHORIZATION_CODE -> {
+                String code = extractOptionalSingleParam(formParams, "code");
+                String redirectUri = extractOptionalRawSingleParam(formParams, "redirect_uri");
+                String codeVerifier = extractOptionalSingleParam(formParams, "code_verifier");
+                String fallbackBaseUri = ServletUriComponentsBuilder.fromContextPath(request).build().toUriString();
+                OAuth2TokenResponse response = serverTemplate.exchangeAuthorizationCode(
+                        authentication, code, redirectUri, codeVerifier, fallbackBaseUri);
+                yield OAuth2ProtocolJsonSupport.noStoreJson(200, response, null);
+            }
+            case REFRESH_TOKEN ->
                     throw OAuth2ProtocolException.unsupportedGrantType("当前版本尚未开启 grant_type: " + grantType.getCode());
         };
     }
@@ -147,6 +157,11 @@ public class OAuth2TokenEndpoint implements OAuth2ProtocolEndpoint {
     }
 
     private static String extractOptionalSingleParam(MultiValueMap<String, String> params, String name) {
+        String value = extractOptionalRawSingleParam(params, name);
+        return (value != null && !value.isBlank()) ? value.trim() : null;
+    }
+
+    private static String extractOptionalRawSingleParam(MultiValueMap<String, String> params, String name) {
         List<String> values = params.get(name);
         if (values == null || values.isEmpty()) {
             return null;
@@ -154,7 +169,6 @@ public class OAuth2TokenEndpoint implements OAuth2ProtocolEndpoint {
         if (values.size() > 1) {
             throw OAuth2ProtocolException.invalidRequest("协议参数不允许重复传递: " + name);
         }
-        String value = values.get(0);
-        return (value != null && !value.isBlank()) ? value.trim() : null;
+        return values.get(0);
     }
 }
