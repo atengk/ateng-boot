@@ -91,6 +91,13 @@
             <artifactId>spring-tx</artifactId>
             <optional>true</optional>
         </dependency>
+
+        <!-- H2 内存数据库（用于 H2 MySQL / PostgreSQL 双兼容模式离线持久层与迁移测试） -->
+        <dependency>
+            <groupId>com.h2database</groupId>
+            <artifactId>h2</artifactId>
+            <scope>test</scope>
+        </dependency>
     </dependencies>
 
 </project>

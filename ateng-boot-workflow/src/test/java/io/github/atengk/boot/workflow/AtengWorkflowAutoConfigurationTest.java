@@ -1,8 +1,19 @@
 package io.github.atengk.boot.workflow;
 
+import io.github.atengk.boot.core.model.PageResult;
+import io.github.atengk.boot.flyway.spi.FlywayModuleRegistration;
 import io.github.atengk.boot.workflow.autoconfigure.AtengWorkflowAutoConfiguration;
+import io.github.atengk.boot.workflow.autoconfigure.AtengWorkflowInfrastructureAutoConfiguration;
 import io.github.atengk.boot.workflow.metrics.WorkflowMetrics;
 import io.github.atengk.boot.workflow.metrics.WorkflowMetricsRecorder;
+import io.github.atengk.boot.workflow.model.domain.ProcessDefinition;
+import io.github.atengk.boot.workflow.model.request.ProcessDefinitionQuery;
+import io.github.atengk.boot.workflow.persistence.WorkflowTableNameHandler;
+import io.github.atengk.boot.workflow.persistence.WorkflowTableNames;
+import io.github.atengk.boot.workflow.persistence.WorkflowTenantIgnoreTableProvider;
+import io.github.atengk.boot.workflow.persistence.repository.MybatisPlusProcessDefinitionRepository;
+import io.github.atengk.boot.workflow.persistence.repository.MybatisPlusProcessInstanceRepository;
+import io.github.atengk.boot.workflow.repository.memory.InMemoryProcessDefinitionRepository;
 import io.github.atengk.boot.workflow.repository.memory.InMemoryWorkflowStore;
 import io.github.atengk.boot.workflow.repository.memory.InMemoryWorkflowTransactionExecutor;
 import io.github.atengk.boot.workflow.spi.LocalWorkflowLockProvider;
@@ -14,9 +25,13 @@ import io.github.atengk.boot.workflow.spi.WorkflowLockProvider;
 import io.github.atengk.boot.workflow.spi.WorkflowOperatorProvider;
 import io.github.atengk.boot.workflow.spi.WorkflowTenantProvider;
 import io.github.atengk.boot.workflow.spi.WorkflowTransactionExecutor;
+import io.github.atengk.boot.workflow.spi.repository.ProcessDefinitionRepository;
+import io.github.atengk.boot.workflow.spi.repository.ProcessInstanceRepository;
 import io.github.atengk.boot.workflow.template.WorkflowTemplate;
 import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
+import com.baomidou.mybatisplus.core.MybatisConfiguration;
+import org.apache.ibatis.session.SqlSessionFactory;
 import org.junit.jupiter.api.Test;
 import org.mockito.Mockito;
 import org.springframework.boot.autoconfigure.AutoConfigurations;
@@ -31,9 +46,10 @@ import java.time.Duration;
 import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.Mockito.when;
 
 /**
- * 工作流防御性自动装配上下文测试
+ * 工作流防御性自动装配上下文测试（覆盖两段式基础设施、三级仓储优先级与可选组件降级）
  *
  * @author Ateng
  * @since 2026-12-14
@@ -41,7 +57,10 @@ import static org.assertj.core.api.Assertions.assertThat;
 class AtengWorkflowAutoConfigurationTest {
 
     private final ApplicationContextRunner contextRunner = new ApplicationContextRunner()
-            .withConfiguration(AutoConfigurations.of(AtengWorkflowAutoConfiguration.class));
+            .withConfiguration(AutoConfigurations.of(
+                    AtengWorkflowInfrastructureAutoConfiguration.class,
+                    AtengWorkflowAutoConfiguration.class
+            ));
 
     @Test
     void shouldAutoConfigureWithInMemoryFallbackByDefault() {
@@ -49,12 +68,117 @@ class AtengWorkflowAutoConfigurationTest {
             assertThat(context).hasNotFailed();
             assertThat(context).hasSingleBean(WorkflowTemplate.class);
             assertThat(context).hasSingleBean(InMemoryWorkflowStore.class);
+            assertThat(context.getBean(ProcessDefinitionRepository.class)).isInstanceOf(InMemoryProcessDefinitionRepository.class);
             assertThat(context).hasSingleBean(WorkflowTenantProvider.class);
             assertThat(context).hasSingleBean(WorkflowOperatorProvider.class);
             assertThat(context.getBean(WorkflowLockProvider.class)).isInstanceOf(LocalWorkflowLockProvider.class);
             assertThat(context.getBean(WorkflowTransactionExecutor.class)).isInstanceOf(InMemoryWorkflowTransactionExecutor.class);
             assertThat(context).doesNotHaveBean(WorkflowMetricsRecorder.class);
+
+            WorkflowTenantIgnoreTableProvider ignoreProvider = context.getBean(WorkflowTenantIgnoreTableProvider.class);
+            assertThat(ignoreProvider.getIgnoreTables()).containsAll(WorkflowTableNames.LOGICAL_TABLES);
+            WorkflowTableNameHandler tableHandler = context.getBean(WorkflowTableNameHandler.class);
+            assertThat(tableHandler.dynamicTableName(null, "wf_task")).isEqualTo("wf_task");
+            assertThat(tableHandler.dynamicTableName(null, "biz_order")).isEqualTo("biz_order");
+
+            FlywayModuleRegistration registration = context.getBean("workflowFlywayModuleRegistration", FlywayModuleRegistration.class);
+            assertThat(registration.getName()).isEqualTo("workflow");
+            assertThat(registration.getTable()).isEqualTo("flyway_schema_history_workflow");
+            assertThat(registration.getLocations()).containsExactly("classpath:db/migration/workflow/{vendor}");
+            assertThat(registration.getMigrationConfig().getPlaceholders()).containsEntry("wf_table_prefix", "wf_");
         });
+    }
+
+    @Test
+    void shouldAutoConfigureInfrastructureCustomPrefixAndBackOffFlywayWhenDisabled() {
+        contextRunner
+                .withPropertyValues(
+                        "ateng.boot.workflow.table-prefix=oa_",
+                        "ateng.boot.workflow.flyway.enabled=false"
+                )
+                .run(context -> {
+                    assertThat(context).hasNotFailed();
+                    assertThat(context).doesNotHaveBean("workflowFlywayModuleRegistration");
+                    WorkflowTenantIgnoreTableProvider ignoreProvider = context.getBean(WorkflowTenantIgnoreTableProvider.class);
+                    assertThat(ignoreProvider.getIgnoreTables())
+                            .hasSize(14)
+                            .contains("wf_process_def", "oa_process_def", "wf_cc_record", "oa_cc_record");
+                    WorkflowTableNameHandler handler = context.getBean(WorkflowTableNameHandler.class);
+                    assertThat(handler.dynamicTableName(null, "`wf_task`")).isEqualTo("`oa_task`");
+                    assertThat(handler.dynamicTableName(null, "biz_user")).isEqualTo("biz_user");
+                });
+    }
+
+    @Test
+    void shouldRespectThreeTierRepositoryPriorityCustomOverMybatisPlusOverInMemory() {
+        SqlSessionFactory sqlSessionFactory = Mockito.mock(SqlSessionFactory.class);
+        when(sqlSessionFactory.getConfiguration()).thenReturn(new MybatisConfiguration());
+
+        // 1. 存在 SqlSessionFactory 时自动升级为 MyBatis-Plus 7 表仓储且不启动内存参考仓储
+        contextRunner
+                .withBean(SqlSessionFactory.class, () -> sqlSessionFactory)
+                .run(context -> {
+                    assertThat(context).hasNotFailed();
+                    assertThat(context).doesNotHaveBean(InMemoryWorkflowStore.class);
+                    assertThat(context.getBean(ProcessDefinitionRepository.class))
+                            .isInstanceOf(MybatisPlusProcessDefinitionRepository.class);
+                    assertThat(context.getBean(ProcessInstanceRepository.class))
+                            .isInstanceOf(MybatisPlusProcessInstanceRepository.class);
+                });
+
+        // 2. 自定义仓储 Bean 拥有最高优先级，覆盖 MyBatis-Plus 仓储而其余 6 个仍保持 MyBatis-Plus
+        ProcessDefinitionRepository customDefRepo = new ProcessDefinitionRepository() {
+            @Override
+            public ProcessDefinition save(ProcessDefinition definition) {
+                return definition;
+            }
+
+            @Override
+            public ProcessDefinition findById(String tenantId, Long id) {
+                return null;
+            }
+
+            @Override
+            public ProcessDefinition findByProcessKey(String tenantId, String processKey) {
+                return null;
+            }
+
+            @Override
+            public boolean updateWithVersion(ProcessDefinition definition, Integer expectedVersion) {
+                return false;
+            }
+
+            @Override
+            public boolean softDeleteWithVersion(String tenantId, Long id, Integer expectedVersion, String operatorId) {
+                return false;
+            }
+
+            @Override
+            public PageResult<ProcessDefinition> findPage(String tenantId, ProcessDefinitionQuery query) {
+                return PageResult.empty();
+            }
+        };
+        contextRunner
+                .withBean(SqlSessionFactory.class, () -> sqlSessionFactory)
+                .withBean("customProcessDefinitionRepository", ProcessDefinitionRepository.class, () -> customDefRepo)
+                .run(context -> {
+                    assertThat(context).hasNotFailed();
+                    assertThat(context.getBean(ProcessDefinitionRepository.class)).isSameAs(customDefRepo);
+                    assertThat(context.getBean(ProcessInstanceRepository.class))
+                            .isInstanceOf(MybatisPlusProcessInstanceRepository.class);
+                    assertThat(context).doesNotHaveBean(InMemoryWorkflowStore.class);
+                });
+
+        // 3. 显式 storage-mode=IN_MEMORY 时即使存在 SqlSessionFactory 亦退回内存仓储
+        contextRunner
+                .withBean(SqlSessionFactory.class, () -> sqlSessionFactory)
+                .withPropertyValues("ateng.boot.workflow.storage-mode=IN_MEMORY")
+                .run(context -> {
+                    assertThat(context).hasNotFailed();
+                    assertThat(context).hasSingleBean(InMemoryWorkflowStore.class);
+                    assertThat(context.getBean(ProcessDefinitionRepository.class))
+                            .isInstanceOf(InMemoryProcessDefinitionRepository.class);
+                });
     }
 
     @Test
@@ -106,6 +230,8 @@ class AtengWorkflowAutoConfigurationTest {
                     assertThat(context).hasNotFailed();
                     assertThat(context).doesNotHaveBean(WorkflowTemplate.class);
                     assertThat(context).doesNotHaveBean(InMemoryWorkflowStore.class);
+                    assertThat(context).doesNotHaveBean(WorkflowTenantIgnoreTableProvider.class);
+                    assertThat(context).doesNotHaveBean("workflowFlywayModuleRegistration");
                 });
     }
 

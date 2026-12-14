@@ -1,11 +1,26 @@
 package io.github.atengk.boot.workflow.autoconfigure;
 
+import com.baomidou.mybatisplus.core.mapper.BaseMapper;
 import io.github.atengk.boot.workflow.core.DefaultWorkflowConditionEvaluator;
 import io.github.atengk.boot.workflow.enums.WorkflowStorageMode;
 import io.github.atengk.boot.workflow.exception.WorkflowException;
 import io.github.atengk.boot.workflow.exception.WorkflowResultCode;
 import io.github.atengk.boot.workflow.metrics.WorkflowMetrics;
 import io.github.atengk.boot.workflow.metrics.WorkflowMetricsRecorder;
+import io.github.atengk.boot.workflow.persistence.mapper.WfCcRecordMapper;
+import io.github.atengk.boot.workflow.persistence.mapper.WfExecutionTokenMapper;
+import io.github.atengk.boot.workflow.persistence.mapper.WfInstanceMapper;
+import io.github.atengk.boot.workflow.persistence.mapper.WfProcessDefMapper;
+import io.github.atengk.boot.workflow.persistence.mapper.WfProcessDefVersionMapper;
+import io.github.atengk.boot.workflow.persistence.mapper.WfTaskHistoryMapper;
+import io.github.atengk.boot.workflow.persistence.mapper.WfTaskMapper;
+import io.github.atengk.boot.workflow.persistence.repository.MybatisPlusCcRecordRepository;
+import io.github.atengk.boot.workflow.persistence.repository.MybatisPlusExecutionTokenRepository;
+import io.github.atengk.boot.workflow.persistence.repository.MybatisPlusProcessDefinitionRepository;
+import io.github.atengk.boot.workflow.persistence.repository.MybatisPlusProcessDefinitionVersionRepository;
+import io.github.atengk.boot.workflow.persistence.repository.MybatisPlusProcessInstanceRepository;
+import io.github.atengk.boot.workflow.persistence.repository.MybatisPlusTaskHistoryRepository;
+import io.github.atengk.boot.workflow.persistence.repository.MybatisPlusWorkflowTaskRepository;
 import io.github.atengk.boot.workflow.properties.WorkflowProperties;
 import io.github.atengk.boot.workflow.repository.memory.InMemoryCcRecordRepository;
 import io.github.atengk.boot.workflow.repository.memory.InMemoryExecutionTokenRepository;
@@ -40,6 +55,8 @@ import io.github.atengk.boot.workflow.spi.repository.WorkflowTaskRepository;
 import io.github.atengk.boot.workflow.template.WorkflowTemplate;
 import io.micrometer.core.instrument.MeterRegistry;
 import lombok.RequiredArgsConstructor;
+import org.apache.ibatis.session.SqlSessionFactory;
+import org.mybatis.spring.mapper.MapperFactoryBean;
 import org.springframework.beans.factory.InitializingBean;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.boot.autoconfigure.AutoConfiguration;
@@ -63,7 +80,7 @@ import org.springframework.transaction.PlatformTransactionManager;
 import java.time.Clock;
 
 /**
- * 轻量持久化审批工作流引擎自动装配配置类
+ * 轻量持久化审批工作流引擎自动装配配置类（支持 自定义 > MyBatis-Plus 7 表 > 内存兜底 三级仓储优先级）
  *
  * @author Ateng
  * @since 2026-12-14
@@ -71,6 +88,10 @@ import java.time.Clock;
 @AutoConfiguration(afterName = {
         "io.github.atengk.boot.core.autoconfigure.AtengCoreAutoConfiguration",
         "io.github.atengk.boot.core.autoconfigure.AtengAsyncAutoConfiguration",
+        "io.github.atengk.boot.workflow.autoconfigure.AtengWorkflowInfrastructureAutoConfiguration",
+        "io.github.atengk.boot.mybatisplus.autoconfigure.AtengMybatisPlusAutoConfiguration",
+        "com.baomidou.mybatisplus.autoconfigure.MybatisPlusAutoConfiguration",
+        "io.github.atengk.boot.flyway.autoconfigure.AtengFlywayAutoConfiguration",
         "org.springframework.boot.autoconfigure.data.redis.RedisAutoConfiguration",
         "org.springframework.boot.autoconfigure.jdbc.DataSourceTransactionManagerAutoConfiguration",
         "org.springframework.boot.autoconfigure.transaction.TransactionAutoConfiguration",
@@ -82,6 +103,7 @@ import java.time.Clock;
 @Import({
         AtengWorkflowAutoConfiguration.RedisLockConfiguration.class,
         AtengWorkflowAutoConfiguration.LocalLockConfiguration.class,
+        AtengWorkflowAutoConfiguration.MybatisPlusRepositoryConfiguration.class,
         AtengWorkflowAutoConfiguration.InMemoryRepositoryConfiguration.class,
         AtengWorkflowAutoConfiguration.SpringTransactionConfiguration.class,
         AtengWorkflowAutoConfiguration.InMemoryTransactionConfiguration.class,
@@ -209,6 +231,118 @@ public class AtengWorkflowAutoConfiguration implements InitializingBean {
     }
 
     /**
+     * MyBatis-Plus 7 表持久化仓储条件装配（优先级高于有界内存参考仓储，低于宿主自定义仓储 Bean）
+     */
+    @Configuration(proxyBeanMethods = false)
+    @ConditionalOnClass({SqlSessionFactory.class, BaseMapper.class, MapperFactoryBean.class})
+    @Conditional(MybatisPlusStorageCondition.class)
+    @ConditionalOnBean(SqlSessionFactory.class)
+    static class MybatisPlusRepositoryConfiguration {
+
+        @Bean
+        MybatisPlusPersistenceMarker workflowMybatisPlusPersistenceMarker() {
+            return new MybatisPlusPersistenceMarker();
+        }
+
+        @Bean
+        @ConditionalOnMissingBean(WfProcessDefMapper.class)
+        public MapperFactoryBean<WfProcessDefMapper> wfProcessDefMapper(SqlSessionFactory sqlSessionFactory) {
+            return createMapperFactory(WfProcessDefMapper.class, sqlSessionFactory);
+        }
+
+        @Bean
+        @ConditionalOnMissingBean(WfProcessDefVersionMapper.class)
+        public MapperFactoryBean<WfProcessDefVersionMapper> wfProcessDefVersionMapper(SqlSessionFactory sqlSessionFactory) {
+            return createMapperFactory(WfProcessDefVersionMapper.class, sqlSessionFactory);
+        }
+
+        @Bean
+        @ConditionalOnMissingBean(WfInstanceMapper.class)
+        public MapperFactoryBean<WfInstanceMapper> wfInstanceMapper(SqlSessionFactory sqlSessionFactory) {
+            return createMapperFactory(WfInstanceMapper.class, sqlSessionFactory);
+        }
+
+        @Bean
+        @ConditionalOnMissingBean(WfExecutionTokenMapper.class)
+        public MapperFactoryBean<WfExecutionTokenMapper> wfExecutionTokenMapper(SqlSessionFactory sqlSessionFactory) {
+            return createMapperFactory(WfExecutionTokenMapper.class, sqlSessionFactory);
+        }
+
+        @Bean
+        @ConditionalOnMissingBean(WfTaskMapper.class)
+        public MapperFactoryBean<WfTaskMapper> wfTaskMapper(SqlSessionFactory sqlSessionFactory) {
+            return createMapperFactory(WfTaskMapper.class, sqlSessionFactory);
+        }
+
+        @Bean
+        @ConditionalOnMissingBean(WfTaskHistoryMapper.class)
+        public MapperFactoryBean<WfTaskHistoryMapper> wfTaskHistoryMapper(SqlSessionFactory sqlSessionFactory) {
+            return createMapperFactory(WfTaskHistoryMapper.class, sqlSessionFactory);
+        }
+
+        @Bean
+        @ConditionalOnMissingBean(WfCcRecordMapper.class)
+        public MapperFactoryBean<WfCcRecordMapper> wfCcRecordMapper(SqlSessionFactory sqlSessionFactory) {
+            return createMapperFactory(WfCcRecordMapper.class, sqlSessionFactory);
+        }
+
+        @Bean
+        @ConditionalOnMissingBean(ProcessDefinitionRepository.class)
+        public ProcessDefinitionRepository mybatisPlusProcessDefinitionRepository(WfProcessDefMapper mapper) {
+            return new MybatisPlusProcessDefinitionRepository(mapper);
+        }
+
+        @Bean
+        @ConditionalOnMissingBean(ProcessDefinitionVersionRepository.class)
+        public ProcessDefinitionVersionRepository mybatisPlusProcessDefinitionVersionRepository(WfProcessDefVersionMapper mapper) {
+            return new MybatisPlusProcessDefinitionVersionRepository(mapper);
+        }
+
+        @Bean
+        @ConditionalOnMissingBean(ProcessInstanceRepository.class)
+        public ProcessInstanceRepository mybatisPlusProcessInstanceRepository(WfInstanceMapper mapper) {
+            return new MybatisPlusProcessInstanceRepository(mapper);
+        }
+
+        @Bean
+        @ConditionalOnMissingBean(ExecutionTokenRepository.class)
+        public ExecutionTokenRepository mybatisPlusExecutionTokenRepository(WfExecutionTokenMapper mapper) {
+            return new MybatisPlusExecutionTokenRepository(mapper);
+        }
+
+        @Bean
+        @ConditionalOnMissingBean(WorkflowTaskRepository.class)
+        public WorkflowTaskRepository mybatisPlusWorkflowTaskRepository(WfTaskMapper mapper) {
+            return new MybatisPlusWorkflowTaskRepository(mapper);
+        }
+
+        @Bean
+        @ConditionalOnMissingBean(TaskHistoryRepository.class)
+        public TaskHistoryRepository mybatisPlusTaskHistoryRepository(WfTaskHistoryMapper mapper) {
+            return new MybatisPlusTaskHistoryRepository(mapper);
+        }
+
+        @Bean
+        @ConditionalOnMissingBean(CcRecordRepository.class)
+        public CcRecordRepository mybatisPlusCcRecordRepository(WfCcRecordMapper mapper) {
+            return new MybatisPlusCcRecordRepository(mapper);
+        }
+
+        private static <T> MapperFactoryBean<T> createMapperFactory(Class<T> mapperInterface,
+                                                                    SqlSessionFactory sqlSessionFactory) {
+            MapperFactoryBean<T> factory = new MapperFactoryBean<>(mapperInterface);
+            factory.setSqlSessionFactory(sqlSessionFactory);
+            return factory;
+        }
+    }
+
+    /**
+     * MyBatis-Plus 持久层激活标记 Bean（用于协同关闭有界内存参考仓储兜底）
+     */
+    static final class MybatisPlusPersistenceMarker {
+    }
+
+    /**
      * Spring 物理事务边界执行器条件装配（存在 PlatformTransactionManager 时自动启用）
      */
     @Configuration(proxyBeanMethods = false)
@@ -254,10 +388,11 @@ public class AtengWorkflowAutoConfiguration implements InitializingBean {
     }
 
     /**
-     * 内存参考仓储兜底条件装配（仅当 storageMode 允许内存回退且宿主未自定义仓储时装配）
+     * 内存参考仓储兜底条件装配（仅当 MyBatis-Plus 持久仓储未激活且 storageMode 允许内存回退时装配）
      */
     @Configuration(proxyBeanMethods = false)
     @Conditional(InMemoryFallbackCondition.class)
+    @ConditionalOnMissingBean(MybatisPlusPersistenceMarker.class)
     static class InMemoryRepositoryConfiguration {
 
         @Bean
@@ -306,6 +441,22 @@ public class AtengWorkflowAutoConfiguration implements InitializingBean {
         @ConditionalOnMissingBean(CcRecordRepository.class)
         public CcRecordRepository inMemoryCcRecordRepository(InMemoryWorkflowStore store) {
             return new InMemoryCcRecordRepository(store);
+        }
+    }
+
+    /**
+     * 判定当前仓储模式是否允许装配 MyBatis-Plus 7 表持久仓储
+     */
+    static final class MybatisPlusStorageCondition extends SpringBootCondition {
+
+        @Override
+        public ConditionOutcome getMatchOutcome(ConditionContext context, AnnotatedTypeMetadata metadata) {
+            String rawMode = context.getEnvironment().getProperty("ateng.boot.workflow.storage-mode", "AUTO");
+            WorkflowStorageMode mode = WorkflowStorageMode.fromCode(rawMode.trim().toUpperCase());
+            if (mode == WorkflowStorageMode.IN_MEMORY || mode == WorkflowStorageMode.CUSTOM_ONLY) {
+                return ConditionOutcome.noMatch("storage-mode=" + rawMode + " 禁用 MyBatis-Plus 持久仓储装配");
+            }
+            return ConditionOutcome.match("storage-mode=" + rawMode + " 允许装配 MyBatis-Plus 持久仓储");
         }
     }
 
