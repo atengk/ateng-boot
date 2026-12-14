@@ -126,10 +126,10 @@ public class ConditionTreeEvaluator {
             case NOT_NULL -> actual != null && !(actual instanceof String s && s.isBlank());
             case EQ -> compareEquality(actual, expected);
             case NE -> !compareEquality(actual, expected);
-            case GT -> compareOrdered(actual, expected) > 0;
-            case GE -> compareOrdered(actual, expected) >= 0;
-            case LT -> compareOrdered(actual, expected) < 0;
-            case LE -> compareOrdered(actual, expected) <= 0;
+            case GT -> actual != null && expected != null && compareOrdered(actual, expected) > 0;
+            case GE -> actual != null && expected != null && compareOrdered(actual, expected) >= 0;
+            case LT -> actual != null && expected != null && compareOrdered(actual, expected) < 0;
+            case LE -> actual != null && expected != null && compareOrdered(actual, expected) <= 0;
             case IN -> containsInCollection(actual, expectedList, expected);
             case NOT_IN -> !containsInCollection(actual, expectedList, expected);
             case CONTAINS -> containsValue(actual, expected);

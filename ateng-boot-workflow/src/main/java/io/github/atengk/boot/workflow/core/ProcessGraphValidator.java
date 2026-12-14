@@ -21,6 +21,7 @@ import java.util.Collections;
 import java.util.Deque;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -421,7 +422,7 @@ public class ProcessGraphValidator {
                                                 Map<String, List<WorkflowEdge>> inEdges,
                                                 Map<String, ParallelGatewayRole> parallelRoles,
                                                 List<GraphValidationIssue> issues) {
-        Map<String, List<String>> exitScopeStacks = new HashMap<>();
+        Map<WorkflowEdge, List<ScopeFrame>> edgeScopeStacks = new IdentityHashMap<>();
         Map<String, String> forkToJoinBinding = new HashMap<>();
         Set<String> allForks = new LinkedHashSet<>();
 
@@ -429,64 +430,93 @@ public class ProcessGraphValidator {
             WorkflowNode node = nodeMap.get(nodeId);
             List<WorkflowEdge> incoming = inEdges.get(nodeId);
 
-            List<String> entryStack;
-            if (incoming.isEmpty()) {
-                entryStack = Collections.emptyList();
-            } else {
-                List<String> expected = exitScopeStacks.get(incoming.get(0).getSourceNodeId().trim());
-                boolean matched = true;
-                for (int i = 1; i < incoming.size(); i++) {
-                    List<String> candidate = exitScopeStacks.get(incoming.get(i).getSourceNodeId().trim());
-                    if (!Objects.equals(expected, candidate)) {
-                        matched = false;
-                        break;
-                    }
-                }
-                if (!matched) {
-                    issues.add(issue("PARALLEL_SCOPE_MISMATCH", nodeId, null,
-                            "节点 [" + nodeId + "] 存在跨并行分支合并或未闭合并行域直连外部路径"));
+            if (node.getNodeType() == WorkflowNodeType.PARALLEL_GATEWAY
+                    && parallelRoles.get(nodeId) == ParallelGatewayRole.JOIN) {
+                if (incoming.isEmpty()) {
+                    issues.add(issue("PARALLEL_JOIN_WITHOUT_FORK", nodeId, null,
+                            "并行汇聚网关 [" + nodeId + "] 缺少匹配的 FORK 网关"));
                     return;
                 }
-                entryStack = expected != null ? expected : Collections.emptyList();
-            }
-
-            if (node.getNodeType() == WorkflowNodeType.END) {
-                if (!entryStack.isEmpty()) {
-                    issues.add(issue("PARALLEL_UNCLOSED_TO_END", nodeId, null,
-                            "并行分叉作用域 [" + String.join(" -> ", entryStack) + "] 未经 JOIN 汇聚即直连 END 节点 [" + nodeId + "]"));
+                List<ScopeFrame> firstStack = edgeScopeStacks.get(incoming.get(0));
+                if (firstStack == null || firstStack.isEmpty()) {
+                    issues.add(issue("PARALLEL_JOIN_WITHOUT_FORK", nodeId, null,
+                            "并行汇聚网关 [" + nodeId + "] 缺少匹配的 FORK 网关"));
                     return;
                 }
-                exitScopeStacks.put(nodeId, Collections.emptyList());
-                continue;
-            }
+                ScopeFrame firstTop = firstStack.get(firstStack.size() - 1);
+                String topFork = firstTop.forkNodeId();
+                List<ScopeFrame> prefix = firstStack.subList(0, firstStack.size() - 1);
+                Set<Integer> seenBranches = new HashSet<>();
 
-            if (node.getNodeType() == WorkflowNodeType.PARALLEL_GATEWAY) {
-                ParallelGatewayRole role = parallelRoles.get(nodeId);
-                if (role == ParallelGatewayRole.FORK) {
-                    allForks.add(nodeId);
-                    List<String> pushed = new ArrayList<>(entryStack.size() + 1);
-                    pushed.addAll(entryStack);
-                    pushed.add(nodeId);
-                    exitScopeStacks.put(nodeId, Collections.unmodifiableList(pushed));
-                } else {
-                    if (entryStack.isEmpty()) {
+                for (WorkflowEdge edge : incoming) {
+                    List<ScopeFrame> stack = edgeScopeStacks.get(edge);
+                    if (stack == null || stack.isEmpty()) {
                         issues.add(issue("PARALLEL_JOIN_WITHOUT_FORK", nodeId, null,
                                 "并行汇聚网关 [" + nodeId + "] 缺少匹配的 FORK 网关"));
                         return;
                     }
-                    String topFork = entryStack.get(entryStack.size() - 1);
-                    String existingJoin = forkToJoinBinding.putIfAbsent(topFork, nodeId);
-                    if (existingJoin != null && !Objects.equals(existingJoin, nodeId)) {
-                        issues.add(issue("PARALLEL_FORK_MULTIPLE_JOINS", nodeId, null,
-                                "并行分叉网关 [" + topFork + "] 关联了多个不同的汇聚网关: " + existingJoin + " / " + nodeId));
+                    ScopeFrame top = stack.get(stack.size() - 1);
+                    List<ScopeFrame> edgePrefix = stack.subList(0, stack.size() - 1);
+                    if (!Objects.equals(topFork, top.forkNodeId()) || !Objects.equals(prefix, edgePrefix)) {
+                        issues.add(issue("PARALLEL_SCOPE_MISMATCH", nodeId, null,
+                                "节点 [" + nodeId + "] 存在跨并行分支合并或未闭合并行域直连外部路径"));
                         return;
                     }
-                    exitScopeStacks.put(nodeId, Collections.unmodifiableList(entryStack.subList(0, entryStack.size() - 1)));
+                    seenBranches.add(top.branchIndex());
+                }
+
+                if (seenBranches.size() != outEdges.get(topFork).size()) {
+                    issues.add(issue("PARALLEL_SCOPE_MISMATCH", nodeId, null,
+                            "并行汇聚网关 [" + nodeId + "] 未覆盖分叉网关 [" + topFork + "] 的全部分支"));
+                    return;
+                }
+
+                String existingJoin = forkToJoinBinding.putIfAbsent(topFork, nodeId);
+                if (existingJoin != null && !Objects.equals(existingJoin, nodeId)) {
+                    issues.add(issue("PARALLEL_FORK_MULTIPLE_JOINS", nodeId, null,
+                            "并行分叉网关 [" + topFork + "] 关联了多个不同的汇聚网关: " + existingJoin + " / " + nodeId));
+                    return;
+                }
+
+                List<ScopeFrame> exitStack = Collections.unmodifiableList(new ArrayList<>(prefix));
+                for (WorkflowEdge outEdge : outEdges.get(nodeId)) {
+                    edgeScopeStacks.put(outEdge, exitStack);
                 }
                 continue;
             }
 
-            exitScopeStacks.put(nodeId, entryStack);
+            List<ScopeFrame> entryStack = resolveUniformEntryStack(nodeId, incoming, edgeScopeStacks, issues);
+            if (entryStack == null) {
+                return;
+            }
+
+            if (node.getNodeType() == WorkflowNodeType.END) {
+                if (!entryStack.isEmpty()) {
+                    String scopeDesc = entryStack.stream()
+                            .map(ScopeFrame::forkNodeId)
+                            .collect(Collectors.joining(" -> "));
+                    issues.add(issue("PARALLEL_UNCLOSED_TO_END", nodeId, null,
+                            "并行分叉作用域 [" + scopeDesc + "] 未经 JOIN 汇聚即直连 END 节点 [" + nodeId + "]"));
+                    return;
+                }
+                continue;
+            }
+
+            if (node.getNodeType() == WorkflowNodeType.PARALLEL_GATEWAY) {
+                allForks.add(nodeId);
+                List<WorkflowEdge> outgoing = outEdges.get(nodeId);
+                for (int i = 0; i < outgoing.size(); i++) {
+                    List<ScopeFrame> pushed = new ArrayList<>(entryStack.size() + 1);
+                    pushed.addAll(entryStack);
+                    pushed.add(new ScopeFrame(nodeId, i));
+                    edgeScopeStacks.put(outgoing.get(i), Collections.unmodifiableList(pushed));
+                }
+                continue;
+            }
+
+            for (WorkflowEdge outEdge : outEdges.get(nodeId)) {
+                edgeScopeStacks.put(outEdge, entryStack);
+            }
         }
 
         for (String forkId : allForks) {
@@ -495,6 +525,28 @@ public class ProcessGraphValidator {
                         "并行分叉网关 [" + forkId + "] 缺少成对闭合的 JOIN 网关"));
             }
         }
+    }
+
+    private List<ScopeFrame> resolveUniformEntryStack(String nodeId,
+                                                      List<WorkflowEdge> incoming,
+                                                      Map<WorkflowEdge, List<ScopeFrame>> edgeScopeStacks,
+                                                      List<GraphValidationIssue> issues) {
+        if (incoming.isEmpty()) {
+            return Collections.emptyList();
+        }
+        List<ScopeFrame> expected = edgeScopeStacks.get(incoming.get(0));
+        for (int i = 1; i < incoming.size(); i++) {
+            List<ScopeFrame> candidate = edgeScopeStacks.get(incoming.get(i));
+            if (!Objects.equals(expected, candidate)) {
+                issues.add(issue("PARALLEL_SCOPE_MISMATCH", nodeId, null,
+                        "节点 [" + nodeId + "] 存在跨并行分支合并或未闭合并行域直连外部路径"));
+                return null;
+            }
+        }
+        return expected != null ? expected : Collections.emptyList();
+    }
+
+    private record ScopeFrame(String forkNodeId, int branchIndex) {
     }
 
     private static GraphValidationIssue issue(String code, String nodeId, String edgeId, String message) {

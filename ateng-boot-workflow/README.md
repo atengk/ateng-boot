@@ -16,10 +16,10 @@
 | **退回机制与防重** | 合法节点计算与安全回退 | `WorkflowTemplate` / `ReturnTaskRequest` / `ReturnableNodeVO` / `ExecutionTokenStatus` | 无 | `getReturnableNodes(taskId)` / `returnTask(ReturnTaskRequest)`（同作用域/跨上层及 `START` 退回，自动注销未决兄弟分支与任务） | `WorkflowReturnResubmitAndGovernanceTest` / `WorkflowTaskController#returnTask` |
 | **转办撤回与特权** | 就地转办、三态撤回与兜底 | `WorkflowTemplate` / `WithdrawPolicy` / `WorkflowActionType` | 无 | `transferTask(request)` / `withdraw(request)` / `reassignTask(request)` / `terminateInstance(request)`（禁转己及同节点同僚 `65029`，管理员动作独立记流水） | `WorkflowReturnResubmitAndGovernanceTest` / `WorkflowTaskController` & `WorkflowInstanceController` |
 | **抄送与任务查询** | 知会收件箱与待已办投影 | `WorkflowTemplate` / `CcReadStatus` / `WorkflowTaskStatus` | 无 | `ccProcess(req)` / `pageCcRecords(q)` / `countUnreadCc()` / `markCcRead(id)` / `markCcReadBatch(ids)` / `getInstance(id)` / `pageInstances(q)` / `listTaskHistories(id)` / `getTask(id)` / `getTaskFieldPermissions(id)` / `pageTodoTasks(q)` / `pageDoneTasks(q)` | `WorkflowTemplateBasicFlowTest` / `WorkflowCcController` & `WorkflowTaskController` |
-| **双层条件路由** | 零反射 DSL 与受控只读 SpEL | `WorkflowConditionEvaluator` / `ConditionGroup` / `ConditionRule` / `ConditionLogic` / `ConditionOperator` | `max-condition-depth`, `condition.spel-enabled`, `condition.max-spel-*` | 支持 13 类算子与 `form.*`/`vars.*`/`starter.*`/`tenantId` 取数，`BigDecimal` 精确数值比对；SpEL 默认物理关闭，开启时复用 Core `SpelUtil` AST 护栏 | `WorkflowConditionAndFieldPermissionTest` / `ExpenseWorkflowScenarioService` |
+| **双层条件路由** | 零反射 DSL 与受控只读 SpEL | `WorkflowConditionEvaluator` / `ConditionGroup` / `ConditionRule` / `ConditionLogic` / `ConditionOperator` | `max-condition-depth`, `condition.spel-enabled`, `condition.max-spel-length`, `condition.max-spel-ast-depth`, `condition.max-spel-ast-nodes` | 支持 13 类算子与 `form.*`/`vars.*`/`starter.*`/`tenantId` 取数，`BigDecimal` 精确数值比对；SpEL 默认物理关闭，开启时复用 Core `SpelUtil` AST 护栏 | `WorkflowConditionAndFieldPermissionTest` / `ExpenseWorkflowScenarioService` |
 | **选人来源与兜底** | 8 类选人来源与 4 态空处理 | `WorkflowAssigneeResolver` / `AssigneeType` / `EmptyAssigneePolicy` | `default-empty-assignee-policy`, `default-fallback-assignees` | 原生求解 `USERS`/`STARTER`/`FORM_FIELD`/`STARTER_SELECT`，SPI 扩展 `ROLES`/`DEPT_LEADER`/`REPORT_LINE`/`CUSTOM`；支持 `FAIL_FAST`/`AUTO_PASS`/`AUTO_REJECT`/`FALLBACK_ASSIGNEE` | `WorkflowTemplateBasicFlowTest` / `SampleOrgAssigneeResolver` |
 | **自动节点与护卫** | 白名单服务任务与字段权限 | `WorkflowServiceTaskHandler` / `FieldPermission` / `FieldPermissionMode` | `field-permission-mode`, `max-auto-steps` | `SERVICE_TASK` 按静态 `handlerKey` 同步入事务并注入 `variables`；`FieldPermissionGuard` 拦截篡改 `READONLY`/`HIDDEN`（`65022`）及缺漏 `REQUIRED`（`65023`） | `WorkflowServiceTaskConcurrencyAndObservabilityTest` / `BudgetComplianceServiceTaskHandler` |
-| **三轨仓储与前缀** | 动态表前缀 7 表与双库迁移 | `WorkflowTableNames` / `WorkflowTableNameHandler` / `WorkflowTenantIgnoreTableProvider` / 7 大仓储 SPI | `enabled`, `table-prefix`, `storage-mode`, `in-memory-max-entries`, `flyway.*` | `自定义 Bean > MyBatis-Plus 7 表 > 内存兜底` 三级装配；表前缀正则 `^[a-z][a-z0-9_]{0,31}$`；协同 `FlywayModuleRegistration` 双库迁移与免全局 `LongValue` 冲突 | `WorkflowMybatisPlusDualDialectIntegrationTest` / `AtengWorkflowAutoConfigurationTest` |
+| **三轨仓储与前缀** | 动态表前缀 7 表与双库迁移 | `WorkflowTableNames` / `WorkflowTableNameHandler` / `WorkflowTenantIgnoreTableProvider` / `WorkflowStorageMode` / `ProcessDefinitionRepository` / `ProcessDefinitionVersionRepository` / `ProcessInstanceRepository` / `ExecutionTokenRepository` / `WorkflowTaskRepository` / `TaskHistoryRepository` / `CcRecordRepository` | `enabled`, `table-prefix`, `storage-mode`, `in-memory-max-entries`, `flyway.enabled`, `flyway.module-name`, `flyway.history-table` | `自定义 Bean > MyBatis-Plus 7 表 > 内存兜底` 三级装配；表前缀正则 `^[a-z][a-z0-9_]{0,31}$`；协同 `FlywayModuleRegistration` 双库迁移与免全局 `LongValue` 冲突 | `WorkflowMybatisPlusDualDialectIntegrationTest` / `AtengWorkflowAutoConfigurationTest` |
 | **短锁、事务与事件** | 并发保护、事务同步与事件 | `WorkflowLockProvider` / `WorkflowTransactionExecutor` / `WorkflowEventPublisher` / `WorkflowTenantProvider` / `WorkflowOperatorProvider` | `lock.wait-timeout`, `lock.lease-time`, `lock.key-prefix` | `Redis`（Lua `SET NX PX` + 持锁 `DEL`）或 JDK 17 `ReentrantLock`；提交后派发 `ProcessStartedEvent`/`ProcessResubmittedEvent`/`ProcessCompletedEvent`/`TaskCreatedEvent`/`TaskCompletedEvent`/`CcCreatedEvent` | `WorkflowServiceTaskConcurrencyAndObservabilityTest` / `SampleWorkflowEventRecorder` |
 | **低基数度量错误码** | Micrometer 指标与领域状态码 | `WorkflowMetricsRecorder` / `WorkflowMetrics` / `WorkflowResultCode` | `metrics.enabled` | 注册 `ateng.workflow.instances.started`/`completed`、`ateng.workflow.tasks.actions`、`ateng.workflow.lock.conflicts`（Tag 仅 `status`/`action`）；专属号段 `65001 ~ 65035` | `WorkflowResultCodeAndPropertiesTest` / `WorkflowCcController#getMetricsSnapshot` |
 
@@ -144,7 +144,7 @@ flowchart TB
 
 1. **严格 DAG 与嵌套平衡 Fork-Join**：流程图必须且仅有 1 个 `START`、至少 1 个 `END`、全图连通无孤岛与环路；并行 `FORK` 与 `JOIN` 严格成对、作用域栈完全对称，严禁未闭合分支直连外部路径或跨并行域直接汇聚。
 2. **主模板与不可变版本快照隔离**：`wf_process_def` 保存可编辑草稿；每次发布在验证全图拓扑合法性后生成不可变 `wf_process_def_version` 快照，在途 `wf_instance` 永久绑定发起版本号，改版零污染在途审批。
-3. **锁包事务外置与提交后事件**：实例级并发修改严格遵守 **“获取 `WorkflowLockProvider` 短锁 -> 开启单事务更新多表 + 状态机推进 -> 提交事务 -> `finally` 安全释放短锁 -> `TransactionUtil.executeAfterCommit` 派发 6 类事件与低基数指标”**。
+3. **锁包事务外置与提交后事件**：实例级并发修改严格遵守 **“获取 `WorkflowLockProvider` 短锁 -> 开启单事务更新多表 + 状态机推进 -> 提交事务并触发 `TransactionUtil.executeAfterCommit` 派发 6 类事件与低基数指标 -> `finally` 安全释放短锁”**。
 4. **`formData` 与 `variables` 双域安全隔离**：业务表单载荷 `formData` 在入参合并前受 `FieldPermissionGuard` 按节点权限矩阵强制检查或防越权剥离；服务端路由决策变量 `variables` 仅受流程发起参数与白名单 `SERVICE_TASK` 控制，表单提交不可覆盖。
 5. **三轨优先级零冲突仓储**：仓储 Bean 始终遵循 **`自定义仓储 Bean > MyBatis-Plus 7 表持久化 > 有界内存参考仓储`** 优先级；设为 `MYBATIS_PLUS` 或 `CUSTOM_ONLY` 时严禁悄悄降级回内存模式，缺持久化即启动期 Fail-Fast。
 6. **显式 `VARCHAR(64)` 租户与免类型强转豁免**：7 张表强制使用 `VARCHAR(64)` 租户列且在 `MyBatis-Plus` 仓储层显式追加 `tenant_id` 等值约束，同时通过 `WorkflowTenantIgnoreTableProvider` 自动跳过全局租户拦截器对纯数字租户改写为 SQL `LongValue` 导致的 PostgreSQL 类型不兼容故障。
@@ -229,7 +229,7 @@ workflowTemplate.deleteDefinition("seal_apply");
 #### 机制与边界说明
 
 - 对 `DRAFT` 或 `SUSPENDED` 状态的流程执行 `startProcess` 立即抛出 `PROCESS_DEF_STATE_INVALID`（`65008`）；
-- 若存在处于 `RUNNING` 或 `RETURNED` 状态的在途实例，调用 `deleteDefinition` 将被强制阻断并抛出 `PROCESS_DEF_HAS_ACTIVE_INSTANCES`（`65009`）；待全部实例到达终态后执行乐观锁软删（`del_flag = id` 主键占位）。
+- 若存在处于 `RUNNING` 或 `RETURNED` 状态的在途实例，调用 `deleteDefinition` 将被强制阻断并抛出 `PROCESS_DEF_HAS_ACTIVE_INSTANCES`（`65009`）；待全部实例到达终态后执行乐观锁软删（`deleted = id` 主键占位）。
 
 ---
 
@@ -551,7 +551,7 @@ ateng:
 
 | 逻辑表名 | 实体基类 | 核心职责与并发隔离字段 |
 | :--- | :--- | :--- |
-| `wf_process_def` | `BaseFullEntity` | 流程主模板定义、草稿 JSON 图/表单/权限、`latest_version`、`published_version`、`version` 乐观锁与 `del_flag = id` 逻辑删除 |
+| `wf_process_def` | `BaseFullEntity` | 流程主模板定义、草稿 JSON 图/表单/权限、`latest_version`、`published_version`、`version` 乐观锁与 `deleted = id` 逻辑删除 |
 | `wf_process_def_version` | `BaseEntity` | 不可变已发布版本快照（完整冻结拓扑、Schema 与策略），`(tenant_id, process_key, version_no)` 唯一约束 |
 | `wf_instance` | `BaseFullEntity` | 流程运行实例、状态机终/挂态、`form_data` & `variables` 双 JSON 字段隔离、`version` 乐观锁 |
 | `wf_execution_token` | `BaseFullEntity` | DAG 与并行 Fork-Join 执行令牌树（`parent_token_id`/`fork_node_id`/`join_node_id`/`status`） |
@@ -561,7 +561,7 @@ ateng:
 
 #### 机制与边界说明
 
-- **三步前置零冲突装配**：`AtengWorkflowInfrastructureAutoConfiguration` 在 `AtengMybatisPlusAutoConfiguration` 与 `AtengFlywayAutoConfiguration` 启动之前注册 `WorkflowTenantIgnoreTableProvider`（将逻辑表与前缀后物理表同时豁免于全局多租户 SQL 改写，杜绝纯数字租户 `"10086"` 被改为 `LongValue` 导致 PG `VARCHAR` 报错）、`WorkflowTableNameHandler`（O(1) 路由前缀且与宿主 `DynamicTableNameInnerInterceptor` 多处理器聚合共存）以及 `FlywayModuleRegistration`（使用占位符 `${wf_table_prefix}` 执行内置 MySQL 8 与 PostgreSQL `V1__init_workflow_tables.sql`）。
+- **三步前置零冲突装配**：`AtengWorkflowInfrastructureAutoConfiguration` 在 `AtengMybatisPlusAutoConfiguration` 与 `AtengFlywayAutoConfiguration` 启动之前注册 `WorkflowTenantIgnoreTableProvider`（将逻辑表与前缀后物理表同时豁免于全局多租户 SQL 改写，杜绝纯数字租户 `"10086"` 被改为 `LongValue` 导致 PG `VARCHAR` 报错）、`WorkflowTableNameHandler`（O(1) 路由前缀且与宿主 `DynamicTableNameInnerInterceptor` 多处理器聚合共存）以及 `FlywayModuleRegistration`（使用隔离脚本路径 `classpath:db/ateng-workflow/{vendor}` 与占位符 `${wf_table_prefix}` 执行内置 MySQL 8 与 PostgreSQL `V1__init_workflow_tables.sql`，刻意避开 `classpath:db/migration` 默认递归扫描防止双库 V1 碰撞）。
 
 ### 6.2 事务外置实例并发短锁与 `afterCommit` 领域事件
 
@@ -627,7 +627,33 @@ ateng:
 | `WorkflowMetricsRecorder` | `WorkflowMetrics`（无 `MeterRegistry` 回退 `noop`） | 自定义告警埋点或对接企业专有监控系统 |
 | 7 大仓储 SPI (`*Repository`) | `MybatisPlus*Repository` / `InMemory*Repository` | 替换为分库分表、`JdbcTemplate` 或第三方独立审批中心存储 |
 
-> **低基数 Micrometer 指标说明**：仅注册 `ateng.workflow.instances.started`、`ateng.workflow.instances.completed`（tag: `status`）、`ateng.workflow.tasks.actions`（tag: `action`）与 `ateng.workflow.lock.conflicts`，严格禁止将 `tenantId`、`instanceId`、`processKey` 或 `nodeId` 作为指标标签，彻底杜绝时序指标基数爆炸（详见 Sample `WorkflowCcController#getMetricsSnapshot`）。
+#### 实战 SPI 接管示例（提取自 Sample `SampleOrgAssigneeResolver`）
+
+```java
+@Component
+public class SampleOrgAssigneeResolver implements WorkflowAssigneeResolver {
+
+    @Override
+    public List<String> resolve(AssigneeResolveContext context) {
+        if (context == null || context.getAssigneeConfig() == null || context.getAssigneeConfig().getType() == null) {
+            return Collections.emptyList();
+        }
+        AssigneeConfig config = context.getAssigneeConfig();
+        return switch (config.getType()) {
+            case ROLES -> resolveByRoles(config);
+            case DEPT_LEADER -> resolveByDeptLeader(context, config);
+            case REPORT_LINE -> resolveByReportLine(context, config);
+            case CUSTOM -> resolveByCustomRule(config);
+            default -> Collections.emptyList();
+        };
+    }
+}
+```
+
+#### 机制与边界说明
+
+- **选人接管规则**：默认仅对 `ROLES`/`DEPT_LEADER`/`REPORT_LINE`/`CUSTOM` 委派至 `WorkflowAssigneeResolver`；若业务需覆写内置类型（如接管 `STARTER_SELECT`），只需在自定义实现中覆写 `supports(AssigneeType)` 返回 `true` 即可按 Spring `@Order` 优先级优先拦截；
+- **低基数 Micrometer 指标说明**：仅注册 `ateng.workflow.instances.started`、`ateng.workflow.instances.completed`（tag: `status`）、`ateng.workflow.tasks.actions`（tag: `action`）与 `ateng.workflow.lock.conflicts`，严格禁止将 `tenantId`、`instanceId`、`processKey` 或 `nodeId` 作为指标标签，彻底杜绝时序指标基数爆炸（详见 Sample `WorkflowCcController#getMetricsSnapshot`）。
 
 ---
 

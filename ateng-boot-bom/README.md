@@ -224,7 +224,7 @@ mvn help:effective-pom -B
 | `software.amazon.awssdk:bom` | `2.25.70` | `pom` / `import` | 统一对齐 AWS SDK v2 S3 客户端与底层 HTTP / Auth / Regions 子构件版本 |
 
 <details>
-<summary><strong>展开查看全部 75 项显式纳管坐标（40 项 ateng-boot 模块 + 35 项第三方核心依赖）</strong></summary>
+<summary><strong>展开查看全部 72 项显式纳管坐标（40 项 ateng-boot 模块 + 32 项第三方核心依赖）</strong></summary>
 
 #### `ateng-boot` 全部分发构件 (40 项 = 1 聚合 + 39 Starter，版本随 BOM 同步)
 
@@ -271,7 +271,7 @@ mvn help:effective-pom -B
 | **搜索智能** | `io.github.atengk:ateng-boot-ai` | LangChain4j & LangGraph4j 智能体编排、RAG 溯源、HITL 审批与配额风控 | [README](../ateng-boot-ai/README.md) |
 | **搜索智能** | `io.github.atengk:ateng-boot-milvus` | Milvus 向量库运维、多向量混合检索与多租户 PartitionKey 隔离 | [README](../ateng-boot-milvus/README.md) |
 
-#### 纳管核心第三方中间件坐标清单 (35 项)
+#### 纳管核心第三方中间件坐标清单 (32 项)
 
 | 归属 Starter | 第三方坐标 (`groupId:artifactId`) | 锁定版本 | 特殊处理 / 说明 |
 | :--- | :--- | :---: | :--- |
@@ -296,9 +296,6 @@ mvn help:effective-pom -B
 | `pay` | `com.alipay.sdk:alipay-sdk-java` | `4.40.1044.ALL` | 支付宝开放平台官方 Java SDK |
 | `admin` | `de.codecentric:spring-boot-admin-starter-server` | `3.3.4` | Spring Boot Admin 管控端 |
 | `admin` | `de.codecentric:spring-boot-admin-starter-client` | `3.3.4` | Spring Boot Admin 被监控客户端 |
-| `social` | `org.dromara.anduin:dromara-anduin` | `2.3.0` | OAuth2 多平台授权统一底层 |
-| `social` / `bom` | `org.apache.commons:commons-lang3` | `3.18.0` | 覆写 Spring Boot 默认基线 3.14.0，满足 `dromara-anduin` 运行期要求（向下全兼容） |
-| `social` / `bom` | `com.fasterxml.jackson.core:jackson-annotations` | `2.22` | 覆写 Spring Boot 默认基线 2.17.3，兼容注解解析（向下全兼容） |
 | `liteflow` | `com.yomahub:liteflow-spring-boot-starter` | `2.16.3.1` | 规则编排引擎核心 |
 | `job-xxl` | `com.xuxueli:xxl-job-core` | `3.5.0` | XXL-Job 执行器官方核心 |
 | `job-snail` | `com.aizuda:snail-job-client-starter` | `1.10.0` | SnailJob 客户端 Starter |

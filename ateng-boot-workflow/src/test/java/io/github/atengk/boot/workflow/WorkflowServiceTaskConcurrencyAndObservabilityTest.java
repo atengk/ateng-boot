@@ -18,6 +18,7 @@ import io.github.atengk.boot.workflow.model.graph.AssigneeConfig;
 import io.github.atengk.boot.workflow.model.graph.ConditionGroup;
 import io.github.atengk.boot.workflow.model.graph.ConditionRule;
 import io.github.atengk.boot.workflow.model.graph.ProcessGraph;
+import io.github.atengk.boot.workflow.model.graph.ProcessPolicy;
 import io.github.atengk.boot.workflow.model.graph.WorkflowEdge;
 import io.github.atengk.boot.workflow.model.graph.WorkflowNode;
 import io.github.atengk.boot.workflow.model.request.ApproveTaskRequest;
@@ -59,6 +60,7 @@ import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.script.RedisScript;
 import org.springframework.transaction.TransactionDefinition;
+import org.springframework.transaction.TransactionSystemException;
 import org.springframework.transaction.support.AbstractPlatformTransactionManager;
 import org.springframework.transaction.support.DefaultTransactionStatus;
 
@@ -75,6 +77,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -534,6 +537,308 @@ class WorkflowServiceTaskConcurrencyAndObservabilityTest {
         assertThatThrownBy(() -> provider.tryLock("t1", 99L, Duration.ZERO, Duration.ofSeconds(10)))
                 .isInstanceOf(WorkflowException.class)
                 .extracting("resultCode").isEqualTo(WorkflowResultCode.LOCK_ACQUIRE_FAILED);
+    }
+
+    @Test
+    void shouldPreventDuplicateActiveBusinessKeyUnderConcurrentStart() throws Exception {
+        InMemoryWorkflowStore store = new InMemoryWorkflowStore(1000);
+        InMemoryProcessInstanceRepository instRepo = new InMemoryProcessInstanceRepository(store);
+        WorkflowTemplate template = new WorkflowTemplate(
+                new WorkflowProperties(),
+                new InMemoryProcessDefinitionRepository(store),
+                new InMemoryProcessDefinitionVersionRepository(store),
+                instRepo,
+                new InMemoryExecutionTokenRepository(store),
+                new InMemoryWorkflowTaskRepository(store),
+                new InMemoryTaskHistoryRepository(store),
+                new InMemoryCcRecordRepository(store),
+                new DefaultWorkflowTenantProvider(),
+                new DefaultWorkflowOperatorProvider(),
+                Collections.emptyList(),
+                null,
+                Collections.emptyList(),
+                event -> {
+                },
+                new LocalWorkflowLockProvider(),
+                new InMemoryWorkflowTransactionExecutor(store),
+                null,
+                Clock.systemDefaultZone()
+        );
+
+        ProcessGraph simpleGraph = ProcessGraph.builder()
+                .nodes(List.of(
+                        WorkflowNode.builder().nodeId("start").nodeName("发起").nodeType(WorkflowNodeType.START).build(),
+                        WorkflowNode.builder().nodeId("u1").nodeName("审批").nodeType(WorkflowNodeType.USER_TASK)
+                                .assigneeConfig(users("alice")).build(),
+                        WorkflowNode.builder().nodeId("end").nodeName("结束").nodeType(WorkflowNodeType.END).build()
+                ))
+                .edges(List.of(edge("e1", "start", "u1"), edge("e2", "u1", "end")))
+                .build();
+
+        TenantContextHolder.setTenantId("t1");
+        UserContextHolder.set("admin");
+        template.saveDraft(SaveProcessDefinitionRequest.builder()
+                .processKey("dup_biz_flow")
+                .name("防重流程")
+                .graph(simpleGraph)
+                .policy(ProcessPolicy.builder().preventDuplicateActiveBusinessKey(true).build())
+                .build());
+        template.publishDefinition("dup_biz_flow");
+
+        int concurrency = 6;
+        ExecutorService pool = Executors.newFixedThreadPool(concurrency);
+        CountDownLatch ready = new CountDownLatch(concurrency);
+        CountDownLatch go = new CountDownLatch(1);
+        AtomicInteger successCount = new AtomicInteger(0);
+        AtomicInteger duplicateCount = new AtomicInteger(0);
+        try {
+            List<Future<Void>> futures = new ArrayList<>();
+            for (int i = 0; i < concurrency; i++) {
+                futures.add(pool.submit(() -> {
+                    TenantContextHolder.setTenantId("t1");
+                    UserContextHolder.set("starter");
+                    ready.countDown();
+                    assertThat(go.await(5, TimeUnit.SECONDS)).isTrue();
+                    try {
+                        template.startProcess(StartProcessRequest.builder()
+                                .processKey("dup_biz_flow")
+                                .businessKey("CONCURRENT-BIZ-001")
+                                .build());
+                        successCount.incrementAndGet();
+                    } catch (WorkflowException ex) {
+                        if (ex.getResultCode() == WorkflowResultCode.DUPLICATE_ACTIVE_BUSINESS_KEY) {
+                            duplicateCount.incrementAndGet();
+                        } else {
+                            throw ex;
+                        }
+                    } finally {
+                        TenantContextHolder.clear();
+                        UserContextHolder.clear();
+                    }
+                    return null;
+                }));
+            }
+            assertThat(ready.await(5, TimeUnit.SECONDS)).isTrue();
+            go.countDown();
+            for (Future<Void> f : futures) {
+                f.get(10, TimeUnit.SECONDS);
+            }
+        } finally {
+            pool.shutdownNow();
+        }
+
+        assertThat(successCount.get()).isEqualTo(1);
+        assertThat(duplicateCount.get()).isEqualTo(concurrency - 1);
+        assertThat(instRepo.findPage("t1", null).getTotal()).isEqualTo(1L);
+    }
+
+    @Test
+    void shouldEnforceGlobalMaxAutoStepsAcrossNestedParallelFork() {
+        WorkflowProperties props = new WorkflowProperties();
+        props.setMaxAutoSteps(4);
+        InMemoryWorkflowStore store = new InMemoryWorkflowStore(1000);
+        WorkflowTemplate template = new WorkflowTemplate(
+                props,
+                new InMemoryProcessDefinitionRepository(store),
+                new InMemoryProcessDefinitionVersionRepository(store),
+                new InMemoryProcessInstanceRepository(store),
+                new InMemoryExecutionTokenRepository(store),
+                new InMemoryWorkflowTaskRepository(store),
+                new InMemoryTaskHistoryRepository(store),
+                new InMemoryCcRecordRepository(store),
+                new DefaultWorkflowTenantProvider(),
+                new DefaultWorkflowOperatorProvider(),
+                Collections.emptyList(),
+                null,
+                Collections.emptyList(),
+                event -> {
+                },
+                new LocalWorkflowLockProvider(),
+                new InMemoryWorkflowTransactionExecutor(store),
+                null,
+                Clock.systemDefaultZone()
+        );
+
+        ProcessGraph nestedParallelAuto = ProcessGraph.builder()
+                .nodes(List.of(
+                        WorkflowNode.builder().nodeId("start").nodeName("发起").nodeType(WorkflowNodeType.START).build(),
+                        WorkflowNode.builder().nodeId("fork1").nodeName("外分叉").nodeType(WorkflowNodeType.PARALLEL_GATEWAY)
+                                .gatewayRole(ParallelGatewayRole.FORK).build(),
+                        WorkflowNode.builder().nodeId("c1").nodeName("c1").nodeType(WorkflowNodeType.CC_TASK).build(),
+                        WorkflowNode.builder().nodeId("fork2").nodeName("内分叉").nodeType(WorkflowNodeType.PARALLEL_GATEWAY)
+                                .gatewayRole(ParallelGatewayRole.FORK).build(),
+                        WorkflowNode.builder().nodeId("c2").nodeName("c2").nodeType(WorkflowNodeType.CC_TASK).build(),
+                        WorkflowNode.builder().nodeId("c3").nodeName("c3").nodeType(WorkflowNodeType.CC_TASK).build(),
+                        WorkflowNode.builder().nodeId("join2").nodeName("内汇聚").nodeType(WorkflowNodeType.PARALLEL_GATEWAY)
+                                .gatewayRole(ParallelGatewayRole.JOIN).build(),
+                        WorkflowNode.builder().nodeId("c4").nodeName("c4").nodeType(WorkflowNodeType.CC_TASK).build(),
+                        WorkflowNode.builder().nodeId("join1").nodeName("外汇聚").nodeType(WorkflowNodeType.PARALLEL_GATEWAY)
+                                .gatewayRole(ParallelGatewayRole.JOIN).build(),
+                        WorkflowNode.builder().nodeId("u1").nodeName("终审").nodeType(WorkflowNodeType.USER_TASK)
+                                .assigneeConfig(users("boss")).build(),
+                        WorkflowNode.builder().nodeId("end").nodeName("结束").nodeType(WorkflowNodeType.END).build()
+                ))
+                .edges(List.of(
+                        edge("e1", "start", "fork1"),
+                        edge("e2", "fork1", "c1"),
+                        edge("e3", "fork1", "c4"),
+                        edge("e4", "c1", "fork2"),
+                        edge("e5", "fork2", "c2"),
+                        edge("e6", "fork2", "c3"),
+                        edge("e7", "c2", "join2"),
+                        edge("e8", "c3", "join2"),
+                        edge("e9", "join2", "join1"),
+                        edge("e10", "c4", "join1"),
+                        edge("e11", "join1", "u1"),
+                        edge("e12", "u1", "end")
+                ))
+                .build();
+
+        TenantContextHolder.setTenantId("t1");
+        UserContextHolder.set("starter");
+        template.saveDraft(SaveProcessDefinitionRequest.builder()
+                .processKey("nested_fork_steps")
+                .name("嵌套并行步数护栏")
+                .graph(nestedParallelAuto)
+                .build());
+        template.publishDefinition("nested_fork_steps");
+
+        assertThatThrownBy(() -> template.startProcess(StartProcessRequest.builder()
+                .processKey("nested_fork_steps")
+                .build()))
+                .isInstanceOf(WorkflowException.class)
+                .extracting("resultCode").isEqualTo(WorkflowResultCode.MAX_AUTO_STEPS_EXCEEDED);
+    }
+
+    @Test
+    void shouldDeferCustomWorkflowEventPublisherUntilAfterCommitAndSilenceOnRollback() {
+        List<String> trace = new ArrayList<>();
+        AtomicBoolean failOnCommit = new AtomicBoolean(false);
+        AtomicBoolean failServiceTask = new AtomicBoolean(false);
+
+        WorkflowLockProvider tracingLock = new WorkflowLockProvider() {
+            private final LocalWorkflowLockProvider delegate = new LocalWorkflowLockProvider();
+
+            @Override
+            public WorkflowLockHandle tryLock(String tenantId, Long instanceId, Duration waitTimeout, Duration leaseTime) {
+                trace.add("LOCK");
+                return delegate.tryLock(tenantId, instanceId, waitTimeout, leaseTime);
+            }
+
+            @Override
+            public void unlock(WorkflowLockHandle handle) {
+                trace.add("UNLOCK");
+                delegate.unlock(handle);
+            }
+        };
+
+        AbstractPlatformTransactionManager recordingTxManager = new AbstractPlatformTransactionManager() {
+            @Override
+            protected Object doGetTransaction() {
+                return new Object();
+            }
+
+            @Override
+            protected void doBegin(Object transaction, TransactionDefinition definition) {
+                trace.add("TX_BEGIN");
+            }
+
+            @Override
+            protected void doCommit(DefaultTransactionStatus status) {
+                if (failOnCommit.get()) {
+                    throw new TransactionSystemException("模拟提交阶段失败");
+                }
+                trace.add("TX_COMMIT");
+            }
+
+            @Override
+            protected void doRollback(DefaultTransactionStatus status) {
+                trace.add("TX_ROLLBACK");
+            }
+        };
+
+        WorkflowServiceTaskHandler handler = new WorkflowServiceTaskHandler() {
+            @Override
+            public String getHandlerKey() {
+                return "customEventGuard";
+            }
+
+            @Override
+            public Map<String, Object> execute(ServiceTaskContext context) {
+                if (failServiceTask.get()) {
+                    throw new IllegalStateException("自动节点异常回滚");
+                }
+                return Collections.emptyMap();
+            }
+        };
+
+        InMemoryWorkflowStore store = new InMemoryWorkflowStore(1000);
+        WorkflowTemplate template = new WorkflowTemplate(
+                new WorkflowProperties(),
+                new InMemoryProcessDefinitionRepository(store),
+                new InMemoryProcessDefinitionVersionRepository(store),
+                new InMemoryProcessInstanceRepository(store),
+                new InMemoryExecutionTokenRepository(store),
+                new InMemoryWorkflowTaskRepository(store),
+                new InMemoryTaskHistoryRepository(store),
+                new InMemoryCcRecordRepository(store),
+                new DefaultWorkflowTenantProvider(),
+                new DefaultWorkflowOperatorProvider(),
+                Collections.emptyList(),
+                null,
+                List.of(handler),
+                // 自定义裸 SPI（未主动调用 TransactionUtil）
+                event -> trace.add("CUSTOM_EVENT:" + event.getClass().getSimpleName()),
+                tracingLock,
+                new SpringWorkflowTransactionExecutor(recordingTxManager),
+                null,
+                Clock.systemDefaultZone()
+        );
+
+        ProcessGraph graph = ProcessGraph.builder()
+                .nodes(List.of(
+                        WorkflowNode.builder().nodeId("start").nodeName("发起").nodeType(WorkflowNodeType.START).build(),
+                        WorkflowNode.builder().nodeId("svc").nodeName("自动").nodeType(WorkflowNodeType.SERVICE_TASK)
+                                .handlerKey("customEventGuard").build(),
+                        WorkflowNode.builder().nodeId("u1").nodeName("审批").nodeType(WorkflowNodeType.USER_TASK)
+                                .assigneeConfig(users("alice")).build(),
+                        WorkflowNode.builder().nodeId("end").nodeName("结束").nodeType(WorkflowNodeType.END).build()
+                ))
+                .edges(List.of(edge("e1", "start", "svc"), edge("e2", "svc", "u1"), edge("e3", "u1", "end")))
+                .build();
+
+        TenantContextHolder.setTenantId("t1");
+        UserContextHolder.set("starter");
+        template.saveDraft(SaveProcessDefinitionRequest.builder().processKey("custom_evt").name("自定义事件提交后测试").graph(graph).build());
+        template.publishDefinition("custom_evt");
+
+        // 1. 正常提交：自定义 SPI 事件严格在 TX_COMMIT 之后触发
+        trace.clear();
+        template.startProcess(StartProcessRequest.builder().processKey("custom_evt").build());
+        assertThat(trace).containsExactly(
+                "LOCK",
+                "TX_BEGIN",
+                "TX_COMMIT",
+                "CUSTOM_EVENT:ProcessStartedEvent",
+                "CUSTOM_EVENT:TaskCreatedEvent",
+                "UNLOCK"
+        );
+
+        // 2. 提交阶段异常（即使业务 action 已成功返回且调用了 flushDeferredBatch）：自定义 SPI 零幽灵事件
+        trace.clear();
+        failOnCommit.set(true);
+        assertThatThrownBy(() -> template.startProcess(StartProcessRequest.builder().processKey("custom_evt").build()))
+                .isInstanceOf(TransactionSystemException.class);
+        assertThat(trace).noneMatch(s -> s.startsWith("CUSTOM_EVENT:"));
+        assertThat(trace).containsExactly("LOCK", "TX_BEGIN", "UNLOCK");
+
+        // 3. 自动节点异常回滚：自定义 SPI 零幽灵事件
+        failOnCommit.set(false);
+        failServiceTask.set(true);
+        trace.clear();
+        assertThatThrownBy(() -> template.startProcess(StartProcessRequest.builder().processKey("custom_evt").build()))
+                .isInstanceOf(WorkflowException.class);
+        assertThat(trace).containsExactly("LOCK", "TX_BEGIN", "TX_ROLLBACK", "UNLOCK");
     }
 
     private static AssigneeConfig users(String... ids) {

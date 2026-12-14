@@ -52,6 +52,7 @@
 
 | 功能场景 | 请求方式与路径 | 快速体验 cURL 命令 |
 | :--- | :--- | :--- |
+| **查询单条任务详情 (`getTask`)** | `GET /sample/workflow/tasks/{taskId}` | `curl "http://localhost:8080/sample/workflow/tasks/2001" -H "X-Tenant-Id: tenant-demo" -H "X-User-Id: mgr_zhang"` |
 | **查询本人待办 / 已办任务列表 (`pageTodoTasks` / `pageDoneTasks`)** | `GET /sample/workflow/tasks/todo` · `GET /done` | `curl "http://localhost:8080/sample/workflow/tasks/todo" -H "X-Tenant-Id: tenant-demo" -H "X-User-Id: mgr_zhang"` |
 | **查询任务字段权限与合法可退回节点列表** | `GET /{taskId}/field-permissions` · `/{taskId}/returnable-nodes` | `curl "http://localhost:8080/sample/workflow/tasks/2001/returnable-nodes" -H "X-Tenant-Id: tenant-demo" -H "X-User-Id: mgr_zhang"` |
 | **审批通过 / 驳回 (`approveTask` / `rejectTask`)** | `POST /{taskId}/approve` · `POST /{taskId}/reject` | `curl -X POST "http://localhost:8080/sample/workflow/tasks/2001/approve" -H "Content-Type: application/json" -H "X-Tenant-Id: tenant-demo" -H "X-User-Id: mgr_zhang" -d "{\"comment\":\"同意采购\",\"formData\":{\"deptRemark\":\"核实通过\"}}"` |

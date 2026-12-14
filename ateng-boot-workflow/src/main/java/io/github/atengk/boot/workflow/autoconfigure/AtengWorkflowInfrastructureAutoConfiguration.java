@@ -1,21 +1,15 @@
 package io.github.atengk.boot.workflow.autoconfigure;
 
-import com.baomidou.mybatisplus.extension.plugins.MybatisPlusInterceptor;
-import com.baomidou.mybatisplus.extension.plugins.handler.TableNameHandler;
 import io.github.atengk.boot.core.spi.TenantIgnoreTableProvider;
-import io.github.atengk.boot.flyway.spi.FlywayModuleRegistration;
-import io.github.atengk.boot.workflow.persistence.WorkflowTableNameHandler;
 import io.github.atengk.boot.workflow.persistence.WorkflowTenantIgnoreTableProvider;
 import io.github.atengk.boot.workflow.properties.WorkflowProperties;
 import lombok.RequiredArgsConstructor;
 import org.springframework.beans.factory.InitializingBean;
 import org.springframework.boot.autoconfigure.AutoConfiguration;
-import org.springframework.boot.autoconfigure.condition.ConditionalOnClass;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.context.annotation.Bean;
-import org.springframework.context.annotation.Configuration;
 import org.springframework.context.annotation.Import;
 
 /**
@@ -36,8 +30,8 @@ import org.springframework.context.annotation.Import;
 @ConditionalOnProperty(prefix = "ateng.boot.workflow", name = "enabled", havingValue = "true", matchIfMissing = true)
 @EnableConfigurationProperties(WorkflowProperties.class)
 @Import({
-        AtengWorkflowInfrastructureAutoConfiguration.MybatisPlusTableNameConfiguration.class,
-        AtengWorkflowInfrastructureAutoConfiguration.FlywayRegistrationConfiguration.class
+        WorkflowMybatisPlusInfrastructureConfiguration.class,
+        WorkflowFlywayRegistrationConfiguration.class
 })
 @RequiredArgsConstructor
 public class AtengWorkflowInfrastructureAutoConfiguration implements InitializingBean {
@@ -58,39 +52,5 @@ public class AtengWorkflowInfrastructureAutoConfiguration implements Initializin
     @ConditionalOnMissingBean(WorkflowTenantIgnoreTableProvider.class)
     public TenantIgnoreTableProvider workflowTenantIgnoreTableProvider() {
         return new WorkflowTenantIgnoreTableProvider(properties.getTablePrefix());
-    }
-
-    /**
-     * MyBatis-Plus 工作流 O(1) 动态表前缀处理器按需装配
-     */
-    @Configuration(proxyBeanMethods = false)
-    @ConditionalOnClass({MybatisPlusInterceptor.class, TableNameHandler.class})
-    static class MybatisPlusTableNameConfiguration {
-
-        @Bean
-        @ConditionalOnMissingBean(WorkflowTableNameHandler.class)
-        public WorkflowTableNameHandler workflowTableNameHandler(WorkflowProperties properties) {
-            return new WorkflowTableNameHandler(properties.getTablePrefix());
-        }
-    }
-
-    /**
-     * Flyway 模块化双库建表迁移注册按需装配
-     */
-    @Configuration(proxyBeanMethods = false)
-    @ConditionalOnClass(FlywayModuleRegistration.class)
-    @ConditionalOnProperty(prefix = "ateng.boot.workflow.flyway", name = "enabled", havingValue = "true", matchIfMissing = true)
-    static class FlywayRegistrationConfiguration {
-
-        @Bean
-        @ConditionalOnMissingBean(name = "workflowFlywayModuleRegistration")
-        public FlywayModuleRegistration workflowFlywayModuleRegistration(WorkflowProperties properties) {
-            WorkflowProperties.FlywayProperties flyway = properties.getFlyway();
-            return FlywayModuleRegistration.builder(flyway.getModuleName())
-                    .locations("classpath:db/migration/workflow/{vendor}")
-                    .table(flyway.getHistoryTable())
-                    .placeholder("wf_table_prefix", properties.getTablePrefix())
-                    .build();
-        }
     }
 }

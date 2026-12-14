@@ -72,6 +72,7 @@ import io.github.atengk.boot.workflow.model.vo.WorkflowTaskVO;
 import io.github.atengk.boot.workflow.properties.WorkflowProperties;
 import io.github.atengk.boot.workflow.spi.AssigneeResolveContext;
 import io.github.atengk.boot.workflow.spi.ConditionEvaluationContext;
+import io.github.atengk.boot.workflow.spi.DefaultWorkflowEventPublisher;
 import io.github.atengk.boot.workflow.spi.ServiceTaskContext;
 import io.github.atengk.boot.workflow.spi.WorkflowAssigneeResolver;
 import io.github.atengk.boot.workflow.spi.WorkflowConditionEvaluator;
@@ -89,9 +90,14 @@ import io.github.atengk.boot.workflow.spi.repository.ProcessDefinitionVersionRep
 import io.github.atengk.boot.workflow.spi.repository.ProcessInstanceRepository;
 import io.github.atengk.boot.workflow.spi.repository.TaskHistoryRepository;
 import io.github.atengk.boot.workflow.spi.repository.WorkflowTaskRepository;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.util.CollectionUtils;
 import org.springframework.util.StringUtils;
 
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.time.Clock;
 import java.time.Instant;
 import java.time.LocalDateTime;
@@ -115,6 +121,8 @@ import java.util.function.Supplier;
  * @since 2026-12-14
  */
 public class WorkflowTemplate {
+
+    private static final Logger log = LoggerFactory.getLogger(WorkflowTemplate.class);
 
     /**
      * 事务提交前事件与指标暂存缓冲，保障仅当动作成功时派发并在 finally 确定清理
@@ -312,39 +320,46 @@ public class WorkflowTemplate {
         }
         String tenantId = resolveTenantId();
         String operatorId = requireOperatorId();
-        ProcessDefinition def = definitionRepository.findByProcessKey(tenantId, processKey.trim());
+        String trimmedKey = processKey.trim();
+        ProcessDefinition def = definitionRepository.findByProcessKey(tenantId, trimmedKey);
         if (def == null) {
             throw new WorkflowException(WorkflowResultCode.PROCESS_DEF_NOT_FOUND, "流程定义不存在: " + processKey);
         }
 
-        graphValidator.validateOrThrow(def.getDraftGraph());
+        ProcessDefinitionVersion savedVersion = transactionExecutor.execute(tenantId, def.getId(), () -> {
+            ProcessDefinition currentDef = definitionRepository.findByProcessKey(tenantId, trimmedKey);
+            if (currentDef == null) {
+                throw new WorkflowException(WorkflowResultCode.PROCESS_DEF_NOT_FOUND, "流程定义不存在: " + processKey);
+            }
+            graphValidator.validateOrThrow(currentDef.getDraftGraph());
 
-        int nextVersion = (def.getLatestVersion() == null ? 0 : def.getLatestVersion()) + 1;
-        ProcessDefinitionVersion versionSnapshot = ProcessDefinitionVersion.builder()
-                .tenantId(tenantId)
-                .processDefId(def.getId())
-                .processKey(def.getProcessKey())
-                .versionNo(nextVersion)
-                .name(def.getName())
-                .category(def.getCategory())
-                .graph(def.getDraftGraph())
-                .formSchema(def.getDraftFormSchema() != null ? def.getDraftFormSchema() : new LinkedHashMap<>())
-                .fieldPermissions(def.getDraftFieldPermissions() != null ? def.getDraftFieldPermissions() : new LinkedHashMap<>())
-                .policy(def.getDraftPolicy() != null ? def.getDraftPolicy() : new ProcessPolicy())
-                .createBy(operatorId)
-                .updateBy(operatorId)
-                .build();
-        ProcessDefinitionVersion savedVersion = versionRepository.save(versionSnapshot);
+            int nextVersion = (currentDef.getLatestVersion() == null ? 0 : currentDef.getLatestVersion()) + 1;
+            ProcessDefinitionVersion version = ProcessDefinitionVersion.builder()
+                    .tenantId(tenantId)
+                    .processDefId(currentDef.getId())
+                    .processKey(currentDef.getProcessKey())
+                    .versionNo(nextVersion)
+                    .name(currentDef.getName())
+                    .category(currentDef.getCategory())
+                    .graph(currentDef.getDraftGraph())
+                    .formSchema(currentDef.getDraftFormSchema() != null ? currentDef.getDraftFormSchema() : new LinkedHashMap<>())
+                    .fieldPermissions(currentDef.getDraftFieldPermissions() != null ? currentDef.getDraftFieldPermissions() : new LinkedHashMap<>())
+                    .policy(currentDef.getDraftPolicy() != null ? currentDef.getDraftPolicy() : new ProcessPolicy())
+                    .createBy(operatorId)
+                    .updateBy(operatorId)
+                    .build();
 
-        Integer expectedVersion = def.getVersion();
-        def.setLatestVersion(nextVersion);
-        def.setPublishedVersion(nextVersion);
-        def.setStatus(ProcessDefinitionStatus.PUBLISHED);
-        def.setUpdateBy(operatorId);
-        if (!definitionRepository.updateWithVersion(def, expectedVersion)) {
-            throw new WorkflowException(WorkflowResultCode.CONCURRENT_MODIFICATION,
-                    "发布流程定义时发生并发冲突: " + processKey);
-        }
+            Integer expectedVersion = currentDef.getVersion();
+            currentDef.setLatestVersion(nextVersion);
+            currentDef.setPublishedVersion(nextVersion);
+            currentDef.setStatus(ProcessDefinitionStatus.PUBLISHED);
+            currentDef.setUpdateBy(operatorId);
+            if (!definitionRepository.updateWithVersion(currentDef, expectedVersion)) {
+                throw new WorkflowException(WorkflowResultCode.CONCURRENT_MODIFICATION,
+                        "发布流程定义时发生并发冲突: " + processKey);
+            }
+            return versionRepository.save(version);
+        });
         return WorkflowDomainMapper.toVersionVO(savedVersion);
     }
 
@@ -524,7 +539,10 @@ public class WorkflowTemplate {
                 || (version.getPolicy() != null && Boolean.TRUE.equals(version.getPolicy().getPreventDuplicateActiveBusinessKey()));
 
         Long preAllocatedInstanceId = IdUtil.getSnowflakeNextId();
-        return WorkflowDomainMapper.toInstanceVO(executeInInstanceLockAndTransaction(tenantId, preAllocatedInstanceId, () -> {
+        Long lockKeyId = (preventDup && StringUtils.hasText(businessKey))
+                ? deriveBusinessKeyLockId(processKey, businessKey)
+                : preAllocatedInstanceId;
+        return WorkflowDomainMapper.toInstanceVO(executeInLockAndTransaction(tenantId, lockKeyId, preAllocatedInstanceId, () -> {
             if (preventDup && StringUtils.hasText(businessKey)
                     && instanceRepository.existsActiveByBusinessKey(tenantId, processKey, businessKey)) {
                 throw new WorkflowException(WorkflowResultCode.DUPLICATE_ACTIVE_BUSINESS_KEY,
@@ -1564,7 +1582,7 @@ public class WorkflowTemplate {
                 throw new WorkflowException(WorkflowResultCode.CONCURRENT_MODIFICATION, "执行令牌推进并发冲突");
             }
 
-            NodeStepOutcome outcome = handleEnteredNode(liveInstance, topology, version, liveToken, nextNode, operatorId, now);
+            NodeStepOutcome outcome = handleEnteredNode(liveInstance, topology, version, liveToken, nextNode, operatorId, now, stepCounter);
             if (!outcome.continueLoop) {
                 return;
             }
@@ -1586,7 +1604,7 @@ public class WorkflowTemplate {
             throw new WorkflowException(WorkflowResultCode.MAX_AUTO_STEPS_EXCEEDED,
                     "流程推进自动步数超出上限: " + properties.getMaxAutoSteps());
         }
-        NodeStepOutcome outcome = handleEnteredNode(instance, topology, version, token, enteredNode, operatorId, now);
+        NodeStepOutcome outcome = handleEnteredNode(instance, topology, version, token, enteredNode, operatorId, now, stepCounter);
         if (outcome.continueLoop) {
             driveFromCurrentNode(outcome.latestInstance, topology, version, outcome.latestToken, enteredNode, operatorId, now, stepCounter);
         }
@@ -1598,7 +1616,8 @@ public class WorkflowTemplate {
                                               ExecutionToken token,
                                               WorkflowNode enteredNode,
                                               String operatorId,
-                                              LocalDateTime now) {
+                                              LocalDateTime now,
+                                              int[] stepCounter) {
         return switch (enteredNode.getNodeType()) {
             case EXCLUSIVE_GATEWAY -> NodeStepOutcome.advance(instance, token);
             case CC_TASK -> {
@@ -1618,7 +1637,7 @@ public class WorkflowTemplate {
             case PARALLEL_GATEWAY -> {
                 ParallelGatewayRole role = topology.getParallelRole(enteredNode.getNodeId());
                 if (role == ParallelGatewayRole.FORK) {
-                    executeParallelFork(instance, topology, version, token, enteredNode, operatorId, now);
+                    executeParallelFork(instance, topology, version, token, enteredNode, operatorId, now, stepCounter);
                     yield NodeStepOutcome.stop();
                 } else {
                     ExecutionToken reactivatedParent = executeParallelJoin(instance, topology, token, enteredNode, operatorId);
@@ -1644,7 +1663,8 @@ public class WorkflowTemplate {
                                      ExecutionToken parentToken,
                                      WorkflowNode forkNode,
                                      String operatorId,
-                                     LocalDateTime now) {
+                                     LocalDateTime now,
+                                     int[] stepCounter) {
         String tenantId = instance.getTenantId();
         String forkNodeId = forkNode.getNodeId().trim();
         String joinNodeId = topology.getMatchingJoinNodeId(forkNodeId);
@@ -1676,7 +1696,6 @@ public class WorkflowTemplate {
         }
         List<ExecutionToken> savedChildren = tokenRepository.saveBatch(childDrafts);
 
-        int[] sharedSteps = new int[]{0};
         for (ExecutionToken child : savedChildren) {
             ProcessInstance latestInstance = instanceRepository.findById(tenantId, instance.getId());
             if (latestInstance == null || latestInstance.getStatus() != ProcessInstanceStatus.RUNNING) {
@@ -1687,7 +1706,7 @@ public class WorkflowTemplate {
                 continue;
             }
             WorkflowNode targetNode = topology.requireNode(latestChild.getCurrentNodeId());
-            enterResolvedNode(latestInstance, topology, version, latestChild, targetNode, operatorId, now, sharedSteps);
+            enterResolvedNode(latestInstance, topology, version, latestChild, targetNode, operatorId, now, stepCounter);
         }
     }
 
@@ -2169,11 +2188,18 @@ public class WorkflowTemplate {
      * 严格执行“获取外置实例短锁 -> 开启事务 -> 事务提交（登记提交后事件/指标） -> 释放外置短锁”生命周期编排
      */
     private <T> T executeInInstanceLockAndTransaction(String tenantId, Long instanceId, Supplier<T> action) {
+        return executeInLockAndTransaction(tenantId, instanceId, instanceId, action);
+    }
+
+    private <T> T executeInLockAndTransaction(String tenantId,
+                                              Long lockKeyId,
+                                              Long txInstanceId,
+                                              Supplier<T> action) {
         WorkflowLockHandle handle;
         try {
             handle = lockProvider.tryLock(
                     tenantId,
-                    instanceId,
+                    lockKeyId,
                     properties.getLock().getWaitTimeout(),
                     properties.getLock().getLeaseTime());
         } catch (WorkflowException ex) {
@@ -2184,13 +2210,18 @@ public class WorkflowTemplate {
         }
 
         try {
-            return transactionExecutor.execute(tenantId, instanceId, () -> {
+            return transactionExecutor.execute(tenantId, txInstanceId, () -> {
                 DeferredBatch previous = DEFERRED_BATCH.get();
                 DeferredBatch current = new DeferredBatch();
                 DEFERRED_BATCH.set(current);
                 try {
                     T result = action.get();
-                    flushDeferredBatch(current);
+                    if (previous != null) {
+                        previous.events.addAll(current.events);
+                        previous.metrics.addAll(current.metrics);
+                    } else {
+                        flushDeferredBatch(current);
+                    }
                     return result;
                 } finally {
                     if (previous != null) {
@@ -2205,16 +2236,52 @@ public class WorkflowTemplate {
         }
     }
 
+    private static Long deriveBusinessKeyLockId(String processKey, String businessKey) {
+        try {
+            MessageDigest digest = MessageDigest.getInstance("SHA-256");
+            byte[] hash = digest.digest((processKey + "\0" + businessKey).getBytes(StandardCharsets.UTF_8));
+            long raw = 0L;
+            for (int i = 0; i < 8; i++) {
+                raw = (raw << 8) | (hash[i] & 0xFFL);
+            }
+            return raw >= 0L ? -(raw + 1L) : raw;
+        } catch (NoSuchAlgorithmException ex) {
+            throw new IllegalStateException("SHA-256 算法不可用", ex);
+        }
+    }
+
     private void flushDeferredBatch(DeferredBatch batch) {
         if (batch == null) {
             return;
         }
-        for (WorkflowEvent event : batch.events) {
-            eventPublisher.publish(event);
+        if (!batch.events.isEmpty()) {
+            List<WorkflowEvent> eventsToPublish = List.copyOf(batch.events);
+            if (eventPublisher instanceof DefaultWorkflowEventPublisher) {
+                eventsToPublish.forEach(this::publishEventSafely);
+            } else {
+                TransactionUtil.executeAfterCommit(() -> eventsToPublish.forEach(this::publishEventSafely));
+            }
         }
         if (!batch.metrics.isEmpty()) {
             List<Runnable> metricTasks = List.copyOf(batch.metrics);
-            TransactionUtil.executeAfterCommit(() -> metricTasks.forEach(Runnable::run));
+            TransactionUtil.executeAfterCommit(() -> metricTasks.forEach(this::runMetricSafely));
+        }
+    }
+
+    private void publishEventSafely(WorkflowEvent event) {
+        try {
+            eventPublisher.publish(event);
+        } catch (RuntimeException ex) {
+            log.warn("工作流领域事件派发异常，已受控隔离防止影响主流程: event={}",
+                    event != null ? event.getClass().getSimpleName() : "null", ex);
+        }
+    }
+
+    private void runMetricSafely(Runnable metricTask) {
+        try {
+            metricTask.run();
+        } catch (RuntimeException ex) {
+            log.warn("工作流度量指标记录异常，已受控隔离防止影响主流程", ex);
         }
     }
 

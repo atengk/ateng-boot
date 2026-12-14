@@ -145,6 +145,67 @@ class ProcessGraphValidatorTest {
         assertThat(result.getIssues()).anyMatch(i -> "START_COUNT_INVALID".equals(i.getCode()));
     }
 
+    @Test
+    void shouldRejectCrossSiblingParallelDiagonalEdge() {
+        ProcessGraph diagonal = ProcessGraph.builder()
+                .nodes(List.of(
+                        WorkflowNode.builder().nodeId("start").nodeType(WorkflowNodeType.START).build(),
+                        WorkflowNode.builder().nodeId("fork1").nodeType(WorkflowNodeType.PARALLEL_GATEWAY).gatewayRole(ParallelGatewayRole.FORK).build(),
+                        WorkflowNode.builder().nodeId("gwA").nodeType(WorkflowNodeType.EXCLUSIVE_GATEWAY).build(),
+                        WorkflowNode.builder().nodeId("tA").nodeType(WorkflowNodeType.USER_TASK).build(),
+                        WorkflowNode.builder().nodeId("tB").nodeType(WorkflowNodeType.USER_TASK).build(),
+                        WorkflowNode.builder().nodeId("join1").nodeType(WorkflowNodeType.PARALLEL_GATEWAY).gatewayRole(ParallelGatewayRole.JOIN).build(),
+                        WorkflowNode.builder().nodeId("end").nodeType(WorkflowNodeType.END).build()
+                ))
+                .edges(List.of(
+                        edge("e1", "start", "fork1"),
+                        edge("e2", "fork1", "gwA"),
+                        edge("e3", "fork1", "tB"),
+                        condEdge("e4", "gwA", "tB", 1, "cross", true),
+                        defaultEdge("e5", "gwA", "tA"),
+                        edge("e6", "tA", "join1"),
+                        edge("e7", "tB", "join1"),
+                        edge("e8", "join1", "end")
+                ))
+                .build();
+
+        GraphValidationResult result = validator.validate(diagonal);
+        assertThat(result.isValid()).isFalse();
+        assertThat(result.getIssues()).anyMatch(i -> "PARALLEL_SCOPE_MISMATCH".equals(i.getCode()));
+    }
+
+    @Test
+    void shouldAcceptExclusiveBranchAndReconvergeInsideSameParallelBranch() {
+        ProcessGraph graph = ProcessGraph.builder()
+                .nodes(List.of(
+                        WorkflowNode.builder().nodeId("start").nodeType(WorkflowNodeType.START).build(),
+                        WorkflowNode.builder().nodeId("fork1").nodeType(WorkflowNodeType.PARALLEL_GATEWAY).gatewayRole(ParallelGatewayRole.FORK).build(),
+                        WorkflowNode.builder().nodeId("gwA").nodeType(WorkflowNodeType.EXCLUSIVE_GATEWAY).build(),
+                        WorkflowNode.builder().nodeId("tA1").nodeType(WorkflowNodeType.USER_TASK).build(),
+                        WorkflowNode.builder().nodeId("tA2").nodeType(WorkflowNodeType.USER_TASK).build(),
+                        WorkflowNode.builder().nodeId("tAMerge").nodeType(WorkflowNodeType.USER_TASK).build(),
+                        WorkflowNode.builder().nodeId("tB").nodeType(WorkflowNodeType.USER_TASK).build(),
+                        WorkflowNode.builder().nodeId("join1").nodeType(WorkflowNodeType.PARALLEL_GATEWAY).gatewayRole(ParallelGatewayRole.JOIN).build(),
+                        WorkflowNode.builder().nodeId("end").nodeType(WorkflowNodeType.END).build()
+                ))
+                .edges(List.of(
+                        edge("e1", "start", "fork1"),
+                        edge("e2", "fork1", "gwA"),
+                        edge("e3", "fork1", "tB"),
+                        condEdge("e4", "gwA", "tA1", 1, "fast", true),
+                        defaultEdge("e5", "gwA", "tA2"),
+                        edge("e6", "tA1", "tAMerge"),
+                        edge("e7", "tA2", "tAMerge"),
+                        edge("e8", "tAMerge", "join1"),
+                        edge("e9", "tB", "join1"),
+                        edge("e10", "join1", "end")
+                ))
+                .build();
+
+        GraphValidationResult result = validator.validate(graph);
+        assertThat(result.isValid()).isTrue();
+    }
+
     private static WorkflowEdge edge(String id, String src, String dst) {
         return WorkflowEdge.builder().edgeId(id).sourceNodeId(src).targetNodeId(dst).build();
     }
