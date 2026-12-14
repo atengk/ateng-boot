@@ -3,6 +3,7 @@ package io.github.atengk.boot.web.aspect;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.github.atengk.boot.core.audit.OperateLogEvent;
 import io.github.atengk.boot.core.audit.OperateLogModel;
+import io.github.atengk.boot.core.context.AsyncContext;
 import io.github.atengk.boot.core.context.TenantContextHolder;
 import io.github.atengk.boot.core.context.UserContextHolder;
 import io.github.atengk.boot.core.model.UserAgentInfo;
@@ -273,7 +274,7 @@ public class OperateLogAspect implements Ordered {
         Executor executor = taskExecutorProvider != null ? taskExecutorProvider.getIfAvailable() : null;
         if (executor != null) {
             try {
-                executor.execute(() -> safeStore(logModel));
+                executor.execute(AsyncContext.wrap(() -> safeStore(logModel)));
             } catch (Exception e) {
                 log.warn("[OperateLog] 异步派发审计记录失败，降级同步执行: traceId={}, error={}", logModel.getTraceId(), e.getMessage());
                 safeStore(logModel);
