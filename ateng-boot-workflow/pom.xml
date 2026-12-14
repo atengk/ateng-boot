@@ -85,11 +85,11 @@
             <scope>test</scope>
         </dependency>
 
-        <!-- Spring 事务支持（测试验证事件与边界语义） -->
+        <!-- 可选依赖：Spring 事务支持（存在 PlatformTransactionManager 时自动装配事务边界执行器） -->
         <dependency>
             <groupId>org.springframework</groupId>
             <artifactId>spring-tx</artifactId>
-            <scope>test</scope>
+            <optional>true</optional>
         </dependency>
     </dependencies>
 

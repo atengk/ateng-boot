@@ -1,16 +1,31 @@
 package io.github.atengk.boot.workflow;
 
 import io.github.atengk.boot.workflow.autoconfigure.AtengWorkflowAutoConfiguration;
+import io.github.atengk.boot.workflow.metrics.WorkflowMetrics;
+import io.github.atengk.boot.workflow.metrics.WorkflowMetricsRecorder;
 import io.github.atengk.boot.workflow.repository.memory.InMemoryWorkflowStore;
+import io.github.atengk.boot.workflow.repository.memory.InMemoryWorkflowTransactionExecutor;
+import io.github.atengk.boot.workflow.spi.LocalWorkflowLockProvider;
+import io.github.atengk.boot.workflow.spi.RedisWorkflowLockProvider;
+import io.github.atengk.boot.workflow.spi.SpringWorkflowTransactionExecutor;
 import io.github.atengk.boot.workflow.spi.WorkflowAssigneeResolver;
 import io.github.atengk.boot.workflow.spi.WorkflowLockHandle;
 import io.github.atengk.boot.workflow.spi.WorkflowLockProvider;
 import io.github.atengk.boot.workflow.spi.WorkflowOperatorProvider;
 import io.github.atengk.boot.workflow.spi.WorkflowTenantProvider;
+import io.github.atengk.boot.workflow.spi.WorkflowTransactionExecutor;
 import io.github.atengk.boot.workflow.template.WorkflowTemplate;
+import io.micrometer.core.instrument.MeterRegistry;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.junit.jupiter.api.Test;
+import org.mockito.Mockito;
 import org.springframework.boot.autoconfigure.AutoConfigurations;
 import org.springframework.boot.test.context.runner.ApplicationContextRunner;
+import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.TransactionDefinition;
+import org.springframework.transaction.support.AbstractPlatformTransactionManager;
+import org.springframework.transaction.support.DefaultTransactionStatus;
 
 import java.time.Duration;
 import java.util.List;
@@ -36,8 +51,52 @@ class AtengWorkflowAutoConfigurationTest {
             assertThat(context).hasSingleBean(InMemoryWorkflowStore.class);
             assertThat(context).hasSingleBean(WorkflowTenantProvider.class);
             assertThat(context).hasSingleBean(WorkflowOperatorProvider.class);
-            assertThat(context).hasSingleBean(WorkflowLockProvider.class);
+            assertThat(context.getBean(WorkflowLockProvider.class)).isInstanceOf(LocalWorkflowLockProvider.class);
+            assertThat(context.getBean(WorkflowTransactionExecutor.class)).isInstanceOf(InMemoryWorkflowTransactionExecutor.class);
+            assertThat(context).doesNotHaveBean(WorkflowMetricsRecorder.class);
         });
+    }
+
+    @Test
+    void shouldAutoConfigureRedisLockSpringTxAndMicrometerWhenPresent() {
+        StringRedisTemplate mockRedis = Mockito.mock(StringRedisTemplate.class);
+        PlatformTransactionManager txManager = new AbstractPlatformTransactionManager() {
+            @Override
+            protected Object doGetTransaction() {
+                return new Object();
+            }
+
+            @Override
+            protected void doBegin(Object transaction, TransactionDefinition definition) {
+            }
+
+            @Override
+            protected void doCommit(DefaultTransactionStatus status) {
+            }
+
+            @Override
+            protected void doRollback(DefaultTransactionStatus status) {
+            }
+        };
+
+        contextRunner
+                .withBean(StringRedisTemplate.class, () -> mockRedis)
+                .withBean(PlatformTransactionManager.class, () -> txManager)
+                .withBean(MeterRegistry.class, SimpleMeterRegistry::new)
+                .run(context -> {
+                    assertThat(context).hasNotFailed();
+                    assertThat(context.getBean(WorkflowLockProvider.class)).isInstanceOf(RedisWorkflowLockProvider.class);
+                    assertThat(context.getBean(WorkflowTransactionExecutor.class)).isInstanceOf(SpringWorkflowTransactionExecutor.class);
+                    assertThat(context.getBean(WorkflowMetricsRecorder.class)).isInstanceOf(WorkflowMetrics.class);
+                });
+
+        contextRunner
+                .withPropertyValues("ateng.boot.workflow.metrics.enabled=false")
+                .withBean(MeterRegistry.class, SimpleMeterRegistry::new)
+                .run(context -> {
+                    assertThat(context).hasNotFailed();
+                    assertThat(context).doesNotHaveBean(WorkflowMetricsRecorder.class);
+                });
     }
 
     @Test

@@ -4,9 +4,11 @@ import io.github.atengk.boot.core.util.JsonUtil;
 import io.github.atengk.boot.workflow.enums.ExecutionTokenStatus;
 import io.github.atengk.boot.workflow.model.domain.ExecutionToken;
 import io.github.atengk.boot.workflow.spi.repository.ExecutionTokenRepository;
+import org.springframework.util.StringUtils;
 
 import java.time.LocalDateTime;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.List;
@@ -107,6 +109,26 @@ public class InMemoryExecutionTokenRepository implements ExecutionTokenRepositor
     }
 
     @Override
+    public List<ExecutionToken> listOpenByParentTokenId(String tenantId,
+                                                        Long instanceId,
+                                                        Long parentTokenId,
+                                                        String forkNodeId) {
+        if (instanceId == null || parentTokenId == null) {
+            return Collections.emptyList();
+        }
+        return store.inLock(() -> store.tokens.values().stream()
+                .filter(t -> Objects.equals(0L, t.getDeleted()))
+                .filter(t -> InMemoryWorkflowStore.sameTenant(tenantId, t.getTenantId()))
+                .filter(t -> Objects.equals(instanceId, t.getInstanceId()))
+                .filter(t -> Objects.equals(parentTokenId, t.getParentTokenId()))
+                .filter(t -> !StringUtils.hasText(forkNodeId) || Objects.equals(forkNodeId.trim(), t.getForkNodeId()))
+                .filter(t -> t.getStatus() != null && t.getStatus().isOpen())
+                .sorted(Comparator.comparing(ExecutionToken::getId))
+                .map(JsonUtil::deepClone)
+                .toList());
+    }
+
+    @Override
     public boolean compareAndUpdate(ExecutionToken token, ExecutionTokenStatus expectedStatus, Integer expectedVersion) {
         if (token == null || token.getId() == null) {
             return false;
@@ -126,6 +148,31 @@ public class InMemoryExecutionTokenRepository implements ExecutionTokenRepositor
             token.setVersion(updated.getVersion());
             token.setUpdateTime(updated.getUpdateTime());
             return true;
+        });
+    }
+
+    @Override
+    public int cancelByIds(String tenantId, Long instanceId, Collection<Long> tokenIds, String operatorId) {
+        if (instanceId == null || tokenIds == null || tokenIds.isEmpty()) {
+            return 0;
+        }
+        return store.inLock(() -> {
+            LocalDateTime now = LocalDateTime.now();
+            int count = 0;
+            for (ExecutionToken t : store.tokens.values()) {
+                if (Objects.equals(0L, t.getDeleted())
+                        && InMemoryWorkflowStore.sameTenant(tenantId, t.getTenantId())
+                        && Objects.equals(instanceId, t.getInstanceId())
+                        && tokenIds.contains(t.getId())
+                        && t.getStatus() != null && t.getStatus().isOpen()) {
+                    t.setStatus(ExecutionTokenStatus.CANCELLED);
+                    t.setVersion((t.getVersion() == null ? 0 : t.getVersion()) + 1);
+                    t.setUpdateBy(operatorId);
+                    t.setUpdateTime(now);
+                    count++;
+                }
+            }
+            return count;
         });
     }
 

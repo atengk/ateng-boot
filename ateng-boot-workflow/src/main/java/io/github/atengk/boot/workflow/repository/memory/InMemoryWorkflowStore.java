@@ -21,6 +21,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.Function;
 import java.util.function.Supplier;
 
 /**
@@ -115,6 +116,74 @@ public class InMemoryWorkflowStore {
     }
 
     /**
+     * 捕获单个流程实例关联全部运行态记录的深拷贝快照（用于内存态原子回滚）
+     *
+     * @param instanceId 流程实例 ID
+     * @return 实例级快照对象
+     */
+    public InstanceSnapshot captureInstance(Long instanceId) {
+        if (instanceId == null) {
+            return InstanceSnapshot.EMPTY;
+        }
+        return inLock(() -> {
+            ProcessInstance inst = instances.get(instanceId);
+            return new InstanceSnapshot(
+                    inst != null ? JsonUtil.deepClone(inst) : null,
+                    copyByInstance(tokens, instanceId, ExecutionToken::getInstanceId),
+                    copyByInstance(tasks, instanceId, WorkflowTask::getInstanceId),
+                    copyByInstance(histories, instanceId, TaskHistory::getInstanceId),
+                    copyByInstance(ccRecords, instanceId, CcRecord::getInstanceId)
+            );
+        });
+    }
+
+    /**
+     * 将单个流程实例关联的运行态记录恢复至指定快照，不影响其他并发实例
+     *
+     * @param instanceId 流程实例 ID
+     * @param snapshot   先前回滚前捕获的快照
+     */
+    public void restoreInstance(Long instanceId, InstanceSnapshot snapshot) {
+        if (instanceId == null || snapshot == null || snapshot == InstanceSnapshot.EMPTY) {
+            return;
+        }
+        inLock(() -> {
+            if (snapshot.instance == null) {
+                instances.remove(instanceId);
+            } else {
+                instances.put(instanceId, JsonUtil.deepClone(snapshot.instance));
+            }
+            restoreByInstance(tokens, snapshot.tokens, instanceId, ExecutionToken::getInstanceId);
+            restoreByInstance(tasks, snapshot.tasks, instanceId, WorkflowTask::getInstanceId);
+            restoreByInstance(histories, snapshot.histories, instanceId, TaskHistory::getInstanceId);
+            restoreByInstance(ccRecords, snapshot.ccRecords, instanceId, CcRecord::getInstanceId);
+            return null;
+        });
+    }
+
+    private <V> Map<Long, V> copyByInstance(Map<Long, V> source,
+                                            Long instanceId,
+                                            Function<V, Long> extractor) {
+        Map<Long, V> copy = new LinkedHashMap<>();
+        for (Map.Entry<Long, V> entry : source.entrySet()) {
+            if (Objects.equals(instanceId, extractor.apply(entry.getValue()))) {
+                copy.put(entry.getKey(), JsonUtil.deepClone(entry.getValue()));
+            }
+        }
+        return copy;
+    }
+
+    private <V> void restoreByInstance(Map<Long, V> target,
+                                       Map<Long, V> snapshot,
+                                       Long instanceId,
+                                       Function<V, Long> extractor) {
+        target.entrySet().removeIf(entry -> Objects.equals(instanceId, extractor.apply(entry.getValue())));
+        for (Map.Entry<Long, V> entry : snapshot.entrySet()) {
+            target.put(entry.getKey(), JsonUtil.deepClone(entry.getValue()));
+        }
+    }
+
+    /**
      * 对已过滤并排好序的列表执行标准 PageResult 内存分页切片
      *
      * @param ordered 已过滤且排序的集合
@@ -133,5 +202,36 @@ public class InMemoryWorkflowStore {
         int from = (int) offsetLong;
         int to = (int) Math.min(total, offsetLong + size);
         return PageResult.of(ordered.subList(from, to), total, current, size);
+    }
+
+    /**
+     * 单实例不可变内存快照容器
+     */
+    public static final class InstanceSnapshot {
+
+        private static final InstanceSnapshot EMPTY = new InstanceSnapshot(
+                null,
+                Collections.emptyMap(),
+                Collections.emptyMap(),
+                Collections.emptyMap(),
+                Collections.emptyMap());
+
+        private final ProcessInstance instance;
+        private final Map<Long, ExecutionToken> tokens;
+        private final Map<Long, WorkflowTask> tasks;
+        private final Map<Long, TaskHistory> histories;
+        private final Map<Long, CcRecord> ccRecords;
+
+        private InstanceSnapshot(ProcessInstance instance,
+                                 Map<Long, ExecutionToken> tokens,
+                                 Map<Long, WorkflowTask> tasks,
+                                 Map<Long, TaskHistory> histories,
+                                 Map<Long, CcRecord> ccRecords) {
+            this.instance = instance;
+            this.tokens = tokens;
+            this.tasks = tasks;
+            this.histories = histories;
+            this.ccRecords = ccRecords;
+        }
     }
 }

@@ -4,6 +4,8 @@ import io.github.atengk.boot.workflow.core.DefaultWorkflowConditionEvaluator;
 import io.github.atengk.boot.workflow.enums.WorkflowStorageMode;
 import io.github.atengk.boot.workflow.exception.WorkflowException;
 import io.github.atengk.boot.workflow.exception.WorkflowResultCode;
+import io.github.atengk.boot.workflow.metrics.WorkflowMetrics;
+import io.github.atengk.boot.workflow.metrics.WorkflowMetricsRecorder;
 import io.github.atengk.boot.workflow.properties.WorkflowProperties;
 import io.github.atengk.boot.workflow.repository.memory.InMemoryCcRecordRepository;
 import io.github.atengk.boot.workflow.repository.memory.InMemoryExecutionTokenRepository;
@@ -13,10 +15,13 @@ import io.github.atengk.boot.workflow.repository.memory.InMemoryProcessInstanceR
 import io.github.atengk.boot.workflow.repository.memory.InMemoryTaskHistoryRepository;
 import io.github.atengk.boot.workflow.repository.memory.InMemoryWorkflowStore;
 import io.github.atengk.boot.workflow.repository.memory.InMemoryWorkflowTaskRepository;
+import io.github.atengk.boot.workflow.repository.memory.InMemoryWorkflowTransactionExecutor;
 import io.github.atengk.boot.workflow.spi.DefaultWorkflowEventPublisher;
 import io.github.atengk.boot.workflow.spi.DefaultWorkflowOperatorProvider;
 import io.github.atengk.boot.workflow.spi.DefaultWorkflowTenantProvider;
 import io.github.atengk.boot.workflow.spi.LocalWorkflowLockProvider;
+import io.github.atengk.boot.workflow.spi.RedisWorkflowLockProvider;
+import io.github.atengk.boot.workflow.spi.SpringWorkflowTransactionExecutor;
 import io.github.atengk.boot.workflow.spi.WorkflowAssigneeResolver;
 import io.github.atengk.boot.workflow.spi.WorkflowConditionEvaluator;
 import io.github.atengk.boot.workflow.spi.WorkflowEventPublisher;
@@ -24,6 +29,7 @@ import io.github.atengk.boot.workflow.spi.WorkflowLockProvider;
 import io.github.atengk.boot.workflow.spi.WorkflowOperatorProvider;
 import io.github.atengk.boot.workflow.spi.WorkflowServiceTaskHandler;
 import io.github.atengk.boot.workflow.spi.WorkflowTenantProvider;
+import io.github.atengk.boot.workflow.spi.WorkflowTransactionExecutor;
 import io.github.atengk.boot.workflow.spi.repository.CcRecordRepository;
 import io.github.atengk.boot.workflow.spi.repository.ExecutionTokenRepository;
 import io.github.atengk.boot.workflow.spi.repository.ProcessDefinitionRepository;
@@ -32,11 +38,14 @@ import io.github.atengk.boot.workflow.spi.repository.ProcessInstanceRepository;
 import io.github.atengk.boot.workflow.spi.repository.TaskHistoryRepository;
 import io.github.atengk.boot.workflow.spi.repository.WorkflowTaskRepository;
 import io.github.atengk.boot.workflow.template.WorkflowTemplate;
+import io.micrometer.core.instrument.MeterRegistry;
 import lombok.RequiredArgsConstructor;
 import org.springframework.beans.factory.InitializingBean;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.boot.autoconfigure.AutoConfiguration;
 import org.springframework.boot.autoconfigure.condition.ConditionOutcome;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnBean;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnClass;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.boot.autoconfigure.condition.SpringBootCondition;
@@ -48,6 +57,8 @@ import org.springframework.context.annotation.Conditional;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.context.annotation.Import;
 import org.springframework.core.type.AnnotatedTypeMetadata;
+import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.transaction.PlatformTransactionManager;
 
 import java.time.Clock;
 
@@ -59,11 +70,23 @@ import java.time.Clock;
  */
 @AutoConfiguration(afterName = {
         "io.github.atengk.boot.core.autoconfigure.AtengCoreAutoConfiguration",
-        "io.github.atengk.boot.core.autoconfigure.AtengAsyncAutoConfiguration"
+        "io.github.atengk.boot.core.autoconfigure.AtengAsyncAutoConfiguration",
+        "org.springframework.boot.autoconfigure.data.redis.RedisAutoConfiguration",
+        "org.springframework.boot.autoconfigure.jdbc.DataSourceTransactionManagerAutoConfiguration",
+        "org.springframework.boot.autoconfigure.transaction.TransactionAutoConfiguration",
+        "org.springframework.boot.actuate.autoconfigure.metrics.MetricsAutoConfiguration",
+        "org.springframework.boot.actuate.autoconfigure.metrics.CompositeMeterRegistryAutoConfiguration"
 })
 @ConditionalOnProperty(prefix = "ateng.boot.workflow", name = "enabled", havingValue = "true", matchIfMissing = true)
 @EnableConfigurationProperties(WorkflowProperties.class)
-@Import(AtengWorkflowAutoConfiguration.InMemoryRepositoryConfiguration.class)
+@Import({
+        AtengWorkflowAutoConfiguration.RedisLockConfiguration.class,
+        AtengWorkflowAutoConfiguration.LocalLockConfiguration.class,
+        AtengWorkflowAutoConfiguration.InMemoryRepositoryConfiguration.class,
+        AtengWorkflowAutoConfiguration.SpringTransactionConfiguration.class,
+        AtengWorkflowAutoConfiguration.InMemoryTransactionConfiguration.class,
+        AtengWorkflowAutoConfiguration.MetricsConfiguration.class
+})
 @RequiredArgsConstructor
 public class AtengWorkflowAutoConfiguration implements InitializingBean {
 
@@ -99,12 +122,6 @@ public class AtengWorkflowAutoConfiguration implements InitializingBean {
     }
 
     @Bean
-    @ConditionalOnMissingBean(WorkflowLockProvider.class)
-    public WorkflowLockProvider workflowLockProvider() {
-        return new LocalWorkflowLockProvider();
-    }
-
-    @Bean
     @ConditionalOnMissingBean(WorkflowTemplate.class)
     public WorkflowTemplate workflowTemplate(ObjectProvider<ProcessDefinitionRepository> defRepoProvider,
                                              ObjectProvider<ProcessDefinitionVersionRepository> verRepoProvider,
@@ -120,6 +137,8 @@ public class AtengWorkflowAutoConfiguration implements InitializingBean {
                                              ObjectProvider<WorkflowServiceTaskHandler> serviceTaskHandlers,
                                              WorkflowEventPublisher eventPublisher,
                                              WorkflowLockProvider lockProvider,
+                                             ObjectProvider<WorkflowTransactionExecutor> transactionExecutorProvider,
+                                             ObjectProvider<WorkflowMetricsRecorder> metricsRecorderProvider,
                                              ObjectProvider<Clock> clockProvider) {
         ProcessDefinitionRepository defRepo = requireRepo(defRepoProvider, "ProcessDefinitionRepository");
         ProcessDefinitionVersionRepository verRepo = requireRepo(verRepoProvider, "ProcessDefinitionVersionRepository");
@@ -145,6 +164,8 @@ public class AtengWorkflowAutoConfiguration implements InitializingBean {
                 serviceTaskHandlers.orderedStream().toList(),
                 eventPublisher,
                 lockProvider,
+                transactionExecutorProvider.getIfAvailable(WorkflowTransactionExecutor::direct),
+                metricsRecorderProvider.getIfAvailable(WorkflowMetricsRecorder::noop),
                 clockProvider.getIfAvailable(Clock::systemDefaultZone)
         );
     }
@@ -156,6 +177,80 @@ public class AtengWorkflowAutoConfiguration implements InitializingBean {
                     "当前工作流仓储模式 [" + properties.getStorageMode() + "] 下缺少可用仓储 Bean: " + name);
         }
         return repo;
+    }
+
+    /**
+     * Redis 分布式短锁条件装配（优先于本地分段锁）
+     */
+    @Configuration(proxyBeanMethods = false)
+    @ConditionalOnClass(StringRedisTemplate.class)
+    @ConditionalOnBean(StringRedisTemplate.class)
+    static class RedisLockConfiguration {
+
+        @Bean
+        @ConditionalOnMissingBean(WorkflowLockProvider.class)
+        public WorkflowLockProvider redisWorkflowLockProvider(StringRedisTemplate redisTemplate,
+                                                              WorkflowProperties properties) {
+            return new RedisWorkflowLockProvider(redisTemplate, properties.getLock().getKeyPrefix());
+        }
+    }
+
+    /**
+     * 本地分段 ReentrantLock 短锁平滑降级兜底配置
+     */
+    @Configuration(proxyBeanMethods = false)
+    static class LocalLockConfiguration {
+
+        @Bean
+        @ConditionalOnMissingBean(WorkflowLockProvider.class)
+        public WorkflowLockProvider localWorkflowLockProvider() {
+            return new LocalWorkflowLockProvider();
+        }
+    }
+
+    /**
+     * Spring 物理事务边界执行器条件装配（存在 PlatformTransactionManager 时自动启用）
+     */
+    @Configuration(proxyBeanMethods = false)
+    @ConditionalOnClass(PlatformTransactionManager.class)
+    @ConditionalOnBean(PlatformTransactionManager.class)
+    static class SpringTransactionConfiguration {
+
+        @Bean
+        @ConditionalOnMissingBean(WorkflowTransactionExecutor.class)
+        public WorkflowTransactionExecutor springWorkflowTransactionExecutor(PlatformTransactionManager transactionManager) {
+            return new SpringWorkflowTransactionExecutor(transactionManager);
+        }
+    }
+
+    /**
+     * 内存参考仓储原子快照回滚事务执行器兜底配置
+     */
+    @Configuration(proxyBeanMethods = false)
+    @ConditionalOnBean(InMemoryWorkflowStore.class)
+    static class InMemoryTransactionConfiguration {
+
+        @Bean
+        @ConditionalOnMissingBean(WorkflowTransactionExecutor.class)
+        public WorkflowTransactionExecutor inMemoryWorkflowTransactionExecutor(InMemoryWorkflowStore store) {
+            return new InMemoryWorkflowTransactionExecutor(store);
+        }
+    }
+
+    /**
+     * Micrometer 低基数指标条件装配（类路径与容器同时存在 MeterRegistry 且开关开启时启用）
+     */
+    @Configuration(proxyBeanMethods = false)
+    @ConditionalOnClass(MeterRegistry.class)
+    @ConditionalOnProperty(prefix = "ateng.boot.workflow.metrics", name = "enabled", havingValue = "true", matchIfMissing = true)
+    @ConditionalOnBean(MeterRegistry.class)
+    static class MetricsConfiguration {
+
+        @Bean
+        @ConditionalOnMissingBean(WorkflowMetricsRecorder.class)
+        public WorkflowMetricsRecorder workflowMetricsRecorder(MeterRegistry meterRegistry) {
+            return new WorkflowMetrics(meterRegistry);
+        }
     }
 
     /**

@@ -10,6 +10,7 @@ import org.springframework.util.StringUtils;
 
 import java.time.LocalDateTime;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.List;
@@ -95,6 +96,21 @@ public class InMemoryWorkflowTaskRepository implements WorkflowTaskRepository {
     }
 
     @Override
+    public List<WorkflowTask> listByTokenId(String tenantId, Long instanceId, Long tokenId) {
+        if (instanceId == null || tokenId == null) {
+            return Collections.emptyList();
+        }
+        return store.inLock(() -> store.tasks.values().stream()
+                .filter(t -> Objects.equals(0L, t.getDeleted()))
+                .filter(t -> InMemoryWorkflowStore.sameTenant(tenantId, t.getTenantId()))
+                .filter(t -> Objects.equals(instanceId, t.getInstanceId()))
+                .filter(t -> Objects.equals(tokenId, t.getTokenId()))
+                .sorted(Comparator.comparing(WorkflowTask::getId))
+                .map(JsonUtil::deepClone)
+                .toList());
+    }
+
+    @Override
     public List<WorkflowTask> listPendingByInstanceId(String tenantId, Long instanceId) {
         if (instanceId == null) {
             return Collections.emptyList();
@@ -163,6 +179,66 @@ public class InMemoryWorkflowTaskRepository implements WorkflowTaskRepository {
                         && Objects.equals(nodeId, t.getNodeId())
                         && t.getStatus() == WorkflowTaskStatus.PENDING
                         && !Objects.equals(excludeTaskId, t.getId())) {
+                    t.setStatus(WorkflowTaskStatus.CANCELLED);
+                    t.setFinishTime(now);
+                    t.setVersion((t.getVersion() == null ? 0 : t.getVersion()) + 1);
+                    t.setUpdateBy(operatorId);
+                    t.setUpdateTime(now);
+                    count++;
+                }
+            }
+            return count;
+        });
+    }
+
+    @Override
+    public int cancelPendingByTokenExceptTask(String tenantId,
+                                              Long instanceId,
+                                              Long tokenId,
+                                              Long excludeTaskId,
+                                              String operatorId) {
+        if (instanceId == null || tokenId == null) {
+            return 0;
+        }
+        return store.inLock(() -> {
+            LocalDateTime now = LocalDateTime.now();
+            int count = 0;
+            for (WorkflowTask t : store.tasks.values()) {
+                if (Objects.equals(0L, t.getDeleted())
+                        && InMemoryWorkflowStore.sameTenant(tenantId, t.getTenantId())
+                        && Objects.equals(instanceId, t.getInstanceId())
+                        && Objects.equals(tokenId, t.getTokenId())
+                        && t.getStatus() == WorkflowTaskStatus.PENDING
+                        && !Objects.equals(excludeTaskId, t.getId())) {
+                    t.setStatus(WorkflowTaskStatus.CANCELLED);
+                    t.setFinishTime(now);
+                    t.setVersion((t.getVersion() == null ? 0 : t.getVersion()) + 1);
+                    t.setUpdateBy(operatorId);
+                    t.setUpdateTime(now);
+                    count++;
+                }
+            }
+            return count;
+        });
+    }
+
+    @Override
+    public int cancelPendingByTokenIds(String tenantId,
+                                       Long instanceId,
+                                       Collection<Long> tokenIds,
+                                       String operatorId) {
+        if (instanceId == null || tokenIds == null || tokenIds.isEmpty()) {
+            return 0;
+        }
+        return store.inLock(() -> {
+            LocalDateTime now = LocalDateTime.now();
+            int count = 0;
+            for (WorkflowTask t : store.tasks.values()) {
+                if (Objects.equals(0L, t.getDeleted())
+                        && InMemoryWorkflowStore.sameTenant(tenantId, t.getTenantId())
+                        && Objects.equals(instanceId, t.getInstanceId())
+                        && tokenIds.contains(t.getTokenId())
+                        && t.getStatus() == WorkflowTaskStatus.PENDING) {
                     t.setStatus(WorkflowTaskStatus.CANCELLED);
                     t.setFinishTime(now);
                     t.setVersion((t.getVersion() == null ? 0 : t.getVersion()) + 1);

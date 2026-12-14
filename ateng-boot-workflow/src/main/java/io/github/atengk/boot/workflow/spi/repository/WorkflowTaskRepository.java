@@ -5,6 +5,7 @@ import io.github.atengk.boot.workflow.enums.WorkflowTaskStatus;
 import io.github.atengk.boot.workflow.model.domain.WorkflowTask;
 import io.github.atengk.boot.workflow.model.request.WorkflowTaskQuery;
 
+import java.util.Collection;
 import java.util.List;
 
 /**
@@ -23,6 +24,8 @@ public interface WorkflowTaskRepository {
 
     List<WorkflowTask> listByInstanceId(String tenantId, Long instanceId);
 
+    List<WorkflowTask> listByTokenId(String tenantId, Long instanceId, Long tokenId);
+
     List<WorkflowTask> listPendingByInstanceId(String tenantId, Long instanceId);
 
     List<WorkflowTask> listPendingByNodeId(String tenantId, Long instanceId, String nodeId);
@@ -30,6 +33,10 @@ public interface WorkflowTaskRepository {
     boolean compareAndUpdate(WorkflowTask task, WorkflowTaskStatus expectedStatus, Integer expectedVersion);
 
     int cancelPendingByNodeExceptTask(String tenantId, Long instanceId, String nodeId, Long excludeTaskId, String operatorId);
+
+    int cancelPendingByTokenExceptTask(String tenantId, Long instanceId, Long tokenId, Long excludeTaskId, String operatorId);
+
+    int cancelPendingByTokenIds(String tenantId, Long instanceId, Collection<Long> tokenIds, String operatorId);
 
     int cancelAllPendingByInstanceId(String tenantId, Long instanceId, String operatorId);
 
