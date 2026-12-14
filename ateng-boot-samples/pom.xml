@@ -57,6 +57,7 @@
         <module>ateng-boot-sample-mfa</module>
         <module>ateng-boot-sample-webhook</module>
         <module>ateng-boot-sample-workflow</module>
+        <module>ateng-boot-sample-audit-diff</module>
     </modules>
 
     <properties>
