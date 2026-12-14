@@ -73,6 +73,9 @@ public class LocalRsaJwsKeyManager implements OAuth2JwsSigner, OAuth2JwkSetProvi
         if (initialKeys != null) {
             for (OAuth2SigningKey key : initialKeys) {
                 if (key != null) {
+                    if (key.isActive() && key.getPrivateKey() == null) {
+                        throw new IllegalArgumentException("ACTIVE 状态签名密钥必须包含 privateKey");
+                    }
                     keys.add(key);
                 }
             }
@@ -86,8 +89,8 @@ public class LocalRsaJwsKeyManager implements OAuth2JwsSigner, OAuth2JwkSetProvi
      * @param keepPreviousAsRetired  是否将原 ACTIVE 密钥降级保留为 {@code RETIRED_VERIFY_ONLY}
      */
     public void rotateKey(OAuth2SigningKey newActiveKey, boolean keepPreviousAsRetired) {
-        if (newActiveKey == null || !newActiveKey.isActive()) {
-            throw new IllegalArgumentException("轮换的新密钥不能为空且状态必须为 ACTIVE");
+        if (newActiveKey == null || !newActiveKey.isActive() || newActiveKey.getPrivateKey() == null) {
+            throw new IllegalArgumentException("轮换的新密钥不能为空、状态必须为 ACTIVE 且必须包含 privateKey");
         }
         lock.lock();
         try {
@@ -287,10 +290,7 @@ public class LocalRsaJwsKeyManager implements OAuth2JwsSigner, OAuth2JwkSetProvi
     }
 
     private static OAuth2SigningKey stripPrivateKey(OAuth2SigningKey key) {
-        if (key.getPrivateKey() == null) {
-            return key;
-        }
-        return new OAuth2SigningKey(key.getKid(), key.getAlg(), key.getStatus(), key.getPublicKey(), null);
+        return key.withoutPrivateKey();
     }
 
     private static OAuth2SigningKey buildFromProperties(OAuth2ServerProperties.StaticKeyProperties item) {

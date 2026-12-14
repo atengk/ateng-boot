@@ -505,13 +505,8 @@ class OAuth2AuthorizeAndConsentFlowTest {
         }
 
         @Bean
-        MutableSubjectHolder mutableSubjectHolder() {
+        MutableSubjectHolder oauth2SubjectResolver() {
             return new MutableSubjectHolder();
-        }
-
-        @Bean
-        OAuth2SubjectResolver oauth2SubjectResolver(MutableSubjectHolder holder) {
-            return holder;
         }
 
         @Bean

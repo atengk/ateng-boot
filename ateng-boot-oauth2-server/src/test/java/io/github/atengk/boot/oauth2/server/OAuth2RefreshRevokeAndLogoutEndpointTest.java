@@ -349,7 +349,8 @@ class OAuth2RefreshRevokeAndLogoutEndpointTest {
         webRunner
                 .withPropertyValues(
                         "ateng.boot.oauth2.server.issuer=https://auth.example.com",
-                        "ateng.boot.oauth2.server.jwk.auto-generate-dev-key=true"
+                        "ateng.boot.oauth2.server.jwk.auto-generate-dev-key=true",
+                        "ateng.boot.oauth2.server.token.access-token-ttl=4h"
                 )
                 .withUserConfiguration(Slice3TestConfig.class)
                 .run(context -> {

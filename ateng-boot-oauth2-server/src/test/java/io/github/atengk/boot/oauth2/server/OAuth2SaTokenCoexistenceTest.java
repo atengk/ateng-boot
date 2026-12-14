@@ -2,7 +2,7 @@ package io.github.atengk.boot.oauth2.server;
 
 import cn.dev33.satoken.SaManager;
 import cn.dev33.satoken.config.SaTokenConfig;
-import cn.dev33.satoken.context.SaTokenContextDefaultImpl;
+import cn.dev33.satoken.context.SaTokenContextForThreadLocal;
 import cn.dev33.satoken.dao.SaTokenDaoDefaultImpl;
 import cn.dev33.satoken.exception.NotLoginException;
 import cn.dev33.satoken.spring.SaBeanInject;
@@ -35,6 +35,7 @@ import io.github.atengk.boot.satoken.model.LoginUser;
 import io.github.atengk.boot.satoken.strategy.SaTokenAnnotationAutoRouteRegistrar;
 import io.github.atengk.boot.satoken.util.LoginHelper;
 import io.github.atengk.boot.web.autoconfigure.AtengWebAutoConfiguration;
+import jakarta.servlet.Filter;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.boot.autoconfigure.AutoConfigurations;
@@ -43,6 +44,7 @@ import org.springframework.boot.autoconfigure.jackson.JacksonAutoConfiguration;
 import org.springframework.boot.autoconfigure.validation.ValidationAutoConfiguration;
 import org.springframework.boot.autoconfigure.web.servlet.WebMvcAutoConfiguration;
 import org.springframework.boot.test.context.runner.WebApplicationContextRunner;
+import org.springframework.boot.web.servlet.FilterRegistrationBean;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.http.HttpHeaders;
@@ -104,7 +106,7 @@ class OAuth2SaTokenCoexistenceTest {
         SaManager.setConfig(new SaTokenConfig());
         SaManager.setSaTokenDao(new SaTokenDaoDefaultImpl());
         SaManager.removeStpLogic("member");
-        SaManager.setSaTokenContext(SaTokenContextDefaultImpl.defaultContext);
+        SaManager.setSaTokenContext(new SaTokenContextForThreadLocal());
         LoginHelper.setPrimaryLoginType(StpUtil.TYPE);
         UserContextHolder.setUserProvider(null);
         TenantContextHolder.setTenantProvider(null);
@@ -134,7 +136,10 @@ class OAuth2SaTokenCoexistenceTest {
                     assertThat(context).hasSingleBean(OAuth2SaTokenExceptionExclusionMatcher.class);
                     assertThat(context.getBean(OAuth2SubjectResolver.class)).isInstanceOf(SaTokenOAuth2SubjectResolver.class);
 
-                    MockMvc mockMvc = MockMvcBuilders.webAppContextSetup(context).build();
+                    Filter saTokenContextFilter = context.getBean("saTokenContextFilterForServlet", FilterRegistrationBean.class).getFilter();
+                    MockMvc mockMvc = MockMvcBuilders.webAppContextSetup(context)
+                            .addFilters(saTokenContextFilter)
+                            .build();
 
                     // 1. 常规业务受保护路径未登录被 Sa-Token 拦截并输出 HTTP 200 Result(401)；协议端点 /oauth2/authorize 自动豁免白名单，直达 302 登录页
                     mockMvc.perform(get("/test/admin/me"))
