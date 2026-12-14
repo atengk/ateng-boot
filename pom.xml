@@ -76,6 +76,7 @@
         <module>ateng-boot-mfa</module>
         <module>ateng-boot-webhook</module>
         <module>ateng-boot-workflow</module>
+        <module>ateng-boot-audit-diff</module>
     </modules>
 
     <properties>
@@ -467,6 +468,11 @@
             <dependency>
                 <groupId>io.github.atengk</groupId>
                 <artifactId>ateng-boot-workflow</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>io.github.atengk</groupId>
+                <artifactId>ateng-boot-audit-diff</artifactId>
                 <version>${project.version}</version>
             </dependency>
             <!-- Milvus 官方原生 Java SDK -->

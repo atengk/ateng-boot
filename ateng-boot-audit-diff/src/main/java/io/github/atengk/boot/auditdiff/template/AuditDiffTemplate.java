@@ -1,0 +1,102 @@
+package io.github.atengk.boot.auditdiff.template;
+
+import io.github.atengk.boot.auditdiff.core.AuditDiffEngine;
+import io.github.atengk.boot.auditdiff.exception.AuditDiffException;
+import io.github.atengk.boot.auditdiff.exception.AuditDiffResultCode;
+import io.github.atengk.boot.auditdiff.model.AuditDiffOptions;
+import io.github.atengk.boot.auditdiff.model.AuditDiffResult;
+import io.github.atengk.boot.core.audit.OperateTypeEnum;
+
+import java.util.Objects;
+
+/**
+ * 轻量显式对象级字段变更 Diff 主操作门面
+ * 作为业务代码与框架接入层交互的唯一无状态编程式门面，保持显式可控且不引入隐式 AOP 切面
+ *
+ * @author Ateng
+ * @since 2026-12-14
+ */
+public class AuditDiffTemplate {
+
+    private final AuditDiffEngine engine;
+
+    /**
+     * 构造主操作门面实例
+     *
+     * @param engine 对象比对计算引擎
+     */
+    public AuditDiffTemplate(AuditDiffEngine engine) {
+        this.engine = Objects.requireNonNull(engine, "engine 不能为空");
+    }
+
+    /**
+     * 对新旧业务对象执行纯差异计算（使用类级元数据与全局默认配置）
+     *
+     * @param oldObj 变更前对象（可为 null 表示新增）
+     * @param newObj 变更后对象（可为 null 表示删除）
+     * @return 不可变差异计算结果
+     */
+    public AuditDiffResult diff(Object oldObj, Object newObj) {
+        return engine.diff(oldObj, newObj, AuditDiffOptions.defaults());
+    }
+
+    /**
+     * 对新旧业务对象执行带单次选项覆盖的纯差异计算
+     *
+     * @param oldObj  变更前对象（可为 null 表示新增）
+     * @param newObj  变更后对象（可为 null 表示删除）
+     * @param options 单次参数覆写选项
+     * @return 不可变差异计算结果
+     */
+    public AuditDiffResult diff(Object oldObj, Object newObj, AuditDiffOptions options) {
+        return engine.diff(oldObj, newObj, options);
+    }
+
+    /**
+     * 显式指定业务对象类型与主键执行差异计算
+     *
+     * @param bizType 业务对象类型编码（不可为空白）
+     * @param bizId   业务主键标识（可为空）
+     * @param oldObj  变更前对象
+     * @param newObj  变更后对象
+     * @return 不可变差异计算结果
+     */
+    public AuditDiffResult diff(String bizType, String bizId, Object oldObj, Object newObj) {
+        return diff(bizType, bizId, null, oldObj, newObj);
+    }
+
+    /**
+     * 显式指定业务对象类型、主键与操作动作执行差异计算
+     *
+     * @param bizType     业务对象类型编码（不可为空白）
+     * @param bizId       业务主键标识（可为空）
+     * @param operateType 操作动作类型（为 null 时按新旧对象空态自动推导）
+     * @param oldObj      变更前对象
+     * @param newObj      变更后对象
+     * @return 不可变差异计算结果
+     */
+    public AuditDiffResult diff(String bizType,
+                                String bizId,
+                                OperateTypeEnum operateType,
+                                Object oldObj,
+                                Object newObj) {
+        if (bizType == null || bizType.isBlank()) {
+            throw new AuditDiffException(AuditDiffResultCode.INVALID_PARAMETER, "bizType 不能为空");
+        }
+        AuditDiffOptions options = AuditDiffOptions.builder()
+                .bizType(bizType.trim())
+                .bizId(bizId)
+                .operateType(operateType)
+                .build();
+        return engine.diff(oldObj, newObj, options);
+    }
+
+    /**
+     * 获取底层无状态对象差异计算引擎
+     *
+     * @return 计算引擎实例
+     */
+    public AuditDiffEngine getEngine() {
+        return engine;
+    }
+}
