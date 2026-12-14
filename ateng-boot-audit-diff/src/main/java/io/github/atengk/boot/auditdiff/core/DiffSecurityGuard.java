@@ -9,6 +9,7 @@ import lombok.extern.slf4j.Slf4j;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Objects;
 import java.util.Set;
 
 /**
@@ -74,14 +75,8 @@ final class DiffSecurityGuard {
         DiffClassMetadata.SensitiveRule sensitiveRule = fieldMeta != null ? fieldMeta.getSensitiveRule() : null;
         boolean hasPiiMask = sensitiveRule != null;
 
-        boolean explicitEncrypted = fieldMeta != null && fieldMeta.isEncrypted();
-        boolean reflectionEncrypted = fieldMeta != null
-                && security.isDetectMybatisFieldEncrypt()
-                && fieldMeta.isMybatisFieldEncrypt();
-        boolean sensitiveNameMatched = matchesSensitiveFieldName(item.getFieldPath(), item.getFieldName());
-
         // 防线 2 仲裁：显式 encrypted、无 PII 脱敏的 @FieldEncrypt，或命中高敏字段名基线一律强制熔断
-        if (explicitEncrypted || (reflectionEncrypted && !hasPiiMask) || sensitiveNameMatched) {
+        if (isDefense2Triggered(item.getFieldPath(), item.getFieldName(), fieldMeta, hasPiiMask)) {
             return applyPlaceholder(item, DiffProtectionMode.ENCRYPTED,
                     AuditDiffProperties.SecurityProperties.ENCRYPTED_PLACEHOLDER);
         }
@@ -126,42 +121,119 @@ final class DiffSecurityGuard {
     }
 
     /**
-     * 安全格式化摘要中的单字段文本，防止新增/删除复合元素摘要泄露敏感明文
+     * 判断集合或字段本身是否触发防线 2 加密或高敏熔断
      */
-    String protectSummaryValue(String fieldPath,
-                               String fieldName,
-                               String rawDisplay,
-                               DiffClassMetadata.DiffFieldMeta fieldMeta,
-                               Object ownerObj) {
+    boolean isFieldEncryptedOrSensitive(String fieldPath, String fieldName, DiffClassMetadata.DiffFieldMeta fieldMeta) {
+        boolean hasPiiMask = fieldMeta != null && fieldMeta.getSensitiveRule() != null;
+        return isDefense2Triggered(fieldPath, fieldName, fieldMeta, hasPiiMask);
+    }
+
+    /**
+     * 安全格式化摘要中的单字段文本及保护级别，防止新增/删除复合元素摘要泄露敏感明文
+     */
+    ProtectedSummary protectSummaryValue(String fieldPath,
+                                         String fieldName,
+                                         String rawDisplay,
+                                         DiffClassMetadata.DiffFieldMeta fieldMeta,
+                                         String bizType,
+                                         String bizId,
+                                         Object ownerObj,
+                                         Object rawValueObj,
+                                         boolean removed) {
         if (rawDisplay == null) {
-            return null;
+            return new ProtectedSummary(null, DiffProtectionMode.NONE);
         }
         DiffClassMetadata.SensitiveRule sensitiveRule = fieldMeta != null ? fieldMeta.getSensitiveRule() : null;
         boolean hasPiiMask = sensitiveRule != null;
-        boolean explicitEncrypted = fieldMeta != null && fieldMeta.isEncrypted();
-        boolean reflectionEncrypted = fieldMeta != null
-                && security.isDetectMybatisFieldEncrypt()
-                && fieldMeta.isMybatisFieldEncrypt();
-        if (explicitEncrypted || (reflectionEncrypted && !hasPiiMask) || matchesSensitiveFieldName(fieldPath, fieldName)) {
-            return AuditDiffProperties.SecurityProperties.ENCRYPTED_PLACEHOLDER;
+        if (isDefense2Triggered(fieldPath, fieldName, fieldMeta, hasPiiMask)) {
+            return new ProtectedSummary(AuditDiffProperties.SecurityProperties.ENCRYPTED_PLACEHOLDER,
+                    DiffProtectionMode.ENCRYPTED);
         }
         if (!redactors.isEmpty()) {
             DiffFieldContext context = DiffFieldContext.builder()
+                    .bizType(bizType)
+                    .bizId(bizId)
                     .fieldPath(fieldPath)
                     .fieldName(fieldName)
                     .dictType(fieldMeta != null ? fieldMeta.getDictType() : "")
                     .ownerClass(ownerObj != null ? ownerObj.getClass() : null)
-                    .newOwner(ownerObj)
-                    .newValue(rawDisplay)
+                    .oldOwner(removed ? ownerObj : null)
+                    .newOwner(removed ? null : ownerObj)
+                    .oldValue(removed ? rawValueObj : null)
+                    .newValue(removed ? null : rawValueObj)
                     .build();
             if (evaluateRedactorsFailClosed(context)) {
-                return AuditDiffProperties.SecurityProperties.PROTECTED_PLACEHOLDER;
+                return new ProtectedSummary(AuditDiffProperties.SecurityProperties.PROTECTED_PLACEHOLDER,
+                        DiffProtectionMode.REDACTED);
             }
         }
         if (hasPiiMask) {
-            return sensitiveRule.mask(rawDisplay);
+            return new ProtectedSummary(sensitiveRule.mask(rawDisplay), DiffProtectionMode.MASKED);
         }
-        return rawDisplay;
+        return new ProtectedSummary(rawDisplay, DiffProtectionMode.NONE);
+    }
+
+    /**
+     * 对整行增删集合元素路径执行防线 2 与防线 3 预检（如集合本身被标记加密或被动态遮蔽钩子命中）
+     */
+    ProtectedSummary protectCollectionElementSummary(String elemPath,
+                                                     String fieldName,
+                                                     DiffClassMetadata.DiffFieldMeta fieldMeta,
+                                                     String bizType,
+                                                     String bizId,
+                                                     Object elem,
+                                                     boolean removed) {
+        boolean hasPiiMask = fieldMeta != null && fieldMeta.getSensitiveRule() != null;
+        if (isDefense2Triggered(elemPath, fieldName, fieldMeta, hasPiiMask)) {
+            return new ProtectedSummary(AuditDiffProperties.SecurityProperties.ENCRYPTED_PLACEHOLDER,
+                    DiffProtectionMode.ENCRYPTED);
+        }
+        if (!redactors.isEmpty()) {
+            DiffFieldContext context = DiffFieldContext.builder()
+                    .bizType(bizType)
+                    .bizId(bizId)
+                    .fieldPath(elemPath)
+                    .fieldName(fieldName)
+                    .dictType(fieldMeta != null ? fieldMeta.getDictType() : "")
+                    .ownerClass(elem != null ? elem.getClass() : null)
+                    .oldOwner(removed ? elem : null)
+                    .newOwner(removed ? null : elem)
+                    .oldValue(removed ? elem : null)
+                    .newValue(removed ? null : elem)
+                    .build();
+            if (evaluateRedactorsFailClosed(context)) {
+                return new ProtectedSummary(AuditDiffProperties.SecurityProperties.PROTECTED_PLACEHOLDER,
+                        DiffProtectionMode.REDACTED);
+            }
+        }
+        return null;
+    }
+
+    static DiffProtectionMode higherProtection(DiffProtectionMode a, DiffProtectionMode b) {
+        DiffProtectionMode left = a != null ? a : DiffProtectionMode.NONE;
+        DiffProtectionMode right = b != null ? b : DiffProtectionMode.NONE;
+        return protectionRank(left) >= protectionRank(right) ? left : right;
+    }
+
+    private static int protectionRank(DiffProtectionMode mode) {
+        return switch (Objects.requireNonNullElse(mode, DiffProtectionMode.NONE)) {
+            case ENCRYPTED -> 3;
+            case REDACTED -> 2;
+            case MASKED -> 1;
+            case NONE -> 0;
+        };
+    }
+
+    private boolean isDefense2Triggered(String fieldPath,
+                                        String fieldName,
+                                        DiffClassMetadata.DiffFieldMeta fieldMeta,
+                                        boolean hasPiiMask) {
+        boolean explicitEncrypted = fieldMeta != null && fieldMeta.isEncrypted();
+        boolean reflectionEncrypted = fieldMeta != null
+                && security.isDetectMybatisFieldEncrypt()
+                && fieldMeta.isMybatisFieldEncrypt();
+        boolean sensitiveNameMatched = matchesSensitiveFieldName(fieldPath, fieldName);
+        return explicitEncrypted || (reflectionEncrypted && !hasPiiMask) || sensitiveNameMatched;
     }
 
     boolean matchesSensitiveFieldName(String fieldPath, String fieldName) {
@@ -180,11 +252,16 @@ final class DiffSecurityGuard {
             return false;
         }
 
+        // 业务线显式追加的敏感关键词优先于内置非敏后缀白名单（避免 sessionId / certPath / tokenUrl 被短路）
+        if (matchesExtraKeywords(tokens)) {
+            return true;
+        }
+
         String lastToken = tokens.get(tokens.size() - 1);
         if (NON_SENSITIVE_SUFFIX_TOKENS.contains(lastToken)) {
             return false;
         }
-        if (SINGLE_TAIL_SENSITIVE_TOKENS.contains(lastToken)) {
+        if (SINGLE_TAIL_SENSITIVE_TOKENS.contains(lastToken) || DOUBLE_TAIL_SENSITIVE_TOKENS.contains(lastToken)) {
             return true;
         }
         if (tokens.size() >= 2) {
@@ -194,7 +271,13 @@ final class DiffSecurityGuard {
             }
         }
 
-        return matchesExtraKeywords(tokens);
+        return false;
+    }
+
+    /**
+     * 摘要字段保护输出载体
+     */
+    record ProtectedSummary(String text, DiffProtectionMode protectionMode) {
     }
 
     private boolean evaluateRedactorsFailClosed(DiffFieldContext context) {

@@ -17,6 +17,8 @@ import org.springframework.http.MediaType;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.MvcResult;
 
+import java.nio.charset.StandardCharsets;
+
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.delete;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
@@ -86,7 +88,7 @@ class SampleAuditDiffIntegrationTest {
                 .andExpect(jsonPath("$.data.extra.source").value("HR_PORTAL"))
                 .andReturn();
 
-        String json = mvcResult.getResponse().getContentAsString();
+        String json = mvcResult.getResponse().getContentAsString(StandardCharsets.UTF_8);
         assertThat(json).doesNotContain("13987654321").doesNotContain("13812345678");
         assertThat(json).doesNotContain("internalNote").doesNotContain("updateTime");
         assertThat(json).doesNotContain("monthlySalary");
@@ -154,23 +156,30 @@ class SampleAuditDiffIntegrationTest {
                 .andExpect(jsonPath("$.data.diffResult.hasChanged").value(true))
                 .andReturn();
 
-        JsonNode root = JsonUtil.readTree(orderMvcResult.getResponse().getContentAsString());
+        JsonNode root = JsonUtil.readTree(orderMvcResult.getResponse().getContentAsString(StandardCharsets.UTF_8));
         assertThat(root.path("data").path("resolveBatchCalls").asInt()).isLessThanOrEqualTo(2);
-        String orderJson = orderMvcResult.getResponse().getContentAsString();
+        String orderJson = orderMvcResult.getResponse().getContentAsString(StandardCharsets.UTF_8);
         assertThat(orderJson).contains("已支付").contains("已发货");
         assertThat(orderJson).contains("items[skuId=SKU-A01].quantity");
         assertThat(orderJson).contains("items[skuId=SKU-C03]");
+        assertThat(orderJson).contains("approvalSteps[0]").contains("主管审核").contains("财务复核");
         assertThat(orderJson).contains("华东履约仓").contains("华南履约仓");
 
-        // 防爆截断验证
-        mockMvc.perform(post("/sample/audit-diff/complex/truncation-preview")
+        // 防爆截断验证（含字段级 maxLength = 12 覆写全局 maxValueLength = 24）
+        MvcResult truncResult = mockMvc.perform(post("/sample/audit-diff/complex/truncation-preview")
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("{\"maxValueLength\":24,\"maxDiffItems\":4,\"maxSummaryLength\":60,\"textLength\":100,\"mapEntryCount\":8}"))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.data.truncated").value(true))
                 .andExpect(jsonPath("$.data.changedCount").value(4))
-                .andExpect(jsonPath("$.data.totalChangedCount").value(9))
-                .andExpect(jsonPath("$.data.items[0].truncated").value(true));
+                .andExpect(jsonPath("$.data.totalChangedCount").value(10))
+                .andExpect(jsonPath("$.data.items[0].truncated").value(true))
+                .andExpect(jsonPath("$.data.items[1].fieldPath").value("shortNote"))
+                .andExpect(jsonPath("$.data.items[1].truncated").value(true))
+                .andReturn();
+        String truncJson = truncResult.getResponse().getContentAsString(StandardCharsets.UTF_8);
+        JsonNode shortNoteNode = findItem(JsonUtil.readTree(truncJson).path("data").path("items"), "shortNote");
+        assertThat(shortNoteNode.path("newRawValue").asText()).isEqualTo("更新后超长审批备注文案-...(truncated, total=38)");
     }
 
     @Test
@@ -183,7 +192,7 @@ class SampleAuditDiffIntegrationTest {
                 .andExpect(jsonPath("$.data.hasChanged").value(true))
                 .andReturn();
 
-        String accountJson = accountResult.getResponse().getContentAsString();
+        String accountJson = accountResult.getResponse().getContentAsString(StandardCharsets.UTF_8);
         assertThat(accountJson)
                 .doesNotContain("13911112222")
                 .doesNotContain("110101199203084321")
@@ -213,7 +222,7 @@ class SampleAuditDiffIntegrationTest {
                 .andExpect(status().isOk())
                 .andReturn();
 
-        String sysJson = sysParamResult.getResponse().getContentAsString();
+        String sysJson = sysParamResult.getResponse().getContentAsString(StandardCharsets.UTF_8);
         assertThat(sysJson)
                 .doesNotContain("demo-old-param-value")
                 .doesNotContain("demo-new-param-value")
@@ -256,7 +265,7 @@ class SampleAuditDiffIntegrationTest {
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.data.hasChanged").value(false))
                 .andReturn();
-        assertThat(JsonUtil.readTree(unchangedSkip.getResponse().getContentAsString())
+        assertThat(JsonUtil.readTree(unchangedSkip.getResponse().getContentAsString(StandardCharsets.UTF_8))
                 .path("data").path("recordId").isNull()).isTrue();
 
         // 4. 开启 recordWhenUnchanged=true 强制冻结分发
@@ -277,6 +286,30 @@ class SampleAuditDiffIntegrationTest {
         mockMvc.perform(get("/sample/audit-diff/dispatch/records"))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.data.storedCount").value(0));
+    }
+
+    @Test
+    @DisplayName("基础域：AuditDiffBuilder.compareField/compareKeyedCollection/addItem 构建预览与 template.record 留痕闭环")
+    void shouldSupportBuilderFieldKeyedAddItemAndExplicitRecord() throws Exception {
+        MvcResult result = mockMvc.perform(post("/sample/audit-diff/basic/preview-and-record")
+                        .header("X-Trace-Id", "trace-preview-record-01")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"orderNo\":\"SO-20261214-009\",\"oldRemark\":\"常规发货\",\"newRemark\":\"加急冷链直发\",\"item1NewQty\":3,\"manualConfirmItemLabel\":\"客户加急确认\"}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code").value(200))
+                .andExpect(jsonPath("$.data.bizType").value("SALES_ORDER"))
+                .andExpect(jsonPath("$.data.bizName").value("销售订单"))
+                .andExpect(jsonPath("$.data.bizId").value("SO-20261214-009"))
+                .andExpect(jsonPath("$.data.extra.source").value("ORDER_PREVIEW_CONFIRM"))
+                .andReturn();
+
+        String json = result.getResponse().getContentAsString(StandardCharsets.UTF_8);
+        JsonNode items = JsonUtil.readTree(json).path("data").path("items");
+        assertThat(findItem(items, "remark").path("newDisplayValue").asText()).isEqualTo("加急冷链直发");
+        assertThat(findItem(items, "items[skuId=SKU-A01].quantity").path("newDisplayValue").asText()).isEqualTo("3");
+        assertThat(findItem(items, "manualReviewFlag").path("newDisplayValue").asText()).isEqualTo("客户加急确认");
+
+        assertThat(recordStore.awaitCounts(1, 1, 2000L)).isTrue();
     }
 
     private static JsonNode findItem(JsonNode itemsNode, String fieldPath) {

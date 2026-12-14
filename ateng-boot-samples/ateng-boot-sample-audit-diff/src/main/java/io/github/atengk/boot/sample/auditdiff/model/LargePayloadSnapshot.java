@@ -29,8 +29,14 @@ public class LargePayloadSnapshot {
     private String description;
 
     /**
+     * 摘要备注（演示字段级 maxLength = 12 覆写全局 maxValueLength）
+     */
+    @DiffField(label = "摘要备注", order = 2, maxLength = 12)
+    private String shortNote;
+
+    /**
      * 多键值对动态属性映射
      */
-    @DiffField(label = "扩展配置项", order = 2)
+    @DiffField(label = "扩展配置项", order = 3)
     private Map<String, String> properties;
 }

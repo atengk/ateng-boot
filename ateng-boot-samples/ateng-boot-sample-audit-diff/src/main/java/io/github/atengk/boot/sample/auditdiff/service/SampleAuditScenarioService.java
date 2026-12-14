@@ -1,5 +1,8 @@
 package io.github.atengk.boot.sample.auditdiff.service;
 
+import io.github.atengk.boot.auditdiff.enums.DiffChangeType;
+import io.github.atengk.boot.auditdiff.enums.DiffProtectionMode;
+import io.github.atengk.boot.auditdiff.model.AuditDiffItem;
 import io.github.atengk.boot.auditdiff.model.AuditDiffOptions;
 import io.github.atengk.boot.auditdiff.model.AuditDiffRecord;
 import io.github.atengk.boot.auditdiff.model.AuditDiffResult;
@@ -12,6 +15,7 @@ import io.github.atengk.boot.sample.auditdiff.dto.DiffOptionsPreviewRequest;
 import io.github.atengk.boot.sample.auditdiff.dto.EmployeeAggregateRequest;
 import io.github.atengk.boot.sample.auditdiff.dto.EmployeeLifecycleRequest;
 import io.github.atengk.boot.sample.auditdiff.dto.OrderItemsDiffRequest;
+import io.github.atengk.boot.sample.auditdiff.dto.OrderPreviewRecordRequest;
 import io.github.atengk.boot.sample.auditdiff.dto.SystemParamDiffRequest;
 import io.github.atengk.boot.sample.auditdiff.dto.TransactionalAuditRequest;
 import io.github.atengk.boot.sample.auditdiff.dto.TruncationPreviewRequest;
@@ -144,6 +148,57 @@ public class SampleAuditScenarioService {
     }
 
     /**
+     * 演示先通过 AuditDiffBuilder 组合 compareField、compareKeyedCollection 与 addItem 生成预览结果，再显式调用 record 投递留痕
+     *
+     * @param request 预览并投递留痕请求
+     * @return 冻结后的审计记录视图
+     */
+    public AuditDiffRecordVO previewAndRecordOrder(OrderPreviewRecordRequest request) {
+        List<OrderLineItem> oldItems = List.of(
+                OrderLineItem.builder()
+                        .skuId("SKU-A01")
+                        .skuName("工业无线扫码枪")
+                        .quantity(1)
+                        .unitPrice(new BigDecimal("320.00"))
+                        .warehouseDept("D003")
+                        .build()
+        );
+        List<OrderLineItem> newItems = List.of(
+                OrderLineItem.builder()
+                        .skuId("SKU-A01")
+                        .skuName("工业无线扫码枪")
+                        .quantity(request.getItem1NewQty())
+                        .unitPrice(new BigDecimal("320.00"))
+                        .warehouseDept("D003")
+                        .build()
+        );
+
+        AuditDiffResult previewResult = auditDiffTemplate.builder("SALES_ORDER", request.getOrderNo(), OperateTypeEnum.UPDATE)
+                .bizName("销售订单")
+                .compareField("remark", "审批备注", request.getOldRemark(), request.getNewRemark(), "", 1)
+                .compareKeyedCollection("items", "订单明细", oldItems, newItems, "skuId", 10)
+                .addItem(AuditDiffItem.builder()
+                        .fieldPath("manualReviewFlag")
+                        .fieldName("manualReviewFlag")
+                        .fieldLabel("人工复核项")
+                        .changeType(DiffChangeType.MODIFIED)
+                        .oldRawValue("PENDING")
+                        .newRawValue("APPROVED")
+                        .oldDisplayValue("待复核")
+                        .newDisplayValue(request.getManualConfirmItemLabel())
+                        .protectionMode(DiffProtectionMode.NONE)
+                        .order(20)
+                        .build())
+                .build();
+
+        AuditDiffOptions recordOptions = AuditDiffOptions.builder()
+                .extra(Map.of("source", "ORDER_PREVIEW_CONFIRM"))
+                .build();
+        AuditDiffRecord record = auditDiffTemplate.record(previewResult, recordOptions);
+        return AuditDiffRecordVO.from(record);
+    }
+
+    /**
      * 演示复合对象集合 elementKey 主键对齐下钻与批量字典防 N+1 解析
      *
      * @param request 订单明细变更请求
@@ -174,6 +229,7 @@ public class SampleAuditScenarioService {
                                 .warehouseDept("D003")
                                 .build()
                 ))
+                .approvalSteps(List.of("主管审核", "财务复核"))
                 .build();
 
         List<OrderLineItem> newItems = new ArrayList<>();
@@ -210,6 +266,7 @@ public class SampleAuditScenarioService {
                 .totalAmount(new BigDecimal("1855.00"))
                 .tags(List.of("VIP", "URGENT"))
                 .items(newItems)
+                .approvalSteps(List.of("财务复核", "主管审核"))
                 .build();
 
         AuditDiffOptions options = AuditDiffOptions.builder()
@@ -241,8 +298,16 @@ public class SampleAuditScenarioService {
             newMap.put(key, "val-new-" + i);
         }
 
-        LargePayloadSnapshot oldSnap = new LargePayloadSnapshot(oldText, oldMap);
-        LargePayloadSnapshot newSnap = new LargePayloadSnapshot(newText, newMap);
+        LargePayloadSnapshot oldSnap = LargePayloadSnapshot.builder()
+                .description(oldText)
+                .shortNote("原始审批备注文案-0123456789")
+                .properties(oldMap)
+                .build();
+        LargePayloadSnapshot newSnap = LargePayloadSnapshot.builder()
+                .description(newText)
+                .shortNote("更新后超长审批备注文案-ABCDEFGHIJKLMNOPQRSTUVWXYZ")
+                .properties(newMap)
+                .build();
 
         AuditDiffOptions options = AuditDiffOptions.builder()
                 .bizId("TRUNC-DEMO-01")

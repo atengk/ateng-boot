@@ -18,7 +18,7 @@
 | **批量字典双存** | 防 N+1 译文固化与枚举转换 | `DiffDictResolver` | `date-time-pattern`、`date-pattern`、`time-pattern`、`time-zone` | `resolve(dictType, rawValue)`、`default resolveBatch(dictType, Collection<String> rawValues)`；收口期按 `dictType` 去重聚合批量调用；枚举支持 `@DiffField(enumClass=...)`（`IBaseEnum`） | `AuditDiffComplexStructureAndBuilderTest` / `SampleDictResolver`、`AuditDiffComplexController#orderItems` |
 | **防爆截断护栏** | 单值、条目总数与摘要长度限流 | `AuditDiffEngine`、`DiffSummaryFormatter`、`DefaultDiffSummaryFormatter` | `max-value-length`（2048）、`max-diff-items`（200）、`max-summary-length`（500） | 超长值附加 `...(truncated, total=N)` 并置位 `truncated`；超条目保留前 K 项并记录 `totalChangedCount`；同字段集合增删在摘要自动归并 | `AuditDiffComplexStructureAndBuilderTest` / `AuditDiffComplexController#truncationPreview` |
 | **三道安全防线** | 零明文输出仲裁与动态 Fail-Closed | `DiffFieldRedactor`、`DiffFieldContext` | `security.detect-sensitive-field-names`、`security.detect-mybatis-field-encrypt`、`security.extra-sensitive-keywords`、`security.excluded-sensitive-fields` | 防线 1 PII 脱敏 (`MASKED`)；防线 2 `@FieldEncrypt`/显式 `encrypted`/词尾敏感熔断输出 `***[ENCRYPTED_CHANGED]`（内建非敏元数据后缀防误杀）；防线 3 `DiffFieldRedactor`（`@Order` 链、Fail-Closed 输出 `***[PROTECTED]`） | `AuditDiffSecurityDefenseTest` / `AuditDiffSecurityController` |
-| **事务异步分发** | 上下文冻结、事务同步与领域事件 | `AuditDiffDispatcher`、`AuditDiffRecordedEvent`、`AuditDiffOperatorProvider`、`AuditDiffStorageProvider`、`DefaultAuditDiffStorageProvider` | `record-when-unchanged`、`dispatch.async`、`dispatch.after-commit`、`dispatch.publish-event`、`dispatch.executor-bean-name` | 主线程冻结 `traceId`/`tenantId`/`operator`/`occurredAt`；依托 Core `TransactionUtil` + `AsyncContext` 提交后异步持久化与发事件，回滚零幻影，旁路故障隔离；支持自定义线程池 Bean 或回退 `AsyncUtil.getExecutor()` | `AuditDiffDispatchAndTransactionTest` / `AuditDiffDispatchController` |
+| **事务异步分发** | 上下文冻结、事务同步与领域事件 | `AuditDiffDispatcher`、`AuditDiffRecordedEvent`、`AuditDiffOperatorProvider`、`AuditDiffStorageProvider`、`DefaultAuditDiffStorageProvider` | `record-when-unchanged`、`dispatch.async`、`dispatch.after-commit`、`dispatch.publish-event`、`dispatch.executor-bean-name` | `dispatch(result[, options])`；主线程冻结 `traceId`/`tenantId`/`operator`/`occurredAt`；依托 Core `TransactionUtil` + `AsyncContext` 提交后异步持久化与发事件，回滚零幻影，旁路故障隔离；支持自定义线程池 Bean 或回退 `AsyncUtil.getExecutor()` | `AuditDiffDispatchAndTransactionTest` / `AuditDiffDispatchController` |
 | **专属错误码** | 统一 `BusinessException` 因果转译 | `AuditDiffException`、`AuditDiffResultCode` | 无 | 号段 `66001 ~ 66006`：`INVALID_PARAMETER`、`CONFIG_INVALID`、`UNSUPPORTED_TYPE`、`ELEMENT_KEY_NOT_FOUND`、`DIFF_COMPUTE_FAILED`、`DISPATCH_FAILED`，全链保留原始 `cause` | `AuditDiffResultCodeAndPropertiesTest` / `AuditDiffException` |
 
 ---
@@ -213,6 +213,27 @@ AuditDiffRecord record = auditDiffTemplate.builder("EMPLOYEE", request.getEmploy
         .extra("source", "HR_PORTAL")
         .extra("approvalRemark", request.getApprovalRemark() != null ? request.getApprovalRemark() : "")
         .buildAndRecord();
+
+// 先组合多来源构建预览结果（compareField + compareKeyedCollection + addItem），确认后再显式投递 record
+AuditDiffResult previewResult = auditDiffTemplate.builder("SALES_ORDER", request.getOrderNo(), OperateTypeEnum.UPDATE)
+        .bizName("销售订单")
+        .compareField("remark", "审批备注", request.getOldRemark(), request.getNewRemark(), "", 1)
+        .compareKeyedCollection("items", "订单明细", oldItems, newItems, "skuId", 10)
+        .addItem(AuditDiffItem.builder()
+                .fieldPath("manualReviewFlag")
+                .fieldName("manualReviewFlag")
+                .fieldLabel("人工复核项")
+                .changeType(DiffChangeType.MODIFIED)
+                .oldRawValue("PENDING")
+                .newRawValue("APPROVED")
+                .oldDisplayValue("待复核")
+                .newDisplayValue(request.getManualConfirmItemLabel())
+                .protectionMode(DiffProtectionMode.NONE)
+                .order(20)
+                .build())
+        .build();
+AuditDiffRecord explicitRecord = auditDiffTemplate.record(previewResult,
+        AuditDiffOptions.builder().extra(Map.of("source", "ORDER_PREVIEW_CONFIRM")).build());
 ```
 
 **核心机制与边界说明**：
@@ -307,6 +328,9 @@ public class OrderAggregate {
 
     @DiffField(label = "订单明细", elementKey = "skuId", order = 6)
     private List<OrderLineItem> items;
+
+    @DiffField(label = "审批流节点", ordered = true, order = 7)
+    private List<String> approvalSteps;
 }
 ```
 
@@ -363,7 +387,7 @@ public class SampleDictResolver implements DiffDictResolver {
 ```
 
 ```java
-// 单次预览或超大报文场景覆盖三重防爆阈值
+// 单次预览或超大报文场景覆盖三重防爆阈值（LargePayloadSnapshot.shortNote 声明了字段级 maxLength = 12 覆写全局阈值）
 AuditDiffOptions options = AuditDiffOptions.builder()
         .bizId("TRUNC-DEMO-01")
         .maxValueLength(request.getMaxValueLength())
@@ -462,7 +486,7 @@ public DiffFieldRedactor systemParamFieldRedactor() {
 
 | 优先级 | 防线层级 | 触发条件 | 输出结果 (`protectionMode` / 占位值) | 边界说明 |
 | :---: | :--- | :--- | :--- | :--- |
-| **1** | **防线 2：高敏熔断** | `@DiffField(encrypted = true)`；无 PII 脱敏注解的 `@FieldEncrypt`（纯类名反射探测）；或驼峰词尾命中敏感词（`password`/`secret`/`token`/`privateKey`/`apiKey` 等及 `extra-sensitive-keywords`） | `ENCRYPTED` / 固定占位 `***[ENCRYPTED_CHANGED]`（`null` 一侧维持 `null`） | 先完成真值判等确认确有变动后输出；词尾 `count`/`time`/`expireTime`/`status`/`type`/`url`/`flag` 等元数据词尾自动豁免，另支持 `excluded-sensitive-fields` 精确放行 |
+| **1** | **防线 2：高敏熔断** | `@DiffField(encrypted = true)`；无 PII 脱敏注解的 `@FieldEncrypt`（纯类名反射探测）；或驼峰词尾/无分隔复合词命中敏感词（`password`/`secret`/`token`/`apikey`/`appsecret`/`privatekey` 等及 `extra-sensitive-keywords`） | `ENCRYPTED` / 固定占位 `***[ENCRYPTED_CHANGED]`（`null` 一侧维持 `null`） | 先完成真值判等确认确有变动后输出；`extra-sensitive-keywords` 优先匹配，词尾 `count`/`time`/`expireTime`/`status`/`type`/`url`/`flag` 等元数据词尾自动豁免，另支持 `excluded-sensitive-fields` 精确放行 |
 | **2** | **防线 3：动态条件遮蔽** | `DiffFieldRedactor.shouldRedact(DiffFieldContext)` 返回 `true` 或钩子执行抛出任意 `Throwable` | `REDACTED` / 固定占位 `***[PROTECTED]` | **Fail-Closed 原则**：动态扩展钩子一旦出错直接兜底遮蔽并记告警；`DiffFieldContext.toString()` 强制掩码防止打印原值 |
 | **3** | **防线 1：PII 脱敏** | `@DiffField(sensitiveType != NONE)` 或 Core `@FieldSensitive`（含与 `@FieldEncrypt` 共存场景，此时 `@FieldSensitive` 优先保留可读脱敏段） | `MASKED` / Core `DesensitizeUtil` 掩码（如 `139****4321`） | 同步保护 `rawValue`、`displayValue` 与可读 `summary` 文本，杜绝 `ADDED`/`REMOVED` 复合元素摘要回漏明文 |
 

@@ -18,6 +18,7 @@ import org.springframework.beans.BeansException;
 import org.springframework.beans.factory.InitializingBean;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.boot.autoconfigure.AutoConfiguration;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnClass;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
@@ -36,7 +37,12 @@ import java.util.concurrent.Executor;
  * @author Ateng
  * @since 2026-12-14
  */
-@AutoConfiguration
+@AutoConfiguration(afterName = {
+        "io.github.atengk.boot.core.autoconfigure.AtengCoreAutoConfiguration",
+        "io.github.atengk.boot.core.autoconfigure.AtengAsyncAutoConfiguration",
+        "org.springframework.boot.autoconfigure.task.TaskExecutionAutoConfiguration"
+})
+@ConditionalOnClass({AuditDiffTemplate.class, AuditDiffEngine.class})
 @ConditionalOnProperty(prefix = "ateng.boot.audit-diff", name = "enabled", havingValue = "true", matchIfMissing = true)
 @EnableConfigurationProperties(AuditDiffProperties.class)
 @RequiredArgsConstructor

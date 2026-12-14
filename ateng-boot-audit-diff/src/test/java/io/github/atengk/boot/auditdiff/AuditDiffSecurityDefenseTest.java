@@ -26,6 +26,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -189,21 +190,108 @@ class AuditDiffSecurityDefenseTest {
         assertThat(paramItem.getNewRawValue()).isEqualTo("***[PROTECTED]");
         assertThat(invocationOrder).startsWith("first:paramValue");
 
-        // Map 与 AuditDiffBuilder 聚合场景下的 Fail-Closed 异常遮蔽验证
+        // Map 与 AuditDiffBuilder 聚合场景下的 Fail-Closed 异常遮蔽验证（无序 Map 按键名确定排序）
         AuditDiffResult builderResult = template.builder("CFG", "cfg-1")
                 .compareMap("ext", "扩展参数",
                         Map.of("brokenCheck", "secret-val-1", "normalKey", "v1"),
                         Map.of("brokenCheck", "secret-val-2", "normalKey", "v2"))
                 .build();
 
-        AuditDiffItem brokenItem = builderResult.getItems().get(0);
+        assertThat(builderResult.getItems())
+                .extracting(AuditDiffItem::getFieldPath)
+                .containsExactly("ext.brokenCheck", "ext.normalKey");
+
+        Map<String, AuditDiffItem> builderItems = new LinkedHashMap<>();
+        builderResult.getItems().forEach(item -> builderItems.put(item.getFieldPath(), item));
+
+        AuditDiffItem brokenItem = builderItems.get("ext.brokenCheck");
         assertThat(brokenItem.getProtectionMode()).isEqualTo(DiffProtectionMode.REDACTED);
         assertThat(brokenItem.getOldRawValue()).isEqualTo("***[PROTECTED]");
         assertThat(brokenItem.getNewRawValue()).isEqualTo("***[PROTECTED]");
 
-        AuditDiffItem normalItem = builderResult.getItems().get(1);
+        AuditDiffItem normalItem = builderItems.get("ext.normalKey");
         assertThat(normalItem.getProtectionMode()).isEqualTo(DiffProtectionMode.NONE);
         assertThat(normalItem.getNewRawValue()).isEqualTo("v2");
+    }
+
+    @Test
+    void shouldBlockSeparatorFreeCompositeKeywordsAndPrioritizeExtraKeywords() {
+        AuditDiffProperties props = new AuditDiffProperties();
+        props.getSecurity().setExtraSensitiveKeywords(Set.of("sessionId", "certPath", "tokenUrl"));
+        props.getSecurity().setExcludedSensitiveFields(Set.of("publicSessionId"));
+
+        AuditDiffTemplate template = createTemplate(props, List.of());
+
+        CompositeKeywordDTO oldObj = new CompositeKeywordDTO(
+                "k1", "s1", "ak1", "pk1", "sid-1", "/a/1.pem", "https://a/1", "pub-1"
+        );
+        CompositeKeywordDTO newObj = new CompositeKeywordDTO(
+                "k2", "s2", "ak2", "pk2", "sid-2", "/a/2.pem", "https://a/2", "pub-2"
+        );
+
+        AuditDiffResult result = template.diff(oldObj, newObj);
+        Map<String, AuditDiffItem> byField = new LinkedHashMap<>();
+        result.getItems().forEach(item -> byField.put(item.getFieldName(), item));
+
+        for (String sensitiveField : List.of("apikey", "APPSECRET", "myApikey", "privatekey", "sessionId", "certPath", "tokenUrl")) {
+            AuditDiffItem item = byField.get(sensitiveField);
+            assertThat(item).as("field %s", sensitiveField).isNotNull();
+            assertThat(item.getProtectionMode()).isEqualTo(DiffProtectionMode.ENCRYPTED);
+            assertThat(item.getOldRawValue()).isEqualTo("***[ENCRYPTED_CHANGED]");
+            assertThat(item.getNewRawValue()).isEqualTo("***[ENCRYPTED_CHANGED]");
+        }
+
+        AuditDiffItem publicItem = byField.get("publicSessionId");
+        assertThat(publicItem.getProtectionMode()).isEqualTo(DiffProtectionMode.NONE);
+        assertThat(publicItem.getNewRawValue()).isEqualTo("pub-2");
+    }
+
+    @Test
+    void shouldEnforceZeroPlaintextAnnotatedOnlyAndContextInKeyedCollectionElementSummary() {
+        AtomicInteger redactorMatchedOnRemovedOldOwner = new AtomicInteger(0);
+        DiffFieldRedactor contextRedactor = ctx -> {
+            if ("ORDER".equals(ctx.getBizType())
+                    && "ORD-9".equals(ctx.getBizId())
+                    && "dynamicPayload".equals(ctx.getFieldName())
+                    && ctx.getOldOwner() instanceof AnnotatedKeyedItem) {
+                redactorMatchedOnRemovedOldOwner.incrementAndGet();
+                return true;
+            }
+            return false;
+        };
+
+        AuditDiffTemplate template = createTemplate(new AuditDiffProperties(), List.of(contextRedactor));
+
+        KeyedContainer oldContainer = new KeyedContainer(
+                List.of(new AnnotatedKeyedItem("K1", "公开标签1", "动态绝密1", "绝密未标注解1",
+                        Map.of("apiSecret", "nested-secret-old", "region", "cn-east"))),
+                List.of(new IgnoredKeyedItem("IG-1", "不应泄露旧值"))
+        );
+        KeyedContainer newContainer = new KeyedContainer(
+                List.of(new AnnotatedKeyedItem("K2", "公开标签2", "动态绝密2", "绝密未标注解2",
+                        Map.of("apiSecret", "nested-secret-new", "region", "cn-south"))),
+                List.of()
+        );
+
+        AuditDiffResult result = template.diff("ORDER", "ORD-9", oldContainer, newContainer);
+        assertThat(result.getSummary())
+                .doesNotContain("绝密未标注解1", "绝密未标注解2", "动态绝密1", "nested-secret-old", "nested-secret-new", "不应泄露旧值");
+
+        Map<String, AuditDiffItem> byPath = new LinkedHashMap<>();
+        result.getItems().forEach(item -> byPath.put(item.getFieldPath(), item));
+
+        AuditDiffItem removedElem = byPath.get("items[itemId=K1]");
+        assertThat(removedElem).isNotNull();
+        assertThat(removedElem.getProtectionMode()).isEqualTo(DiffProtectionMode.ENCRYPTED);
+        assertThat(removedElem.getOldRawValue())
+                .contains("***[ENCRYPTED_CHANGED]")
+                .contains("***[PROTECTED]")
+                .doesNotContain("绝密未标注解1", "动态绝密1", "nested-secret-old");
+        assertThat(redactorMatchedOnRemovedOldOwner.get()).isGreaterThan(0);
+
+        AuditDiffItem removedIgnored = byPath.get("ignoredItems[itemId=IG-1]");
+        assertThat(removedIgnored).isNotNull();
+        assertThat(removedIgnored.getOldRawValue()).isEqualTo("[ignored]");
     }
 
     @Data
@@ -255,6 +343,51 @@ class AuditDiffSecurityDefenseTest {
     static class KeywordConfigDTO {
         private String payPinCode;
         private String publicShareToken;
+    }
+
+    @Data
+    @AllArgsConstructor
+    static class CompositeKeywordDTO {
+        private String apikey;
+        private String APPSECRET;
+        private String myApikey;
+        private String privatekey;
+        private String sessionId;
+        private String certPath;
+        private String tokenUrl;
+        private String publicSessionId;
+    }
+
+    @Data
+    @AllArgsConstructor
+    @DiffObject(bizType = "ANNOTATED_ITEM", scanMode = io.github.atengk.boot.auditdiff.enums.DiffScanMode.ANNOTATED_ONLY)
+    static class AnnotatedKeyedItem {
+        @DiffField(label = "元素键")
+        private String itemId;
+        @DiffField(label = "公开标签")
+        private String publicTag;
+        @DiffField(label = "动态字段")
+        private String dynamicPayload;
+        private String secretUnannotated;
+        @DiffField(label = "嵌套属性")
+        private Map<String, String> extMap;
+    }
+
+    @io.github.atengk.boot.auditdiff.annotation.DiffIgnore
+    @Data
+    @AllArgsConstructor
+    static class IgnoredKeyedItem {
+        private String itemId;
+        private String secretData;
+    }
+
+    @Data
+    @AllArgsConstructor
+    static class KeyedContainer {
+        @DiffField(label = "复合元素", elementKey = "itemId")
+        private List<AnnotatedKeyedItem> items;
+        @DiffField(label = "忽略元素", elementKey = "itemId")
+        private List<IgnoredKeyedItem> ignoredItems;
     }
 
     @Data

@@ -1,9 +1,13 @@
 package io.github.atengk.boot.auditdiff;
 
+import io.github.atengk.boot.auditdiff.enums.DiffChangeType;
+import io.github.atengk.boot.auditdiff.enums.DiffProtectionMode;
 import io.github.atengk.boot.auditdiff.enums.DiffScanMode;
 import io.github.atengk.boot.auditdiff.exception.AuditDiffException;
 import io.github.atengk.boot.auditdiff.exception.AuditDiffResultCode;
 import io.github.atengk.boot.auditdiff.properties.AuditDiffProperties;
+import io.github.atengk.boot.core.enums.IBaseEnum;
+import io.github.atengk.boot.core.util.EnumUtil;
 import org.junit.jupiter.api.Test;
 
 import java.util.HashSet;
@@ -85,5 +89,22 @@ class AuditDiffResultCodeAndPropertiesTest {
                 .isInstanceOf(AuditDiffException.class)
                 .extracting("resultCode")
                 .isEqualTo(AuditDiffResultCode.CONFIG_INVALID);
+    }
+
+    @Test
+    void shouldValidateCoreIBaseEnumContracts() {
+        assertEnumContract(DiffChangeType.class, DiffChangeType.values());
+        assertEnumContract(DiffScanMode.class, DiffScanMode.values());
+        assertEnumContract(DiffProtectionMode.class, DiffProtectionMode.values());
+    }
+
+    private <E extends Enum<E> & IBaseEnum<String>> void assertEnumContract(Class<E> enumClass, E[] constants) {
+        Set<String> codes = new HashSet<>();
+        for (E constant : constants) {
+            assertThat(constant.getCode()).isNotBlank();
+            assertThat(constant.getLabel()).isNotBlank();
+            assertThat(codes.add(constant.getCode())).isTrue();
+            assertThat(EnumUtil.fromCode(enumClass, constant.getCode())).contains(constant);
+        }
     }
 }

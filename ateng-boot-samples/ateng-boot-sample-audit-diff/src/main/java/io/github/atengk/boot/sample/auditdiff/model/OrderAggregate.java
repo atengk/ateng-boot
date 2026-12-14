@@ -59,4 +59,10 @@ public class OrderAggregate {
      */
     @DiffField(label = "订单明细", elementKey = "skuId", order = 6)
     private List<OrderLineItem> items;
+
+    /**
+     * 审批流节点顺序（ordered = true 严格按索引位置对比）
+     */
+    @DiffField(label = "审批流节点", ordered = true, order = 7)
+    private List<String> approvalSteps;
 }

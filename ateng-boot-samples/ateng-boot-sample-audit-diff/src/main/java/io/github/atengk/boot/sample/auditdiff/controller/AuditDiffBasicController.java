@@ -4,6 +4,7 @@ import io.github.atengk.boot.core.model.Result;
 import io.github.atengk.boot.sample.auditdiff.dto.DiffOptionsPreviewRequest;
 import io.github.atengk.boot.sample.auditdiff.dto.EmployeeAggregateRequest;
 import io.github.atengk.boot.sample.auditdiff.dto.EmployeeLifecycleRequest;
+import io.github.atengk.boot.sample.auditdiff.dto.OrderPreviewRecordRequest;
 import io.github.atengk.boot.sample.auditdiff.service.SampleAuditScenarioService;
 import io.github.atengk.boot.sample.auditdiff.vo.AuditDiffRecordVO;
 import io.github.atengk.boot.sample.auditdiff.vo.AuditDiffResultVO;
@@ -58,5 +59,16 @@ public class AuditDiffBasicController {
     @PostMapping("/preview-options")
     public Result<AuditDiffResultVO> previewOptions(@Valid @RequestBody DiffOptionsPreviewRequest request) {
         return Result.success(scenarioService.previewRecordAndOptions(request));
+    }
+
+    /**
+     * 演示 AuditDiffBuilder 显式组合字段/主键集合/手工条目先构建预览再通过 record 投递留痕
+     *
+     * @param request 预览并投递留痕请求
+     * @return 冻结后的审计记录视图
+     */
+    @PostMapping("/preview-and-record")
+    public Result<AuditDiffRecordVO> previewAndRecord(@Valid @RequestBody OrderPreviewRecordRequest request) {
+        return Result.success(scenarioService.previewAndRecordOrder(request));
     }
 }

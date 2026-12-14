@@ -1,5 +1,6 @@
 package io.github.atengk.boot.auditdiff.core;
 
+import io.github.atengk.boot.auditdiff.enums.DiffScanMode;
 import io.github.atengk.boot.auditdiff.exception.AuditDiffException;
 import io.github.atengk.boot.auditdiff.exception.AuditDiffResultCode;
 import io.github.atengk.boot.auditdiff.model.AuditDiffItem;
@@ -382,9 +383,14 @@ public class AuditDiffBuilder {
 
         for (PendingOperation op : operations) {
             if (op instanceof ObjectCompareOp objOp) {
-                AuditDiffOptions opOptions = objOp.objOptions() != null ? objOp.objOptions() : effectiveOptions;
+                AuditDiffOptions opOptions = objOp.objOptions() != null
+                        ? mergeOptions(effectiveOptions, objOp.objOptions())
+                        : effectiveOptions;
+                AuditDiffEngine.TraversalSession opSession = objOp.objOptions() != null
+                        ? engine.forkSession(session, opOptions)
+                        : session;
                 AuditDiffEngine.ParsedTargetMeta parsed = engine.inspectAndCollect(
-                        objOp.oldObj(), objOp.newObj(), opOptions, session);
+                        objOp.oldObj(), objOp.newObj(), opOptions, opSession);
                 if (!hasText(resolvedBizType)) {
                     resolvedBizType = parsed.bizType();
                 }
@@ -398,6 +404,7 @@ public class AuditDiffBuilder {
                     resolvedOperateType = parsed.operateType();
                 }
                 session.bindContext(resolvedBizType, resolvedBizId);
+                opSession.bindContext(resolvedBizType, resolvedBizId);
             } else if (op instanceof FieldCompareOp fieldOp) {
                 engine.collectFieldComparison(fieldOp.fieldPath(), fieldOp.fieldLabel(),
                         fieldOp.oldVal(), fieldOp.newVal(), fieldOp.dictType(), fieldOp.order(), -1, session);
@@ -447,6 +454,61 @@ public class AuditDiffBuilder {
      */
     public AuditDiffRecord record() {
         return buildAndRecord();
+    }
+
+    private static AuditDiffOptions mergeOptions(AuditDiffOptions base, AuditDiffOptions override) {
+        AuditDiffOptions.AuditDiffOptionsBuilder builder = base.toBuilder();
+        if (hasText(override.getBizType())) {
+            builder.bizType(override.getBizType().trim());
+        }
+        if (hasText(override.getBizName())) {
+            builder.bizName(override.getBizName().trim());
+        }
+        if (hasText(override.getBizId())) {
+            builder.bizId(override.getBizId().trim());
+        }
+        if (override.getOperateType() != null) {
+            builder.operateType(override.getOperateType());
+        }
+        if (override.getScanMode() != null && override.getScanMode() != DiffScanMode.DEFAULT) {
+            builder.scanMode(override.getScanMode());
+        }
+        if (override.getTreatBlankAsNull() != null) {
+            builder.treatBlankAsNull(override.getTreatBlankAsNull());
+        }
+        if (override.getAutoNested() != null) {
+            builder.autoNested(override.getAutoNested());
+        }
+        if (override.getMaxDepth() != null) {
+            builder.maxDepth(override.getMaxDepth());
+        }
+        if (override.getMaxValueLength() != null) {
+            builder.maxValueLength(override.getMaxValueLength());
+        }
+        if (override.getMaxDiffItems() != null) {
+            builder.maxDiffItems(override.getMaxDiffItems());
+        }
+        if (override.getMaxSummaryLength() != null) {
+            builder.maxSummaryLength(override.getMaxSummaryLength());
+        }
+        if (override.getRecordWhenUnchanged() != null) {
+            builder.recordWhenUnchanged(override.getRecordWhenUnchanged());
+        }
+        if (hasText(override.getOperatorUserId())) {
+            builder.operatorUserId(override.getOperatorUserId().trim());
+        }
+        if (hasText(override.getOperatorUserName())) {
+            builder.operatorUserName(override.getOperatorUserName().trim());
+        }
+        if (override.getExtra() != null && !override.getExtra().isEmpty()) {
+            Map<String, Object> mergedExtra = new LinkedHashMap<>();
+            if (base.getExtra() != null) {
+                mergedExtra.putAll(base.getExtra());
+            }
+            mergedExtra.putAll(override.getExtra());
+            builder.extra(Collections.unmodifiableMap(mergedExtra));
+        }
+        return builder.build();
     }
 
     private static void requireFieldPath(String fieldPath) {

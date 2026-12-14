@@ -22,6 +22,7 @@ import org.slf4j.MDC;
 import org.springframework.context.ApplicationEventPublisher;
 
 import java.time.LocalDateTime;
+import java.util.Objects;
 import java.util.concurrent.Executor;
 
 /**
@@ -83,6 +84,9 @@ public class AuditDiffDispatcher {
         if (result == null) {
             throw new AuditDiffException(AuditDiffResultCode.INVALID_PARAMETER, "AuditDiffResult 不能为空");
         }
+        if (!hasText(result.getBizType())) {
+            throw new AuditDiffException(AuditDiffResultCode.INVALID_PARAMETER, "AuditDiffResult.bizType 不能为空");
+        }
         AuditDiffOptions effectiveOptions = options != null ? options : AuditDiffOptions.defaults();
         boolean recordWhenUnchanged = effectiveOptions.getRecordWhenUnchanged() != null
                 ? effectiveOptions.getRecordWhenUnchanged()
@@ -121,14 +125,16 @@ public class AuditDiffDispatcher {
         String traceId = MDC.get(MessageContextPropagator.MDC_TRACE_ID_KEY);
         String tenantId = safeGetTenantId();
 
-        String resolvedUserId = hasText(options.getOperatorUserId())
-                ? options.getOperatorUserId().trim()
-                : safeResolveOperatorUserId();
+        String currentUserId = safeResolveOperatorUserId();
+        boolean hasExplicitUserId = hasText(options.getOperatorUserId());
+        String resolvedUserId = hasExplicitUserId ? options.getOperatorUserId().trim() : currentUserId;
+        boolean matchesCurrentUser = !hasExplicitUserId || Objects.equals(resolvedUserId, currentUserId);
+
         String resolvedUserName = hasText(options.getOperatorUserName())
                 ? options.getOperatorUserName().trim()
-                : safeResolveOperatorUserName();
-        String originalUserId = safeResolveOriginalUserId();
-        boolean runAs = safeResolveRunAs();
+                : (matchesCurrentUser ? safeResolveOperatorUserName() : null);
+        String originalUserId = matchesCurrentUser ? safeResolveOriginalUserId() : null;
+        boolean runAs = matchesCurrentUser && safeResolveRunAs();
 
         return AuditDiffRecord.builder()
                 .recordId(IdUtil.fastSimpleUUID())

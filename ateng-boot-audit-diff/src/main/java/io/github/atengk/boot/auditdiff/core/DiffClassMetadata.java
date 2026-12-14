@@ -15,9 +15,7 @@ import java.lang.annotation.Annotation;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
-import java.lang.reflect.ParameterizedType;
 import java.lang.reflect.RecordComponent;
-import java.lang.reflect.Type;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
@@ -48,6 +46,7 @@ final class DiffClassMetadata {
     private final Class<?> targetClass;
     private final String bizType;
     private final String bizName;
+    private final boolean explicitBizName;
     private final DiffScanMode scanMode;
     private final boolean classIgnored;
     private final DiffFieldMeta idField;
@@ -57,6 +56,7 @@ final class DiffClassMetadata {
     private DiffClassMetadata(Class<?> targetClass,
                               String bizType,
                               String bizName,
+                              boolean explicitBizName,
                               DiffScanMode scanMode,
                               boolean classIgnored,
                               DiffFieldMeta idField,
@@ -65,6 +65,7 @@ final class DiffClassMetadata {
         this.targetClass = targetClass;
         this.bizType = bizType;
         this.bizName = bizName;
+        this.explicitBizName = explicitBizName;
         this.scanMode = scanMode;
         this.classIgnored = classIgnored;
         this.idField = idField;
@@ -97,16 +98,12 @@ final class DiffClassMetadata {
         String bizType = (diffObject != null && hasText(diffObject.bizType()))
                 ? diffObject.bizType().trim()
                 : type.getSimpleName();
-        String bizName = (diffObject != null && hasText(diffObject.name()))
+        boolean explicitBizName = diffObject != null && hasText(diffObject.name());
+        String bizName = explicitBizName
                 ? diffObject.name().trim()
                 : bizType;
         DiffScanMode scanMode = diffObject != null ? diffObject.scanMode() : DiffScanMode.DEFAULT;
         boolean classIgnored = type.isAnnotationPresent(DiffIgnore.class);
-
-        if (classIgnored) {
-            return new DiffClassMetadata(type, bizType, bizName, scanMode, true,
-                    null, Collections.emptyList(), Collections.emptyMap());
-        }
 
         Map<String, DiffFieldMeta> collected = new LinkedHashMap<>();
         if (type.isRecord()) {
@@ -115,12 +112,17 @@ final class DiffClassMetadata {
             collectClassHierarchyFields(type, collected);
         }
 
+        if (classIgnored) {
+            return new DiffClassMetadata(type, bizType, bizName, explicitBizName, scanMode, true,
+                    null, Collections.emptyList(), Collections.unmodifiableMap(collected));
+        }
+
         DiffFieldMeta idField = collected.get(DEFAULT_ID_FIELD);
         List<DiffFieldMeta> sorted = new ArrayList<>(collected.values());
         sorted.sort(Comparator.comparingInt(DiffFieldMeta::getOrder)
                 .thenComparingInt(DiffFieldMeta::getDeclarationIndex));
 
-        return new DiffClassMetadata(type, bizType, bizName, scanMode, false,
+        return new DiffClassMetadata(type, bizType, bizName, explicitBizName, scanMode, false,
                 idField, Collections.unmodifiableList(sorted), Collections.unmodifiableMap(collected));
     }
 
@@ -137,8 +139,7 @@ final class DiffClassMetadata {
             boolean ignored = hasAnnotation(component, backingField, DiffIgnore.class);
             boolean mybatisFieldEncrypt = hasAnnotationByClassName(component, backingField,
                     AuditDiffProperties.SecurityProperties.FIELD_ENCRYPT_ANNOTATION_NAME);
-            Class<?> elementType = resolveCollectionElementType(component.getGenericType(), component.getType());
-            DiffFieldMeta meta = buildFieldMeta(component.getName(), component.getType(), elementType,
+            DiffFieldMeta meta = buildFieldMeta(component.getName(), component.getType(),
                     null, component.getAccessor(), diffField, fieldSensitive, ignored, mybatisFieldEncrypt, i);
             collected.put(component.getName(), meta);
         }
@@ -165,8 +166,7 @@ final class DiffClassMetadata {
                 boolean ignored = field.isAnnotationPresent(DiffIgnore.class);
                 boolean mybatisFieldEncrypt = hasAnnotationByClassName(null, field,
                         AuditDiffProperties.SecurityProperties.FIELD_ENCRYPT_ANNOTATION_NAME);
-                Class<?> elementType = resolveCollectionElementType(field.getGenericType(), field.getType());
-                DiffFieldMeta meta = buildFieldMeta(field.getName(), field.getType(), elementType,
+                DiffFieldMeta meta = buildFieldMeta(field.getName(), field.getType(),
                         field, null, diffField, fieldSensitive, ignored, mybatisFieldEncrypt, index++);
                 collected.put(field.getName(), meta);
             }
@@ -175,7 +175,6 @@ final class DiffClassMetadata {
 
     private static DiffFieldMeta buildFieldMeta(String name,
                                                 Class<?> fieldType,
-                                                Class<?> collectionElementType,
                                                 Field field,
                                                 Method accessor,
                                                 DiffField diffField,
@@ -198,7 +197,7 @@ final class DiffClassMetadata {
         boolean encrypted = diffField != null && diffField.encrypted();
 
         SensitiveRule sensitiveRule = resolveSensitiveRule(diffField, fieldSensitive);
-        return new DiffFieldMeta(name, label, order, fieldType, collectionElementType, field, accessor,
+        return new DiffFieldMeta(name, label, order, fieldType, field, accessor,
                 annotated, ignored, dictType, enumClass, nested, ordered, elementKey, datePattern,
                 maxLength, encrypted, mybatisFieldEncrypt, sensitiveRule, declarationIndex);
     }
@@ -231,19 +230,6 @@ final class DiffClassMetadata {
             }
         }
         return false;
-    }
-
-    private static Class<?> resolveCollectionElementType(Type genericType, Class<?> rawType) {
-        if (rawType != null && rawType.isArray()) {
-            return rawType.getComponentType();
-        }
-        if (genericType instanceof ParameterizedType pt) {
-            Type[] args = pt.getActualTypeArguments();
-            if (args.length == 1 && args[0] instanceof Class<?> cls) {
-                return cls;
-            }
-        }
-        return null;
     }
 
     private static Field findDeclaredFieldQuietly(Class<?> clazz, String name) {
@@ -292,7 +278,6 @@ final class DiffClassMetadata {
         private final String fieldLabel;
         private final int order;
         private final Class<?> fieldType;
-        private final Class<?> collectionElementType;
         private final Field field;
         private final Method accessor;
         private final boolean annotated;
@@ -313,7 +298,6 @@ final class DiffClassMetadata {
                               String fieldLabel,
                               int order,
                               Class<?> fieldType,
-                              Class<?> collectionElementType,
                               Field field,
                               Method accessor,
                               boolean annotated,
@@ -333,7 +317,6 @@ final class DiffClassMetadata {
             this.fieldLabel = fieldLabel;
             this.order = order;
             this.fieldType = fieldType;
-            this.collectionElementType = collectionElementType;
             this.field = field;
             this.accessor = accessor;
             this.annotated = annotated;

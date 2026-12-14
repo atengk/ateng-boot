@@ -21,6 +21,7 @@ import io.github.atengk.boot.core.context.MessageContextPropagator;
 import io.github.atengk.boot.core.context.TenantContextHolder;
 import io.github.atengk.boot.core.context.UserContextHolder;
 import io.github.atengk.boot.core.spi.CurrentUserProvider;
+import io.github.atengk.boot.core.util.AsyncUtil;
 import lombok.AllArgsConstructor;
 import lombok.Data;
 import org.junit.jupiter.api.AfterEach;
@@ -41,6 +42,7 @@ import java.util.Map;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -220,6 +222,123 @@ class AuditDiffDispatchAndTransactionTest {
                 .withConfiguration(AutoConfigurations.of(AtengAuditDiffAutoConfiguration.class))
                 .withPropertyValues("ateng.boot.audit-diff.dispatch.executor-bean-name=missingExecutorBean")
                 .run(context -> assertThat(context).hasFailed());
+    }
+
+    @Test
+    void shouldFailFastOnMissingBizTypeAndIsolateOverriddenOperatorContext() {
+        AuditDiffProperties props = new AuditDiffProperties();
+        props.getDispatch().setAsync(false);
+        props.getDispatch().setAfterCommit(false);
+
+        UserContextHolder.setUserProvider(new CurrentUserProvider() {
+            @Override
+            public String getCurrentUser() {
+                return "u-9001";
+            }
+
+            @Override
+            public String getOriginalUser() {
+                return "admin-001";
+            }
+
+            @Override
+            public boolean isRunAs() {
+                return true;
+            }
+        });
+
+        AuditDiffDispatcher dispatcher = new AuditDiffDispatcher(
+                props,
+                record -> {
+                },
+                () -> "张三(代办)",
+                null,
+                null
+        );
+        AuditDiffTemplate template = new AuditDiffTemplate(
+                new AuditDiffEngine(props, new DefaultDiffSummaryFormatter()),
+                dispatcher
+        );
+
+        // 1. 缺失 bizType 的手动构建或空白结果应立即 Fail-Fast
+        assertThatThrownBy(() -> template.builder()
+                .compareField("name", "名称", "A", "B")
+                .buildAndRecord())
+                .isInstanceOf(AuditDiffException.class)
+                .extracting("resultCode")
+                .isEqualTo(AuditDiffResultCode.INVALID_PARAMETER);
+
+        assertThatThrownBy(() -> template.record(AuditDiffResult.empty(" ", "空", "1", null)))
+                .isInstanceOf(AuditDiffException.class)
+                .extracting("resultCode")
+                .isEqualTo(AuditDiffResultCode.INVALID_PARAMETER);
+
+        // 2. 仅覆写 operatorUserId 为不同用户时，严禁混搭当前线程登录态姓名与模拟态
+        AuditDiffRecord overridden = template.diffAndRecord(
+                new ProfileEntity(1L, "A"),
+                new ProfileEntity(1L, "B"),
+                AuditDiffOptions.builder().operatorUserId("batch-job-01").build()
+        );
+        assertThat(overridden).isNotNull();
+        assertThat(overridden.getOperatorUserId()).isEqualTo("batch-job-01");
+        assertThat(overridden.getOperatorUserName()).isNull();
+        assertThat(overridden.getOriginalUserId()).isNull();
+        assertThat(overridden.isRunAs()).isFalse();
+    }
+
+    @Test
+    void shouldHandleConcurrentDiffAndDispatchThreadSafely() throws Exception {
+        AuditDiffProperties props = new AuditDiffProperties();
+        props.getDispatch().setAsync(false);
+        props.getDispatch().setAfterCommit(false);
+
+        AtomicInteger storedCount = new AtomicInteger(0);
+        AuditDiffDispatcher dispatcher = new AuditDiffDispatcher(
+                props,
+                record -> storedCount.incrementAndGet(),
+                () -> null,
+                null,
+                null
+        );
+        AuditDiffTemplate template = new AuditDiffTemplate(
+                new AuditDiffEngine(props, new DefaultDiffSummaryFormatter()),
+                dispatcher
+        );
+
+        int threads = 8;
+        int loopsPerThread = 20;
+        CountDownLatch startGate = new CountDownLatch(1);
+        CountDownLatch doneLatch = new CountDownLatch(threads);
+        List<Throwable> errors = new CopyOnWriteArrayList<>();
+
+        for (int t = 0; t < threads; t++) {
+            final int threadIndex = t;
+            AsyncUtil.getExecutor().execute(() -> {
+                try {
+                    startGate.await();
+                    for (int i = 0; i < loopsPerThread; i++) {
+                        AuditDiffRecord record = template.diffAndRecord(
+                                "PROFILE",
+                                "id-" + threadIndex + "-" + i,
+                                new ProfileEntity((long) i, "before-" + i),
+                                new ProfileEntity((long) i, "after-" + threadIndex + "-" + i)
+                        );
+                        if (record == null || record.getItems().size() != 1) {
+                            throw new AssertionError("并发 Diff 结果异常");
+                        }
+                    }
+                } catch (Throwable ex) {
+                    errors.add(ex);
+                } finally {
+                    doneLatch.countDown();
+                }
+            });
+        }
+
+        startGate.countDown();
+        assertThat(doneLatch.await(10, TimeUnit.SECONDS)).isTrue();
+        assertThat(errors).isEmpty();
+        assertThat(storedCount.get()).isEqualTo(threads * loopsPerThread);
     }
 
     @Data

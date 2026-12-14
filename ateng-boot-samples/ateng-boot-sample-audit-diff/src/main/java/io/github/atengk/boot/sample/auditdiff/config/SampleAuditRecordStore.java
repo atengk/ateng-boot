@@ -77,8 +77,8 @@ public class SampleAuditRecordStore implements AuditDiffStorageProvider {
      * @return 最新记录，尚无记录时返回 null
      */
     public AuditDiffRecord getLatestRecord() {
-        int size = records.size();
-        return size == 0 ? null : records.get(size - 1);
+        List<AuditDiffRecord> snapshot = List.copyOf(records);
+        return snapshot.isEmpty() ? null : snapshot.get(snapshot.size() - 1);
     }
 
     /**
@@ -148,7 +148,9 @@ public class SampleAuditRecordStore implements AuditDiffStorageProvider {
             }
             return true;
         } finally {
-            signalLock.unlock();
+            if (signalLock.isHeldByCurrentThread()) {
+                signalLock.unlock();
+            }
         }
     }
 
@@ -168,7 +170,9 @@ public class SampleAuditRecordStore implements AuditDiffStorageProvider {
         try {
             recordArrived.signalAll();
         } finally {
-            signalLock.unlock();
+            if (signalLock.isHeldByCurrentThread()) {
+                signalLock.unlock();
+            }
         }
     }
 }
