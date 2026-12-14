@@ -2,9 +2,13 @@ package io.github.atengk.boot.sample.excel.controller;
 
 import io.github.atengk.boot.core.model.Result;
 import io.github.atengk.boot.excel.enums.HeaderValidationStrategy;
+import io.github.atengk.boot.excel.exception.ExcelCancelledException;
+import io.github.atengk.boot.excel.listener.BatchValidationListener;
 import io.github.atengk.boot.excel.model.ExcelErrorRow;
+import io.github.atengk.boot.excel.model.ExcelReadProgress;
 import io.github.atengk.boot.excel.model.ExcelReadResult;
 import io.github.atengk.boot.excel.model.ExcelRowData;
+import io.github.atengk.boot.excel.streaming.StreamingFailSplitWriter;
 import io.github.atengk.boot.excel.util.ExcelUtil;
 import io.github.atengk.boot.excel.util.ExcelWebUtil;
 import io.github.atengk.boot.sample.excel.enums.SampleGenderEnum;
@@ -23,16 +27,22 @@ import org.springframework.web.multipart.MultipartFile;
 import org.springframework.web.servlet.mvc.method.annotation.StreamingResponseBody;
 
 import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.UncheckedIOException;
 import java.math.BigDecimal;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.time.LocalDate;
 import java.util.ArrayList;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
@@ -308,6 +318,177 @@ public class OnboardingImportController {
                 "totalErrors", errorRows.size(),
                 "errors", errorRows
         ));
+    }
+
+    /**
+     * 端点 9：流式物理行号回调（ExcelRowData）、进度节流（ExcelReadProgress）、取消探针与轻量错误预览闭环
+     *
+     * @param file             上传的 Excel 文件
+     * @param batchSize        分批消费大小（默认 50）
+     * @param maxPreviewErrors 内存错误预览上限（默认 20，自动剥离 rowData）
+     * @param maxWriteRows     流式差错写盘上限（默认 1000）
+     * @param progressInterval 进度快照间隔行数（可选，未传则跟随 batchSize）
+     * @param cancelAtRow      测试取消触发行号（大于 0 且达到该 1-based 物理行号后触发取消，0 表示不取消）
+     * @return 流式读取摘要、物理行号、进度快照与轻量预览
+     * @throws IOException IO 异常
+     */
+    @PostMapping(value = "/import-streaming-rows", consumes = MediaType.MULTIPART_FORM_DATA_VALUE)
+    @WebLog(value = "流式物理行号导入与轻量错误预览", printParams = true, printResult = false, printCostTime = true)
+    public Result<Map<String, Object>> importStreamingRows(
+            @RequestParam("file") MultipartFile file,
+            @RequestParam(value = "batchSize", defaultValue = "50") int batchSize,
+            @RequestParam(value = "maxPreviewErrors", defaultValue = "20") int maxPreviewErrors,
+            @RequestParam(value = "maxWriteRows", defaultValue = "1000") long maxWriteRows,
+            @RequestParam(value = "progressInterval", defaultValue = "0") int progressInterval,
+            @RequestParam(value = "cancelAtRow", defaultValue = "0") int cancelAtRow) throws IOException {
+        List<Map<String, Object>> validRowSummaries = new ArrayList<>();
+        List<ExcelReadProgress> progressSnapshots = new ArrayList<>();
+        Set<String> seenPhones = new HashSet<>();
+        AtomicBoolean cancelSignal = new AtomicBoolean(false);
+        ByteArrayOutputStream failOut = new ByteArrayOutputStream();
+
+        try (InputStream in = file.getInputStream()) {
+            StreamingFailSplitWriter<OnboardingImportVO> failWriter = ExcelUtil.streamingFailedRows(failOut, OnboardingImportVO.class)
+                    .includeRowIndexColumn(true)
+                    .maxPreviewErrors(maxPreviewErrors)
+                    .maxWriteRows(maxWriteRows);
+            try (failWriter) {
+                var listenerBuilder = BatchValidationListener.builder(OnboardingImportVO.class)
+                        .batchSize(batchSize)
+                        .headerStrategy(HeaderValidationStrategy.LOOSE)
+                        .rowDataConsumer(batch -> {
+                            for (ExcelRowData<OnboardingImportVO> record : batch) {
+                                OnboardingImportVO vo = record.data();
+                                if (vo.getPhone() != null && !seenPhones.add(vo.getPhone())) {
+                                    failWriter.writeErrors(List.of(ExcelErrorRow.of(
+                                            OnboardingImportVO.class,
+                                            record.rowIndex(),
+                                            OnboardingImportVO::getPhone,
+                                            vo.getPhone(),
+                                            "手机号在导入批次中重复",
+                                            vo
+                                    )));
+                                } else {
+                                    validRowSummaries.add(Map.of(
+                                            "rowIndex", record.rowIndex(),
+                                            "name", vo.getName() != null ? vo.getName() : "",
+                                            "phone", vo.getPhone() != null ? vo.getPhone() : ""
+                                    ));
+                                }
+                                if (cancelAtRow > 0 && record.rowIndex() >= cancelAtRow) {
+                                    cancelSignal.set(true);
+                                }
+                            }
+                        })
+                        .streamingErrorConsumer(failWriter::writeErrors)
+                        .progressConsumer(progressSnapshots::add)
+                        .cancelledChecker(cancelSignal::get);
+
+                if (progressInterval > 0) {
+                    listenerBuilder.progressInterval(progressInterval);
+                }
+
+                try {
+                    ExcelUtil.read(in, OnboardingImportVO.class, listenerBuilder.build());
+                } catch (ExcelCancelledException ex) {
+                    Map<String, Object> cancelledResult = new LinkedHashMap<>();
+                    cancelledResult.put("cancelled", true);
+                    cancelledResult.put("code", ex.getCode());
+                    cancelledResult.put("operation", ex.getOperation().name());
+                    cancelledResult.put("processedRows", ex.getProcessedRows());
+                    cancelledResult.put("validRows", validRowSummaries);
+                    cancelledResult.put("progressSnapshots", progressSnapshots);
+                    return Result.success(cancelledResult);
+                }
+
+                failWriter.finish();
+            }
+
+            Map<String, Object> result = new LinkedHashMap<>();
+            result.put("cancelled", false);
+            result.put("validRows", validRowSummaries);
+            result.put("failedRows", failWriter.getTotalFailedRowCount());
+            result.put("writtenFailRows", failWriter.getWrittenRowCount());
+            result.put("truncated", failWriter.isTruncated());
+            result.put("hasFailFile", failWriter.hasWrittenRows());
+            result.put("failFileBytes", failOut.size());
+            result.put("previewErrors", failWriter.getPreviewErrors());
+            result.put("progressSnapshots", progressSnapshots);
+            return Result.success(result);
+        }
+    }
+
+    /**
+     * 端点 10：抗 OOM 流式校验与流式差错隔离 Excel 下载（含【原始行号】+【失败原因】+ ROSE 标红，默认关闭批注）
+     *
+     * @param file         上传的 Excel 文件
+     * @param batchSize    分批消费大小（默认 100）
+     * @param maxWriteRows 最大写盘失败行数上限（默认 10000）
+     * @param fileName     下载纠错文件名
+     * @return 流式纠错工作簿响应实体
+     * @throws IOException IO 异常
+     */
+    @PostMapping(value = "/export-streaming-failed-rows", consumes = MediaType.MULTIPART_FORM_DATA_VALUE)
+    @WebLog(value = "抗 OOM 流式差错隔离导出", printParams = false, printResult = false, printCostTime = true)
+    public ResponseEntity<StreamingResponseBody> exportStreamingFailedRows(
+            @RequestParam("file") MultipartFile file,
+            @RequestParam(value = "batchSize", defaultValue = "100") int batchSize,
+            @RequestParam(value = "maxWriteRows", defaultValue = "10000") long maxWriteRows,
+            @RequestParam(value = "fileName", defaultValue = "员工入职流式差错清单.xlsx") String fileName) throws IOException {
+        Path tempUpload = ExcelUtil.createTempFile("ateng-excel-upload-", ".xlsx");
+        try {
+            file.transferTo(tempUpload);
+            return ExcelWebUtil.toResponseEntity(fileName, out -> {
+                Set<String> seenPhones = new HashSet<>();
+                try (InputStream in = Files.newInputStream(tempUpload);
+                     StreamingFailSplitWriter<OnboardingImportVO> failWriter = ExcelUtil.streamingFailedRows(out, OnboardingImportVO.class)
+                             .includeRowIndexColumn(true)
+                             .writeHeaderWhenEmpty(true)
+                             .maxWriteRows(maxWriteRows)) {
+                    ExcelUtil.readBatchRowsWithValidation(
+                            in,
+                            OnboardingImportVO.class,
+                            batchSize,
+                            HeaderValidationStrategy.LOOSE,
+                            0,
+                            null,
+                            validBatch -> {
+                                List<ExcelErrorRow> bizDuplicates = new ArrayList<>();
+                                for (ExcelRowData<OnboardingImportVO> rec : validBatch) {
+                                    OnboardingImportVO vo = rec.data();
+                                    if (vo.getPhone() != null && !seenPhones.add(vo.getPhone())) {
+                                        bizDuplicates.add(ExcelErrorRow.of(
+                                                OnboardingImportVO.class,
+                                                rec.rowIndex(),
+                                                OnboardingImportVO::getPhone,
+                                                vo.getPhone(),
+                                                "手机号与前序有效行重复",
+                                                vo
+                                        ));
+                                    }
+                                }
+                                if (!bizDuplicates.isEmpty()) {
+                                    failWriter.writeErrors(bizDuplicates);
+                                }
+                            },
+                            failWriter::writeErrors
+                    );
+                }
+            }, () -> {
+                try {
+                    Files.deleteIfExists(tempUpload);
+                } catch (IOException e) {
+                    throw new UncheckedIOException("清理流式上传临时文件失败: " + tempUpload.getFileName(), e);
+                }
+            });
+        } catch (Throwable t) {
+            try {
+                Files.deleteIfExists(tempUpload);
+            } catch (IOException cleanupEx) {
+                t.addSuppressed(cleanupEx);
+            }
+            throw t;
+        }
     }
 
     // ==================== 业务模拟数据生成 ====================

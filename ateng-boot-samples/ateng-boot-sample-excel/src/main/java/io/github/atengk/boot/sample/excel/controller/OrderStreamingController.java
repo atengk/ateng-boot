@@ -2,6 +2,7 @@ package io.github.atengk.boot.sample.excel.controller;
 
 import io.github.atengk.boot.core.model.PageResult;
 import io.github.atengk.boot.core.model.Result;
+import io.github.atengk.boot.excel.exception.ExcelCancelledException;
 import io.github.atengk.boot.excel.streaming.StreamingPageExportTemplate;
 import io.github.atengk.boot.excel.util.ExcelUtil;
 import io.github.atengk.boot.excel.util.ExcelWebUtil;
@@ -18,6 +19,7 @@ import org.springframework.web.bind.annotation.RestController;
 import org.springframework.web.multipart.MultipartFile;
 import org.springframework.web.servlet.mvc.method.annotation.StreamingResponseBody;
 
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.math.BigDecimal;
@@ -27,6 +29,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
@@ -219,6 +222,49 @@ public class OrderStreamingController {
         }
 
         return Result.success(Map.of("totalRead", totalRead.get()));
+    }
+
+    /**
+     * 端点 6：流式分页导出批间取消探针演示（命中取消信号即刻停写并抛出 409 ExcelCancelledException）
+     *
+     * @param totalRows        总模拟记录数（默认 300）
+     * @param pageSize         每页步长（默认 100）
+     * @param cancelAfterPages 写完第几页后触发取消（0 表示开写前即取消，默认 1）
+     * @return 取消捕获结果摘要
+     */
+    @PostMapping("/export-cancel-demo")
+    @WebLog(value = "流式导出取消探针演示", printParams = true, printResult = true, printCostTime = true)
+    public Result<Map<String, Object>> exportCancelDemo(
+            @RequestParam(value = "totalRows", defaultValue = "300") int totalRows,
+            @RequestParam(value = "pageSize", defaultValue = "100") int pageSize,
+            @RequestParam(value = "cancelAfterPages", defaultValue = "1") int cancelAfterPages) {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        AtomicBoolean cancelRequested = new AtomicBoolean(cancelAfterPages <= 0);
+
+        try (StreamingPageExportTemplate<OrderBillVO> template = ExcelUtil.streaming(out, OrderBillVO.class)) {
+            template.baseSheetName("订单流水")
+                    .cancelledChecker(cancelRequested::get);
+
+            long exported = template.exportByPage(pageNum -> {
+                if (pageNum > cancelAfterPages) {
+                    cancelRequested.set(true);
+                }
+                return fetchOrdersByPage(pageNum, pageSize, totalRows);
+            });
+            return Result.success(Map.of(
+                    "cancelled", false,
+                    "processedRows", exported,
+                    "outputBytes", out.size()
+            ));
+        } catch (ExcelCancelledException ex) {
+            return Result.success(Map.of(
+                    "cancelled", true,
+                    "code", ex.getCode(),
+                    "operation", ex.getOperation().name(),
+                    "processedRows", ex.getProcessedRows(),
+                    "message", ex.getMsg()
+            ));
+        }
     }
 
     // ==================== 业务模拟数据生成 ====================

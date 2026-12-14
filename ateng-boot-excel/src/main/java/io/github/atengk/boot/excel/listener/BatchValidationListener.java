@@ -4,8 +4,10 @@ import io.github.atengk.boot.core.code.CommonResultCode;
 import io.github.atengk.boot.core.exception.BusinessException;
 import io.github.atengk.boot.core.util.SpringUtil;
 import io.github.atengk.boot.excel.enums.HeaderValidationStrategy;
+import io.github.atengk.boot.excel.exception.ExcelCancelledException;
 import io.github.atengk.boot.excel.exception.ExcelValidationException;
 import io.github.atengk.boot.excel.model.ExcelErrorRow;
+import io.github.atengk.boot.excel.model.ExcelReadProgress;
 import io.github.atengk.boot.excel.model.ExcelReadResult;
 import io.github.atengk.boot.excel.model.ExcelRowAware;
 import io.github.atengk.boot.excel.model.ExcelRowData;
@@ -22,6 +24,7 @@ import org.springframework.util.Assert;
 
 import java.util.*;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 
 /**
@@ -57,19 +60,34 @@ public class BatchValidationListener<T> extends AnalysisEventListener<T> {
     private final Class<T> targetClass;
     private final int batchSize;
     private final int maxErrorRows;
+    private final boolean unlimitedErrorRows;
     private final int maxSyncRows;
     private final boolean failFast;
     private final HeaderValidationStrategy headerStrategy;
     private final ExcelHeaderValidator<T> headerValidator;
     private final Consumer<List<T>> dataConsumer;
+    private final Consumer<List<ExcelRowData<T>>> rowDataConsumer;
     private final Consumer<List<ExcelErrorRow>> errorConsumer;
+    private final Consumer<List<ExcelErrorRow>> streamingErrorConsumer;
+    private final int errorBatchSize;
+    private final Consumer<ExcelReadProgress> progressConsumer;
+    private final int progressInterval;
+    private final BooleanSupplier cancelledChecker;
 
     private final List<T> validDataList = new ArrayList<>();
     private final List<ExcelRowData<T>> validRowRecords = new ArrayList<>();
     private final List<ExcelErrorRow> errorList = new ArrayList<>();
-    private int totalReadRows = 0;
-    private int errorRowCount = 0;
+    private long totalReadRowCount = 0L;
+    private long validRowCount = 0L;
+    private long errorRowCountLong = 0L;
+    private int bufferedErrorRows = 0;
+    private long lastProgressReportedAtRow = 0L;
+    private boolean progressEverReported = false;
+    private Integer lastApproximateTotalRows;
+    private AnalysisContext lastContext;
     private volatile boolean circuitBroken = false;
+    private volatile boolean cancelled = false;
+    private boolean finalFlushed = false;
 
     /**
      * 构造默认错误聚合模式监听器（关闭表头校验，默认 500 行错误熔断）
@@ -199,9 +217,34 @@ public class BatchValidationListener<T> extends AnalysisEventListener<T> {
                                    Consumer<List<T>> dataConsumer,
                                    Consumer<List<ExcelErrorRow>> errorConsumer,
                                    Validator customValidator) {
+        this(targetClass, batchSize, failFast, maxErrorRows, false, maxSyncRows, headerStrategy,
+                dataConsumer, null, errorConsumer, null, batchSize, null, batchSize, null, customValidator);
+    }
+
+    private BatchValidationListener(Class<T> targetClass,
+                                    int batchSize,
+                                    boolean failFast,
+                                    int maxErrorRows,
+                                    boolean unlimitedErrorRows,
+                                    int maxSyncRows,
+                                    HeaderValidationStrategy headerStrategy,
+                                    Consumer<List<T>> dataConsumer,
+                                    Consumer<List<ExcelRowData<T>>> rowDataConsumer,
+                                    Consumer<List<ExcelErrorRow>> errorConsumer,
+                                    Consumer<List<ExcelErrorRow>> streamingErrorConsumer,
+                                    int errorBatchSize,
+                                    Consumer<ExcelReadProgress> progressConsumer,
+                                    int progressInterval,
+                                    BooleanSupplier cancelledChecker,
+                                    Validator customValidator) {
         Assert.notNull(targetClass, "targetClass 读取目标实体类型不可为空");
+        Assert.state(!(dataConsumer != null && rowDataConsumer != null),
+                "dataConsumer 与 rowDataConsumer 互斥，不可同时配置");
+        Assert.state(!(errorConsumer != null && streamingErrorConsumer != null),
+                "errorConsumer 与 streamingErrorConsumer 互斥，不可同时配置");
         this.targetClass = targetClass;
         this.batchSize = batchSize > 0 ? batchSize : DEFAULT_BATCH_SIZE;
+        this.unlimitedErrorRows = unlimitedErrorRows;
         this.maxErrorRows = maxErrorRows > 0 ? maxErrorRows : DEFAULT_MAX_ERROR_ROWS;
         this.maxSyncRows = Math.max(0, maxSyncRows);
         this.failFast = failFast;
@@ -210,12 +253,31 @@ public class BatchValidationListener<T> extends AnalysisEventListener<T> {
                 ? new ExcelHeaderValidator<>(targetClass, this.headerStrategy)
                 : null;
         this.dataConsumer = dataConsumer;
+        this.rowDataConsumer = rowDataConsumer;
         this.errorConsumer = errorConsumer;
+        this.streamingErrorConsumer = streamingErrorConsumer;
+        this.errorBatchSize = errorBatchSize > 0 ? errorBatchSize : this.batchSize;
+        this.progressConsumer = progressConsumer;
+        this.progressInterval = progressInterval > 0 ? progressInterval : this.batchSize;
+        this.cancelledChecker = cancelledChecker;
         this.validator = customValidator != null ? customValidator : getOrCreateDefaultValidator();
+    }
+
+    /**
+     * 创建支持 1-based 物理行号回调、流式错误消费、进度监听与实时取消探针的监听器构建器
+     *
+     * @param targetClass 读取映射的目标实体 Class（不可为空）
+     * @param <T>         数据实体泛型
+     * @return Fluent 构建器实例
+     */
+    public static <T> Builder<T> builder(Class<T> targetClass) {
+        return new Builder<>(targetClass);
     }
 
     @Override
     public void invokeHeadMap(Map<Integer, String> headMap, AnalysisContext context) {
+        this.lastContext = context;
+        checkCancelled();
         if (headerValidator != null) {
             headerValidator.invokeHeadMap(headMap, context);
         }
@@ -223,20 +285,26 @@ public class BatchValidationListener<T> extends AnalysisEventListener<T> {
 
     @Override
     public boolean hasNext(AnalysisContext context) {
+        this.lastContext = context;
+        checkCancelled();
         return !circuitBroken;
     }
 
     @Override
     public void invoke(T data, AnalysisContext context) {
+        this.lastContext = context;
+        checkCancelled();
         if (circuitBroken || data == null) {
             return;
         }
 
-        // 0. 同步全量聚合模式安全行数上限防卫（流式消费 dataConsumer != null 时不限制）
-        totalReadRows++;
-        if (dataConsumer == null && maxSyncRows > 0 && totalReadRows > maxSyncRows) {
+        // 0. 同步全量聚合模式安全行数上限防卫（流式消费 dataConsumer / rowDataConsumer 任一启用时不限制）
+        totalReadRowCount++;
+        updateApproximateTotalRows(context);
+        boolean streamingValidMode = (dataConsumer != null || rowDataConsumer != null);
+        if (!streamingValidMode && maxSyncRows > 0 && totalReadRowCount > maxSyncRows) {
             throw new BusinessException(CommonResultCode.BAD_REQUEST.getCode(),
-                    "Excel 数据行数超出同步读取安全上限（" + maxSyncRows + " 行），当前已读取 " + totalReadRows + " 行，请改用 readBatchWithValidation 进行分批流式消费以防内存溢出");
+                    "Excel 数据行数超出同步读取安全上限（" + maxSyncRows + " 行），当前已读取 " + totalReadRowCount + " 行，请改用 readBatchWithValidation / readBatchRowsWithValidation 进行分批流式消费以防内存溢出");
         }
 
         // 1. 获取当前物理行号（从 1 开始，如表头占 1 行则首行数据为 2；多级表头及跳过空行均由 Fesod 原生行号精确对齐）
@@ -251,14 +319,25 @@ public class BatchValidationListener<T> extends AnalysisEventListener<T> {
                 : Collections.emptySet();
 
         if (violations.isEmpty()) {
-            // 校验通过：收集或分批消费合法数据并同步记录物理行号视图
-            validDataList.add(data);
-            validRowRecords.add(new ExcelRowData<>(rowIndex, data));
-            if (dataConsumer != null && validDataList.size() >= batchSize) {
-                dataConsumer.accept(new ArrayList<>(validDataList));
-                validDataList.clear();
-                validRowRecords.clear();
+            // 校验通过：按流式物理行号视图、流式纯实体或同步全量模式分别收集/消费
+            validRowCount++;
+            if (rowDataConsumer != null) {
+                validRowRecords.add(new ExcelRowData<>(rowIndex, data));
+                if (validRowRecords.size() >= batchSize) {
+                    rowDataConsumer.accept(new ArrayList<>(validRowRecords));
+                    validRowRecords.clear();
+                }
+            } else if (dataConsumer != null) {
+                validDataList.add(data);
+                if (validDataList.size() >= batchSize) {
+                    dataConsumer.accept(new ArrayList<>(validDataList));
+                    validDataList.clear();
+                }
+            } else {
+                validDataList.add(data);
+                validRowRecords.add(new ExcelRowData<>(rowIndex, data));
             }
+            notifyProgressIfNeeded(context);
             return;
         }
 
@@ -289,33 +368,124 @@ public class BatchValidationListener<T> extends AnalysisEventListener<T> {
             throw new ExcelValidationException("Excel 第 " + rowIndex + " 行数据校验失败 (fail-fast)", currentErrors);
         }
 
-        // 错误聚合模式：累计错误并探测错误行数熔断阈值
-        errorRowCount++;
+        // 错误聚合或流式错误消费模式：累计错误并按需触发分批刷出与熔断阈值探测
+        errorRowCountLong++;
         errorList.addAll(currentErrors);
-        if (errorRowCount >= maxErrorRows) {
+        bufferedErrorRows++;
+
+        if (streamingErrorConsumer != null && bufferedErrorRows >= errorBatchSize) {
+            streamingErrorConsumer.accept(new ArrayList<>(errorList));
+            errorList.clear();
+            bufferedErrorRows = 0;
+        }
+
+        notifyProgressIfNeeded(context);
+
+        if (!unlimitedErrorRows && errorRowCountLong >= maxErrorRows) {
             this.circuitBroken = true;
-            log.warn("Excel 导入错误行数达到或超出熔断阈值 [errorRowCount={}, maxErrorRows={}]，触发紧急熔断阻断后续解析", errorRowCount, maxErrorRows);
+            log.warn("Excel 导入错误行数达到或超出熔断阈值 [errorRowCount={}, maxErrorRows={}]，触发紧急熔断阻断后续解析", errorRowCountLong, maxErrorRows);
+            flushFinalState(context);
         }
     }
 
     @Override
     public void doAfterAllAnalysed(AnalysisContext context) {
+        this.lastContext = context;
+        checkCancelled();
+        flushFinalState(context);
+    }
+
+    /**
+     * 当触发错误行数熔断且 Fesod 跳过 {@link #doAfterAllAnalysed(AnalysisContext)} 时，幂等执行末批合法数据、剩余错误与最终进度刷出
+     */
+    public void flushIfCircuitBroken() {
+        if (circuitBroken && !cancelled) {
+            flushFinalState(lastContext);
+        }
+    }
+
+    private void flushFinalState(AnalysisContext context) {
+        if (finalFlushed || cancelled) {
+            return;
+        }
+        finalFlushed = true;
+
         // 1. 若存在表头校验器，做收尾契约防卫
         if (headerValidator != null) {
             headerValidator.doAfterAllAnalysed(context);
         }
 
-        // 2. 消费剩余未触发批次的合法数据
-        if (dataConsumer != null && !validDataList.isEmpty()) {
+        // 2. 消费剩余未满批的合法数据
+        if (rowDataConsumer != null && !validRowRecords.isEmpty()) {
+            rowDataConsumer.accept(new ArrayList<>(validRowRecords));
+            validRowRecords.clear();
+        } else if (dataConsumer != null && !validDataList.isEmpty()) {
             dataConsumer.accept(new ArrayList<>(validDataList));
             validDataList.clear();
-            validRowRecords.clear();
         }
 
-        // 3. 消费聚合的错误信息
-        if (errorConsumer != null && !errorList.isEmpty()) {
+        // 3. 消费剩余未满批或全量聚合的错误信息
+        if (streamingErrorConsumer != null && !errorList.isEmpty()) {
+            streamingErrorConsumer.accept(new ArrayList<>(errorList));
+            errorList.clear();
+            bufferedErrorRows = 0;
+        } else if (errorConsumer != null && !errorList.isEmpty()) {
             errorConsumer.accept(Collections.unmodifiableList(errorList));
         }
+
+        // 4. 完结兜底上报最终进度快照
+        if (progressConsumer != null && (!progressEverReported || lastProgressReportedAtRow < totalReadRowCount)) {
+            emitProgress(context);
+        }
+    }
+
+    private void checkCancelled() {
+        if (cancelled) {
+            throw new ExcelCancelledException(ExcelCancelledException.Operation.IMPORT, totalReadRowCount);
+        }
+        if ((cancelledChecker != null && cancelledChecker.getAsBoolean())
+                || Thread.currentThread().isInterrupted()) {
+            this.cancelled = true;
+            discardPendingBuffers();
+            throw new ExcelCancelledException(ExcelCancelledException.Operation.IMPORT, totalReadRowCount);
+        }
+    }
+
+    private void discardPendingBuffers() {
+        validDataList.clear();
+        validRowRecords.clear();
+        errorList.clear();
+        bufferedErrorRows = 0;
+    }
+
+    private void updateApproximateTotalRows(AnalysisContext context) {
+        if (context != null && context.readSheetHolder() != null) {
+            Integer approx = context.readSheetHolder().getApproximateTotalRowNumber();
+            if (approx != null && approx >= 0) {
+                this.lastApproximateTotalRows = approx;
+            }
+        }
+    }
+
+    private void notifyProgressIfNeeded(AnalysisContext context) {
+        if (progressConsumer == null) {
+            return;
+        }
+        if (totalReadRowCount - lastProgressReportedAtRow >= progressInterval) {
+            emitProgress(context);
+        }
+    }
+
+    private void emitProgress(AnalysisContext context) {
+        updateApproximateTotalRows(context);
+        lastProgressReportedAtRow = totalReadRowCount;
+        progressEverReported = true;
+        progressConsumer.accept(new ExcelReadProgress(
+                totalReadRowCount,
+                validRowCount,
+                errorRowCountLong,
+                lastApproximateTotalRows
+        ));
     }
 
     /**
@@ -342,12 +512,12 @@ public class BatchValidationListener<T> extends AnalysisEventListener<T> {
     }
 
     /**
-     * 是否存在校验错误
+     * 是否存在校验错误（兼容终态聚合与流式已刷出清缓冲场景）
      *
      * @return true 若存在至少一条错误
      */
     public boolean hasErrors() {
-        return !errorList.isEmpty();
+        return errorRowCountLong > 0L || !errorList.isEmpty();
     }
 
     /**
@@ -356,7 +526,7 @@ public class BatchValidationListener<T> extends AnalysisEventListener<T> {
      * @return 错误行数计数
      */
     public int getErrorRowCount() {
-        return errorRowCount;
+        return (int) Math.min(Integer.MAX_VALUE, errorRowCountLong);
     }
 
     /**
@@ -390,7 +560,43 @@ public class BatchValidationListener<T> extends AnalysisEventListener<T> {
      * @return 非空数据行总数
      */
     public int getTotalReadRows() {
-        return totalReadRows;
+        return (int) Math.min(Integer.MAX_VALUE, totalReadRowCount);
+    }
+
+    /**
+     * 获取累计解析的非空数据行总数（长整型）
+     *
+     * @return 非空数据行总数
+     */
+    public long getTotalReadRowCount() {
+        return totalReadRowCount;
+    }
+
+    /**
+     * 获取累计通过校验的合法行数
+     *
+     * @return 合法行数
+     */
+    public long getValidRowCount() {
+        return validRowCount;
+    }
+
+    /**
+     * 获取累计校验失败的物理错误行数（长整型）
+     *
+     * @return 物理错误行数
+     */
+    public long getErrorRowCountLong() {
+        return errorRowCountLong;
+    }
+
+    /**
+     * 是否因取消探针或线程中断终止读取
+     *
+     * @return true 若已取消
+     */
+    public boolean isCancelled() {
+        return cancelled;
     }
 
     /**
@@ -471,6 +677,206 @@ public class BatchValidationListener<T> extends AnalysisEventListener<T> {
                 log.warn("未能初始化默认 Validator，JSR-303 行级校验将降级跳过: {}", ex.getMessage());
                 return null;
             }
+        }
+    }
+
+    /**
+     * 流式行级校验监听器 Fluent 构建器
+     * <p>
+     * 统一配置无侵入 1-based 物理行号回调（{@code rowDataConsumer}）、O(batchSize) 流式错误消费（{@code streamingErrorConsumer}）、
+     * 节流读取进度快照（{@code progressConsumer}）与实时取消探针（{@code cancelledChecker}）。
+     * </p>
+     *
+     * @param <T> 数据实体泛型
+     * @author Ateng
+     * @since 2026-12-14
+     */
+    public static final class Builder<T> {
+
+        private final Class<T> targetClass;
+        private int batchSize = DEFAULT_BATCH_SIZE;
+        private int maxErrorRows = DEFAULT_MAX_ERROR_ROWS;
+        private boolean maxErrorRowsExplicitlySet = false;
+        private boolean unlimitedErrorRows = false;
+        private int maxSyncRows = 0;
+        private boolean failFast = false;
+        private HeaderValidationStrategy headerStrategy = HeaderValidationStrategy.DISABLED;
+        private Consumer<List<T>> dataConsumer;
+        private Consumer<List<ExcelRowData<T>>> rowDataConsumer;
+        private Consumer<List<ExcelErrorRow>> errorConsumer;
+        private Consumer<List<ExcelErrorRow>> streamingErrorConsumer;
+        private int errorBatchSize = 0;
+        private Consumer<ExcelReadProgress> progressConsumer;
+        private int progressInterval = 0;
+        private BooleanSupplier cancelledChecker;
+        private Validator validator;
+
+        private Builder(Class<T> targetClass) {
+            Assert.notNull(targetClass, "targetClass 读取目标实体类型不可为空");
+            this.targetClass = targetClass;
+        }
+
+        /**
+         * 设置合法数据分批消费大小（必须大于 0，默认 1000）
+         */
+        public Builder<T> batchSize(int batchSize) {
+            Assert.isTrue(batchSize > 0, "batchSize 必须大于 0");
+            this.batchSize = batchSize;
+            return this;
+        }
+
+        /**
+         * 设置最大允许错误行数熔断阈值（必须大于 0；如需关闭熔断请调用 {@link #unlimitedErrorRows()}）
+         */
+        public Builder<T> maxErrorRows(int maxErrorRows) {
+            Assert.isTrue(maxErrorRows > 0, "maxErrorRows 必须大于 0；如需关闭错误行数熔断请调用 unlimitedErrorRows()");
+            this.maxErrorRows = maxErrorRows;
+            this.maxErrorRowsExplicitlySet = true;
+            this.unlimitedErrorRows = false;
+            return this;
+        }
+
+        /**
+         * 显式关闭错误行数熔断限制（适用于配合 {@link #streamingErrorConsumer(Consumer)} 全量流式落盘纠错文件的场景）
+         */
+        public Builder<T> unlimitedErrorRows() {
+            this.unlimitedErrorRows = true;
+            return this;
+        }
+
+        /**
+         * 设置同步全量聚合模式的最大允许读取行数上限（<= 0 表示不限制，仅在未设置流式消费回调时生效）
+         */
+        public Builder<T> maxSyncRows(int maxSyncRows) {
+            this.maxSyncRows = Math.max(0, maxSyncRows);
+            return this;
+        }
+
+        /**
+         * 设置是否遇到首个校验错误立即抛出 {@link ExcelValidationException}
+         */
+        public Builder<T> failFast(boolean failFast) {
+            this.failFast = failFast;
+            return this;
+        }
+
+        /**
+         * 设置前置表头契约校验策略
+         */
+        public Builder<T> headerStrategy(HeaderValidationStrategy headerStrategy) {
+            this.headerStrategy = (headerStrategy != null) ? headerStrategy : HeaderValidationStrategy.DISABLED;
+            return this;
+        }
+
+        /**
+         * 设置纯实体分批消费者（与 {@link #rowDataConsumer(Consumer)} 互斥）
+         */
+        public Builder<T> dataConsumer(Consumer<List<T>> dataConsumer) {
+            this.dataConsumer = dataConsumer;
+            return this;
+        }
+
+        /**
+         * 设置携带 1-based 物理行号的合法记录分批消费者（与 {@link #dataConsumer(Consumer)} 互斥，无需 DTO 实现 {@link ExcelRowAware}）
+         */
+        public Builder<T> rowDataConsumer(Consumer<List<ExcelRowData<T>>> rowDataConsumer) {
+            this.rowDataConsumer = rowDataConsumer;
+            return this;
+        }
+
+        /**
+         * 设置终态全量错误聚合消费者（仅在解析完结时一次性回调，与 {@link #streamingErrorConsumer(Consumer)} 互斥）
+         */
+        public Builder<T> errorConsumer(Consumer<List<ExcelErrorRow>> errorConsumer) {
+            this.errorConsumer = errorConsumer;
+            return this;
+        }
+
+        /**
+         * 设置 O(batchSize) 流式分批错误消费者（每累计满 {@link #errorBatchSize(int)} 个错误行立即回调并释放内存；
+         * 未显式调用 {@link #maxErrorRows(int)} 时默认不限错误行数）
+         */
+        public Builder<T> streamingErrorConsumer(Consumer<List<ExcelErrorRow>> streamingErrorConsumer) {
+            this.streamingErrorConsumer = streamingErrorConsumer;
+            return this;
+        }
+
+        /**
+         * 设置流式错误刷批大小（默认跟随 {@link #batchSize(int)}）
+         */
+        public Builder<T> errorBatchSize(int errorBatchSize) {
+            Assert.isTrue(errorBatchSize > 0, "errorBatchSize 必须大于 0");
+            this.errorBatchSize = errorBatchSize;
+            return this;
+        }
+
+        /**
+         * 设置读取进度快照监听器（默认按 {@link #batchSize(int)} 节流触发并在完结时兜底上报）
+         */
+        public Builder<T> progressConsumer(Consumer<ExcelReadProgress> progressConsumer) {
+            this.progressConsumer = progressConsumer;
+            return this;
+        }
+
+        /**
+         * 设置读取进度回调的行数间隔（默认跟随 {@link #batchSize(int)}）
+         */
+        public Builder<T> progressInterval(int progressInterval) {
+            Assert.isTrue(progressInterval > 0, "progressInterval 必须大于 0");
+            this.progressInterval = progressInterval;
+            return this;
+        }
+
+        /**
+         * 设置外部取消探针（同步联动 {@link Thread#isInterrupted()}；触发取消时立即中断读取并抛出 {@link ExcelCancelledException}）
+         */
+        public Builder<T> cancelledChecker(BooleanSupplier cancelledChecker) {
+            this.cancelledChecker = cancelledChecker;
+            return this;
+        }
+
+        /**
+         * 设置自定义 Jakarta {@link Validator}
+         */
+        public Builder<T> validator(Validator validator) {
+            this.validator = validator;
+            return this;
+        }
+
+        /**
+         * 构建流式行级校验监听器实例
+         *
+         * @return {@link BatchValidationListener}
+         */
+        public BatchValidationListener<T> build() {
+            Assert.state(!(dataConsumer != null && rowDataConsumer != null),
+                    "dataConsumer 与 rowDataConsumer 互斥，不可同时配置");
+            Assert.state(!(errorConsumer != null && streamingErrorConsumer != null),
+                    "errorConsumer 与 streamingErrorConsumer 互斥，不可同时配置");
+
+            boolean effectiveUnlimited = this.unlimitedErrorRows
+                    || (this.streamingErrorConsumer != null && !this.maxErrorRowsExplicitlySet);
+            int effectiveErrorBatchSize = (this.errorBatchSize > 0) ? this.errorBatchSize : this.batchSize;
+            int effectiveProgressInterval = (this.progressInterval > 0) ? this.progressInterval : this.batchSize;
+
+            return new BatchValidationListener<>(
+                    targetClass,
+                    batchSize,
+                    failFast,
+                    maxErrorRows,
+                    effectiveUnlimited,
+                    maxSyncRows,
+                    headerStrategy,
+                    dataConsumer,
+                    rowDataConsumer,
+                    errorConsumer,
+                    streamingErrorConsumer,
+                    effectiveErrorBatchSize,
+                    progressConsumer,
+                    effectiveProgressInterval,
+                    cancelledChecker,
+                    validator
+            );
         }
     }
 }

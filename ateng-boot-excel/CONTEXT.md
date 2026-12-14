@@ -5,7 +5,7 @@
 ## Language
 
 **ExcelUtil**:
-开箱即用的静态统一门面，封装基于 Apache Fesod 的极简操作接口，支持同步集合流式读取、行级校验监听导入、普通列表/VO 导出、无实体动态导出（`exportDynamic`）、复杂报表模板填充（`fill`）、防呆模板下载（`exportTemplate`）与错误标红批注反馈文件生成（`exportErrorFeedback`）。
+开箱即用的静态统一门面，封装基于 Apache Fesod 的极简操作接口，支持同步集合流式读取、行级校验监听导入（含 `readBatchRowsWithValidation` 携带 1-based 物理行号流式回调、进度与取消探针）、普通列表/VO 导出、无实体动态导出（`exportDynamic`）、复杂报表模板填充（`fill`）、防呆模板下载（`exportTemplate`）、流式差错隔离写入（`streamingFailedRows`）与错误标红批注反馈文件生成（`exportErrorFeedback`）。
 _Avoid_: FesodUtil, EasyExcelUtil, ExcelHelper, OfficeManager
 
 **ExcelBuilder**:
@@ -17,11 +17,11 @@ _Avoid_: MultiSheetHelper, WorkbookBuilder, ExcelSession
 _Avoid_: DesensitizeInterceptor, MaskCellHandler, ExcelMaskProcessor
 
 **BatchValidationListener**:
-行级 JSR-303 数据校验读取监听器，继承 Fesod 原生 `AnalysisEventListener`，基于 Fesod 原生 0-based `readRowHolder().getRowIndex() + 1` 直接对齐真实 1-based Excel 物理行号（天然兼容跳过空行与多级表头），在通过格式校验时同步保留有效行物理行号视图（`getValidRowRecords()`）并支持为实现 `ExcelRowAware` 的模型自动回填 `rowIndex`；支持快速失败（`ExcelValidationException`）、全量错误聚合（`ExcelReadResult`）及全量聚合模式下的同步行数安全上限（`maxSyncRows`）前置熔断防卫。
+行级 JSR-303 数据校验读取监听器，继承 Fesod 原生 `AnalysisEventListener`，提供 Fluent 构建器 `BatchValidationListener.builder(Class<T>)`，基于 Fesod 原生 0-based `readRowHolder().getRowIndex() + 1` 直接对齐真实 1-based Excel 物理行号（天然兼容跳过空行与多级表头），支持同步聚合模式及大数据集流式分批回调（含纯实体消费 `dataConsumer` 与无侵入 1-based 物理行号视图消费 `rowDataConsumer`）、`O(batchSize)` 流式错误消费（`streamingErrorConsumer`，未显式设限时默认不限错误行数）、`ExcelReadProgress` 节流进度回调与外部取消探针/线程中断即时终止（抛出 `ExcelCancelledException`），同时支持快速失败（`ExcelValidationException`）、全量错误聚合（`ExcelReadResult`）、`ExcelRowAware` 回填与同步行数安全上限（`maxSyncRows`）前置熔断防卫。
 _Avoid_: ValidateListener, ExcelImportListener, ValidationProcessor
 
 **ExcelFeedbackUtil**:
-校验失败单元格标红与批注回写工具，利用 POI 样式引擎通过工作簿级 `CellStyle` 克隆缓存无损继承原单元格的数字/日期格式与字体边框，将校验失败的单元格背景填充为柔和浅红（`IndexedColors.ROSE`），并挂载包含具体失败原因的悬浮批注（`Comment`），输出业务人员可直接修正并重新上传的“错题集”反馈文件。
+校验失败单元格标红与批注回写工具，面向小文件原工作簿改写场景利用 POI 样式引擎通过工作簿级 `CellStyle` 克隆缓存无损继承原单元格的数字/日期格式与字体边框，支持按 `sheetIndex` 指定目标工作表将校验失败的单元格背景填充为柔和浅红（`IndexedColors.ROSE`）并挂载包含具体失败原因的悬浮批注（`Comment`），输出业务人员可直接修正并重新上传的“错题集”反馈文件；万级以上大数据集改用抗 OOM 的 `StreamingFailSplitWriter`。
 _Avoid_: ErrorCellMarker, AnnotationWriter, ErrorFeedbackWriter
 
 **DropdownSheetWriteHandler**:
@@ -69,7 +69,7 @@ _Avoid_: ExportTaskManager, AsyncTaskQueue, BackgroundExcelWorker
 _Avoid_: ErrorSplitter, FailedRowDumper, ErrorSubsetExporter
 
 **FailSplitRowWriteHandler**:
-差错数据隔离导出行级样式拦截器，配合 `exportFailedRows` 通过工作簿级 `CellStyle` 克隆缓存无损保留原单元格数据格式并将失败数据行的单元格背景标色为警示浅粉红，提高校验未通过记录的可视化辨识度。
+差错数据隔离导出行级样式拦截器，支持全量（`exportFailedRows`）与批感知流式刷新（`StreamingFailSplitWriter` 每次写入前绑定批上下文并在批后清理释放内存）双模式，自动在实体列末尾追加【失败原因】列（流式模式下支持可选追加【原始行号】列），通过工作簿级 `CellStyle` 克隆缓存无损保留原单元格数据格式并将出错单元格背景标色为警示浅粉红，按需受控挂载或关闭悬浮批注以规避 SXSSF 批注堆溢出。
 _Avoid_: ErrorRowHighlighter, FailedRowStyler
 
 **SmartImageConverter**:
@@ -85,8 +85,12 @@ _Avoid_: WatermarkHelper, SheetStampUtil
 _Avoid_: BackgroundWatermarkHelper, ExcelWatermarkFilter, AntiphotoStamp
 
 **StreamingPageExportTemplate**:
-流式大数据分页导出执行模板，解耦内存爆炸风险，基于 `ReentrantLock` 保障虚拟线程友好（防 Carrier Pinning）的并发写入安全，按步长分页拉取数据并实时刷入 Fesod 工作簿流，支持在行数达到单工作表上限时自动无缝跨 Sheet 轮转、导出进度实时回调以及整工作簿 AES-256 加密封包。
+流式大数据分页导出执行模板，解耦内存爆炸风险，基于 `ReentrantLock` 保障虚拟线程友好（防 Carrier Pinning）的并发写入安全，按步长分页拉取数据并实时刷入 Fesod 工作簿流，支持在行数达到单工作表上限时自动无缝跨 Sheet 轮转、导出进度实时回调、批间取消探针（`cancelledChecker` 与线程中断联动，命中即刻停写清理并抛出 `ExcelCancelledException`）以及整工作簿 AES-256 加密封包。
 _Avoid_: CursorExcelExporter, ChunkExportHelper, BigDataExporter
+
+**StreamingFailSplitWriter**:
+面向大数据集的抗 OOM 流式差错隔离写入器，支持 `OutputStream` 与懒初始化 `Supplier<OutputStream>`（0 错误默认不写空文件，可选 `writeHeaderWhenEmpty`），支持分批追加失败行与【失败原因】列（可选末尾追加【原始行号】列）、出错单元格浅粉红标红、默认关闭 SXSSF 悬浮批注防堆溢出（可按需开启或限行）、`maxPreviewErrors`（剥离 `rowData` 的轻量内存预览）与 `maxWriteRows` 双正交上限保护、跨 Sheet 轮转及可选整工作簿 AES-256 加密。
+_Avoid_: StreamErrorExporter, BatchFailWriter, BigErrorExcelWriter
 
 **RedisAsyncExportTaskService**:
 基于分布式 Redis 的集中式异步导出任务中心实现，支持任务元数据管理、状态机流转与执行进度跨多实例协同轮询，具备 TTL 自动延期、心跳续期、租约超时自愈以及基于过期索引的分布式存储文件（`ExportFileStorage`）对称回收能力。
@@ -127,6 +131,14 @@ _Avoid_: MultiSheetData, MultiSheetResponse
 **ExcelValidationException**:
 Excel 数据校验与业务契约失配语义化异常，继承自框架统一业务异常体系，用于在快速失败模式或工作簿加密访问密码校验失败时向外抛出。
 _Avoid_: SheetValidationException, ExcelBizException
+
+**ExcelCancelledException**:
+Excel 流式导出与导入命中外部取消探针或线程中断时抛出的统一受控领域异常，继承 `BusinessException`（409 CONFLICT），携带取消操作类型（`Operation.EXPORT` / `IMPORT`）与取消前已处理行数。
+_Avoid_: ExportAbortException, ImportStoppedException, CancelExcelException
+
+**ExcelReadProgress**:
+流式导入解析进度不可变快照 Record，封装已解析总行数、合法行数、失败行数及工作表估算总行数，默认按批次步长节流上报并在完结时兜底回调。
+_Avoid_: ImportProgressInfo, ReadProgressDTO, ParseStats
 
 **ExcelHeaderValidationException**:
 导入表头契约不满足时抛出的专用强类型异常，继承自 `ExcelValidationException`，携带生效策略、期望表头清单、实际提取表头清单及缺失或冗余的列名列表。

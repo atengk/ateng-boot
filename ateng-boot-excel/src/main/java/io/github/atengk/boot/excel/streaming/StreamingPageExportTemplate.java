@@ -3,20 +3,15 @@ package io.github.atengk.boot.excel.streaming;
 import io.github.atengk.boot.core.code.CommonResultCode;
 import io.github.atengk.boot.core.exception.BusinessException;
 import io.github.atengk.boot.core.model.PageResult;
-import io.github.atengk.boot.excel.annotation.ExcelTheme;
 import io.github.atengk.boot.excel.async.AsyncExportTaskService;
-import io.github.atengk.boot.excel.converter.EnumMappingCache;
-import io.github.atengk.boot.excel.converter.ExcelEnumConverter;
 import io.github.atengk.boot.excel.converter.SmartImageConverter;
 import io.github.atengk.boot.excel.enums.ExcelThemeEnum;
+import io.github.atengk.boot.excel.exception.ExcelCancelledException;
 import io.github.atengk.boot.excel.handler.*;
-import io.github.atengk.boot.excel.properties.ExcelStyleProperties;
 import io.github.atengk.boot.excel.util.ExcelSecurityUtil;
 import io.github.atengk.boot.excel.util.ExcelUtil;
 import org.apache.fesod.sheet.ExcelWriter;
 import org.apache.fesod.sheet.FesodSheet;
-import org.apache.fesod.sheet.enums.CellDataTypeEnum;
-import org.apache.fesod.sheet.metadata.AbstractParameterBuilder;
 import org.apache.fesod.sheet.write.builder.ExcelWriterBuilder;
 import org.apache.fesod.sheet.write.builder.ExcelWriterSheetBuilder;
 import org.apache.fesod.sheet.write.metadata.WriteSheet;
@@ -30,10 +25,10 @@ import java.util.Collection;
 import java.util.Collections;
 import java.util.List;
 import java.util.Locale;
-import java.util.Set;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.BiConsumer;
 import java.util.function.BiFunction;
+import java.util.function.BooleanSupplier;
 import java.util.function.Function;
 import java.util.function.IntConsumer;
 
@@ -90,8 +85,10 @@ public class StreamingPageExportTemplate<T> implements AutoCloseable, Closeable 
     private volatile boolean firstSheetInitialized = false;
     private volatile boolean finished = false;
     private volatile boolean hasWriteFailure = false;
+    private volatile boolean cancelled = false;
 
-    // 进度回调与整工作簿 AES-256 加密状态
+    // 进度回调、取消探针与整工作簿 AES-256 加密状态
+    private BooleanSupplier cancelledChecker;
     private IntConsumer progressConsumer;
     private BiConsumer<Integer, Long> detailedProgressConsumer;
     private AsyncExportTaskService boundTaskService;
@@ -366,6 +363,21 @@ public class StreamingPageExportTemplate<T> implements AutoCloseable, Closeable 
         return this;
     }
 
+    /**
+     * 注册外部取消探针，在每轮分页/游标拉取前后及批次写入前检测任务是否已取消
+     * <p>
+     * 除外部探针外，模板默认同步响应 {@link Thread#isInterrupted()} 中断信号；
+     * 一旦命中取消将立即终止查库与写盘并抛出 {@link ExcelCancelledException}，同时跳过空表初始化、AES 加密封包与 100% 进度回调。
+     * </p>
+     *
+     * @param cancelledChecker 取消状态探针（返回 {@code true} 表示任务已取消；为 {@code null} 时仅响应线程中断）
+     * @return 当前模板实例
+     */
+    public StreamingPageExportTemplate<T> cancelledChecker(BooleanSupplier cancelledChecker) {
+        this.cancelledChecker = cancelledChecker;
+        return this;
+    }
+
     // ==================== 核心写入与流式导出契约 ====================
 
     /**
@@ -379,6 +391,7 @@ public class StreamingPageExportTemplate<T> implements AutoCloseable, Closeable 
             if (finished) {
                 throw new IllegalStateException("StreamingPageExportTemplate 已关闭，无法继续写入数据");
             }
+            checkCancelled();
             try {
                 ensureFirstSheetCreated();
                 if (batch == null || batch.isEmpty()) {
@@ -389,6 +402,7 @@ public class StreamingPageExportTemplate<T> implements AutoCloseable, Closeable 
                 int batchOffset = 0;
 
                 while (remainingInBatch > 0) {
+                    checkCancelled();
                     long capacityInCurrentSheet = maxRowsPerSheet - currentSheetRowCount;
                     if (capacityInCurrentSheet <= 0) {
                         // 当前工作表已满，触发自动分割切入下一个 Sheet
@@ -426,28 +440,37 @@ public class StreamingPageExportTemplate<T> implements AutoCloseable, Closeable 
      */
     public long exportByPage(Function<Integer, PageResult<T>> pageLoader) {
         Assert.notNull(pageLoader, "pageLoader 分页查询函数不可为空");
-        int currentPage = 1;
-        while (true) {
-            PageResult<T> pageResult = pageLoader.apply(currentPage);
-            if (pageResult != null && pageResult.getTotal() > this.expectedTotalRows) {
-                this.expectedTotalRows = pageResult.getTotal();
-            }
-            if (pageResult == null || pageResult.getRecords() == null || pageResult.getRecords().isEmpty()) {
-                ensureFirstSheetCreated();
-                break;
-            }
+        try {
+            int currentPage = 1;
+            while (true) {
+                checkCancelled();
+                PageResult<T> pageResult = pageLoader.apply(currentPage);
+                checkCancelled();
+                if (pageResult != null && pageResult.getTotal() > this.expectedTotalRows) {
+                    this.expectedTotalRows = pageResult.getTotal();
+                }
+                if (pageResult == null || pageResult.getRecords() == null || pageResult.getRecords().isEmpty()) {
+                    ensureFirstSheetCreated();
+                    break;
+                }
 
-            List<T> records = pageResult.getRecords();
-            writeBatch(records);
+                List<T> records = pageResult.getRecords();
+                writeBatch(records);
 
-            // 若本页记录数小于页大小，或者已达到总数统计，则代表全部数据已读取完毕
-            if (records.size() < pageResult.getSize() || (pageResult.getTotal() > 0 && totalExportedCount >= pageResult.getTotal())) {
-                break;
+                // 若本页记录数小于页大小，或者已达到总数统计，则代表全部数据已读取完毕
+                if (records.size() < pageResult.getSize() || (pageResult.getTotal() > 0 && totalExportedCount >= pageResult.getTotal())) {
+                    break;
+                }
+                currentPage++;
             }
-            currentPage++;
+            finish();
+            return totalExportedCount;
+        } catch (ExcelCancelledException ex) {
+            this.cancelled = true;
+            this.hasWriteFailure = true;
+            finish();
+            throw ex;
         }
-        finish();
-        return totalExportedCount;
     }
 
     /**
@@ -460,23 +483,32 @@ public class StreamingPageExportTemplate<T> implements AutoCloseable, Closeable 
     public long exportByPage(int pageSize, Function<Integer, List<T>> pageLoader) {
         Assert.isTrue(pageSize > 0, "pageSize 必须大于 0");
         Assert.notNull(pageLoader, "pageLoader 分页查询函数不可为空");
-        int currentPage = 1;
-        while (true) {
-            List<T> records = pageLoader.apply(currentPage);
-            if (records == null || records.isEmpty()) {
-                ensureFirstSheetCreated();
-                break;
-            }
+        try {
+            int currentPage = 1;
+            while (true) {
+                checkCancelled();
+                List<T> records = pageLoader.apply(currentPage);
+                checkCancelled();
+                if (records == null || records.isEmpty()) {
+                    ensureFirstSheetCreated();
+                    break;
+                }
 
-            writeBatch(records);
+                writeBatch(records);
 
-            if (records.size() < pageSize) {
-                break;
+                if (records.size() < pageSize) {
+                    break;
+                }
+                currentPage++;
             }
-            currentPage++;
+            finish();
+            return totalExportedCount;
+        } catch (ExcelCancelledException ex) {
+            this.cancelled = true;
+            this.hasWriteFailure = true;
+            finish();
+            throw ex;
         }
-        finish();
-        return totalExportedCount;
     }
 
     /**
@@ -498,25 +530,34 @@ public class StreamingPageExportTemplate<T> implements AutoCloseable, Closeable 
         Assert.notNull(cursorLoader, "cursorLoader 游标拉取函数不可为空");
         Assert.notNull(cursorExtractor, "cursorExtractor 游标提取器不可为空");
 
-        K currentCursor = initialCursor;
-        while (true) {
-            List<T> records = cursorLoader.apply(currentCursor, pageSize);
-            if (records == null || records.isEmpty()) {
-                ensureFirstSheetCreated();
-                break;
+        try {
+            K currentCursor = initialCursor;
+            while (true) {
+                checkCancelled();
+                List<T> records = cursorLoader.apply(currentCursor, pageSize);
+                checkCancelled();
+                if (records == null || records.isEmpty()) {
+                    ensureFirstSheetCreated();
+                    break;
+                }
+
+                writeBatch(records);
+
+                T lastRecord = records.get(records.size() - 1);
+                currentCursor = cursorExtractor.apply(lastRecord);
+
+                if (records.size() < pageSize) {
+                    break;
+                }
             }
-
-            writeBatch(records);
-
-            T lastRecord = records.get(records.size() - 1);
-            currentCursor = cursorExtractor.apply(lastRecord);
-
-            if (records.size() < pageSize) {
-                break;
-            }
+            finish();
+            return totalExportedCount;
+        } catch (ExcelCancelledException ex) {
+            this.cancelled = true;
+            this.hasWriteFailure = true;
+            finish();
+            throw ex;
         }
-        finish();
-        return totalExportedCount;
     }
 
     /**
@@ -527,15 +568,16 @@ public class StreamingPageExportTemplate<T> implements AutoCloseable, Closeable 
         try {
             if (!finished) {
                 try {
-                    if (!hasWriteFailure) {
+                    boolean aborted = hasWriteFailure || cancelled;
+                    if (!aborted) {
                         ensureFirstSheetCreated();
                     }
                     ExcelSecurityUtil.finishWriterWithOptionalEncryption(
                             this.excelWriter,
                             this.tempPlainBuffer,
-                            this.hasWriteFailure,
+                            aborted,
                             "流式导出刷盘或加密失败");
-                    if (!hasWriteFailure) {
+                    if (!aborted) {
                         notifyCompletionProgress();
                     }
                 } finally {
@@ -591,7 +633,7 @@ public class StreamingPageExportTemplate<T> implements AutoCloseable, Closeable 
                     writerBuilder.includeColumnFieldNames(projectedColumns);
                     writerBuilder.orderByIncludeColumn(true);
                 }
-                registerEnumConverters(writerBuilder, headClass);
+                StreamingWriteSupport.registerEnumConverters(writerBuilder, headClass);
 
                 this.excelWriter = writerBuilder.build();
 
@@ -609,6 +651,14 @@ public class StreamingPageExportTemplate<T> implements AutoCloseable, Closeable 
                 this.firstSheetInitialized = true;
             } catch (Throwable t) {
                 hasWriteFailure = true;
+                if (this.excelWriter != null) {
+                    try {
+                        this.excelWriter.finish();
+                    } catch (Exception ignored) {
+                    } finally {
+                        this.excelWriter = null;
+                    }
+                }
                 cleanupTempPlainResources();
                 throw ExcelSecurityUtil.translateWriteException(t, "初始化流式 Excel 写入引擎失败");
             }
@@ -616,6 +666,18 @@ public class StreamingPageExportTemplate<T> implements AutoCloseable, Closeable 
             if (writeLock.isHeldByCurrentThread()) {
                 writeLock.unlock();
             }
+        }
+    }
+
+    private void checkCancelled() {
+        if (this.cancelled) {
+            throw new ExcelCancelledException(ExcelCancelledException.Operation.EXPORT, this.totalExportedCount);
+        }
+        if ((this.cancelledChecker != null && this.cancelledChecker.getAsBoolean())
+                || Thread.currentThread().isInterrupted()) {
+            this.cancelled = true;
+            this.hasWriteFailure = true;
+            throw new ExcelCancelledException(ExcelCancelledException.Operation.EXPORT, this.totalExportedCount);
         }
     }
 
@@ -690,93 +752,25 @@ public class StreamingPageExportTemplate<T> implements AutoCloseable, Closeable 
             sheetConfigurator.accept(sheetBuilder, headClass);
         }
         sheetBuilder.registerWriteHandler(new DropdownSheetWriteHandler(headClass));
-        registerEnumConverters(sheetBuilder, headClass);
+        StreamingWriteSupport.registerEnumConverters(sheetBuilder, headClass);
 
         if ((this.watermarkText != null && !this.watermarkText.isBlank()) || (this.protectionPassword != null && !this.protectionPassword.isBlank())) {
             sheetBuilder.registerWriteHandler(new WatermarkSheetWriteHandler(this.watermarkText, this.protectionPassword));
         }
 
-        applyStyle(sheetBuilder, headClass);
+        StreamingWriteSupport.applyStyle(
+                sheetBuilder,
+                headClass,
+                new StreamingWriteSupport.StyleOptions(
+                        styleDisabled,
+                        theme,
+                        zebraStripe,
+                        autoColumnWidth,
+                        minColumnWidth,
+                        maxColumnWidth,
+                        fontName));
         if (ColumnLockSheetWriteHandler.hasColumnLock(headClass)) {
             sheetBuilder.registerWriteHandler(new ColumnLockSheetWriteHandler(headClass, this.protectionPassword));
-        }
-    }
-
-    private void applyStyle(ExcelWriterSheetBuilder sheetBuilder, Class<?> targetClass) {
-        if (styleDisabled) {
-            return;
-        }
-
-        ExcelStyleProperties styleProps = ExcelUtil.getStyleProperties();
-        ExcelTheme annotation = (targetClass != null) ? targetClass.getAnnotation(ExcelTheme.class) : null;
-
-        if (annotation != null && !annotation.enabled() && this.theme == null) {
-            return;
-        }
-        if (annotation == null && !styleProps.isEnabled() && this.theme == null) {
-            return;
-        }
-
-        ExcelThemeEnum finalTheme;
-        if (this.theme != null) {
-            finalTheme = this.theme;
-        } else if (annotation != null) {
-            if (!annotation.value().isBlank()) {
-                finalTheme = ExcelThemeEnum.fromName(annotation.value());
-            } else {
-                finalTheme = annotation.theme();
-            }
-        } else {
-            finalTheme = ExcelThemeEnum.fromName(styleProps.getTheme());
-        }
-
-        boolean finalZebra;
-        if (this.zebraStripe != null) {
-            finalZebra = this.zebraStripe;
-        } else if (annotation != null) {
-            finalZebra = annotation.zebraStripe();
-        } else {
-            finalZebra = styleProps.isZebraStripe();
-        }
-
-        String finalFont;
-        if (this.fontName != null && !this.fontName.isBlank()) {
-            finalFont = this.fontName;
-        } else if (annotation != null && !annotation.fontName().isBlank()) {
-            finalFont = annotation.fontName();
-        } else {
-            finalFont = styleProps.getFontName();
-        }
-
-        sheetBuilder.registerWriteHandler(new ExcelThemeWriteHandler(finalTheme, finalZebra, finalFont));
-
-        boolean finalAutoWidth;
-        if (this.autoColumnWidth != null) {
-            finalAutoWidth = this.autoColumnWidth;
-        } else if (annotation != null) {
-            finalAutoWidth = annotation.autoColumnWidth();
-        } else {
-            finalAutoWidth = styleProps.isAutoColumnWidth();
-        }
-
-        if (finalAutoWidth) {
-            int finalMin = (this.minColumnWidth != null) ? this.minColumnWidth
-                    : ((annotation != null && annotation.minColumnWidth() > 0) ? annotation.minColumnWidth() : styleProps.getMinColumnWidth());
-            int finalMax = (this.maxColumnWidth != null) ? this.maxColumnWidth
-                    : ((annotation != null && annotation.maxColumnWidth() > 0) ? annotation.maxColumnWidth() : styleProps.getMaxColumnWidth());
-            int padding = (styleProps.getPaddingColumnWidth() > 0) ? styleProps.getPaddingColumnWidth() : SmartAutoColumnWidthWriteHandler.DEFAULT_PADDING;
-            sheetBuilder.registerWriteHandler(new SmartAutoColumnWidthWriteHandler(finalMin, finalMax, padding));
-        }
-    }
-
-    private static void registerEnumConverters(AbstractParameterBuilder<?, ?> builder, Class<?> targetClass) {
-        if (builder == null || targetClass == null) {
-            return;
-        }
-        Set<Class<?>> enumClasses = EnumMappingCache.getEntityEnumClasses(targetClass);
-        for (Class<?> enumClass : enumClasses) {
-            builder.registerConverter(new ExcelEnumConverter(enumClass, null, null));
-            builder.registerConverter(new ExcelEnumConverter(enumClass, null, CellDataTypeEnum.STRING));
         }
     }
 
@@ -807,5 +801,14 @@ public class StreamingPageExportTemplate<T> implements AutoCloseable, Closeable 
      */
     public long getCurrentSheetRowCount() {
         return currentSheetRowCount;
+    }
+
+    /**
+     * 判断当前流式导出任务是否已命中取消信号而终止
+     *
+     * @return true 若因取消探针或线程中断终止
+     */
+    public boolean isCancelled() {
+        return cancelled;
     }
 }

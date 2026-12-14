@@ -8,6 +8,7 @@ import io.github.atengk.boot.excel.async.ExportTaskStatus;
 import io.github.atengk.boot.excel.builder.ExcelBuilder;
 import io.github.atengk.boot.excel.enums.ExcelThemeEnum;
 import io.github.atengk.boot.excel.enums.HeaderValidationStrategy;
+import io.github.atengk.boot.excel.handler.FailSplitRowWriteHandler;
 import io.github.atengk.boot.excel.model.ExcelMultiSheetResult;
 import io.github.atengk.boot.excel.model.ExcelReadResult;
 import io.github.atengk.boot.excel.util.ExcelSecurityUtil;
@@ -699,6 +700,125 @@ class SampleExcelIntegrationTest {
             assertThat(row5Phone.getCellComment().getString().getString()).contains("手机号与前序有效行重复");
             assertThat(sheet.getRow(4).getCell(0).getCellComment()).isNull();
         }
+    }
+
+    @Test
+    @DisplayName("入职防呆端点 9 & 10：流式物理行号、进度、取消探针与抗 OOM 流式差错隔离导出闭环")
+    void testOnboarding_StreamingRowsProgressCancelAndFailSplitExport() throws Exception {
+        // 复用与端点 7C 一致的多形态数据：物理第2行合规(张三)、第3行空行、第4行JSR-303失败(姓名空)、第5行与第2行手机号重复
+        List<OnboardingImportVO> seedRows = List.of(
+                new OnboardingImportVO("张三", "13800138000", "zhangsan@example.com",
+                        SampleGenderEnum.MALE, "研发部", "1", new java.math.BigDecimal("18000.00"), java.time.LocalDate.of(2026, 11, 1)),
+                new OnboardingImportVO("待清空占位", "13600136000", "blank@example.com",
+                        SampleGenderEnum.MALE, "研发部", "1", new java.math.BigDecimal("10000.00"), java.time.LocalDate.of(2026, 11, 2)),
+                new OnboardingImportVO("", "13900139000", "invalid@example.com",
+                        SampleGenderEnum.FEMALE, "市场部", "2", new java.math.BigDecimal("15000.00"), java.time.LocalDate.of(2026, 11, 5)),
+                new OnboardingImportVO("王五", "13800138000", "wangwu@example.com",
+                        SampleGenderEnum.MALE, "财务部", "1", new java.math.BigDecimal("16000.00"), java.time.LocalDate.of(2026, 11, 10))
+        );
+        ByteArrayOutputStream seedOut = new ByteArrayOutputStream();
+        ExcelUtil.export(seedOut, seedRows, OnboardingImportVO.class);
+
+        byte[] mixedBytes;
+        try (Workbook wb = WorkbookFactory.create(new ByteArrayInputStream(seedOut.toByteArray()));
+             ByteArrayOutputStream out = new ByteArrayOutputStream()) {
+            Sheet sheet = wb.getSheetAt(0);
+            Row blankRow = sheet.getRow(2);
+            if (blankRow != null) {
+                sheet.removeRow(blankRow);
+            }
+            wb.write(out);
+            mixedBytes = out.toByteArray();
+        }
+        MockMultipartFile mixedFile = new MockMultipartFile(
+                "file", "streaming-mixed.xlsx",
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                mixedBytes
+        );
+
+        // 1. 测试 /import-streaming-rows：物理行号、进度快照、预览样本剥离 rowData
+        MvcResult streamRes = mockMvc.perform(multipart("/sample/excel/onboarding/import-streaming-rows")
+                        .file(mixedFile)
+                        .param("batchSize", "1")
+                        .param("maxPreviewErrors", "1")
+                        .param("progressInterval", "1"))
+                .andExpect(status().isOk())
+                .andReturn();
+        JsonNode streamJson = objectMapper.readTree(streamRes.getResponse().getContentAsString(StandardCharsets.UTF_8));
+        assertThat(streamJson.get("code").asInt()).isEqualTo(200);
+        JsonNode dataNode = streamJson.get("data");
+        assertThat(dataNode.get("cancelled").asBoolean()).isFalse();
+        assertThat(dataNode.get("validRows").size()).isEqualTo(1);
+        assertThat(dataNode.get("validRows").get(0).get("rowIndex").asInt()).isEqualTo(2);
+        assertThat(dataNode.get("failedRows").asLong()).isEqualTo(2L);
+        assertThat(dataNode.get("hasFailFile").asBoolean()).isTrue();
+        assertThat(dataNode.get("previewErrors").size()).isEqualTo(1);
+        assertThat(dataNode.get("previewErrors").get(0).get("rowData").isNull()).isTrue();
+        assertThat(dataNode.get("progressSnapshots").size()).isEqualTo(3);
+
+        // 2. 测试 /import-streaming-rows 命中取消探针
+        MvcResult cancelRes = mockMvc.perform(multipart("/sample/excel/onboarding/import-streaming-rows")
+                        .file(mixedFile)
+                        .param("batchSize", "1")
+                        .param("cancelAtRow", "2"))
+                .andExpect(status().isOk())
+                .andReturn();
+        JsonNode cancelJson = objectMapper.readTree(cancelRes.getResponse().getContentAsString(StandardCharsets.UTF_8));
+        assertThat(cancelJson.get("data").get("cancelled").asBoolean()).isTrue();
+        assertThat(cancelJson.get("data").get("code").asInt()).isEqualTo(409);
+        assertThat(cancelJson.get("data").get("operation").asText()).isEqualTo("IMPORT");
+
+        // 3. 测试 /export-streaming-failed-rows：流式差错隔离 Excel 导出（末尾 原始行号 + 失败原因 + ROSE 标红）
+        MvcResult exportFailAsync = mockMvc.perform(multipart("/sample/excel/onboarding/export-streaming-failed-rows")
+                        .file(mixedFile)
+                        .param("batchSize", "1"))
+                .andExpect(request().asyncStarted())
+                .andReturn();
+        mockMvc.perform(asyncDispatch(exportFailAsync))
+                .andExpect(status().isOk())
+                .andExpect(header().exists("Content-Disposition"));
+
+        byte[] failBytes = exportFailAsync.getResponse().getContentAsByteArray();
+        saveTempExcel("onboarding-streaming-failed-rows.xlsx", failBytes);
+        try (Workbook wb = WorkbookFactory.create(new ByteArrayInputStream(failBytes))) {
+            Sheet sheet = wb.getSheet("纠错清单");
+            assertThat(sheet).isNotNull();
+            assertThat(sheet.getPhysicalNumberOfRows()).isEqualTo(3); // 表头 + 第4行姓名空 + 第5行手机号重复
+            Row head = sheet.getRow(0);
+            int lastCol = head.getLastCellNum() - 1;
+            assertThat(head.getCell(lastCol - 1).getStringCellValue()).isEqualTo(FailSplitRowWriteHandler.ROW_INDEX_COLUMN_TITLE);
+            assertThat(head.getCell(lastCol).getStringCellValue()).isEqualTo(FailSplitRowWriteHandler.ERROR_COLUMN_TITLE);
+
+            Row failRow1 = sheet.getRow(1);
+            assertThat((int) failRow1.getCell(lastCol - 1).getNumericCellValue()).isEqualTo(4);
+            assertThat(failRow1.getCell(0).getCellStyle().getFillForegroundColor())
+                    .isEqualTo(org.apache.poi.ss.usermodel.IndexedColors.ROSE.getIndex());
+            assertThat(failRow1.getCell(0).getCellComment()).isNull();
+
+            Row failRow2 = sheet.getRow(2);
+            assertThat((int) failRow2.getCell(lastCol - 1).getNumericCellValue()).isEqualTo(5);
+            assertThat(failRow2.getCell(1).getCellStyle().getFillForegroundColor())
+                    .isEqualTo(org.apache.poi.ss.usermodel.IndexedColors.ROSE.getIndex());
+            assertThat(failRow2.getCell(lastCol).getStringCellValue()).contains("手机号与前序有效行重复");
+        }
+    }
+
+    @Test
+    @DisplayName("流式分页端点 6：批间取消探针中断导出并返回 409 受控取消摘要")
+    void testOrderStreaming_ExportCancelDemo() throws Exception {
+        MvcResult res = mockMvc.perform(post("/sample/excel/streaming/export-cancel-demo")
+                        .param("totalRows", "300")
+                        .param("pageSize", "100")
+                        .param("cancelAfterPages", "1"))
+                .andExpect(status().isOk())
+                .andReturn();
+
+        JsonNode json = objectMapper.readTree(res.getResponse().getContentAsString(StandardCharsets.UTF_8));
+        assertThat(json.get("code").asInt()).isEqualTo(200);
+        assertThat(json.get("data").get("cancelled").asBoolean()).isTrue();
+        assertThat(json.get("data").get("code").asInt()).isEqualTo(409);
+        assertThat(json.get("data").get("operation").asText()).isEqualTo("EXPORT");
+        assertThat(json.get("data").get("processedRows").asLong()).isEqualTo(100L);
     }
 
     // ==========================================
