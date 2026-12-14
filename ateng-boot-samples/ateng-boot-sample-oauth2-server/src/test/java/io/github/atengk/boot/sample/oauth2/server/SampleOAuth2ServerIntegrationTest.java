@@ -204,7 +204,7 @@ class SampleOAuth2ServerIntegrationTest {
         assertThat(user1.getTenantScopeId()).isEqualTo(baseUrl);
         assertThat(user1.getEmail()).isEqualTo("linzhiqiu@ateng-corp.example");
         assertThat(user1.getEmailVerified()).isTrue();
-        assertThat(user1.getNickname()).isEqualTo("知秋");
+        assertThat(user1.getNickname()).isEqualTo("林知秋");
 
         String idToken1 = user1.getToken().getIdToken();
         String accessToken1 = user1.getToken().getAccessToken();
