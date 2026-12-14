@@ -58,6 +58,7 @@
         <module>ateng-boot-sample-webhook</module>
         <module>ateng-boot-sample-workflow</module>
         <module>ateng-boot-sample-audit-diff</module>
+        <module>ateng-boot-sample-oauth2-server</module>
     </modules>
 
     <properties>
