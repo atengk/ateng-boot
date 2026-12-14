@@ -701,4 +701,73 @@ class AtengSaTokenInterceptorTest {
             assertThat(io.github.atengk.boot.satoken.context.SaTokenRouteContextHolder.get()).isNull();
         }
     }
+
+    @Test
+    @DisplayName("测试 @Anonymous 协议/公开端点与多账号 login-type-routes + 自动路由正交共存，无未授权误切换")
+    void testAnonymousProtocolEndpointsCoexistOrthogonallyWithMultiAccountRouting() throws Exception {
+        SaTokenProperties props = new SaTokenProperties();
+        props.setPrimaryLoginType("admin");
+        props.getInterceptor().setCheckLogin(true);
+        props.getInterceptor().setAutoRouteAnnotationType(true);
+        props.getInterceptor().setLoginTypeRoutes(Map.of(
+                "admin", List.of("/admin/**"),
+                "member", List.of("/app/**")
+        ));
+
+        AtengSaTokenInterceptor multiAccountInterceptor = new AtengSaTokenInterceptor(props);
+        multiAccountInterceptor.isAnnotation(false);
+        multiAccountInterceptor.setWhitelist(List.of(
+                "/oauth2/token",
+                "/oauth2/userinfo",
+                "/oauth2/revoke",
+                "/admin/public/oauth-callback"
+        ));
+
+        io.github.atengk.boot.satoken.strategy.SaTokenAnnotationAutoRouteRegistrar.register();
+        try (MockedStatic<LoginHelper> loginHelperMock = mockStatic(LoginHelper.class)) {
+            loginHelperMock.when(() -> LoginHelper.checkLogin(anyString())).thenAnswer(inv -> null);
+            loginHelperMock.when(() -> LoginHelper.isLogin("member")).thenReturn(true);
+            loginHelperMock.when(() -> LoginHelper.getUserId("member")).thenReturn("member-user-1");
+            loginHelperMock.when(() -> LoginHelper.isLogin("admin")).thenReturn(false);
+
+            // 1. 即使工作线程预存了脏路由上下文，访问未命中 login-type-routes 的 @Anonymous 协议路径仍直接放行，
+            //    路由上下文与用户租户上下文保持干净 null，且不触发任何 checkLogin
+            io.github.atengk.boot.satoken.context.SaTokenRouteContextHolder.set("admin");
+            when(request.getRequestURI()).thenReturn("/oauth2/token");
+            assertThat(multiAccountInterceptor.preHandle(request, response, new Object())).isTrue();
+            loginHelperMock.verify(() -> LoginHelper.checkLogin(anyString()), never());
+            assertThat(io.github.atengk.boot.satoken.context.SaTokenRouteContextHolder.get()).isNull();
+            assertThat(UserContextHolder.get()).isNull();
+            assertThat(TenantContextHolder.getTenantId()).isNull();
+            assertThat(io.github.atengk.boot.satoken.strategy.SaTokenAnnotationAutoRouteRegistrar.resolveLoginType(null))
+                    .isEqualTo(StpUtil.TYPE);
+            multiAccountInterceptor.afterCompletion(request, response, new Object(), null);
+
+            // 2. 仅 member 已登录时访问归属 admin 路由域内的 @Anonymous 回调端点：跳过 checkLogin，锁定路由类型为 admin 且严禁串号注入 member
+            when(request.getRequestURI()).thenReturn("/admin/public/oauth-callback");
+            assertThat(multiAccountInterceptor.preHandle(request, response, new Object())).isTrue();
+            loginHelperMock.verify(() -> LoginHelper.checkLogin(anyString()), never());
+            assertThat(io.github.atengk.boot.satoken.context.SaTokenRouteContextHolder.get()).isEqualTo("admin");
+            assertThat(UserContextHolder.get()).isNull();
+            assertThat(TenantContextHolder.getTenantId()).isNull();
+            multiAccountInterceptor.afterCompletion(request, response, new Object(), null);
+            assertThat(io.github.atengk.boot.satoken.context.SaTokenRouteContextHolder.get()).isNull();
+
+            // 3. 常规非匿名路径仍严格按各自路由绑定校验目标体系 StpLogic
+            when(request.getRequestURI()).thenReturn("/admin/users");
+            assertThat(multiAccountInterceptor.preHandle(request, response, new Object())).isTrue();
+            loginHelperMock.verify(() -> LoginHelper.checkLogin("admin"));
+            assertThat(io.github.atengk.boot.satoken.context.SaTokenRouteContextHolder.get()).isEqualTo("admin");
+            multiAccountInterceptor.afterCompletion(request, response, new Object(), null);
+
+            when(request.getRequestURI()).thenReturn("/app/orders");
+            assertThat(multiAccountInterceptor.preHandle(request, response, new Object())).isTrue();
+            loginHelperMock.verify(() -> LoginHelper.checkLogin("member"));
+            assertThat(io.github.atengk.boot.satoken.context.SaTokenRouteContextHolder.get()).isEqualTo("member");
+            multiAccountInterceptor.afterCompletion(request, response, new Object(), null);
+        } finally {
+            io.github.atengk.boot.satoken.strategy.SaTokenAnnotationAutoRouteRegistrar.restoreDefaultsIfManaged();
+            LoginHelper.setPrimaryLoginType(StpUtil.TYPE);
+        }
+    }
 }

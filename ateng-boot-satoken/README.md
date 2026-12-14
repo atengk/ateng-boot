@@ -35,7 +35,7 @@
 | **安全事件** | Spring 原生事件总线桥接 | `SaTokenEventPublisher` | - | 桥接发布 8 类事件：`SaLoginEvent`、`SaLogoutEvent`、`SaKickoutEvent`、`SaReplacedEvent`、`SaDisableEvent`、`SaUntieDisableEvent`、`SaOpenSafeEvent`、`SaCloseSafeEvent` | `SaTokenEventPublisherTest` / `ImpersonateAuditController` |
 | **分布式 DAO** | 纯 JSON 会话持久层 | `SaTokenRedisDao` | `ateng.boot.redis.enabled` | `get` / `set` / `update` / `delete` / `getTimeout` / `updateTimeout` / `searchData`（`ScanOptions.count(1000)`，纯 JSON 无 `@class`、`SET KEEPTTL`；并继承 `SaTokenDao` 提供的 `getObject` / `setObject` / `updateObject` / `deleteObject` / `getObjectTimeout` / `updateObjectTimeout`） | `SaTokenRedisDaoTest` / `SampleSaTokenIntegrationTest` |
 | **OpenAPI** | Knife4j 全局鉴权弹窗 | `SaTokenOpenApiCustomizer` | `openapi.enabled`<br>`openapi.token-name` | 独立模式下幂等防重挂载 APIKey `SecurityScheme` 与全局 `SecurityRequirement`；与 `ateng-boot-openapi` 共存时通过 `@ConditionalOnMissingClass` 自动退让消除双锁头 | `SaTokenOpenApiCustomizerTest` |
-| **异常与防火墙** | 显式契约转译与防火墙 | `SaTokenExceptionHandler`<br>`SaFirewallStrategy` | - | 全量异常转译为 HTTP 200 + 401/403/400 `Result<Void>`；防火墙拦截返回 `Result.fail(400, ...)` | `SampleSaTokenIntegrationTest` |
+| **异常与防火墙** | 显式契约转译与协议路径豁免 | `SaTokenExceptionHandler`<br>`SaTokenExcludedExceptionResolver`<br>`SaTokenExceptionExclusionMatcher`<br>`SaFirewallStrategy` | `exception-handler.exclude-paths` | 默认全量异常转译为 HTTP 200 + 401/403/400 `Result<Void>`；命中 `exclude-paths`（含 `..` 路径穿越防卫与 `contextPath` 剥离）或 `SaTokenExceptionExclusionMatcher` SPI 时向上透传 `SaTokenException`，由 `SaTokenExcludedExceptionResolver` 跳过全局兜底切面、优先交由协议专属 `@RestControllerAdvice` 或下游 `HandlerExceptionResolver` 输出原生 HTTP 400/401 响应；防火墙拦截返回 `Result.fail(400, ...)` | `SaTokenExceptionHandlerTest` / `SaTokenPropertiesTest` / `SampleSaTokenIntegrationTest` |
 
 ---
 
@@ -1613,6 +1613,7 @@ public class TenantAndRouteGovernanceController {
 
 1. **注解自动路由优先级与懒加载**：开启 `auto-route-annotation-type=true`（默认）时，`SaTokenAnnotationAutoRouteRegistrar` 替换 `@SaCheckPermission`、`@SaCheckRole`、`@SaCheckLogin`、`@SaCheckSafe`、`@SaCheckDisable` 处理器（天然覆盖 `@SaCheckOr`），当注解未写 `type()` 时按 `当前请求路由命中 loginType > primary-login-type > "login"` 解析并通过 `LoginHelper.getStpLogic(resolvedType)` 懒加载。
 2. **YAML 静态规则与共享路径防误杀**：`ateng-boot-web` 保持对 `ateng-boot-satoken` 零反向依赖；业务方可通过 YAML `path-permissions` 直接治理框架内置端点（如 `/api/system/enums/**`），并通过 `shared-login-type-paths` 允许 `admin` / `member` 任一活跃登录体系放行共享路径，同时显式命中 `login-type-routes` 的端点严格锁定各自体系、绝不串号。
+3. **`@Anonymous` 协议/公开端点与多账号路由正交共存**：未命中 `login-type-routes` 的 `@Anonymous` 公开/协议端点（如 `/oauth2/**`）在 `preHandle` 阶段重置 `SaTokenRouteContextHolder` 为 `null` 并短路跳过 `checkLogin`，绝不会因线程遗留上下文引发未授权路由误切换；命中特定路由前缀的匿名端点则严格锁定对应 `loginType`（不跨端串号注入其他体系会话），全链路上下文均在 `afterCompletion` 与异常路径统一清理（锚定 `AtengSaTokenInterceptorTest`）。
 
 ---
 
@@ -2041,6 +2042,8 @@ public class DatabaseUserRolePermissionLoader implements UserRolePermissionLoade
 | 其它 `SaTokenException` / 防火墙拦截 | `SaTokenExceptionHandler` / `SaFirewallStrategy` | `200` | `400` | 具体安全或防火墙拦截提示（防火墙返回 `Result.fail(400, ...)`） |
 | `@CheckDataOwner` / `LoginHelper.checkSelf*` / `LoginFailureLockService.checkIpLocked` / 租户请求头格式或切换校验失败 / 临时令牌反序列化失败 | `ateng-boot-web` `GlobalExceptionHandler`（捕获 `BusinessException`） | `200` | `403` / `400` | `"无权访问该资源"` / `"客户端 IP 连续登录失败次数超限，已被临时锁定"` / `"非法租户标识格式"` / `"无权切换或访问目标租户"` / 具体临时令牌校验失败提示 |
 
+> **标准协议路径豁免（OAuth2 / OIDC HTTP 400 / 401 原生响应）**：默认空配置下上述全部规则保持 100% 向后兼容；当通过 `ateng.boot.satoken.exception-handler.exclude-paths`（如 `/oauth2/**`、`/protocol/**`）或注册 `SaTokenExceptionExclusionMatcher` SPI 声明豁免后，命中请求抛出的 `SaTokenException` 及其子类将向上透传，并由 `SaTokenExcludedExceptionResolver` 自动跳过无作用域的全局兜底切面、优先交由协议专属 `@RestControllerAdvice` 或下游自定义 `HandlerExceptionResolver` 输出标准 HTTP `400`/`401` 协议 JSON（自动剥离 `contextPath` 并拦截 `..` 路径穿越片段）。
+
 ---
 
 ## 15. 全量配置项与默认值参考 (`SaTokenProperties`)
@@ -2095,6 +2098,7 @@ public class DatabaseUserRolePermissionLoader implements UserRolePermissionLoade
 | `online-session.default-sort-by-login-time-desc` | `boolean` | `true` | 在线会话分页查询是否默认按登录时间（`loginTime`）倒序排列（设 `false` 回退快速分页路径） |
 | `openapi.enabled` | `boolean` | `true` | OpenAPI / Knife4j 鉴权注入开关（引入 `ateng-boot-openapi` 时自动退让由 `ateng.boot.openapi.satoken.enabled` 接管） |
 | `openapi.token-name` | `String` | `null` | Swagger Header 名称（默认回退 Sa-Token 配置；共存且未设 `openapi.satoken.login-type` 时作为过渡兼容回退） |
+| `exception-handler.exclude-paths` | `` `List<String>` `` | `[]` | 异常拦截豁免 AntPath 路径模式列表（命中路径或 `SaTokenExceptionExclusionMatcher` SPI 时透传 `SaTokenException` 交由协议处理器输出标准 HTTP 400/401 响应） |
 
 <details>
 <summary>点击展开完整生产参考 application.yml 配置模板</summary>
@@ -2197,6 +2201,8 @@ ateng:
       openapi:
         enabled: true             # 引入 ateng-boot-openapi 时自动退让由后者接管
         token-name: satoken       # 独立使用 SpringDoc 时的默认锁头 Header 名称
+      exception-handler:
+        exclude-paths: []         # 可选协议路径豁免 AntPath 列表（如 /oauth2/**、/protocol/**）
 ```
 
 </details>

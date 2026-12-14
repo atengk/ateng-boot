@@ -6,7 +6,9 @@ import cn.dev33.satoken.spring.SaBeanInject;
 import cn.dev33.satoken.spring.SaBeanRegister;
 import cn.dev33.satoken.stp.StpUtil;
 import io.github.atengk.boot.satoken.autoconfigure.AtengSaTokenAutoConfiguration;
+import io.github.atengk.boot.satoken.handler.SaTokenExcludedExceptionResolver;
 import io.github.atengk.boot.satoken.handler.SaTokenExceptionHandler;
+import io.github.atengk.boot.satoken.spi.SaTokenExceptionExclusionMatcher;
 import io.github.atengk.boot.satoken.util.LoginHelper;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.DisplayName;
@@ -16,8 +18,14 @@ import org.springframework.boot.test.context.runner.ApplicationContextRunner;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.context.annotation.Primary;
+import org.springframework.mock.web.MockHttpServletRequest;
+import org.springframework.web.servlet.HandlerExceptionResolver;
+import org.springframework.web.servlet.config.annotation.WebMvcConfigurer;
+import org.springframework.web.servlet.mvc.method.annotation.ExceptionHandlerExceptionResolver;
 
 import java.time.Duration;
+import java.util.ArrayList;
+import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -592,5 +600,50 @@ class SaTokenPropertiesTest {
                 }
             };
         }
+    }
+
+    @Test
+    @DisplayName("验证 exception-handler.exclude-paths 绑定、自定义 SPI 装配及 WebMVC 异常解析器自动挂载")
+    void testExceptionHandlerExcludePathsBindingAndAutoConfiguration() {
+        SaTokenProperties defaults = new SaTokenProperties();
+        assertThat(defaults.getExceptionHandler()).isNotNull();
+        assertThat(defaults.getExceptionHandler().getExcludePaths()).isNotNull().isEmpty();
+
+        contextRunner
+                .withPropertyValues(
+                        "ateng.boot.satoken.exception-handler.exclude-paths[0]=/oauth2/**",
+                        "ateng.boot.satoken.exception-handler.exclude-paths[1]=/protocol/**",
+                        "ateng.boot.satoken.interceptor.enabled=false"
+                )
+                .withBean(SaTokenExceptionExclusionMatcher.class, () ->
+                        (request, exception) -> request != null && "rfc6749".equals(request.getHeader("X-Protocol-Mode")))
+                .run(context -> {
+                    assertThat(context).hasNotFailed();
+                    SaTokenProperties props = context.getBean(SaTokenProperties.class);
+                    assertThat(props.getExceptionHandler().getExcludePaths())
+                            .containsExactly("/oauth2/**", "/protocol/**");
+
+                    SaTokenExceptionHandler handler = context.getBean(SaTokenExceptionHandler.class);
+                    assertThat(handler.hasExclusionRules()).isTrue();
+                    assertThat(handler.shouldExclude(new MockHttpServletRequest("GET", "/oauth2/token"), null)).isTrue();
+                    assertThat(handler.shouldExclude(new MockHttpServletRequest("POST", "/protocol/revoke"), null)).isTrue();
+
+                    MockHttpServletRequest spiRequest = new MockHttpServletRequest("GET", "/custom/oidc/jwks");
+                    spiRequest.addHeader("X-Protocol-Mode", "rfc6749");
+                    assertThat(handler.shouldExclude(spiRequest, null)).isTrue();
+                    assertThat(handler.shouldExclude(new MockHttpServletRequest("GET", "/api/admin/users"), null)).isFalse();
+
+                    assertThat(context).hasBean("saTokenExceptionHandlerWebMvcConfigurer");
+                    WebMvcConfigurer webMvcConfigurer = context.getBean(
+                            "saTokenExceptionHandlerWebMvcConfigurer",
+                            WebMvcConfigurer.class
+                    );
+                    List<HandlerExceptionResolver> resolvers = new ArrayList<>();
+                    resolvers.add(new ExceptionHandlerExceptionResolver());
+                    webMvcConfigurer.extendHandlerExceptionResolvers(resolvers);
+                    webMvcConfigurer.extendHandlerExceptionResolvers(resolvers);
+                    assertThat(resolvers).hasSize(2);
+                    assertThat(resolvers.get(1)).isInstanceOf(SaTokenExcludedExceptionResolver.class);
+                });
     }
 }
