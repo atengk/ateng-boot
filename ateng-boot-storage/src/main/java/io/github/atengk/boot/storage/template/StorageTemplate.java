@@ -14,6 +14,7 @@ import io.github.atengk.boot.storage.event.StorageDeletedEvent;
 import io.github.atengk.boot.storage.event.StorageEvent;
 import io.github.atengk.boot.storage.event.StorageUploadedEvent;
 import io.github.atengk.boot.storage.factory.StorageDriverFactory;
+import io.github.atengk.boot.storage.model.PrefixCleanupResult;
 import io.github.atengk.boot.storage.model.PresignedDownloadRequest;
 import io.github.atengk.boot.storage.model.PresignedUploadRequest;
 import io.github.atengk.boot.storage.model.PresignedUrl;
@@ -969,6 +970,18 @@ public class StorageTemplate implements StorageOperations, ApplicationEventPubli
     @Override
     public int cleanExpiredChunkSessions(Duration maxAge) {
         return getDriver().cleanExpiredChunkSessions(maxAge);
+    }
+
+    @Override
+    public PrefixCleanupResult cleanExpiredObjects(
+            String prefix,
+            Duration maxAge,
+            int batchSize,
+            int maxDeletePerRun,
+            boolean pruneEmptyDirectories) {
+        PrefixCleanupResult result = getDriver().cleanExpiredObjects(
+                prefix, maxAge, batchSize, maxDeletePerRun, pruneEmptyDirectories);
+        return result != null ? result.toBuilder().source(getCurrentSourceKey()).build() : null;
     }
 
     @Override

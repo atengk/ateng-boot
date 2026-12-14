@@ -464,6 +464,39 @@ public final class StorageSecurityUtil {
     }
 
     /**
+     * 校验并规范化用于生命周期 TTL 过期清理的安全目录前缀（防误删根目录硬护栏）
+     * 1. 复用 {@link #validatePrefixForDeletion(String)} 拦截 null、空白、空字符、通配符、盘符、根路径 / 及 .. 路径穿越；
+     * 2. 进一步严格拦截任意以点号 . 开头的隐藏目录或相对路径段（如 .chunks、.hidden、temp/./a），杜绝系统目录与相对段风险；
+     * 3. 剥除首尾多余斜杠后强制追加单个尾部斜杠，确保前缀按目录边界（如 "temp/export/"）精准匹配，防止误伤同级前缀目录。
+     *
+     * @param rawPrefix 原始生命周期清理前缀
+     * @return 规范化后的安全非根目录前缀（始终以 "/" 结尾）
+     * @throws StorageException 若前缀为空、根目录、含路径穿越段或含隐藏/相对点号段
+     */
+    public static String validateLifecyclePrefix(String rawPrefix) {
+        String validated = validatePrefixForDeletion(rawPrefix);
+        String rawNormalized = rawPrefix.trim().replace('\\', '/');
+        for (String segment : rawNormalized.split("/")) {
+            String trimmed = segment.trim();
+            if (trimmed.isEmpty()) {
+                continue;
+            }
+            if (trimmed.startsWith(".")) {
+                throw new StorageException(StorageResultCode.INVALID_PATH,
+                        "生命周期清理前缀禁止包含隐藏目录或相对路径段: " + rawPrefix);
+            }
+        }
+        String withoutTrailingSlash = validated.endsWith("/")
+                ? validated.substring(0, validated.length() - 1)
+                : validated;
+        if (withoutTrailingSlash.isEmpty()) {
+            throw new StorageException(StorageResultCode.INVALID_PATH,
+                    "禁止使用根路径作为生命周期清理前缀: " + rawPrefix);
+        }
+        return withoutTrailingSlash + "/";
+    }
+
+    /**
      * 规范化本地存储 Web 端点路径（补全前导斜杠、折叠连续斜杠并剥除尾部多余斜杠）
      *
      * @param endpoint        用户配置的端点路径

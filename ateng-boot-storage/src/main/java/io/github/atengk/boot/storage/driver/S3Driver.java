@@ -4,6 +4,7 @@ import io.github.atengk.boot.core.util.BatchSliceUtil;
 import io.github.atengk.boot.core.util.FileUtil;
 import io.github.atengk.boot.storage.exception.StorageException;
 import io.github.atengk.boot.storage.exception.StorageResultCode;
+import io.github.atengk.boot.storage.model.PrefixCleanupResult;
 import io.github.atengk.boot.storage.model.PresignedDownloadRequest;
 import io.github.atengk.boot.storage.model.PresignedUploadRequest;
 import io.github.atengk.boot.storage.model.PresignedUrl;
@@ -35,6 +36,7 @@ import software.amazon.awssdk.services.s3.model.CreateMultipartUploadResponse;
 import software.amazon.awssdk.services.s3.model.Delete;
 import software.amazon.awssdk.services.s3.model.DeleteObjectRequest;
 import software.amazon.awssdk.services.s3.model.DeleteObjectsRequest;
+import software.amazon.awssdk.services.s3.model.DeleteObjectsResponse;
 import software.amazon.awssdk.services.s3.model.DeleteObjectTaggingRequest;
 import software.amazon.awssdk.services.s3.model.GetObjectRequest;
 import software.amazon.awssdk.services.s3.model.GetObjectTaggingRequest;
@@ -57,6 +59,7 @@ import software.amazon.awssdk.services.s3.model.Part;
 import software.amazon.awssdk.services.s3.model.PutObjectRequest;
 import software.amazon.awssdk.services.s3.model.PutObjectResponse;
 import software.amazon.awssdk.services.s3.model.PutObjectTaggingRequest;
+import software.amazon.awssdk.services.s3.model.S3Error;
 import software.amazon.awssdk.services.s3.model.S3Exception;
 import software.amazon.awssdk.services.s3.model.S3Object;
 import software.amazon.awssdk.services.s3.model.Tag;
@@ -1760,5 +1763,151 @@ public class S3Driver implements StorageDriver {
             log.error("扫描与清理超时 S3 分片上传会话发生异常: cause={}", e.getMessage(), e);
         }
         return cleanedCount;
+    }
+
+    @Override
+    public PrefixCleanupResult cleanExpiredObjects(
+            String prefix,
+            Duration maxAge,
+            int batchSize,
+            int maxDeletePerRun,
+            boolean pruneEmptyDirectories,
+            Instant now) {
+        String safePrefix = StorageSecurityUtil.validateLifecyclePrefix(prefix);
+        if (maxAge == null || maxAge.isNegative() || maxAge.isZero()) {
+            throw new StorageException(StorageResultCode.OPERATION_FAILED, "生命周期清理 TTL maxAge 必须大于 0");
+        }
+        Instant effectiveNow = now != null ? now : Instant.now();
+        Instant cutoff = effectiveNow.minus(maxAge);
+        int effectiveBatchSize = batchSize > 0
+                ? Math.min(batchSize, MAX_DELETE_BATCH_SIZE)
+                : Math.min(500, MAX_DELETE_BATCH_SIZE);
+        long startNanos = System.nanoTime();
+
+        long scannedCount = 0;
+        long expiredCount = 0;
+        long deletedCount = 0;
+        long failedCount = 0;
+        boolean truncated = false;
+        List<ObjectIdentifier> batch = new ArrayList<>(effectiveBatchSize);
+        String continuationToken = null;
+
+        try {
+            do {
+                ListObjectsV2Request request = ListObjectsV2Request.builder()
+                        .bucket(this.bucket)
+                        .prefix(safePrefix)
+                        .continuationToken(continuationToken)
+                        .build();
+                ListObjectsV2Response response = this.s3Client.listObjectsV2(request);
+                if (response == null) {
+                    break;
+                }
+                if (response.hasContents() && response.contents() != null) {
+                    for (S3Object s3Obj : response.contents()) {
+                        if (s3Obj == null) {
+                            continue;
+                        }
+                        String key = s3Obj.key();
+                        if (key == null || key.endsWith("/") || key.equals(safePrefix)
+                                || isHiddenOrSystemKey(key, safePrefix)) {
+                            continue;
+                        }
+                        scannedCount++;
+                        Instant lastModified = s3Obj.lastModified();
+                        if (lastModified != null && lastModified.isBefore(cutoff)) {
+                            if (maxDeletePerRun > 0 && expiredCount >= maxDeletePerRun) {
+                                truncated = true;
+                                break;
+                            }
+                            expiredCount++;
+                            batch.add(ObjectIdentifier.builder().key(key).build());
+                            if (batch.size() >= effectiveBatchSize) {
+                                long[] res = flushExpiredDeleteBatch(batch);
+                                deletedCount += res[0];
+                                failedCount += res[1];
+                                batch.clear();
+                            }
+                        }
+                    }
+                }
+                if (truncated) {
+                    break;
+                }
+                continuationToken = Boolean.TRUE.equals(response.isTruncated())
+                        ? response.nextContinuationToken()
+                        : null;
+            } while (continuationToken != null);
+
+            if (!batch.isEmpty()) {
+                long[] res = flushExpiredDeleteBatch(batch);
+                deletedCount += res[0];
+                failedCount += res[1];
+                batch.clear();
+            }
+        } catch (StorageException e) {
+            throw e;
+        } catch (Exception e) {
+            throw translateException(e, safePrefix, "扫描清理 S3 过期对象失败");
+        }
+
+        long elapsedMillis = (System.nanoTime() - startNanos) / 1_000_000L;
+        return PrefixCleanupResult.builder()
+                .prefix(safePrefix)
+                .scannedCount(scannedCount)
+                .expiredCount(expiredCount)
+                .deletedCount(deletedCount)
+                .failedCount(failedCount)
+                .prunedDirectoryCount(0L)
+                .truncated(truncated)
+                .elapsedMillis(elapsedMillis)
+                .build();
+    }
+
+    private long[] flushExpiredDeleteBatch(List<ObjectIdentifier> identifiers) {
+        if (identifiers == null || identifiers.isEmpty()) {
+            return new long[]{0L, 0L};
+        }
+        int total = identifiers.size();
+        try {
+            DeleteObjectsRequest deleteRequest = DeleteObjectsRequest.builder()
+                    .bucket(this.bucket)
+                    .delete(Delete.builder().objects(new ArrayList<>(identifiers)).quiet(true).build())
+                    .build();
+            DeleteObjectsResponse resp = this.s3Client.deleteObjects(deleteRequest);
+            long failed = 0;
+            if (resp != null && resp.hasErrors() && resp.errors() != null) {
+                for (S3Error err : resp.errors()) {
+                    if (err == null || "NoSuchKey".equalsIgnoreCase(err.code())) {
+                        continue;
+                    }
+                    failed++;
+                    log.warn("批量删除 S3 过期对象单条失败: bucket={}, key={}, code={}, message={}",
+                            this.bucket, err.key(), err.code(), err.message());
+                }
+            }
+            long deleted = Math.max(0L, total - failed);
+            return new long[]{deleted, failed};
+        } catch (Exception batchEx) {
+            log.warn("批量删除 S3 过期对象失败，降级为逐条删除: bucket={}, count={}, cause={}",
+                    this.bucket, total, batchEx.getMessage());
+            long deleted = 0;
+            long failed = 0;
+            for (ObjectIdentifier identifier : identifiers) {
+                String key = identifier.key();
+                try {
+                    if (delete(key)) {
+                        deleted++;
+                    } else {
+                        failed++;
+                    }
+                } catch (Exception singleEx) {
+                    failed++;
+                    log.warn("降级逐条删除 S3 过期对象失败，已隔离继续后续清理: bucket={}, key={}, cause={}",
+                            this.bucket, key, singleEx.getMessage());
+                }
+            }
+            return new long[]{deleted, failed};
+        }
     }
 }

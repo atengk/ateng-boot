@@ -196,6 +196,29 @@ public class AtengStorageAutoConfiguration {
     }
 
     /**
+     * 通用可配置前缀对象 TTL 过期清理守护组件 Bean 装配（默认关闭，需显式开启）
+     *
+     * @param properties            存储配置属性
+     * @param driverFactoryProvider 存储驱动工厂提供者
+     * @param defaultDriverProvider 默认存储驱动提供者
+     * @param taskSchedulerProvider Spring 任务调度器提供者
+     * @param lockProvider          可选的分布式锁扩展 SPI 提供者
+     * @return StorageLifecycleCleaner 实例
+     */
+    @Bean
+    @ConditionalOnMissingBean(io.github.atengk.boot.storage.cleaner.StorageLifecycleCleaner.class)
+    @ConditionalOnProperty(prefix = "ateng.boot.storage.lifecycle-cleaner", name = "enabled", havingValue = "true")
+    public io.github.atengk.boot.storage.cleaner.StorageLifecycleCleaner storageLifecycleCleaner(
+            StorageProperties properties,
+            ObjectProvider<StorageDriverFactory> driverFactoryProvider,
+            ObjectProvider<StorageDriver> defaultDriverProvider,
+            ObjectProvider<TaskScheduler> taskSchedulerProvider,
+            ObjectProvider<io.github.atengk.boot.storage.cleaner.StorageLifecycleLockProvider> lockProvider) {
+        return new io.github.atengk.boot.storage.cleaner.StorageLifecycleCleaner(
+                properties, driverFactoryProvider, defaultDriverProvider, taskSchedulerProvider, lockProvider);
+    }
+
+    /**
      * S3 独立客户端静态嵌套配置类
      * 仅当类路径存在 S3Client 且配置了 type=s3 时激活，隔离类加载与方法内省防御
      */

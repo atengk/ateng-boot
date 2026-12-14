@@ -64,6 +64,12 @@ public class StorageProperties {
     private ChunkCleanerProperties chunkCleaner = new ChunkCleanerProperties();
 
     /**
+     * 通用可配置前缀对象 TTL 过期清理调度配置（默认关闭）
+     */
+    @NestedConfigurationProperty
+    private LifecycleCleanerProperties lifecycleCleaner = new LifecycleCleanerProperties();
+
+    /**
      * 分片上传单个分片允许的最大容量上限（默认 100MB，防未知长度流导致磁盘爆盘或 OOM）
      */
     private DataSize maxChunkSize = DataSize.ofMegabytes(100);

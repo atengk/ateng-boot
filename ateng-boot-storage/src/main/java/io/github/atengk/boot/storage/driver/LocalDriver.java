@@ -3,6 +3,7 @@ package io.github.atengk.boot.storage.driver;
 import io.github.atengk.boot.core.util.FileUtil;
 import io.github.atengk.boot.storage.exception.StorageException;
 import io.github.atengk.boot.storage.exception.StorageResultCode;
+import io.github.atengk.boot.storage.model.PrefixCleanupResult;
 import io.github.atengk.boot.storage.model.PresignedDownloadRequest;
 import io.github.atengk.boot.storage.model.PresignedUploadRequest;
 import io.github.atengk.boot.storage.model.PresignedUrl;
@@ -22,16 +23,20 @@ import java.nio.channels.Channels;
 import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.AtomicMoveNotSupportedException;
+import java.nio.file.DirectoryNotEmptyException;
 import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -1076,6 +1081,161 @@ public class LocalDriver implements StorageDriver {
             log.warn("扫描并清理本地孤儿分片会话失败: dir={}, cause={}", chunksBaseDir, e.getMessage());
         }
         return cleanedCount;
+    }
+
+    @Override
+    public PrefixCleanupResult cleanExpiredObjects(
+            String prefix,
+            Duration maxAge,
+            int batchSize,
+            int maxDeletePerRun,
+            boolean pruneEmptyDirectories,
+            Instant now) {
+        String safePrefix = StorageSecurityUtil.validateLifecyclePrefix(prefix);
+        if (maxAge == null || maxAge.isNegative() || maxAge.isZero()) {
+            throw new StorageException(StorageResultCode.OPERATION_FAILED, "生命周期清理 TTL maxAge 必须大于 0");
+        }
+        String cleanDirKey = safePrefix.substring(0, safePrefix.length() - 1);
+        Path prefixDir = resolveAndVerify(cleanDirKey);
+        if (prefixDir.equals(this.basePath) || !prefixDir.startsWith(this.basePath)) {
+            throw new StorageException(StorageResultCode.INVALID_PATH,
+                    "生命周期清理目标路径禁止指向或逃逸存储根目录: " + prefix);
+        }
+
+        Instant effectiveNow = now != null ? now : Instant.now();
+        Instant cutoff = effectiveNow.minus(maxAge);
+        int effectiveBatchSize = batchSize > 0 ? Math.min(batchSize, 1000) : 500;
+        long startNanos = System.nanoTime();
+
+        if (!Files.exists(prefixDir, LinkOption.NOFOLLOW_LINKS)
+                || !Files.isDirectory(prefixDir, LinkOption.NOFOLLOW_LINKS)) {
+            return PrefixCleanupResult.builder()
+                    .prefix(safePrefix)
+                    .elapsedMillis((System.nanoTime() - startNanos) / 1_000_000L)
+                    .build();
+        }
+
+        long scannedCount = 0;
+        long expiredCount = 0;
+        long deletedCount = 0;
+        long failedCount = 0;
+        long prunedDirectoryCount = 0;
+        boolean truncated = false;
+
+        List<Path> batch = new ArrayList<>(effectiveBatchSize);
+        try (Stream<Path> walk = Files.walk(prefixDir)) {
+            Iterator<Path> iterator = walk.iterator();
+            while (iterator.hasNext()) {
+                Path candidate = iterator.next();
+                if (candidate.equals(prefixDir) || !Files.isRegularFile(candidate, LinkOption.NOFOLLOW_LINKS)) {
+                    continue;
+                }
+                if (hasHiddenOrSystemSegment(prefixDir.relativize(candidate))) {
+                    continue;
+                }
+                scannedCount++;
+                Instant lastModified;
+                try {
+                    lastModified = Files.getLastModifiedTime(candidate, LinkOption.NOFOLLOW_LINKS).toInstant();
+                } catch (IOException e) {
+                    log.warn("读取本地对象最后修改时间失败，跳过本次过期判断: path={}, cause={}", candidate, e.getMessage());
+                    continue;
+                }
+                if (lastModified.isBefore(cutoff)) {
+                    if (maxDeletePerRun > 0 && expiredCount >= maxDeletePerRun) {
+                        truncated = true;
+                        break;
+                    }
+                    expiredCount++;
+                    batch.add(candidate);
+                    if (batch.size() >= effectiveBatchSize) {
+                        long[] batchResult = flushLocalExpiredBatch(batch);
+                        deletedCount += batchResult[0];
+                        failedCount += batchResult[1];
+                        batch.clear();
+                    }
+                }
+            }
+        } catch (IOException e) {
+            throw new StorageException(StorageResultCode.OPERATION_FAILED, "扫描本地过期对象失败: " + safePrefix, e);
+        }
+
+        if (!batch.isEmpty()) {
+            long[] batchResult = flushLocalExpiredBatch(batch);
+            deletedCount += batchResult[0];
+            failedCount += batchResult[1];
+            batch.clear();
+        }
+
+        if (pruneEmptyDirectories && Files.exists(prefixDir, LinkOption.NOFOLLOW_LINKS)) {
+            prunedDirectoryCount = pruneEmptyDirectoriesSafely(prefixDir);
+        }
+
+        long elapsedMillis = (System.nanoTime() - startNanos) / 1_000_000L;
+        return PrefixCleanupResult.builder()
+                .prefix(safePrefix)
+                .scannedCount(scannedCount)
+                .expiredCount(expiredCount)
+                .deletedCount(deletedCount)
+                .failedCount(failedCount)
+                .prunedDirectoryCount(prunedDirectoryCount)
+                .truncated(truncated)
+                .elapsedMillis(elapsedMillis)
+                .build();
+    }
+
+    private boolean hasHiddenOrSystemSegment(Path relativePath) {
+        for (Path part : relativePath) {
+            if (isHiddenOrSystemFile(part.toString())) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private long[] flushLocalExpiredBatch(List<Path> batch) {
+        long deleted = 0;
+        long failed = 0;
+        for (Path file : batch) {
+            try {
+                if (Files.deleteIfExists(file)) {
+                    deleted++;
+                }
+                evictMetadataForPath(file);
+            } catch (Exception e) {
+                failed++;
+                log.warn("清理本地过期对象失败，已隔离继续后续清理: path={}, cause={}", file, e.getMessage());
+            }
+        }
+        return new long[]{deleted, failed};
+    }
+
+    private long pruneEmptyDirectoriesSafely(Path prefixDir) {
+        long pruned = 0;
+        List<Path> dirs;
+        try (Stream<Path> walk = Files.walk(prefixDir)) {
+            dirs = walk.filter(d -> Files.isDirectory(d, LinkOption.NOFOLLOW_LINKS))
+                    .sorted(Comparator.reverseOrder())
+                    .toList();
+        } catch (IOException e) {
+            log.warn("遍历待回收空目录失败: dir={}, cause={}", prefixDir, e.getMessage());
+            return 0;
+        }
+        for (Path dir : dirs) {
+            if (dir.equals(this.basePath) || !dir.startsWith(prefixDir)) {
+                continue;
+            }
+            try (Stream<Path> children = Files.list(dir)) {
+                if (children.findAny().isEmpty() && Files.deleteIfExists(dir)) {
+                    pruned++;
+                }
+            } catch (DirectoryNotEmptyException ignored) {
+                // 并发上传竞态导致目录非空，静默跳过
+            } catch (IOException e) {
+                log.warn("回收本地空子目录失败: dir={}, cause={}", dir, e.getMessage());
+            }
+        }
+        return pruned;
     }
 
     private Instant getLastModifiedTimeSafely(Path sessionDir) {

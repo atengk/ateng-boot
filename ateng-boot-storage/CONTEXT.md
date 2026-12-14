@@ -68,6 +68,18 @@ _Avoid_: FileFormatEnum, MimeTypeEnum, MagicNumber
 孤儿分片碎片生命周期守护组件，基于受管 `TaskScheduler` 定期扫描并物理回收超时未完成合并的临时分片会话。
 _Avoid_: OrphanCleaner, MultipartGarbageCollector, ChunkSweeper
 
+**StorageLifecycleCleaner**:
+通用可配置前缀对象 TTL 过期清理守护组件，依据配置的 `{ prefix, maxAge }` 规则定期扫描超期临时对象并执行分批幂等清理，内置防误删根目录硬护栏、单机并发防重入锁与可选分布式锁 SPI 协同。
+_Avoid_: TempFileCleaner, PrefixSweeper, TtlExpirationJob
+
+**StorageLifecycleLockProvider**:
+存储前缀生命周期清理分布式锁扩展 SPI，用于集群部署时保障同一调度周期内仅单节点持锁执行过期对象清理扫描。
+_Avoid_: CleanerDistributedLock, LifecycleMutex
+
+**PrefixCleanupResult**:
+单条前缀规则 TTL 过期对象清理统计模型，封装扫描总数、过期数、成功删除数、失败数、回收空目录数及单轮上限截断标记。
+_Avoid_: CleanupStats, TtlDeleteReport
+
 **StorageHashUtil**:
 流式零拷贝散列计算工具，提供 MD5、SHA-1、SHA-256、CRC32 摘要计算与秒传指纹抗时序比对。
 _Avoid_: HashHelper, DigestUtil, ChecksumTool
