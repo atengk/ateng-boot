@@ -77,8 +77,14 @@ public class OAuth2TokenEndpoint implements OAuth2ProtocolEndpoint {
                         authentication, code, redirectUri, codeVerifier, fallbackBaseUri);
                 yield OAuth2ProtocolJsonSupport.noStoreJson(200, response, null);
             }
-            case REFRESH_TOKEN ->
-                    throw OAuth2ProtocolException.unsupportedGrantType("当前版本尚未开启 grant_type: " + grantType.getCode());
+            case REFRESH_TOKEN -> {
+                String refreshToken = extractOptionalSingleParam(formParams, "refresh_token");
+                String scope = extractOptionalSingleParam(formParams, "scope");
+                String fallbackBaseUri = ServletUriComponentsBuilder.fromContextPath(request).build().toUriString();
+                OAuth2TokenResponse response = serverTemplate.refreshAccessToken(
+                        authentication, refreshToken, scope, fallbackBaseUri);
+                yield OAuth2ProtocolJsonSupport.noStoreJson(200, response, null);
+            }
         };
     }
 

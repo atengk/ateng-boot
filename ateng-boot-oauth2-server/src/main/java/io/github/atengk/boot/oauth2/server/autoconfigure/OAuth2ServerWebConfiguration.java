@@ -2,7 +2,9 @@ package io.github.atengk.boot.oauth2.server.autoconfigure;
 
 import io.github.atengk.boot.oauth2.server.endpoint.OAuth2AuthorizeEndpoint;
 import io.github.atengk.boot.oauth2.server.endpoint.OAuth2DiscoveryEndpoint;
+import io.github.atengk.boot.oauth2.server.endpoint.OAuth2LogoutEndpoint;
 import io.github.atengk.boot.oauth2.server.endpoint.OAuth2ProtocolExceptionHandler;
+import io.github.atengk.boot.oauth2.server.endpoint.OAuth2RevokeEndpoint;
 import io.github.atengk.boot.oauth2.server.endpoint.OAuth2TokenEndpoint;
 import io.github.atengk.boot.oauth2.server.endpoint.OAuth2UserInfoEndpoint;
 import io.github.atengk.boot.oauth2.server.client.OAuth2ClientAuthenticator;
@@ -64,5 +66,18 @@ public class OAuth2ServerWebConfiguration {
     @ConditionalOnMissingBean(OAuth2UserInfoEndpoint.class)
     public OAuth2UserInfoEndpoint oauth2UserInfoEndpoint(OAuth2ServerTemplate serverTemplate) {
         return new OAuth2UserInfoEndpoint(serverTemplate);
+    }
+
+    @Bean
+    @ConditionalOnMissingBean(OAuth2RevokeEndpoint.class)
+    public OAuth2RevokeEndpoint oauth2RevokeEndpoint(OAuth2ClientAuthenticator clientAuthenticator,
+                                                     OAuth2ServerTemplate serverTemplate) {
+        return new OAuth2RevokeEndpoint(clientAuthenticator, serverTemplate);
+    }
+
+    @Bean
+    @ConditionalOnMissingBean(OAuth2LogoutEndpoint.class)
+    public OAuth2LogoutEndpoint oauth2LogoutEndpoint(OAuth2ServerTemplate serverTemplate) {
+        return new OAuth2LogoutEndpoint(serverTemplate);
     }
 }

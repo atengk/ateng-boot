@@ -238,6 +238,22 @@ public class OAuth2ProtocolException extends BusinessException {
                 400);
     }
 
+    public static OAuth2ProtocolException invalidRefreshToken(String description) {
+        return new OAuth2ProtocolException(
+                OAuth2ServerResultCode.INVALID_REFRESH_TOKEN,
+                "invalid_grant",
+                description,
+                400);
+    }
+
+    public static OAuth2ProtocolException invalidIdTokenHint(String description) {
+        return new OAuth2ProtocolException(
+                OAuth2ServerResultCode.INVALID_ID_TOKEN_HINT,
+                "invalid_request",
+                description,
+                400);
+    }
+
     public static OAuth2ProtocolException accessDenied(String description) {
         return new OAuth2ProtocolException(
                 OAuth2ServerResultCode.ACCESS_DENIED,

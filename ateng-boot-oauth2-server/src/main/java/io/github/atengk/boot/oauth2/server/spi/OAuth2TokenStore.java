@@ -4,6 +4,7 @@ import io.github.atengk.boot.oauth2.server.model.OAuth2AccessToken;
 import io.github.atengk.boot.oauth2.server.model.OAuth2AuthorizationCode;
 import io.github.atengk.boot.oauth2.server.model.OAuth2AuthorizationRequest;
 import io.github.atengk.boot.oauth2.server.model.OAuth2CodeConsumeResult;
+import io.github.atengk.boot.oauth2.server.model.OAuth2RefreshRotateResult;
 import io.github.atengk.boot.oauth2.server.model.OAuth2RefreshToken;
 import io.github.atengk.boot.oauth2.server.model.OAuth2TokenFamily;
 
@@ -142,5 +143,40 @@ public interface OAuth2TokenStore {
      */
     default void revokeTokenFamily(String familyId, Instant revokedAt) {
         throw new UnsupportedOperationException("当前 OAuth2TokenStore 未实现 revokeTokenFamily");
+    }
+
+    /**
+     * 原子执行刷新令牌零宽限一次一密轮换，并在检测到已轮换或已作废令牌被重用时级联自毁整族令牌
+     *
+     * @param oldRefreshTokenHash 原刷新令牌 SHA-256 摘要
+     * @param clientId            当前请求认证客户端标识
+     * @param newAccessToken      新签发的不透明访问令牌（若仅探针检测重放可传 {@code null}）
+     * @param accessTokenTtl      新访问令牌有效期
+     * @param newRefreshToken     新签发的一次一密刷新令牌（若仅探针检测重放可传 {@code null}）
+     * @param refreshTokenTtl     新刷新令牌有效期
+     * @param now                 当前时刻
+     * @return 原子轮换结果（含 Reuse Detection 与家族寿命超限状态）
+     */
+    default OAuth2RefreshRotateResult rotateRefreshToken(String oldRefreshTokenHash,
+                                                           String clientId,
+                                                           OAuth2AccessToken newAccessToken,
+                                                           Duration accessTokenTtl,
+                                                           OAuth2RefreshToken newRefreshToken,
+                                                           Duration refreshTokenTtl,
+                                                           Instant now) {
+        throw new UnsupportedOperationException("当前 OAuth2TokenStore 未实现 rotateRefreshToken");
+    }
+
+    /**
+     * 按资源拥有者主体与可选目标客户端批量吊销活跃令牌家族（供 RP-Initiated Logout 使用）
+     *
+     * @param subjectId 资源拥有者主体标识
+     * @param tenantId  可选多租户标识
+     * @param clientId  目标客户端标识（为 {@code null} 时按 {@code ALL_CLIENTS} 策略吊销该主体全客户端家族）
+     * @param revokedAt 吊销时间戳
+     * @return 本次实际吊销的令牌家族数量
+     */
+    default int revokeTokenFamiliesBySubject(String subjectId, String tenantId, String clientId, Instant revokedAt) {
+        throw new UnsupportedOperationException("当前 OAuth2TokenStore 未实现 revokeTokenFamiliesBySubject");
     }
 }

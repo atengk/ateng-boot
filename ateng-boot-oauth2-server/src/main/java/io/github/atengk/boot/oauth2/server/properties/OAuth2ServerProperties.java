@@ -4,6 +4,7 @@ import io.github.atengk.boot.oauth2.server.enums.OAuth2ClientAuthMethod;
 import io.github.atengk.boot.oauth2.server.enums.OAuth2ClientType;
 import io.github.atengk.boot.oauth2.server.enums.OAuth2GrantType;
 import io.github.atengk.boot.oauth2.server.enums.OAuth2KeyStatus;
+import io.github.atengk.boot.oauth2.server.enums.OAuth2LogoutRevocationScope;
 import lombok.Data;
 import org.springframework.boot.context.properties.ConfigurationProperties;
 import org.springframework.boot.context.properties.NestedConfigurationProperty;
@@ -97,6 +98,18 @@ public class OAuth2ServerProperties {
     private JwkProperties jwk = new JwkProperties();
 
     /**
+     * RP-Initiated Logout 登出行为与令牌吊销范围配置
+     */
+    @NestedConfigurationProperty
+    private LogoutProperties logout = new LogoutProperties();
+
+    /**
+     * ateng-boot-satoken 自动桥接配置（类路径存在 ateng-boot-satoken 时生效）
+     */
+    @NestedConfigurationProperty
+    private SaTokenBridgeProperties satoken = new SaTokenBridgeProperties();
+
+    /**
      * 静态预置客户端配置字典（键为 clientId）
      */
     private Map<String, ClientItemProperties> clients = new LinkedHashMap<>();
@@ -124,6 +137,13 @@ public class OAuth2ServerProperties {
             throw new IllegalArgumentException("ateng.boot.oauth2.server.jwk 不能为 null");
         }
         jwk.validate();
+        if (logout == null) {
+            throw new IllegalArgumentException("ateng.boot.oauth2.server.logout 不能为 null");
+        }
+        logout.validate();
+        if (satoken == null) {
+            throw new IllegalArgumentException("ateng.boot.oauth2.server.satoken 不能为 null");
+        }
         if (clients != null) {
             for (Map.Entry<String, ClientItemProperties> entry : clients.entrySet()) {
                 if (entry.getKey() == null || entry.getKey().isBlank()) {
@@ -256,6 +276,11 @@ public class OAuth2ServerProperties {
      */
     @Data
     public static class StoreProperties {
+
+        /**
+         * 当存在 StringRedisTemplate 时是否优先启用 Redis Lua 双模分布式存储，默认 true
+         */
+        private boolean redisEnabled = true;
 
         /**
          * Redis 键前缀，默认 ateng:oauth2:
@@ -463,6 +488,66 @@ public class OAuth2ServerProperties {
                 requirePositive(idTokenTtl, "clients." + clientId + ".id-token-ttl");
             }
         }
+    }
+
+    /**
+     * RP-Initiated Logout 登出与级联吊销配置
+     */
+    @Data
+    public static class LogoutProperties {
+
+        /**
+         * 登出时级联吊销令牌家族范围，默认仅吊销目标客户端关联家族
+         */
+        private OAuth2LogoutRevocationScope revocationScope = OAuth2LogoutRevocationScope.TARGET_CLIENT;
+
+        /**
+         * 登出时是否联动注销当前主系统登录会话（调用 OAuth2SubjectResolver.logoutCurrentSession），默认 true
+         */
+        private boolean logoutPrimarySession = true;
+
+        /**
+         * 可选默认登出完成页回调地址（未传 post_logout_redirect_uri 时可按需跳转）
+         */
+        private String defaultPostLogoutRedirectUri;
+
+        public void validate() {
+            if (revocationScope == null) {
+                throw new IllegalArgumentException("ateng.boot.oauth2.server.logout.revocation-scope 不能为 null");
+            }
+        }
+    }
+
+    /**
+     * Sa-Token 安全鉴权底座自动桥接与共存配置
+     */
+    @Data
+    public static class SaTokenBridgeProperties {
+
+        /**
+         * 当类路径存在 ateng-boot-satoken 时是否启用自动桥接配置，默认 true
+         */
+        private boolean enabled = true;
+
+        /**
+         * 是否自动注册 7 个标准 OAuth2/OIDC 协议端点至 Sa-Token 路由白名单，默认 true
+         */
+        private boolean whitelistEnabled = true;
+
+        /**
+         * 是否自动注册 Sa-Token 协议路径异常豁免匹配器，确保协议端点异常不被改写为 Result 包装，默认 true
+         */
+        private boolean exceptionExclusionEnabled = true;
+
+        /**
+         * 是否自动装配基于 LoginHelper 的 OAuth2SubjectResolver 实现，默认 true
+         */
+        private boolean subjectResolverEnabled = true;
+
+        /**
+         * 指定绑定读取与联动注销的 Sa-Token loginType（为空时自动回退 LoginHelper.getPrimaryLoginType()）
+         */
+        private String loginType;
     }
 
     private static void requirePositive(Duration value, String field) {

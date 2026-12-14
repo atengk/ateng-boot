@@ -21,4 +21,13 @@ public interface OAuth2SubjectResolver {
      * @return 已登录主体模型；未登录或会话失效时返回 {@code null}
      */
     OAuth2AuthenticatedSubject resolveCurrentSubject(HttpServletRequest request);
+
+    /**
+     * 在 RP-Initiated Logout 流程触发且开启主会话联动注销时执行当前宿主登录态退出清理
+     * 默认空实现，确保与无会话或自定义无状态实现完全向后兼容
+     *
+     * @param request 当前 HTTP 请求（纯编程式调用时可能为 {@code null}）
+     */
+    default void logoutCurrentSession(HttpServletRequest request) {
+    }
 }

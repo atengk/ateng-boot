@@ -4,8 +4,13 @@ import io.github.atengk.boot.core.context.TenantContextHolder;
 import io.github.atengk.boot.core.context.UserContextHolder;
 import io.github.atengk.boot.oauth2.server.enums.OAuth2ClientAuthMethod;
 import io.github.atengk.boot.oauth2.server.enums.OAuth2GrantType;
+import io.github.atengk.boot.oauth2.server.enums.OAuth2LogoutRevocationScope;
 import io.github.atengk.boot.oauth2.server.event.OAuth2AuthorizationDeniedEvent;
+import io.github.atengk.boot.oauth2.server.event.OAuth2LogoutEvent;
 import io.github.atengk.boot.oauth2.server.event.OAuth2TokenIssuedEvent;
+import io.github.atengk.boot.oauth2.server.event.OAuth2TokenRefreshedEvent;
+import io.github.atengk.boot.oauth2.server.event.OAuth2TokenReuseDetectedEvent;
+import io.github.atengk.boot.oauth2.server.event.OAuth2TokenRevokedEvent;
 import io.github.atengk.boot.oauth2.server.exception.OAuth2ProtocolException;
 import io.github.atengk.boot.oauth2.server.model.OAuth2AccessToken;
 import io.github.atengk.boot.oauth2.server.model.OAuth2AuthenticatedSubject;
@@ -18,6 +23,8 @@ import io.github.atengk.boot.oauth2.server.model.OAuth2CodeConsumeResult;
 import io.github.atengk.boot.oauth2.server.model.OAuth2ConsentRecord;
 import io.github.atengk.boot.oauth2.server.model.OAuth2DiscoveryMetadata;
 import io.github.atengk.boot.oauth2.server.model.OAuth2JwkSetResponse;
+import io.github.atengk.boot.oauth2.server.model.OAuth2LogoutResult;
+import io.github.atengk.boot.oauth2.server.model.OAuth2RefreshRotateResult;
 import io.github.atengk.boot.oauth2.server.model.OAuth2RefreshToken;
 import io.github.atengk.boot.oauth2.server.model.OAuth2TokenFamily;
 import io.github.atengk.boot.oauth2.server.model.OAuth2TokenResponse;
@@ -33,6 +40,7 @@ import io.github.atengk.boot.oauth2.server.spi.OAuth2UserClaimsProvider;
 import io.github.atengk.boot.oauth2.server.store.InMemoryOAuth2ConsentStore;
 import io.github.atengk.boot.oauth2.server.support.OAuth2ClaimsFilter;
 import io.github.atengk.boot.oauth2.server.support.OAuth2IdTokenBuilder;
+import io.github.atengk.boot.oauth2.server.support.OAuth2IdTokenVerifier;
 import io.github.atengk.boot.oauth2.server.support.OAuth2PkceVerifier;
 import io.github.atengk.boot.oauth2.server.support.OAuth2RedirectUriValidator;
 import io.github.atengk.boot.oauth2.server.support.OAuth2ScopeUtil;
@@ -669,7 +677,20 @@ public class OAuth2ServerTemplate {
                 codeHash, properties.getToken().getAuthorizationCodeTtl());
 
         if (consumeResult.status() == OAuth2CodeConsumeResult.Status.REPLAYED) {
+            OAuth2TokenFamily replayedFamily = consumeResult.replayedFamilyId() != null
+                    ? tokenStore.findTokenFamily(consumeResult.replayedFamilyId()) : null;
             tokenStore.revokeTokenFamily(consumeResult.replayedFamilyId(), now);
+            if (eventPublisher != null) {
+                eventPublisher.publishEvent(new OAuth2TokenReuseDetectedEvent(
+                        this,
+                        consumeResult.replayedClientId(),
+                        consumeResult.replayedSubjectId(),
+                        replayedFamily != null ? replayedFamily.getTenantId() : null,
+                        consumeResult.replayedFamilyId(),
+                        "authorization_code",
+                        now
+                ));
+            }
             throw OAuth2ProtocolException.invalidAuthorizationCode(
                     "授权码已被重放消费，关联令牌家族已全部自毁吊销");
         }
@@ -811,6 +832,372 @@ public class OAuth2ServerTemplate {
                 .refreshToken(rawRefreshToken)
                 .scope(OAuth2ScopeUtil.formatScopes(authCode.getScopes()))
                 .idToken(idToken)
+                .build();
+    }
+
+    /**
+     * 执行 {@code refresh_token} 零宽限一次一密刷新流（无请求上下文回退地址重载）
+     *
+     * @param authentication  已通过认证的客户端上下文
+     * @param rawRefreshToken 原始不透明刷新令牌
+     * @param requestedScope  可选请求缩窄的空格分隔 Scope（严禁超原授权范围）
+     * @return RFC 6749 / OIDC 标准刷新响应
+     */
+    public OAuth2TokenResponse refreshAccessToken(OAuth2ClientAuthentication authentication,
+                                                    String rawRefreshToken,
+                                                    String requestedScope) {
+        return refreshAccessToken(authentication, rawRefreshToken, requestedScope, null);
+    }
+
+    /**
+     * 执行 {@code refresh_token} 零宽限一次一密刷新流：
+     * 强制客户端归属核验、Scope 只缩不扩、{@code refreshTokenMaxLifetime} 家族寿命封顶、
+     * 原子轮换及 Reuse Detection 家族全量自毁；含 {@code openid} 时重签新鲜 {@code id_token}（沿用原 {@code auth_time} 且不含 {@code nonce}）
+     *
+     * @param authentication  已通过认证的客户端上下文
+     * @param rawRefreshToken 原始不透明刷新令牌
+     * @param requestedScope  可选请求缩窄的空格分隔 Scope
+     * @param fallbackBaseUri 未静态配置 {@code issuer} 时的请求基础 URL 回退值
+     * @return RFC 6749 / OIDC 标准刷新响应
+     */
+    public OAuth2TokenResponse refreshAccessToken(OAuth2ClientAuthentication authentication,
+                                                    String rawRefreshToken,
+                                                    String requestedScope,
+                                                    String fallbackBaseUri) {
+        if (authentication == null) {
+            throw OAuth2ProtocolException.invalidClient("客户端认证上下文不能为空");
+        }
+        OAuth2Client client = authentication.client();
+        if (!client.supportsGrantType(OAuth2GrantType.REFRESH_TOKEN)) {
+            throw OAuth2ProtocolException.unauthorizedClient(
+                    "客户端 [" + client.getClientId() + "] 未授权使用 refresh_token 模式");
+        }
+        if (rawRefreshToken == null || rawRefreshToken.isBlank()) {
+            throw OAuth2ProtocolException.invalidRequest("缺少必填参数 refresh_token");
+        }
+
+        Set<String> parsedRequestedScopes = OAuth2ScopeUtil.parseScopes(requestedScope);
+        Instant now = clock.instant();
+        String oldRtHash = OAuth2TokenGenerator.hashToken(rawRefreshToken.trim());
+        OAuth2RefreshToken existingRt = tokenStore.findRefreshTokenByHash(oldRtHash);
+
+        OAuth2AccessToken newAccessTokenRecord = null;
+        Duration accessTtl = null;
+        OAuth2RefreshToken newRefreshTokenRecord = null;
+        Duration effectiveRefreshTtl = null;
+        String rawNewAccessToken = null;
+        String rawNewRefreshToken = null;
+        Set<String> grantedScopes = Collections.emptySet();
+        Instant newAccessExpiresAt = null;
+        Instant newRefreshExpiresAt = null;
+
+        if (existingRt != null) {
+            if (!client.getClientId().equals(existingRt.getClientId())) {
+                throw OAuth2ProtocolException.invalidRefreshToken("刷新令牌所属客户端与当前认证身份不匹配");
+            }
+            grantedScopes = resolveNarrowedRefreshScopes(existingRt.getScopes(), parsedRequestedScopes);
+
+            OAuth2TokenFamily existingFamily = tokenStore.findTokenFamily(existingRt.getFamilyId());
+            if (existingFamily != null && !existingFamily.isRevoked() && !existingFamily.isExpired(now)) {
+                accessTtl = client.getAccessTokenTtl() != null
+                        ? client.getAccessTokenTtl() : properties.getToken().getAccessTokenTtl();
+                newAccessExpiresAt = now.plus(accessTtl);
+
+                Duration refreshTtl = client.getRefreshTokenTtl() != null
+                        ? client.getRefreshTokenTtl() : properties.getToken().getRefreshTokenTtl();
+                newRefreshExpiresAt = now.plus(refreshTtl);
+                if (existingFamily.getMaxExpiresAt() != null
+                        && newRefreshExpiresAt.isAfter(existingFamily.getMaxExpiresAt())) {
+                    newRefreshExpiresAt = existingFamily.getMaxExpiresAt();
+                }
+                Duration remainingToCap = Duration.between(now, newRefreshExpiresAt);
+                effectiveRefreshTtl = remainingToCap.getSeconds() <= 0
+                        ? Duration.ofSeconds(1) : remainingToCap;
+
+                rawNewAccessToken = OAuth2TokenGenerator.generateToken();
+                String newAccessHash = OAuth2TokenGenerator.hashToken(rawNewAccessToken);
+                newAccessTokenRecord = OAuth2AccessToken.builder()
+                        .tokenHash(newAccessHash)
+                        .clientId(client.getClientId())
+                        .subjectId(existingRt.getSubjectId())
+                        .tenantId(existingRt.getTenantId())
+                        .grantType(OAuth2GrantType.REFRESH_TOKEN)
+                        .scopes(grantedScopes)
+                        .familyId(existingRt.getFamilyId())
+                        .issuedAt(now)
+                        .expiresAt(newAccessExpiresAt)
+                        .build();
+
+                rawNewRefreshToken = OAuth2TokenGenerator.generateToken();
+                String newRefreshHash = OAuth2TokenGenerator.hashToken(rawNewRefreshToken);
+                newRefreshTokenRecord = OAuth2RefreshToken.builder()
+                        .tokenHash(newRefreshHash)
+                        .familyId(existingRt.getFamilyId())
+                        .clientId(client.getClientId())
+                        .subjectId(existingRt.getSubjectId())
+                        .tenantId(existingRt.getTenantId())
+                        .scopes(grantedScopes)
+                        .authTime(existingRt.getAuthTime())
+                        .issuedAt(now)
+                        .expiresAt(newRefreshExpiresAt)
+                        .rotated(false)
+                        .build();
+            }
+        }
+
+        OAuth2RefreshRotateResult rotateResult = tokenStore.rotateRefreshToken(
+                oldRtHash,
+                client.getClientId(),
+                newAccessTokenRecord,
+                accessTtl,
+                newRefreshTokenRecord,
+                effectiveRefreshTtl,
+                now
+        );
+
+        switch (rotateResult.status()) {
+            case REUSE_DETECTED, FAMILY_REVOKED -> {
+                if (eventPublisher != null) {
+                    eventPublisher.publishEvent(new OAuth2TokenReuseDetectedEvent(
+                            this,
+                            rotateResult.reusedClientId() != null ? rotateResult.reusedClientId() : client.getClientId(),
+                            rotateResult.reusedSubjectId(),
+                            rotateResult.reusedTenantId(),
+                            rotateResult.reusedFamilyId(),
+                            "refresh_token",
+                            now
+                    ));
+                }
+                throw OAuth2ProtocolException.invalidRefreshToken(
+                        "检测到刷新令牌已被轮换或吊销重用，关联令牌家族已全量自毁吊销");
+            }
+            case FAMILY_EXPIRED -> throw OAuth2ProtocolException.invalidRefreshToken(
+                    "刷新令牌家族已到达绝对最长生命周期上限，请重新授权登录");
+            case CLIENT_MISMATCH -> throw OAuth2ProtocolException.invalidRefreshToken(
+                    "刷新令牌所属客户端与当前认证身份不匹配");
+            case NOT_FOUND_OR_EXPIRED -> throw OAuth2ProtocolException.invalidRefreshToken(
+                    "刷新令牌无效或已过期");
+            case ROTATED -> {
+                // 正常原子轮换，继续后续 id_token 重签与事件发布
+            }
+        }
+
+        OAuth2RefreshToken consumedRt = rotateResult.previousRefreshToken();
+        if (consumedRt == null || rawNewAccessToken == null || rawNewRefreshToken == null) {
+            throw OAuth2ProtocolException.invalidRefreshToken("刷新令牌状态已变更或并发失效，请重试或重新授权");
+        }
+
+        String idToken = null;
+        if (grantedScopes.contains("openid")) {
+            String effectiveIssuer = resolveIssuer(fallbackBaseUri);
+            Duration idTokenTtl = client.getIdTokenTtl() != null
+                    ? client.getIdTokenTtl() : properties.getToken().getIdTokenTtl();
+            Instant idTokenExpiresAt = now.plus(idTokenTtl);
+            OAuth2UserClaims embeddedUserClaims = null;
+            if (properties.isIncludeUserClaimsInIdToken()) {
+                embeddedUserClaims = userClaimsProvider.loadUserClaims(
+                        consumedRt.getSubjectId(), consumedRt.getTenantId(), grantedScopes, client.getClientId());
+            }
+            // 按 OIDC Core §12.2：刷新重签 id_token 沿用原始 auth_time，且不得包含旧 nonce
+            idToken = OAuth2IdTokenBuilder.buildAndSign(
+                    effectiveIssuer,
+                    consumedRt.getSubjectId(),
+                    client.getClientId(),
+                    grantedScopes,
+                    rawNewAccessToken,
+                    null,
+                    consumedRt.getAuthTime(),
+                    now,
+                    idTokenExpiresAt,
+                    embeddedUserClaims,
+                    properties,
+                    jwsSigner
+            );
+        }
+
+        if (eventPublisher != null) {
+            eventPublisher.publishEvent(new OAuth2TokenRefreshedEvent(
+                    this,
+                    client.getClientId(),
+                    consumedRt.getSubjectId(),
+                    consumedRt.getTenantId(),
+                    consumedRt.getFamilyId(),
+                    grantedScopes,
+                    now,
+                    newAccessExpiresAt,
+                    newRefreshExpiresAt
+            ));
+        }
+
+        return OAuth2TokenResponse.builder()
+                .accessToken(rawNewAccessToken)
+                .tokenType("Bearer")
+                .expiresIn(accessTtl.getSeconds())
+                .refreshToken(rawNewRefreshToken)
+                .scope(OAuth2ScopeUtil.formatScopes(grantedScopes))
+                .idToken(idToken)
+                .build();
+    }
+
+    /**
+     * 执行 RFC 7009 标准令牌吊销（严格跨客户端归属隔离，任意有效/无效/他方令牌均幂等正常返回）
+     * 吊销 {@code refresh_token} 时自动级联吊销关联 {@code OAuth2TokenFamily} 下全部活跃访问令牌
+     *
+     * @param authentication 已通过认证的客户端上下文
+     * @param rawToken       待吊销原始令牌（AT 或 RT）
+     * @param tokenTypeHint  可选类型提示（access_token 或 refresh_token）
+     */
+    public void revokeToken(OAuth2ClientAuthentication authentication,
+                            String rawToken,
+                            String tokenTypeHint) {
+        if (authentication == null) {
+            throw OAuth2ProtocolException.invalidClient("客户端认证上下文不能为空");
+        }
+        if (rawToken == null || rawToken.isBlank()) {
+            throw OAuth2ProtocolException.invalidRequest("缺少必填参数 token");
+        }
+
+        OAuth2Client client = authentication.client();
+        String tokenHash = OAuth2TokenGenerator.hashToken(rawToken.trim());
+        Instant now = clock.instant();
+        String normalizedHint = (tokenTypeHint != null && !tokenTypeHint.isBlank())
+                ? tokenTypeHint.trim().toLowerCase() : null;
+
+        boolean preferRefreshFirst = "refresh_token".equals(normalizedHint);
+        if (preferRefreshFirst) {
+            if (tryRevokeRefreshToken(client, tokenHash, now)) {
+                return;
+            }
+            tryRevokeAccessToken(client, tokenHash, now);
+        } else {
+            if (tryRevokeAccessToken(client, tokenHash, now)) {
+                return;
+            }
+            tryRevokeRefreshToken(client, tokenHash, now);
+        }
+    }
+
+    /**
+     * 执行 OIDC RP-Initiated Logout 登出编排（验签 {@code id_token_hint}、校验 {@code post_logout_redirect_uri}、
+     * 按策略吊销客户端或全局令牌家族并联动注销当前宿主主会话）
+     *
+     * @param httpRequest           当前 HTTP 请求（可为 null）
+     * @param idTokenHint           可选 OIDC id_token_hint（兼容已过期签名验证）
+     * @param clientIdParam         可选客户端标识参数（与 id_token_hint 同时存在时必须一致）
+     * @param postLogoutRedirectUri 可选登出回跳回调地址
+     * @param state                 可选透传回客户端的 state 参数
+     * @param fallbackBaseUri       未静态配置 {@code issuer} 时的基础 URL 回退值
+     * @return 登出编排结果
+     */
+    public OAuth2LogoutResult handleLogout(HttpServletRequest httpRequest,
+                                           String idTokenHint,
+                                           String clientIdParam,
+                                           String postLogoutRedirectUri,
+                                           String state,
+                                           String fallbackBaseUri) {
+        String normalizedClientIdParam = (clientIdParam != null && !clientIdParam.isBlank())
+                ? clientIdParam.trim() : null;
+        String normalizedPostLogoutUri = (postLogoutRedirectUri != null && !postLogoutRedirectUri.isBlank())
+                ? postLogoutRedirectUri.trim() : null;
+        String safeState = (state != null && !state.isEmpty()) ? state : null;
+
+        OAuth2IdTokenVerifier.VerifiedIdTokenHint verifiedHint = null;
+        if (idTokenHint != null && !idTokenHint.isBlank()) {
+            String expectedIssuer = resolveOptionalIssuer(fallbackBaseUri);
+            verifiedHint = OAuth2IdTokenVerifier.verifyIdTokenHint(
+                    idTokenHint,
+                    expectedIssuer,
+                    normalizedClientIdParam,
+                    jwkSetProvider
+            );
+        }
+
+        String targetClientId = verifiedHint != null ? verifiedHint.clientId() : normalizedClientIdParam;
+        OAuth2Client targetClient = null;
+        if (targetClientId != null) {
+            targetClient = clientLoader.loadByClientId(targetClientId, TenantContextHolder.getTenantId());
+            if (targetClient == null) {
+                throw OAuth2ProtocolException.invalidClientBadRequest("登出目标客户端不存在: " + targetClientId);
+            }
+        }
+
+        if (normalizedPostLogoutUri != null) {
+            if (targetClient == null) {
+                throw OAuth2ProtocolException.invalidRedirectUri(
+                        "携带 post_logout_redirect_uri 时必须提供合法的 id_token_hint 或 client_id");
+            }
+            Set<String> allowedLogoutUris = targetClient.getPostLogoutRedirectUris();
+            if (allowedLogoutUris == null || !allowedLogoutUris.contains(normalizedPostLogoutUri)) {
+                throw OAuth2ProtocolException.invalidRedirectUri(
+                        "post_logout_redirect_uri 未在客户端注册列表中精确匹配");
+            }
+            OAuth2RedirectUriValidator.validateUriSecurity(normalizedPostLogoutUri, properties);
+        }
+
+        OAuth2AuthenticatedSubject currentSubject = subjectResolver.resolveCurrentSubject(httpRequest);
+        String effectiveSubjectId = verifiedHint != null
+                ? verifiedHint.subjectId()
+                : (currentSubject != null ? currentSubject.getSubjectId() : null);
+        String effectiveTenantId = (currentSubject != null && currentSubject.getTenantId() != null)
+                ? currentSubject.getTenantId()
+                : (targetClient != null && targetClient.getTenantId() != null
+                ? targetClient.getTenantId() : TenantContextHolder.getTenantId());
+
+        OAuth2LogoutRevocationScope revocationScope = properties.getLogout().getRevocationScope();
+        Instant now = clock.instant();
+        int revokedFamilyCount = 0;
+        if (effectiveSubjectId != null && !effectiveSubjectId.isBlank()) {
+            if (revocationScope == OAuth2LogoutRevocationScope.ALL_CLIENTS) {
+                revokedFamilyCount = tokenStore.revokeTokenFamiliesBySubject(
+                        effectiveSubjectId, effectiveTenantId, null, now);
+            } else if (targetClientId != null) {
+                revokedFamilyCount = tokenStore.revokeTokenFamiliesBySubject(
+                        effectiveSubjectId, effectiveTenantId, targetClientId, now);
+            }
+        }
+
+        boolean primarySessionLoggedOut = false;
+        if (properties.getLogout().isLogoutPrimarySession()) {
+            subjectResolver.logoutCurrentSession(httpRequest);
+            primarySessionLoggedOut = true;
+        }
+
+        String finalRedirectUri = null;
+        OAuth2LogoutResult.Status status = OAuth2LogoutResult.Status.COMPLETED;
+        if (normalizedPostLogoutUri != null) {
+            finalRedirectUri = safeState != null
+                    ? OAuth2RedirectUriValidator.appendQueryParams(normalizedPostLogoutUri, Map.of("state", safeState))
+                    : normalizedPostLogoutUri;
+            status = OAuth2LogoutResult.Status.REDIRECT;
+        } else {
+            String defaultPostLogout = properties.getLogout().getDefaultPostLogoutRedirectUri();
+            if (defaultPostLogout != null && !defaultPostLogout.isBlank()) {
+                finalRedirectUri = defaultPostLogout.trim();
+                status = OAuth2LogoutResult.Status.REDIRECT;
+            }
+        }
+
+        if (eventPublisher != null) {
+            eventPublisher.publishEvent(new OAuth2LogoutEvent(
+                    this,
+                    targetClientId,
+                    effectiveSubjectId,
+                    effectiveTenantId,
+                    revocationScope,
+                    revokedFamilyCount,
+                    primarySessionLoggedOut,
+                    finalRedirectUri,
+                    now
+            ));
+        }
+
+        return OAuth2LogoutResult.builder()
+                .status(status)
+                .redirectUri(finalRedirectUri)
+                .clientId(targetClientId)
+                .subjectId(effectiveSubjectId)
+                .revokedFamilyCount(revokedFamilyCount)
+                .primarySessionLoggedOut(primarySessionLoggedOut)
                 .build();
     }
 
@@ -1211,6 +1598,79 @@ public class OAuth2ServerTemplate {
             }
         }
         return Collections.unmodifiableList(new ArrayList<>(merged));
+    }
+
+    private boolean tryRevokeAccessToken(OAuth2Client client, String tokenHash, Instant now) {
+        OAuth2AccessToken token = tokenStore.findAccessTokenByHash(tokenHash);
+        if (token == null) {
+            return false;
+        }
+        // RFC 7009 跨客户端隔离：提交他方客户端令牌时静默忽略，返回 true 终止探测但不执行吊销
+        if (!client.getClientId().equals(token.getClientId())) {
+            return true;
+        }
+        tokenStore.deleteAccessTokenByHash(tokenHash);
+        if (eventPublisher != null) {
+            eventPublisher.publishEvent(new OAuth2TokenRevokedEvent(
+                    this,
+                    token.getClientId(),
+                    token.getSubjectId(),
+                    token.getTenantId(),
+                    token.getFamilyId(),
+                    "access_token",
+                    now
+            ));
+        }
+        return true;
+    }
+
+    private boolean tryRevokeRefreshToken(OAuth2Client client, String tokenHash, Instant now) {
+        OAuth2RefreshToken token = tokenStore.findRefreshTokenByHash(tokenHash);
+        if (token == null) {
+            return false;
+        }
+        if (!client.getClientId().equals(token.getClientId())) {
+            return true;
+        }
+        tokenStore.revokeTokenFamily(token.getFamilyId(), now);
+        if (eventPublisher != null) {
+            eventPublisher.publishEvent(new OAuth2TokenRevokedEvent(
+                    this,
+                    token.getClientId(),
+                    token.getSubjectId(),
+                    token.getTenantId(),
+                    token.getFamilyId(),
+                    "refresh_token",
+                    now
+            ));
+        }
+        return true;
+    }
+
+    private static Set<String> resolveNarrowedRefreshScopes(Set<String> originalScopes, Set<String> requestedScopes) {
+        if (requestedScopes == null || requestedScopes.isEmpty()) {
+            return originalScopes;
+        }
+        Set<String> narrowed = new LinkedHashSet<>(requestedScopes.size());
+        for (String scope : requestedScopes) {
+            if (!originalScopes.contains(scope)) {
+                throw OAuth2ProtocolException.invalidScope(
+                        "刷新令牌请求的 scope 超出原授权许可范围: " + scope);
+            }
+            narrowed.add(scope);
+        }
+        return Collections.unmodifiableSet(narrowed);
+    }
+
+    private String resolveOptionalIssuer(String fallbackBaseUri) {
+        String configured = properties.getIssuer();
+        if (configured != null && !configured.isBlank()) {
+            return stripTrailingSlash(configured.trim());
+        }
+        if (fallbackBaseUri != null && !fallbackBaseUri.isBlank()) {
+            return stripTrailingSlash(fallbackBaseUri.trim());
+        }
+        return null;
     }
 
     private String resolveIssuer(String fallbackBaseUri) {
