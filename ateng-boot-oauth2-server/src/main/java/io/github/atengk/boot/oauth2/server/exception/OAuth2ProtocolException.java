@@ -143,6 +143,11 @@ public class OAuth2ProtocolException extends BusinessException {
                 OAuth2ServerResultCode.INVALID_CLIENT, "invalid_client", description, 401);
     }
 
+    public static OAuth2ProtocolException invalidClientBadRequest(String description) {
+        return new OAuth2ProtocolException(
+                OAuth2ServerResultCode.INVALID_CLIENT, "invalid_client", description, 400);
+    }
+
     public static OAuth2ProtocolException invalidClientBasic(String description) {
         return new OAuth2ProtocolException(
                 OAuth2ServerResultCode.INVALID_CLIENT,

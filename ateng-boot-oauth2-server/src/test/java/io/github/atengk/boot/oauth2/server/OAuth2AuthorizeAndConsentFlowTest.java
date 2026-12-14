@@ -1,9 +1,7 @@
 package io.github.atengk.boot.oauth2.server;
 
-import com.fasterxml.jackson.databind.JsonNode;
 import io.github.atengk.boot.core.context.TenantContextHolder;
 import io.github.atengk.boot.core.context.UserContextHolder;
-import io.github.atengk.boot.core.util.JsonUtil;
 import io.github.atengk.boot.oauth2.server.autoconfigure.AtengOAuth2ServerAutoConfiguration;
 import io.github.atengk.boot.oauth2.server.client.InMemoryOAuth2ClientLoader;
 import io.github.atengk.boot.oauth2.server.enums.OAuth2ClientAuthMethod;
@@ -17,7 +15,6 @@ import io.github.atengk.boot.oauth2.server.model.OAuth2AuthorizationRequest;
 import io.github.atengk.boot.oauth2.server.model.OAuth2AuthorizeResult;
 import io.github.atengk.boot.oauth2.server.model.OAuth2Client;
 import io.github.atengk.boot.oauth2.server.spi.OAuth2ClientLoader;
-import io.github.atengk.boot.oauth2.server.spi.OAuth2ConsentStore;
 import io.github.atengk.boot.oauth2.server.spi.OAuth2SubjectResolver;
 import io.github.atengk.boot.oauth2.server.support.OAuth2ProtocolJsonSupport;
 import io.github.atengk.boot.oauth2.server.template.OAuth2ServerTemplate;
@@ -37,6 +34,7 @@ import org.springframework.http.HttpHeaders;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.MvcResult;
 import org.springframework.test.web.servlet.setup.MockMvcBuilders;
+import org.springframework.web.servlet.mvc.method.annotation.RequestMappingHandlerMapping;
 
 import java.net.URI;
 import java.net.URLDecoder;
@@ -102,7 +100,7 @@ class OAuth2AuthorizeAndConsentFlowTest {
                                     .param("client_id", "unknown-client")
                                     .param("redirect_uri", "https://app.example.com/cb")
                                     .param("response_type", "code"))
-                            .andExpect(status().isUnauthorized())
+                            .andExpect(status().isBadRequest())
                             .andExpect(header().string(HttpHeaders.CACHE_CONTROL, OAuth2ProtocolJsonSupport.CACHE_CONTROL_NO_STORE))
                             .andExpect(header().doesNotExist(HttpHeaders.LOCATION))
                             .andExpect(jsonPath("$.error").value("invalid_client"));
@@ -144,9 +142,14 @@ class OAuth2AuthorizeAndConsentFlowTest {
                     assertThat(query.get("error")).isEqualTo("unsupported_response_type");
                     assertThat(query.get("state")).isEqualTo("csrf-xyz-123");
 
-                    // 确认不存在内置 /oauth2/consent 控制器
-                    mockMvc.perform(get("/oauth2/consent"))
-                            .andExpect(status().isNotFound());
+                    // 确认不存在内置 /oauth2/consent 控制器或路由映射
+                    RequestMappingHandlerMapping handlerMapping = context.getBean(
+                            "requestMappingHandlerMapping", RequestMappingHandlerMapping.class);
+                    List<String> registeredPaths = handlerMapping.getHandlerMethods().keySet().stream()
+                            .flatMap(info -> info.getPatternValues().stream())
+                            .toList();
+                    assertThat(registeredPaths).doesNotContain("/oauth2/consent");
+                    assertThat(registeredPaths).contains("/oauth2/authorize");
                 });
     }
 
@@ -198,7 +201,7 @@ class OAuth2AuthorizeAndConsentFlowTest {
                     MockMvc mockMvc = MockMvcBuilders.webAppContextSetup(context).build();
                     OAuth2ServerTemplate template = context.getBean(OAuth2ServerTemplate.class);
                     MutableSubjectHolder subjectHolder = context.getBean(MutableSubjectHolder.class);
-                    List<OAuth2AuthorizationDeniedEvent> deniedEvents = context.getBean("deniedEvents", List.class);
+                    DeniedEventRecorder deniedRecorder = context.getBean(DeniedEventRecorder.class);
 
                     // 1. 未登录访问 /oauth2/authorize -> 302 跳转至登录页并附带 auth_req_id
                     MvcResult loginRedirect = mockMvc.perform(get("/oauth2/authorize")
@@ -310,9 +313,9 @@ class OAuth2AuthorizeAndConsentFlowTest {
                     Map<String, String> denyQuery = parseQuery(denied.getRedirectUri());
                     assertThat(denyQuery.get("error")).isEqualTo("access_denied");
                     assertThat(denyQuery.get("state")).isEqualTo("st-102");
-                    assertThat(deniedEvents).hasSize(1);
-                    assertThat(deniedEvents.get(0).getSubjectId()).isEqualTo("user-1001");
-                    assertThat(deniedEvents.get(0).getReason()).isEqualTo("user_clicked_cancel");
+                    assertThat(deniedRecorder.events).hasSize(1);
+                    assertThat(deniedRecorder.events.get(0).getSubjectId()).isEqualTo("user-1001");
+                    assertThat(deniedRecorder.events.get(0).getReason()).isEqualTo("user_clicked_cancel");
 
                     // 7. 跨租户（tenant-b）严格隔离：同一用户在不同租户下不共享 tenant-a 的同意记忆
                     subjectHolder.set(OAuth2AuthenticatedSubject.builder()
@@ -446,6 +449,15 @@ class OAuth2AuthorizeAndConsentFlowTest {
         return map;
     }
 
+    static final class DeniedEventRecorder implements ApplicationListener<OAuth2AuthorizationDeniedEvent> {
+        private final List<OAuth2AuthorizationDeniedEvent> events = new ArrayList<>();
+
+        @Override
+        public void onApplicationEvent(OAuth2AuthorizationDeniedEvent event) {
+            events.add(event);
+        }
+    }
+
     static final class MutableSubjectHolder implements OAuth2SubjectResolver {
         private final AtomicReference<OAuth2AuthenticatedSubject> current = new AtomicReference<>();
 
@@ -527,13 +539,8 @@ class OAuth2AuthorizeAndConsentFlowTest {
         }
 
         @Bean
-        List<OAuth2AuthorizationDeniedEvent> deniedEvents() {
-            return new ArrayList<>();
-        }
-
-        @Bean
-        ApplicationListener<OAuth2AuthorizationDeniedEvent> deniedEventListener(List<OAuth2AuthorizationDeniedEvent> deniedEvents) {
-            return deniedEvents::add;
+        DeniedEventRecorder deniedEventRecorder() {
+            return new DeniedEventRecorder();
         }
     }
 }

@@ -216,9 +216,9 @@ public class OAuth2ServerTemplate {
         if (clientId == null || clientId.isBlank()) {
             throw OAuth2ProtocolException.invalidRequest("授权请求缺少必填参数 client_id");
         }
-        OAuth2Client client = clientLoader.loadByClientId(clientId.trim());
+        OAuth2Client client = clientLoader.loadByClientId(clientId.trim(), TenantContextHolder.getTenantId());
         if (client == null) {
-            throw OAuth2ProtocolException.invalidClient("客户端不存在: " + clientId.trim());
+            throw OAuth2ProtocolException.invalidClientBadRequest("客户端不存在: " + clientId.trim());
         }
 
         // 先行校验 redirect_uri，校验失败绝不重定向回传任何参数（RFC 6749 §4.1.2.1）
@@ -415,7 +415,7 @@ public class OAuth2ServerTemplate {
         }
 
         OAuth2AuthorizationRequest consumed = consumePendingRequest(authReqId);
-        OAuth2Client client = clientLoader.loadByClientId(consumed.getClientId());
+        OAuth2Client client = clientLoader.loadByClientId(consumed.getClientId(), TenantContextHolder.getTenantId());
         if (client == null) {
             throw OAuth2ProtocolException.invalidClient("客户端不存在: " + consumed.getClientId());
         }
@@ -508,7 +508,7 @@ public class OAuth2ServerTemplate {
             throw OAuth2ProtocolException.authorizationRequestInvalid("当前登录主体与授权请求绑定主体不一致");
         }
 
-        OAuth2Client client = clientLoader.loadByClientId(consumed.getClientId());
+        OAuth2Client client = clientLoader.loadByClientId(consumed.getClientId(), TenantContextHolder.getTenantId());
         if (client == null) {
             throw OAuth2ProtocolException.invalidClient("客户端不存在: " + consumed.getClientId());
         }

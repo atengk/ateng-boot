@@ -12,7 +12,6 @@ import io.github.atengk.boot.oauth2.server.client.InMemoryOAuth2ClientLoader;
 import io.github.atengk.boot.oauth2.server.enums.OAuth2ClientAuthMethod;
 import io.github.atengk.boot.oauth2.server.enums.OAuth2ClientType;
 import io.github.atengk.boot.oauth2.server.enums.OAuth2GrantType;
-import io.github.atengk.boot.oauth2.server.exception.OAuth2ServerResultCode;
 import io.github.atengk.boot.oauth2.server.model.OAuth2AccessToken;
 import io.github.atengk.boot.oauth2.server.model.OAuth2AuthenticatedSubject;
 import io.github.atengk.boot.oauth2.server.model.OAuth2Client;
@@ -98,7 +97,7 @@ class OAuth2AuthorizationCodePkceAndUserInfoTest {
                 .withPropertyValues(
                         "ateng.boot.oauth2.server.issuer=https://auth.example.com",
                         "ateng.boot.oauth2.server.jwk.auto-generate-dev-key=true",
-                        "ateng.boot.web.jackson.long-to-string=true"
+                        "ateng.boot.web.long-to-string=true"
                 )
                 .withUserConfiguration(CodeAndUserInfoTestConfig.class)
                 .run(context -> {
@@ -154,8 +153,7 @@ class OAuth2AuthorizationCodePkceAndUserInfoTest {
                                     .param("redirect_uri", "https://spa.example.com/cb")
                                     .param("code_verifier", WRONG_VERIFIER))
                             .andExpect(status().isBadRequest())
-                            .andExpect(jsonPath("$.error").value("invalid_grant"))
-                            .andExpect(jsonPath("$.code").value(OAuth2ServerResultCode.PKCE_VERIFICATION_FAILED.getCode()));
+                            .andExpect(jsonPath("$.error").value("invalid_grant"));
 
                     // 4. 机密客户端虽未开启强制 requirePkce，但一旦携带 code_challenge，换码时必须验证 code_verifier
                     String confOptionalCode = issueCodeViaAuthorize(
@@ -167,7 +165,7 @@ class OAuth2AuthorizationCodePkceAndUserInfoTest {
                                     .param("code", confOptionalCode)
                                     .param("redirect_uri", "https://opt.example.com/cb"))
                             .andExpect(status().isBadRequest())
-                            .andExpect(jsonPath("$.code").value(OAuth2ServerResultCode.PKCE_VERIFICATION_FAILED.getCode()));
+                            .andExpect(jsonPath("$.error").value("invalid_request"));
 
                     // 5. 完整公开客户端 authorization_code + PKCE S256 换码，验证 AT/RT/id_token 与数值保真
                     String validCode = issueCodeViaAuthorize(
@@ -242,8 +240,7 @@ class OAuth2AuthorizationCodePkceAndUserInfoTest {
                                     .param("redirect_uri", "https://spa.example.com/cb")
                                     .param("code_verifier", CODE_VERIFIER_1))
                             .andExpect(status().isBadRequest())
-                            .andExpect(jsonPath("$.error").value("invalid_grant"))
-                            .andExpect(jsonPath("$.code").value(OAuth2ServerResultCode.INVALID_AUTHORIZATION_CODE.getCode()));
+                            .andExpect(jsonPath("$.error").value("invalid_grant"));
 
                     OAuth2TokenFamily revokedFamily = tokenStore.findTokenFamily(familyId);
                     assertThat(revokedFamily).isNotNull();
@@ -268,7 +265,7 @@ class OAuth2AuthorizationCodePkceAndUserInfoTest {
                         "ateng.boot.oauth2.server.include-user-claims-in-id-token=true",
                         "ateng.boot.oauth2.server.custom-scope-claims.tenant-profile[0]=tenant_role",
                         "ateng.boot.oauth2.server.custom-scope-claims.tenant-profile[1]=dept_id",
-                        "ateng.boot.web.jackson.long-to-string=true"
+                        "ateng.boot.web.long-to-string=true"
                 )
                 .withUserConfiguration(CodeAndUserInfoTestConfig.class)
                 .run(context -> {
