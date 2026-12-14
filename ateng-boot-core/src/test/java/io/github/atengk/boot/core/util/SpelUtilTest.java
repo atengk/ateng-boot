@@ -13,6 +13,8 @@ import org.springframework.expression.Expression;
 
 import java.lang.reflect.Method;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -49,6 +51,10 @@ class SpelUtilTest {
         }
 
         public void emptyArgs() {
+        }
+
+        public boolean evaluateMapArg(Map<String, Object> form) {
+            return true;
         }
     }
 
@@ -254,5 +260,138 @@ class SpelUtilTest {
         assertThrows(IllegalArgumentException.class, () -> SpelUtil.configureCache(0, null));
         assertThrows(IllegalArgumentException.class, () -> SpelUtil.configureCache(-5, null));
         assertThrows(IllegalArgumentException.class, () -> SpelUtil.configureCache(10, java.time.Duration.ofMinutes(-1)));
+    }
+
+    @Test
+    @DisplayName("只读 MapAccessor 支持嵌套 Map 点路径求值，且可通过 strictReadOnly 关闭")
+    void shouldSupportReadOnlyMapAccessorDotPathAccess() throws NoSuchMethodException {
+        Map<String, Object> applicant = new LinkedHashMap<>();
+        applicant.put("level", "VIP");
+        applicant.put("score", 95);
+
+        Map<String, Object> form = new LinkedHashMap<>();
+        form.put("amount", 1500);
+        form.put("tags", List.of("URGENT", "FINANCE"));
+        form.put("applicant", applicant);
+
+        Map<String, Object> root = new LinkedHashMap<>();
+        root.put("form", form);
+
+        assertTrue(SpelUtil.evaluate("amount > 1000", form, Boolean.class));
+        assertTrue(SpelUtil.evaluate("form.amount > 1000 && form.applicant.level == 'VIP'", root, Boolean.class));
+        assertEquals("URGENT", SpelUtil.evaluate("form.tags[0]", root, String.class));
+        assertTrue(SpelUtil.evaluate("#form.amount > 1000 && #form.applicant.score >= 90",
+                Map.of("form", form), Boolean.class));
+
+        Method mapMethod = SampleService.class.getMethod("evaluateMapArg", Map.class);
+        assertTrue(SpelUtil.evaluateMethod(mapMethod, new Object[]{form},
+                "#form.amount > 1000 && #form.applicant.level == 'VIP'", Boolean.class));
+
+        // 关闭 MapAccessor 后仅允许 POJO 只读属性，拒绝 Map 点路径访问
+        SpelUtil.EvaluationOptions strictOpts = SpelUtil.EvaluationOptions.strictReadOnly();
+        BusinessException ex = assertThrows(BusinessException.class, () ->
+                SpelUtil.evaluate("form.amount > 1000", root, Boolean.class, strictOpts));
+        assertEquals(CommonResultCode.BAD_REQUEST, ex.getResultCode());
+
+        SampleUser user = new SampleUser(1L, "StrictUser", 22);
+        assertEquals("StrictUser", SpelUtil.evaluate("name", user, String.class, strictOpts));
+    }
+
+    @Test
+    @DisplayName("DoS 护栏: 拦截超长表达式、超深 AST 与超多 AST 节点且绝不污染缓存")
+    void shouldEnforceLengthAndAstLimitsWithoutPollutingCache() {
+        SpelUtil.clearCache();
+
+        // 1. 超过默认 512 字符长度拦截
+        String tooLong = "1 + " + "1".repeat(520);
+        BusinessException lenEx = assertThrows(BusinessException.class, () -> SpelUtil.evaluate(tooLong, Integer.class));
+        assertEquals(CommonResultCode.BAD_REQUEST, lenEx.getResultCode());
+        assertThat(lenEx.getMessage()).contains("长度");
+        assertEquals(0, SpelUtil.getCacheSize());
+
+        // 自定义短长度拦截
+        SpelUtil.EvaluationOptions shortOpt = SpelUtil.EvaluationOptions.builder().maxExpressionLength(10).build();
+        assertThrows(BusinessException.class, () -> SpelUtil.evaluate("12345678901", (Object) null, Integer.class, shortOpt));
+        assertEquals(0, SpelUtil.getCacheSize());
+
+        // 2. 真实加深 AST 深度拦截（36 层嵌套逻辑非）
+        String tooDeep = "!".repeat(35) + "true";
+        BusinessException depthEx = assertThrows(BusinessException.class, () -> SpelUtil.evaluate(tooDeep, Boolean.class));
+        assertEquals(CommonResultCode.BAD_REQUEST, depthEx.getResultCode());
+        assertThat(depthEx.getMessage()).contains("深度");
+        assertEquals(0, SpelUtil.getCacheSize());
+
+        String safeDepth = "!".repeat(10) + "true";
+        assertTrue(SpelUtil.evaluate(safeDepth, Boolean.class));
+
+        // 3. 超过默认 128 节点数拦截（70 个加法产生 141 个 AST 节点且长度 < 512）
+        SpelUtil.clearCache();
+        String tooManyNodes = "1" + " + 1".repeat(70);
+        BusinessException nodesEx = assertThrows(BusinessException.class, () -> SpelUtil.evaluate(tooManyNodes, Integer.class));
+        assertEquals(CommonResultCode.BAD_REQUEST, nodesEx.getResultCode());
+        assertThat(nodesEx.getMessage()).contains("节点");
+        assertEquals(0, SpelUtil.getCacheSize());
+
+        // 自定义小节点数上限拦截
+        SpelUtil.EvaluationOptions fewNodesOpt = SpelUtil.EvaluationOptions.builder().maxAstNodes(5).build();
+        assertThrows(BusinessException.class, () -> SpelUtil.evaluate("1 + 2 + 3 + 4 + 5", (Object) null, Integer.class, fewNodesOpt));
+        assertEquals(0, SpelUtil.getCacheSize());
+    }
+
+    @Test
+    @DisplayName("ReDoS 护栏: 默认禁用 matches 操作符与 .matches() 方法调用，按需显式放行")
+    void shouldBlockMatchesByDefaultAndAllowWhenExplicitlyConfigured() {
+        SpelUtil.clearCache();
+
+        BusinessException opEx = assertThrows(BusinessException.class, () ->
+                SpelUtil.evaluate("'aaaa' matches '(a+)+$'", Boolean.class));
+        assertEquals(CommonResultCode.BAD_REQUEST, opEx.getResultCode());
+        assertThat(opEx.getMessage()).contains("matches");
+        assertEquals(0, SpelUtil.getCacheSize());
+
+        BusinessException methodEx = assertThrows(BusinessException.class, () ->
+                SpelUtil.evaluate("#s.matches('a+')", Map.of("s", "aaaa"), Boolean.class));
+        assertEquals(CommonResultCode.BAD_REQUEST, methodEx.getResultCode());
+        assertEquals(0, SpelUtil.getCacheSize());
+
+        SpelUtil.EvaluationOptions allowMatchesOpt = SpelUtil.EvaluationOptions.builder()
+                .disallowMatches(false)
+                .build();
+        assertTrue(SpelUtil.evaluate("'aaaa' matches '^a+$'", (Object) null, Boolean.class, allowMatchesOpt));
+        assertFalse(SpelUtil.evaluate("'bbbb' matches '^a+$'", (Object) null, Boolean.class, allowMatchesOpt));
+    }
+
+    @Test
+    @DisplayName("只读不变性: 彻底阻断 Map 与 POJO 写操作及 RCE 反射注入")
+    void shouldBlockWriteOperationsAndPreserveRceGuard() {
+        Map<String, Object> mutableForm = new LinkedHashMap<>();
+        mutableForm.put("amount", 100);
+        Map<String, Object> root = new LinkedHashMap<>();
+        root.put("form", mutableForm);
+        SampleUser user = new SampleUser(7L, "Original", 18);
+
+        assertThrows(BusinessException.class, () -> SpelUtil.evaluate("form.amount = 999", root));
+        assertThrows(BusinessException.class, () -> SpelUtil.evaluate("form['amount'] = 999", root));
+        assertThrows(BusinessException.class, () -> SpelUtil.evaluate("name = 'Hacked'", user));
+        assertThrows(BusinessException.class, () -> SpelUtil.evaluate("age++", user));
+
+        // 即使关闭 AST 写节点拦截，ReadOnlyMapAccessor 与只读 SimpleEvaluationContext 依然阻断 Map 写入
+        SpelUtil.EvaluationOptions bypassAstWrite = SpelUtil.EvaluationOptions.builder()
+                .disallowWrite(false)
+                .build();
+        assertThrows(BusinessException.class, () -> SpelUtil.evaluate("form.amount = 999", root, Object.class, bypassAstWrite));
+        assertThrows(BusinessException.class, () -> SpelUtil.evaluate("form['amount'] = 999", root, Object.class, bypassAstWrite));
+
+        assertEquals(100, mutableForm.get("amount"));
+        assertEquals("Original", user.getName());
+        assertEquals(18, user.getAge());
+
+        // 仍然 100% 阻断 RCE 与普通方法调用
+        assertThrows(BusinessException.class, () ->
+                SpelUtil.evaluate("T(java.lang.Runtime).getRuntime().exec('calc')", root));
+        assertThrows(BusinessException.class, () ->
+                SpelUtil.evaluate("new java.lang.ProcessBuilder('calc')", root));
+        assertThrows(BusinessException.class, () ->
+                SpelUtil.evaluate("'abc'.length()", root));
     }
 }

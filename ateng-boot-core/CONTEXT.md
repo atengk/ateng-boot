@@ -310,7 +310,7 @@ _Avoid_: HexCodec, HexHelper, ByteHexUtil
 _Avoid_: StrUtil, StringHelper, StringUtils
 
 **SpelUtil**:
-基于 Spring 表达式引擎与 AST 语法树有界缓存构建的静态门面，提供线程安全、方法入参自适应绑定与防注入安全求值。
+基于 Spring 表达式引擎与 AST 语法树有界缓存构建的静态门面，提供线程安全、只读 `MapAccessor` 嵌套 `Map` 点路径求值、方法入参自适应绑定与防注入/防 DoS/ReDoS 安全护栏（`EvaluationOptions` 管控长度上限、AST 深度/节点上限、禁用 `matches` 与禁用写操作）。
 _Avoid_: SpelHelper, ExpressionUtil, SpelParser
 
 **ConcurrentLruCache**:
@@ -494,7 +494,8 @@ _Avoid_: ClientInfoUtil, BrowserParser, UaDetector
 _Avoid_: ClientInfo, UserAgentVO, BrowserInfo, DeviceAgent
 
 **RsaUtil**:
-纯 JDK 原生 RSA 非对称加解密与数字签名原语门面，统一提供 2048/3072/4096 密钥对生成、X.509/PKCS#8 密钥解析与 PEM 编解码、单块 `RSA-OAEP-SHA256`（`MGF1-SHA256`）加解密及 `SHA256withRSA` / `RSASSA-PSS` 签验。
+纯 JDK 原生 RSA 非对称加解密与数字签名原语门面，统一提供 2048/3072/4096 密钥对生成、X.509/PKCS#8 密钥解析与 PEM 编解码、单块 `RSA-OAEP-SHA256`（`MGF1-SHA256`）加解密、`SHA256withRSA` / `RSASSA-PSS` 签验，以及无符号大端序 Base64URL `n`/`e` 标准 RSA JWK 导出解析与 RFC 7638 SHA-256 `kid` Thumbprint 计算。
+_Avoid_: RsaHelper, RsaCryptoUtil, RsaCipherUtil, AsymmetricUtil
 _Avoid_: RsaHelper, RsaCryptoUtil, RsaCipherUtil, AsymmetricUtil
 
 **Sm2Util**:
