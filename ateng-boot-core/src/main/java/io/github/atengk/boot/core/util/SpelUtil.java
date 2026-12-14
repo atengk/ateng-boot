@@ -185,18 +185,18 @@ public final class SpelUtil {
     }
 
     /**
-     * 针对指定变量 Map 在安全只读模式下求值表达式
+     * 针对指定变量 Map 在安全只读模式下求值表达式（同时绑定为 rootObject 与变量作用域，支持 {@code key} 与 {@code #key}）
      *
      * @param expression SpEL 表达式
      * @param variables  变量映射集合（可为 null）
      * @return 求值结果对象
      */
     public static Object evaluate(String expression, Map<String, Object> variables) {
-        return evaluate(expression, null, variables, Object.class);
+        return evaluate(expression, variables, variables, Object.class);
     }
 
     /**
-     * 针对指定变量 Map 在安全只读模式下求值表达式并强转为目标类型
+     * 针对指定变量 Map 在安全只读模式下求值表达式并强转为目标类型（同时绑定为 rootObject 与变量作用域）
      *
      * @param expression SpEL 表达式
      * @param variables  变量映射集合（可为 null）
@@ -205,7 +205,7 @@ public final class SpelUtil {
      * @return 求值结果
      */
     public static <T> T evaluate(String expression, Map<String, Object> variables, Class<T> returnType) {
-        return evaluate(expression, null, variables, returnType);
+        return evaluate(expression, variables, variables, returnType);
     }
 
     /**
@@ -237,7 +237,7 @@ public final class SpelUtil {
     }
 
     /**
-     * 针对指定变量 Map 与自定义安全求值选项在只读模式下求值表达式并强转为目标类型
+     * 针对指定变量 Map 与自定义安全求值选项在只读模式下求值表达式并强转为目标类型（同时绑定为 rootObject 与变量作用域）
      *
      * @param expression SpEL 表达式
      * @param variables  变量映射集合（可为 null）
@@ -247,7 +247,7 @@ public final class SpelUtil {
      * @return 求值结果
      */
     public static <T> T evaluate(String expression, Map<String, Object> variables, Class<T> returnType, EvaluationOptions options) {
-        return evaluate(expression, null, variables, returnType, options);
+        return evaluate(expression, variables, variables, returnType, options);
     }
 
     /**
@@ -426,6 +426,7 @@ public final class SpelUtil {
         if (options != null && options.isAllowMapPropertyAccess()) {
             return SimpleEvaluationContext
                     .forPropertyAccessors(DataBindingPropertyAccessor.forReadOnlyAccess(), READ_ONLY_MAP_ACCESSOR)
+                    .withAssignmentDisabled()
                     .build();
         }
         return SimpleEvaluationContext.forReadOnlyDataBinding().build();

@@ -726,11 +726,10 @@ class AtengSaTokenInterceptorTest {
         io.github.atengk.boot.satoken.strategy.SaTokenAnnotationAutoRouteRegistrar.register();
         try (MockedStatic<LoginHelper> loginHelperMock = mockStatic(LoginHelper.class)) {
             loginHelperMock.when(() -> LoginHelper.checkLogin(anyString())).thenAnswer(inv -> null);
-            loginHelperMock.when(() -> LoginHelper.isLogin("member")).thenReturn(true);
-            loginHelperMock.when(() -> LoginHelper.getUserId("member")).thenReturn("member-user-1");
+            loginHelperMock.when(() -> LoginHelper.isLogin("member")).thenReturn(false);
             loginHelperMock.when(() -> LoginHelper.isLogin("admin")).thenReturn(false);
 
-            // 1. 即使工作线程预存了脏路由上下文，访问未命中 login-type-routes 的 @Anonymous 协议路径仍直接放行，
+            // 1. 未登录状态下即使工作线程预存了脏路由上下文，访问未命中 login-type-routes 的 @Anonymous 协议路径仍直接放行，
             //    路由上下文与用户租户上下文保持干净 null，且不触发任何 checkLogin
             io.github.atengk.boot.satoken.context.SaTokenRouteContextHolder.set("admin");
             when(request.getRequestURI()).thenReturn("/oauth2/token");
@@ -744,6 +743,8 @@ class AtengSaTokenInterceptorTest {
             multiAccountInterceptor.afterCompletion(request, response, new Object(), null);
 
             // 2. 仅 member 已登录时访问归属 admin 路由域内的 @Anonymous 回调端点：跳过 checkLogin，锁定路由类型为 admin 且严禁串号注入 member
+            loginHelperMock.when(() -> LoginHelper.isLogin("member")).thenReturn(true);
+            loginHelperMock.when(() -> LoginHelper.getUserId("member")).thenReturn("member-user-1");
             when(request.getRequestURI()).thenReturn("/admin/public/oauth-callback");
             assertThat(multiAccountInterceptor.preHandle(request, response, new Object())).isTrue();
             loginHelperMock.verify(() -> LoginHelper.checkLogin(anyString()), never());

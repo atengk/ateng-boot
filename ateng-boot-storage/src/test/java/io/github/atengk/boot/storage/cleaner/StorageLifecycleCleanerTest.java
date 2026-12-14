@@ -363,17 +363,17 @@ class StorageLifecycleCleanerTest {
             StorageException utilEx = assertThrows(StorageException.class,
                     () -> StorageSecurityUtil.validateLifecyclePrefix(unsafe),
                     "validateLifecyclePrefix 应拦截: " + unsafe);
-            assertEquals(StorageResultCode.INVALID_PATH, utilEx.getCode());
+            assertEquals(StorageResultCode.INVALID_PATH, utilEx.getResultCode());
 
             StorageException localEx = assertThrows(StorageException.class,
                     () -> localDriver.cleanExpiredObjects(unsafe, Duration.ofHours(1), 100, 0, true, BASE_NOW),
                     "LocalDriver 应拦截: " + unsafe);
-            assertEquals(StorageResultCode.INVALID_PATH, localEx.getCode());
+            assertEquals(StorageResultCode.INVALID_PATH, localEx.getResultCode());
 
             StorageException s3Ex = assertThrows(StorageException.class,
                     () -> s3Driver.cleanExpiredObjects(unsafe, Duration.ofHours(1), 100, 0, true, BASE_NOW),
                     "S3Driver 应拦截: " + unsafe);
-            assertEquals(StorageResultCode.INVALID_PATH, s3Ex.getCode());
+            assertEquals(StorageResultCode.INVALID_PATH, s3Ex.getResultCode());
 
             StorageProperties props = new StorageProperties();
             props.getLifecycleCleaner().setEnabled(true);
@@ -385,7 +385,7 @@ class StorageLifecycleCleanerTest {
             StorageException cleanerEx = assertThrows(StorageException.class,
                     () -> new StorageLifecycleCleaner(props, factoryProvider, defaultDriverProvider),
                     "StorageLifecycleCleaner 构造期应 Fail-Fast 拦截: " + unsafe);
-            assertEquals(StorageResultCode.INVALID_PATH, cleanerEx.getCode());
+            assertEquals(StorageResultCode.INVALID_PATH, cleanerEx.getResultCode());
         }
 
         verifyNoInteractions(s3Client);
@@ -395,7 +395,7 @@ class StorageLifecycleCleanerTest {
         for (Duration badMaxAge : new Duration[]{null, Duration.ZERO, Duration.ofSeconds(-5)}) {
             StorageException ex = assertThrows(StorageException.class,
                     () -> localDriver.cleanExpiredObjects("temp/safe", badMaxAge, 100, 0, true, BASE_NOW));
-            assertEquals(StorageResultCode.OPERATION_FAILED, ex.getCode());
+            assertEquals(StorageResultCode.OPERATION_FAILED, ex.getResultCode());
         }
     }
 

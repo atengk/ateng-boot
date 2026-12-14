@@ -324,17 +324,20 @@ class SpelUtilTest {
         String safeDepth = "!".repeat(10) + "true";
         assertTrue(SpelUtil.evaluate(safeDepth, Boolean.class));
 
-        // 3. 超过默认 128 节点数拦截（70 个加法产生 141 个 AST 节点且长度 < 512）
+        // 3. 超过默认 128 节点数拦截（130 项内联列表：长度 261 <= 512、深度 2 <= 32、节点数 131 > 128）
         SpelUtil.clearCache();
-        String tooManyNodes = "1" + " + 1".repeat(70);
-        BusinessException nodesEx = assertThrows(BusinessException.class, () -> SpelUtil.evaluate(tooManyNodes, Integer.class));
+        String tooManyNodes = "{" + String.join(",", java.util.Collections.nCopies(130, "1")) + "}";
+        BusinessException nodesEx = assertThrows(BusinessException.class, () -> SpelUtil.evaluate(tooManyNodes, List.class));
         assertEquals(CommonResultCode.BAD_REQUEST, nodesEx.getResultCode());
         assertThat(nodesEx.getMessage()).contains("节点");
         assertEquals(0, SpelUtil.getCacheSize());
 
         // 自定义小节点数上限拦截
         SpelUtil.EvaluationOptions fewNodesOpt = SpelUtil.EvaluationOptions.builder().maxAstNodes(5).build();
-        assertThrows(BusinessException.class, () -> SpelUtil.evaluate("1 + 2 + 3 + 4 + 5", (Object) null, Integer.class, fewNodesOpt));
+        BusinessException fewNodesEx = assertThrows(BusinessException.class,
+                () -> SpelUtil.evaluate("1 + 2 + 3 + 4 + 5", (Object) null, Integer.class, fewNodesOpt));
+        assertEquals(CommonResultCode.BAD_REQUEST, fewNodesEx.getResultCode());
+        assertThat(fewNodesEx.getMessage()).contains("节点");
         assertEquals(0, SpelUtil.getCacheSize());
     }
 
