@@ -11,11 +11,13 @@ import io.github.atengk.boot.auditdiff.model.AuditDiffResult;
 import io.github.atengk.boot.auditdiff.properties.AuditDiffProperties;
 import io.github.atengk.boot.auditdiff.spi.DefaultDiffSummaryFormatter;
 import io.github.atengk.boot.auditdiff.spi.DiffDictResolver;
+import io.github.atengk.boot.auditdiff.spi.DiffFieldRedactor;
 import io.github.atengk.boot.auditdiff.spi.DiffSummaryFormatter;
 import io.github.atengk.boot.core.audit.OperateTypeEnum;
 import io.github.atengk.boot.core.enums.IBaseEnum;
 import io.github.atengk.boot.core.util.EnumUtil;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.core.annotation.AnnotationAwareOrderComparator;
 
 import java.io.Serializable;
 import java.lang.reflect.Array;
@@ -51,7 +53,7 @@ import java.util.UUID;
 
 /**
  * 纯无状态对象级字段比对计算引擎
- * 负责类元数据缓存解析、精准判等、集合/Map/嵌套深度与环引用保护、批量字典防 N+1 译文双存及防爆截断护栏
+ * 负责类元数据缓存解析、精准判等、集合/Map/嵌套深度与环引用保护、三道安全防线仲裁、批量字典防 N+1 译文双存及防爆截断护栏
  *
  * @author Ateng
  * @since 2026-12-14
@@ -62,19 +64,20 @@ public class AuditDiffEngine {
     private final AuditDiffProperties properties;
     private final DiffSummaryFormatter summaryFormatter;
     private final DiffDictResolver dictResolver;
+    private final DiffSecurityGuard securityGuard;
 
     /**
-     * 构造无状态对象变更比对引擎（无外部字典解析器）
+     * 构造无状态对象变更比对引擎（无外部字典与动态遮蔽 SPI）
      *
      * @param properties       全局审计配置属性
      * @param summaryFormatter 摘要格式化器（缺省回退默认中文实现）
      */
     public AuditDiffEngine(AuditDiffProperties properties, DiffSummaryFormatter summaryFormatter) {
-        this(properties, summaryFormatter, null);
+        this(properties, summaryFormatter, null, Collections.emptyList());
     }
 
     /**
-     * 构造无状态对象变更比对引擎（支持可插拔批量字典译文解析 SPI）
+     * 构造无状态对象变更比对引擎（支持批量字典译文 SPI）
      *
      * @param properties       全局审计配置属性
      * @param summaryFormatter 摘要格式化器（缺省回退默认中文实现）
@@ -83,9 +86,26 @@ public class AuditDiffEngine {
     public AuditDiffEngine(AuditDiffProperties properties,
                            DiffSummaryFormatter summaryFormatter,
                            DiffDictResolver dictResolver) {
+        this(properties, summaryFormatter, dictResolver, Collections.emptyList());
+    }
+
+    /**
+     * 构造无状态对象变更比对引擎（全量注入批量字典与有序动态遮蔽 SPI 链）
+     *
+     * @param properties       全局审计配置属性
+     * @param summaryFormatter 摘要格式化器（缺省回退默认中文实现）
+     * @param dictResolver     动态字典解析器（可为 null）
+     * @param fieldRedactors   防线 3 动态条件遮蔽钩子列表（自动按 Order 排序）
+     */
+    public AuditDiffEngine(AuditDiffProperties properties,
+                           DiffSummaryFormatter summaryFormatter,
+                           DiffDictResolver dictResolver,
+                           List<DiffFieldRedactor> fieldRedactors) {
         this.properties = properties != null ? properties : new AuditDiffProperties();
         this.summaryFormatter = summaryFormatter != null ? summaryFormatter : new DefaultDiffSummaryFormatter();
         this.dictResolver = dictResolver;
+        List<DiffFieldRedactor> orderedRedactors = sortRedactors(fieldRedactors);
+        this.securityGuard = new DiffSecurityGuard(this.properties.getSecurity(), orderedRedactors);
     }
 
     /**
@@ -141,7 +161,9 @@ public class AuditDiffEngine {
                 autoNested,
                 maxDepth,
                 properties.resolveZoneId(),
-                properties.effectiveIgnoredFields()
+                properties.effectiveIgnoredFields(),
+                trimOrNull(effectiveOptions.getBizType()),
+                trimOrNull(effectiveOptions.getBizId())
         );
     }
 
@@ -165,6 +187,7 @@ public class AuditDiffEngine {
             String bizType = hasText(options.getBizType()) ? options.getBizType().trim() : "Map";
             String bizName = hasText(options.getBizName()) ? options.getBizName().trim() : bizType;
             String bizId = trimOrNull(options.getBizId());
+            session.bindContext(bizType, bizId);
             Map<?, ?> oldMap = oldObj != null ? (Map<?, ?>) oldObj : Collections.emptyMap();
             Map<?, ?> newMap = newObj != null ? (Map<?, ?>) newObj : Collections.emptyMap();
             diffMap("", "", oldMap, newMap, "", 0, -1, 0, session);
@@ -177,6 +200,7 @@ public class AuditDiffEngine {
         String bizName = hasText(options.getBizName()) ? options.getBizName().trim()
                 : (hasText(options.getBizType()) ? bizType : classMeta.getBizName());
         String bizId = resolveBizId(options, classMeta, oldObj, newObj);
+        session.bindContext(bizType, bizId);
 
         if (!classMeta.isClassIgnored()) {
             DiffScanMode scanMode = resolveScanMode(options, classMeta);
@@ -187,7 +211,7 @@ public class AuditDiffEngine {
     }
 
     /**
-     * 收集指定路径下的自定义字段对比（供 {@link AuditDiffBuilder} 复用）
+     * 收集指定路径下的自定义字段对比（供 {@link AuditDiffBuilder} 复用，全程受安全防线守护）
      */
     void collectFieldComparison(String fieldPath,
                                 String fieldLabel,
@@ -209,7 +233,7 @@ public class AuditDiffEngine {
             diffSimpleCollection(fieldPath, extractShortName(fieldPath), label,
                     toElementList(oldNorm, session.treatBlankAsNull),
                     toElementList(newNorm, session.treatBlankAsNull),
-                    false, safeDict, null, "", order, maxLength, session);
+                    false, safeDict, null, null, "", order, maxLength, null, null, session);
             return;
         }
         if (oldNorm instanceof Map<?, ?> || newNorm instanceof Map<?, ?>) {
@@ -222,7 +246,7 @@ public class AuditDiffEngine {
         DiffChangeType changeType = resolveChangeType(oldNorm, newNorm);
         FormattedPair oldPair = formatValuePair(oldNorm, null, "", session.zoneId);
         FormattedPair newPair = formatValuePair(newNorm, null, "", session.zoneId);
-        session.addEntry(AuditDiffItem.builder()
+        AuditDiffItem rawItem = AuditDiffItem.builder()
                 .fieldPath(fieldPath)
                 .fieldName(extractShortName(fieldPath))
                 .fieldLabel(label)
@@ -234,7 +258,10 @@ public class AuditDiffEngine {
                 .protectionMode(DiffProtectionMode.NONE)
                 .truncated(false)
                 .order(order)
-                .build(), safeDict, maxLength);
+                .build();
+        AuditDiffItem guarded = securityGuard.protect(rawItem, null, safeDict,
+                session.bizType, session.bizId, null, null, oldNorm, newNorm);
+        session.addEntry(guarded, safeDict, maxLength);
     }
 
     /**
@@ -254,7 +281,7 @@ public class AuditDiffEngine {
         diffSimpleCollection(fieldPath, extractShortName(fieldPath), label,
                 toElementList(oldCol, session.treatBlankAsNull),
                 toElementList(newCol, session.treatBlankAsNull),
-                ordered, safeDict, null, "", order, maxLength, session);
+                ordered, safeDict, null, null, "", order, maxLength, null, null, session);
     }
 
     /**
@@ -291,6 +318,18 @@ public class AuditDiffEngine {
     }
 
     /**
+     * 对手动直传条目应用安全防线并加入遍历会话
+     */
+    void collectManualItem(AuditDiffItem item, TraversalSession session) {
+        AuditDiffItem target = item;
+        if (item.getProtectionMode() == null || item.getProtectionMode() == DiffProtectionMode.NONE) {
+            target = securityGuard.protect(item, null, "", session.bizType, session.bizId,
+                    null, null, item.getOldRawValue(), item.getNewRawValue());
+        }
+        session.addEntry(target, "", -1);
+    }
+
+    /**
      * 统一 7 阶段结果收口管线：排序 → 条目上限截断 → 批量防 N+1 字典译文 → 单值截断 → 组装结果 → 摘要渲染
      */
     AuditDiffResult finalizeEntries(String bizType,
@@ -321,7 +360,7 @@ public class AuditDiffEngine {
                 ? new ArrayList<>(sorted.subList(0, maxDiffItems))
                 : sorted;
 
-        // 阶段 4: 按 dictType 聚合批量调用 DiffDictResolver（防 N+1 且双存固化）
+        // 阶段 4: 按 dictType 聚合批量调用 DiffDictResolver（已命中安全防线的条目严禁送往外部字典）
         Map<String, Map<String, String>> dictTranslations = resolveDictTranslationsBatch(retained);
 
         // 阶段 5: 译文回填与单值超长截断保护
@@ -386,7 +425,8 @@ public class AuditDiffEngine {
                 Object oldRaw = normalizeBlank(fieldMeta.readValue(oldObj), session.treatBlankAsNull);
                 Object newRaw = normalizeBlank(fieldMeta.readValue(newObj), session.treatBlankAsNull);
 
-                inspectFieldPair(fieldPath, fieldLabel, fieldMeta, oldRaw, newRaw, effectiveOrder, depth, session);
+                inspectFieldPair(fieldPath, fieldLabel, fieldMeta, oldObj, newObj,
+                        oldRaw, newRaw, effectiveOrder, depth, session);
             }
         } finally {
             leaveTraversal(oldObj, newObj, session);
@@ -396,6 +436,8 @@ public class AuditDiffEngine {
     private void inspectFieldPair(String fieldPath,
                                   String fieldLabel,
                                   DiffClassMetadata.DiffFieldMeta fieldMeta,
+                                  Object oldOwner,
+                                  Object newOwner,
                                   Object oldRaw,
                                   Object newRaw,
                                   int effectiveOrder,
@@ -421,9 +463,9 @@ public class AuditDiffEngine {
             diffSimpleCollection(fieldPath, fieldMeta.getFieldName(), fieldLabel,
                     toElementList(oldRaw, session.treatBlankAsNull),
                     toElementList(newRaw, session.treatBlankAsNull),
-                    fieldMeta.isOrdered(), fieldMeta.getDictType(),
+                    fieldMeta.isOrdered(), fieldMeta.getDictType(), fieldMeta,
                     fieldMeta.getEnumClass(), fieldMeta.getDatePattern(),
-                    effectiveOrder, fieldMeta.getMaxLength(), session);
+                    effectiveOrder, fieldMeta.getMaxLength(), oldOwner, newOwner, session);
             return;
         }
 
@@ -460,7 +502,7 @@ public class AuditDiffEngine {
             return;
         }
 
-        // 5. 常规标量或未开启下钻的浅层对象对比
+        // 5. 常规标量或未开启下钻的浅层对象对比（受三道安全防线保护）
         if (areValuesEqual(oldRaw, newRaw)) {
             return;
         }
@@ -468,7 +510,7 @@ public class AuditDiffEngine {
         FormattedPair oldPair = formatValuePair(oldRaw, fieldMeta.getEnumClass(), fieldMeta.getDatePattern(), session.zoneId);
         FormattedPair newPair = formatValuePair(newRaw, fieldMeta.getEnumClass(), fieldMeta.getDatePattern(), session.zoneId);
 
-        session.addEntry(AuditDiffItem.builder()
+        AuditDiffItem rawItem = AuditDiffItem.builder()
                 .fieldPath(fieldPath)
                 .fieldName(fieldMeta.getFieldName())
                 .fieldLabel(fieldLabel)
@@ -480,7 +522,10 @@ public class AuditDiffEngine {
                 .protectionMode(DiffProtectionMode.NONE)
                 .truncated(false)
                 .order(effectiveOrder)
-                .build(), fieldMeta.getDictType(), fieldMeta.getMaxLength());
+                .build();
+        AuditDiffItem guarded = securityGuard.protect(rawItem, fieldMeta, fieldMeta.getDictType(),
+                session.bizType, session.bizId, oldOwner, newOwner, oldRaw, newRaw);
+        session.addEntry(guarded, fieldMeta.getDictType(), fieldMeta.getMaxLength());
     }
 
     private void diffSimpleCollection(String fieldPath,
@@ -490,10 +535,13 @@ public class AuditDiffEngine {
                                       List<Object> newList,
                                       boolean ordered,
                                       String dictType,
+                                      DiffClassMetadata.DiffFieldMeta fieldMeta,
                                       Class<?> enumClass,
                                       String datePattern,
                                       int order,
                                       int maxLength,
+                                      Object oldOwner,
+                                      Object newOwner,
                                       TraversalSession session) {
         if (oldList.isEmpty() && newList.isEmpty()) {
             return;
@@ -509,7 +557,7 @@ public class AuditDiffEngine {
                 DiffChangeType changeType = resolveChangeType(oldElem, newElem);
                 FormattedPair oldPair = formatValuePair(oldElem, enumClass, datePattern, session.zoneId);
                 FormattedPair newPair = formatValuePair(newElem, enumClass, datePattern, session.zoneId);
-                session.addEntry(AuditDiffItem.builder()
+                AuditDiffItem rawItem = AuditDiffItem.builder()
                         .fieldPath(fieldPath + "[" + i + "]")
                         .fieldName(fieldName)
                         .fieldLabel(fieldLabel + "[" + i + "]")
@@ -521,16 +569,18 @@ public class AuditDiffEngine {
                         .protectionMode(DiffProtectionMode.NONE)
                         .truncated(false)
                         .order(order)
-                        .build(), dictType, maxLength);
+                        .build();
+                AuditDiffItem guarded = securityGuard.protect(rawItem, fieldMeta, dictType,
+                        session.bizType, session.bizId, oldOwner, newOwner, oldElem, newElem);
+                session.addEntry(guarded, dictType, maxLength);
             }
             return;
         }
 
-        // 无序集合按规范化相等语义执行多重集差集（兼容 BigDecimal 数值语义与时间瞬间判等）
+        // 无序集合按规范化相等语义执行多重集差集
         Map<Object, Integer> newCounts = new LinkedHashMap<>();
         for (Object elem : newList) {
-            Object eqKey = canonicalEqualityKey(elem);
-            newCounts.merge(eqKey, 1, Integer::sum);
+            newCounts.merge(canonicalEqualityKey(elem), 1, Integer::sum);
         }
 
         List<Object> removedElements = new ArrayList<>();
@@ -550,8 +600,7 @@ public class AuditDiffEngine {
 
         Map<Object, Integer> oldCounts = new LinkedHashMap<>();
         for (Object elem : oldList) {
-            Object eqKey = canonicalEqualityKey(elem);
-            oldCounts.merge(eqKey, 1, Integer::sum);
+            oldCounts.merge(canonicalEqualityKey(elem), 1, Integer::sum);
         }
         List<Object> addedElements = new ArrayList<>();
         for (Object elem : newList) {
@@ -570,7 +619,7 @@ public class AuditDiffEngine {
 
         for (Object removed : removedElements) {
             FormattedPair oldPair = formatValuePair(removed, enumClass, datePattern, session.zoneId);
-            session.addEntry(AuditDiffItem.builder()
+            AuditDiffItem rawItem = AuditDiffItem.builder()
                     .fieldPath(fieldPath)
                     .fieldName(fieldName)
                     .fieldLabel(fieldLabel)
@@ -582,11 +631,14 @@ public class AuditDiffEngine {
                     .protectionMode(DiffProtectionMode.NONE)
                     .truncated(false)
                     .order(order)
-                    .build(), dictType, maxLength);
+                    .build();
+            AuditDiffItem guarded = securityGuard.protect(rawItem, fieldMeta, dictType,
+                    session.bizType, session.bizId, oldOwner, newOwner, removed, null);
+            session.addEntry(guarded, dictType, maxLength);
         }
         for (Object added : addedElements) {
             FormattedPair newPair = formatValuePair(added, enumClass, datePattern, session.zoneId);
-            session.addEntry(AuditDiffItem.builder()
+            AuditDiffItem rawItem = AuditDiffItem.builder()
                     .fieldPath(fieldPath)
                     .fieldName(fieldName)
                     .fieldLabel(fieldLabel)
@@ -598,7 +650,10 @@ public class AuditDiffEngine {
                     .protectionMode(DiffProtectionMode.NONE)
                     .truncated(false)
                     .order(order)
-                    .build(), dictType, maxLength);
+                    .build();
+            AuditDiffItem guarded = securityGuard.protect(rawItem, fieldMeta, dictType,
+                    session.bizType, session.bizId, oldOwner, newOwner, null, added);
+            session.addEntry(guarded, dictType, maxLength);
         }
     }
 
@@ -628,7 +683,7 @@ public class AuditDiffEngine {
             String elemLabel = fieldLabel + "[" + keyVal + "]";
 
             if (!newByKey.containsKey(keyVal)) {
-                String summaryText = formatElementSummary(oldElem, session.zoneId);
+                String summaryText = formatElementSummary(oldElem, elemPath, session.zoneId);
                 session.addEntry(AuditDiffItem.builder()
                         .fieldPath(elemPath)
                         .fieldName(extractShortName(fieldPath))
@@ -673,7 +728,7 @@ public class AuditDiffEngine {
             Object newElem = entry.getValue();
             String elemPath = fieldPath + "[" + trimmedKey + "=" + keyVal + "]";
             String elemLabel = fieldLabel + "[" + keyVal + "]";
-            String summaryText = formatElementSummary(newElem, session.zoneId);
+            String summaryText = formatElementSummary(newElem, elemPath, session.zoneId);
             session.addEntry(AuditDiffItem.builder()
                     .fieldPath(elemPath)
                     .fieldName(extractShortName(fieldPath))
@@ -702,7 +757,7 @@ public class AuditDiffEngine {
         if (oldMap == newMap) {
             return;
         }
-        if ((oldMap.isEmpty() && newMap.isEmpty())) {
+        if (oldMap.isEmpty() && newMap.isEmpty()) {
             return;
         }
         if (!enterTraversal(oldMap.isEmpty() ? null : oldMap, newMap.isEmpty() ? null : newMap, session)) {
@@ -736,7 +791,7 @@ public class AuditDiffEngine {
                 DiffChangeType changeType = resolveChangeType(oldVal, newVal);
                 FormattedPair oldPair = formatValuePair(oldVal, null, "", session.zoneId);
                 FormattedPair newPair = formatValuePair(newVal, null, "", session.zoneId);
-                session.addEntry(AuditDiffItem.builder()
+                AuditDiffItem rawItem = AuditDiffItem.builder()
                         .fieldPath(entryPath)
                         .fieldName(keyName)
                         .fieldLabel(entryLabel)
@@ -748,7 +803,10 @@ public class AuditDiffEngine {
                         .protectionMode(DiffProtectionMode.NONE)
                         .truncated(false)
                         .order(order)
-                        .build(), dictType, maxLength);
+                        .build();
+                AuditDiffItem guarded = securityGuard.protect(rawItem, null, dictType,
+                        session.bizType, session.bizId, oldMap, newMap, oldVal, newVal);
+                session.addEntry(guarded, dictType, maxLength);
             }
         } finally {
             leaveTraversal(oldMap.isEmpty() ? null : oldMap, newMap.isEmpty() ? null : newMap, session);
@@ -797,11 +855,15 @@ public class AuditDiffEngine {
         }
         Map<String, Set<String>> dictRawMap = new LinkedHashMap<>();
         for (PendingDiffEntry entry : retained) {
+            AuditDiffItem item = entry.item();
+            // 已命中安全防线保护的条目严禁送入外部字典服务或覆写保护占位符
+            if (item.getProtectionMode() != null && item.getProtectionMode() != DiffProtectionMode.NONE) {
+                continue;
+            }
             String dictType = entry.dictType();
             if (!hasText(dictType)) {
                 continue;
             }
-            AuditDiffItem item = entry.item();
             Set<String> values = dictRawMap.computeIfAbsent(dictType, ignored -> new LinkedHashSet<>());
             if (item.getOldRawValue() != null) {
                 values.add(item.getOldRawValue());
@@ -842,7 +904,8 @@ public class AuditDiffEngine {
         String oldDisplay = item.getOldDisplayValue();
         String newDisplay = item.getNewDisplayValue();
 
-        if (hasText(entry.dictType())) {
+        boolean unprotected = item.getProtectionMode() == null || item.getProtectionMode() == DiffProtectionMode.NONE;
+        if (unprotected && hasText(entry.dictType())) {
             Map<String, String> dictMap = dictTranslations.get(entry.dictType());
             if (dictMap != null) {
                 if (oldRaw != null && hasText(dictMap.get(oldRaw))) {
@@ -881,6 +944,20 @@ public class AuditDiffEngine {
         }
         String truncated = value.substring(0, maxLength) + "...(truncated, total=" + value.length() + ")";
         return new TruncatedText(truncated, true);
+    }
+
+    private static List<DiffFieldRedactor> sortRedactors(List<DiffFieldRedactor> redactors) {
+        if (redactors == null || redactors.isEmpty()) {
+            return Collections.emptyList();
+        }
+        List<DiffFieldRedactor> list = new ArrayList<>();
+        for (DiffFieldRedactor redactor : redactors) {
+            if (redactor != null) {
+                list.add(redactor);
+            }
+        }
+        AnnotationAwareOrderComparator.sort(list);
+        return Collections.unmodifiableList(list);
     }
 
     private static boolean enterTraversal(Object oldObj, Object newObj, TraversalSession session) {
@@ -1161,12 +1238,12 @@ public class AuditDiffEngine {
             return zdt.format(resolveFormatter(pattern));
         }
         if (!isSimpleValueType(val.getClass()) && !(val instanceof Collection<?>) && !(val instanceof Map<?, ?>) && !val.getClass().isArray()) {
-            return formatElementSummary(val, zoneId);
+            return formatElementSummary(val, "", zoneId);
         }
         return String.valueOf(val);
     }
 
-    private String formatElementSummary(Object elem, ZoneId zoneId) {
+    private String formatElementSummary(Object elem, String elemPathPrefix, ZoneId zoneId) {
         if (elem == null) {
             return null;
         }
@@ -1177,7 +1254,11 @@ public class AuditDiffEngine {
                 if (count > 0) {
                     sb.append(", ");
                 }
-                sb.append(entry.getKey()).append('=').append(formatNestedDisplayValue(entry.getValue(), zoneId));
+                String key = String.valueOf(entry.getKey());
+                String path = hasText(elemPathPrefix) ? elemPathPrefix + "." + key : key;
+                String rawText = formatNestedDisplayValue(entry.getValue(), zoneId);
+                String safeText = securityGuard.protectSummaryValue(path, key, rawText, null, elem);
+                sb.append(key).append('=').append(safeText);
                 count++;
                 if (count >= 8) {
                     if (map.size() > count) {
@@ -1193,10 +1274,11 @@ public class AuditDiffEngine {
             return formatScalarValue(elem, "", zoneId);
         }
         DiffClassMetadata meta = DiffClassMetadata.resolve(elem.getClass());
+        Set<String> ignored = properties.effectiveIgnoredFields();
         StringBuilder sb = new StringBuilder("{");
         int count = 0;
         for (DiffClassMetadata.DiffFieldMeta fieldMeta : meta.getFields()) {
-            if (fieldMeta.isIgnored() || properties.effectiveIgnoredFields().contains(fieldMeta.getFieldName())) {
+            if (fieldMeta.isIgnored() || (!fieldMeta.isAnnotated() && ignored.contains(fieldMeta.getFieldName()))) {
                 continue;
             }
             Object val = fieldMeta.readValue(elem);
@@ -1206,8 +1288,10 @@ public class AuditDiffEngine {
             if (count > 0) {
                 sb.append(", ");
             }
-            String text = formatValuePair(val, fieldMeta.getEnumClass(), fieldMeta.getDatePattern(), zoneId).displayValue();
-            sb.append(fieldMeta.getFieldName()).append('=').append(text);
+            String path = hasText(elemPathPrefix) ? elemPathPrefix + "." + fieldMeta.getFieldName() : fieldMeta.getFieldName();
+            String rawText = formatValuePair(val, fieldMeta.getEnumClass(), fieldMeta.getDatePattern(), zoneId).displayValue();
+            String safeText = securityGuard.protectSummaryValue(path, fieldMeta.getFieldName(), rawText, fieldMeta, elem);
+            sb.append(fieldMeta.getFieldName()).append('=').append(safeText);
             count++;
             if (count >= 8) {
                 break;
@@ -1312,6 +1396,8 @@ public class AuditDiffEngine {
         final IdentityHashMap<Object, Boolean> activeOldRefs = new IdentityHashMap<>();
         final IdentityHashMap<Object, Boolean> activeNewRefs = new IdentityHashMap<>();
         final List<PendingDiffEntry> entries = new ArrayList<>();
+        String bizType;
+        String bizId;
         private int sequence = 0;
 
         TraversalSession(AuditDiffOptions options,
@@ -1319,13 +1405,26 @@ public class AuditDiffEngine {
                          boolean autoNested,
                          int maxDepth,
                          ZoneId zoneId,
-                         Set<String> ignoredFields) {
+                         Set<String> ignoredFields,
+                         String bizType,
+                         String bizId) {
             this.options = options;
             this.treatBlankAsNull = treatBlankAsNull;
             this.autoNested = autoNested;
             this.maxDepth = maxDepth;
             this.zoneId = zoneId;
             this.ignoredFields = ignoredFields;
+            this.bizType = bizType;
+            this.bizId = bizId;
+        }
+
+        void bindContext(String bizType, String bizId) {
+            if (!hasText(this.bizType) && hasText(bizType)) {
+                this.bizType = bizType.trim();
+            }
+            if (!hasText(this.bizId) && hasText(bizId)) {
+                this.bizId = bizId.trim();
+            }
         }
 
         void addEntry(AuditDiffItem item, String dictType, int maxLength) {

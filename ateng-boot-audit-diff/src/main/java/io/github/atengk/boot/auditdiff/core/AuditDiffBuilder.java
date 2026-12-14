@@ -4,7 +4,10 @@ import io.github.atengk.boot.auditdiff.exception.AuditDiffException;
 import io.github.atengk.boot.auditdiff.exception.AuditDiffResultCode;
 import io.github.atengk.boot.auditdiff.model.AuditDiffItem;
 import io.github.atengk.boot.auditdiff.model.AuditDiffOptions;
+import io.github.atengk.boot.auditdiff.model.AuditDiffRecord;
 import io.github.atengk.boot.auditdiff.model.AuditDiffResult;
+import io.github.atengk.boot.auditdiff.properties.AuditDiffProperties;
+import io.github.atengk.boot.auditdiff.spi.DefaultAuditDiffStorageProvider;
 import io.github.atengk.boot.core.audit.OperateTypeEnum;
 
 import java.util.ArrayList;
@@ -17,7 +20,7 @@ import java.util.Objects;
 
 /**
  * 显式多表及多来源对象变更聚合构建器
- * 用于在单次业务操作内将主实体自动比对与手动追加的关联字段、集合或 Map 差集自然聚合成单条不可变 {@link AuditDiffResult}
+ * 用于在单次业务操作内将主实体自动比对与手动追加的关联字段、集合或 Map 差集自然聚合成单条不可变 {@link AuditDiffResult} 或直接分发留痕
  *
  * @author Ateng
  * @since 2026-12-14
@@ -25,6 +28,7 @@ import java.util.Objects;
 public class AuditDiffBuilder {
 
     private final AuditDiffEngine engine;
+    private final AuditDiffDispatcher dispatcher;
     private final List<PendingOperation> operations = new ArrayList<>();
     private final Map<String, Object> extra = new LinkedHashMap<>();
 
@@ -35,12 +39,23 @@ public class AuditDiffBuilder {
     private AuditDiffOptions options;
 
     /**
-     * 构造变更聚合构建器
+     * 构造变更聚合构建器（仅计算模式）
      *
      * @param engine 对象比对计算引擎
      */
     public AuditDiffBuilder(AuditDiffEngine engine) {
+        this(engine, null);
+    }
+
+    /**
+     * 构造变更聚合构建器（支持直接分发留痕）
+     *
+     * @param engine     对象比对计算引擎
+     * @param dispatcher 变更审计分发协调器（可为 null，调用分发时回退默认单机日志实现）
+     */
+    public AuditDiffBuilder(AuditDiffEngine engine, AuditDiffDispatcher dispatcher) {
         this.engine = Objects.requireNonNull(engine, "engine 不能为空");
+        this.dispatcher = dispatcher;
     }
 
     /**
@@ -352,7 +367,7 @@ public class AuditDiffBuilder {
     }
 
     /**
-     * 聚合全部比对操作并执行统一收口（排序、批量字典、截断与摘要）
+     * 聚合全部比对操作并执行统一收口（排序、安全防线、批量字典、截断与摘要）
      *
      * @return 不可变汇总变更结果
      */
@@ -382,6 +397,7 @@ public class AuditDiffBuilder {
                 if (resolvedOperateType == null) {
                     resolvedOperateType = parsed.operateType();
                 }
+                session.bindContext(resolvedBizType, resolvedBizId);
             } else if (op instanceof FieldCompareOp fieldOp) {
                 engine.collectFieldComparison(fieldOp.fieldPath(), fieldOp.fieldLabel(),
                         fieldOp.oldVal(), fieldOp.newVal(), fieldOp.dictType(), fieldOp.order(), -1, session);
@@ -395,7 +411,7 @@ public class AuditDiffBuilder {
                 engine.collectMapComparison(mapOp.fieldPath(), mapOp.fieldLabel(),
                         mapOp.oldMap(), mapOp.newMap(), "", mapOp.order(), -1, session);
             } else if (op instanceof ManualItemOp manualOp) {
-                session.addEntry(manualOp.item(), "", -1);
+                engine.collectManualItem(manualOp.item(), session);
             }
         }
 
@@ -408,6 +424,29 @@ public class AuditDiffBuilder {
 
         return engine.finalizeEntries(resolvedBizType, resolvedBizName, resolvedBizId,
                 resolvedOperateType, session.entries, effectiveOptions);
+    }
+
+    /**
+     * 聚合计算差异并在主线程冻结上下文，随后经事务同步与异步管道分发留痕
+     *
+     * @return 主线程冻结的不可变审计记录；若无变更且未开启强制留痕返回 null
+     */
+    public AuditDiffRecord buildAndRecord() {
+        AuditDiffResult result = build();
+        AuditDiffOptions effectiveOptions = resolveOptions();
+        AuditDiffDispatcher effectiveDispatcher = dispatcher != null
+                ? dispatcher
+                : new AuditDiffDispatcher(new AuditDiffProperties(), new DefaultAuditDiffStorageProvider(), () -> null, null, null);
+        return effectiveDispatcher.dispatch(result, effectiveOptions);
+    }
+
+    /**
+     * {@link #buildAndRecord()} 语义别名
+     *
+     * @return 主线程冻结的不可变审计记录，或无变更返回 null
+     */
+    public AuditDiffRecord record() {
+        return buildAndRecord();
     }
 
     private static void requireFieldPath(String fieldPath) {

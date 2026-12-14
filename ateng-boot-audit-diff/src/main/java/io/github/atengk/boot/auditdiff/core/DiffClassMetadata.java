@@ -6,6 +6,9 @@ import io.github.atengk.boot.auditdiff.annotation.DiffObject;
 import io.github.atengk.boot.auditdiff.enums.DiffScanMode;
 import io.github.atengk.boot.auditdiff.exception.AuditDiffException;
 import io.github.atengk.boot.auditdiff.exception.AuditDiffResultCode;
+import io.github.atengk.boot.auditdiff.properties.AuditDiffProperties;
+import io.github.atengk.boot.core.annotation.FieldSensitive;
+import io.github.atengk.boot.core.enums.SensitiveType;
 import lombok.Getter;
 
 import java.lang.annotation.Annotation;
@@ -24,7 +27,7 @@ import java.util.Map;
 
 /**
  * 基于 JDK 原生 {@link ClassValue} 缓存的业务对象反射元数据解析器
- * 兼容普通 POJO、父类继承与 Java {@code record}，防止热部署与动态类卸载场景内存泄漏
+ * 兼容普通 POJO、父类继承与 Java {@code record}，同时支持零 ORM 依赖纯类名反射探测 {@code @FieldEncrypt} 与 Core {@code @FieldSensitive}
  *
  * @author Ateng
  * @since 2026-12-14
@@ -80,7 +83,7 @@ final class DiffClassMetadata {
     }
 
     /**
-     * 按属性名 O(1) 查找字段元数据（忽略或未纳入时仍可基于全声明索引查询主键属性）
+     * 按属性名 O(1) 查找字段元数据
      *
      * @param fieldName 字段属性名
      * @return 匹配的字段元数据，不存在返回 null
@@ -130,10 +133,13 @@ final class DiffClassMetadata {
             RecordComponent component = components[i];
             Field backingField = findDeclaredFieldQuietly(recordType, component.getName());
             DiffField diffField = resolveAnnotation(component, backingField, DiffField.class);
+            FieldSensitive fieldSensitive = resolveAnnotation(component, backingField, FieldSensitive.class);
             boolean ignored = hasAnnotation(component, backingField, DiffIgnore.class);
+            boolean mybatisFieldEncrypt = hasAnnotationByClassName(component, backingField,
+                    AuditDiffProperties.SecurityProperties.FIELD_ENCRYPT_ANNOTATION_NAME);
             Class<?> elementType = resolveCollectionElementType(component.getGenericType(), component.getType());
             DiffFieldMeta meta = buildFieldMeta(component.getName(), component.getType(), elementType,
-                    null, component.getAccessor(), diffField, ignored, i);
+                    null, component.getAccessor(), diffField, fieldSensitive, ignored, mybatisFieldEncrypt, i);
             collected.put(component.getName(), meta);
         }
     }
@@ -145,7 +151,6 @@ final class DiffClassMetadata {
             hierarchy.add(current);
             current = current.getSuperclass();
         }
-        // 从基类向子类遍历，子类同名字段自然覆盖父类元数据与声明句柄
         int index = 0;
         for (int c = hierarchy.size() - 1; c >= 0; c--) {
             Class<?> clazz = hierarchy.get(c);
@@ -156,10 +161,13 @@ final class DiffClassMetadata {
                     continue;
                 }
                 DiffField diffField = field.getAnnotation(DiffField.class);
+                FieldSensitive fieldSensitive = field.getAnnotation(FieldSensitive.class);
                 boolean ignored = field.isAnnotationPresent(DiffIgnore.class);
+                boolean mybatisFieldEncrypt = hasAnnotationByClassName(null, field,
+                        AuditDiffProperties.SecurityProperties.FIELD_ENCRYPT_ANNOTATION_NAME);
                 Class<?> elementType = resolveCollectionElementType(field.getGenericType(), field.getType());
                 DiffFieldMeta meta = buildFieldMeta(field.getName(), field.getType(), elementType,
-                        field, null, diffField, ignored, index++);
+                        field, null, diffField, fieldSensitive, ignored, mybatisFieldEncrypt, index++);
                 collected.put(field.getName(), meta);
             }
         }
@@ -171,7 +179,9 @@ final class DiffClassMetadata {
                                                 Field field,
                                                 Method accessor,
                                                 DiffField diffField,
+                                                FieldSensitive fieldSensitive,
                                                 boolean ignored,
+                                                boolean mybatisFieldEncrypt,
                                                 int declarationIndex) {
         boolean annotated = diffField != null;
         String label = (diffField != null && hasText(diffField.label())) ? diffField.label().trim() : name;
@@ -185,8 +195,42 @@ final class DiffClassMetadata {
         String elementKey = (diffField != null && hasText(diffField.elementKey())) ? diffField.elementKey().trim() : "";
         String datePattern = (diffField != null && hasText(diffField.datePattern())) ? diffField.datePattern().trim() : "";
         int maxLength = diffField != null ? diffField.maxLength() : -1;
+        boolean encrypted = diffField != null && diffField.encrypted();
+
+        SensitiveRule sensitiveRule = resolveSensitiveRule(diffField, fieldSensitive);
         return new DiffFieldMeta(name, label, order, fieldType, collectionElementType, field, accessor,
-                annotated, ignored, dictType, enumClass, nested, ordered, elementKey, datePattern, maxLength, declarationIndex);
+                annotated, ignored, dictType, enumClass, nested, ordered, elementKey, datePattern,
+                maxLength, encrypted, mybatisFieldEncrypt, sensitiveRule, declarationIndex);
+    }
+
+    private static SensitiveRule resolveSensitiveRule(DiffField diffField, FieldSensitive fieldSensitive) {
+        if (diffField != null && diffField.sensitiveType() != SensitiveType.NONE) {
+            return new SensitiveRule(diffField.sensitiveType(), diffField.startInclude(), diffField.endExclude(),
+                    diffField.keepHead(), diffField.keepTail(), diffField.maskChar());
+        }
+        if (fieldSensitive != null && fieldSensitive.value() != SensitiveType.NONE) {
+            return new SensitiveRule(fieldSensitive.value(), fieldSensitive.startInclude(), fieldSensitive.endExclude(),
+                    fieldSensitive.keepHead(), fieldSensitive.keepTail(), fieldSensitive.maskChar());
+        }
+        return null;
+    }
+
+    private static boolean hasAnnotationByClassName(RecordComponent component, Field field, String annotationClassName) {
+        if (component != null) {
+            for (Annotation ann : component.getAnnotations()) {
+                if (annotationClassName.equals(ann.annotationType().getName())) {
+                    return true;
+                }
+            }
+        }
+        if (field != null) {
+            for (Annotation ann : field.getAnnotations()) {
+                if (annotationClassName.equals(ann.annotationType().getName())) {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     private static Class<?> resolveCollectionElementType(Type genericType, Class<?> rawType) {
@@ -227,6 +271,19 @@ final class DiffClassMetadata {
     }
 
     /**
+     * 脱敏策略规范载体
+     */
+    record SensitiveRule(SensitiveType type, int startInclude, int endExclude,
+                         int keepHead, int keepTail, char maskChar) {
+        String mask(String text) {
+            if (text == null) {
+                return null;
+            }
+            return type.mask(text, startInclude, endExclude, keepHead, keepTail, maskChar);
+        }
+    }
+
+    /**
      * 单个字段或 Record 组件不可变元数据描述
      */
     @Getter
@@ -247,6 +304,9 @@ final class DiffClassMetadata {
         private final String elementKey;
         private final String datePattern;
         private final int maxLength;
+        private final boolean encrypted;
+        private final boolean mybatisFieldEncrypt;
+        private final SensitiveRule sensitiveRule;
         private final int declarationIndex;
 
         private DiffFieldMeta(String fieldName,
@@ -265,6 +325,9 @@ final class DiffClassMetadata {
                               String elementKey,
                               String datePattern,
                               int maxLength,
+                              boolean encrypted,
+                              boolean mybatisFieldEncrypt,
+                              SensitiveRule sensitiveRule,
                               int declarationIndex) {
             this.fieldName = fieldName;
             this.fieldLabel = fieldLabel;
@@ -282,6 +345,9 @@ final class DiffClassMetadata {
             this.elementKey = elementKey;
             this.datePattern = datePattern;
             this.maxLength = maxLength;
+            this.encrypted = encrypted;
+            this.mybatisFieldEncrypt = mybatisFieldEncrypt;
+            this.sensitiveRule = sensitiveRule;
             this.declarationIndex = declarationIndex;
         }
 

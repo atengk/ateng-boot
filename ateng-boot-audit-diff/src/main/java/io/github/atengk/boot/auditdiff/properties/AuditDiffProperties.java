@@ -6,6 +6,7 @@ import io.github.atengk.boot.auditdiff.exception.AuditDiffResultCode;
 import io.github.atengk.boot.core.constant.DatePattern;
 import lombok.Data;
 import org.springframework.boot.context.properties.ConfigurationProperties;
+import org.springframework.boot.context.properties.NestedConfigurationProperty;
 
 import java.time.DateTimeException;
 import java.time.ZoneId;
@@ -118,6 +119,18 @@ public class AuditDiffProperties {
     private boolean recordWhenUnchanged = false;
 
     /**
+     * 三道 Fail-Safe 安全防线配置
+     */
+    @NestedConfigurationProperty
+    private SecurityProperties security = new SecurityProperties();
+
+    /**
+     * 事务提交后异步分发与事件总线配置
+     */
+    @NestedConfigurationProperty
+    private DispatchProperties dispatch = new DispatchProperties();
+
+    /**
      * 启动期主动校验配置合法性（Fail-Fast）
      */
     public void validate() {
@@ -145,6 +158,14 @@ public class AuditDiffProperties {
         validatePattern("ateng.boot.audit-diff.date-pattern", datePattern);
         validatePattern("ateng.boot.audit-diff.time-pattern", timePattern);
         resolveZoneId();
+        if (security == null) {
+            throw new AuditDiffException(AuditDiffResultCode.CONFIG_INVALID,
+                    "ateng.boot.audit-diff.security 配置不能为空");
+        }
+        if (dispatch == null) {
+            throw new AuditDiffException(AuditDiffResultCode.CONFIG_INVALID,
+                    "ateng.boot.audit-diff.dispatch 配置不能为空");
+        }
     }
 
     /**
@@ -195,5 +216,74 @@ public class AuditDiffProperties {
             throw new AuditDiffException(AuditDiffResultCode.CONFIG_INVALID,
                     propertyName + " 格式模板非法: " + pattern, ex);
         }
+    }
+
+    /**
+     * 安全防线子配置
+     */
+    @Data
+    public static class SecurityProperties {
+
+        /**
+         * 加密列或高敏字段确认变化后输出的默认保护占位符
+         */
+        public static final String ENCRYPTED_PLACEHOLDER = "***[ENCRYPTED_CHANGED]";
+
+        /**
+         * 动态条件遮蔽钩子命中或异常降级时输出的保护占位符
+         */
+        public static final String PROTECTED_PLACEHOLDER = "***[PROTECTED]";
+
+        /**
+         * MyBatis-Plus 持久层加密注解全限定类名（用于零 ORM 编译耦合纯反射探测）
+         */
+        public static final String FIELD_ENCRYPT_ANNOTATION_NAME = "io.github.atengk.boot.mybatisplus.annotation.FieldEncrypt";
+
+        /**
+         * 是否启用高敏字段名基线自动熔断（默认开启）
+         */
+        private boolean detectSensitiveFieldNames = true;
+
+        /**
+         * 是否启用纯反射类名探测 @FieldEncrypt 注解（默认开启）
+         */
+        private boolean detectMybatisFieldEncrypt = true;
+
+        /**
+         * 业务线额外追加的高敏字段关键词集合
+         */
+        private Set<String> extraSensitiveKeywords = new LinkedHashSet<>();
+
+        /**
+         * 精确豁免高敏字段名词尾熔断的字段名或路径白名单集合
+         */
+        private Set<String> excludedSensitiveFields = new LinkedHashSet<>();
+    }
+
+    /**
+     * 事务提交与异步分发子配置
+     */
+    @Data
+    public static class DispatchProperties {
+
+        /**
+         * 是否启用异步分发（默认 true；false 时就地同步分发）
+         */
+        private boolean async = true;
+
+        /**
+         * 是否在存在活跃 Spring 事务时延迟至物理提交后执行分发（默认 true，杜绝回滚幻影记录）
+         */
+        private boolean afterCommit = true;
+
+        /**
+         * 是否在分发同时发布 Spring 领域事件 AuditDiffRecordedEvent（默认 true）
+         */
+        private boolean publishEvent = true;
+
+        /**
+         * 可选指定自定义异步线程池 Bean 名称（留空则委托 Core AsyncUtil.getExecutor()）
+         */
+        private String executorBeanName = "";
     }
 }
