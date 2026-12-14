@@ -224,9 +224,9 @@ mvn help:effective-pom -B
 | `software.amazon.awssdk:bom` | `2.25.70` | `pom` / `import` | 统一对齐 AWS SDK v2 S3 客户端与底层 HTTP / Auth / Regions 子构件版本 |
 
 <details>
-<summary><strong>展开查看全部 72 项显式纳管坐标（40 项 ateng-boot 模块 + 32 项第三方核心依赖）</strong></summary>
+<summary><strong>展开查看全部 73 项显式纳管坐标（41 项 ateng-boot 模块 + 32 项第三方核心依赖）</strong></summary>
 
-#### `ateng-boot` 全部分发构件 (40 项 = 1 聚合 + 39 Starter，版本随 BOM 同步)
+#### `ateng-boot` 全部分发构件 (41 项 = 1 聚合 + 40 Starter，版本随 BOM 同步)
 
 | 领域分组 | 构件坐标 (`io.github.atengk:*`) | 职责定位 | 文档 |
 | :--- | :--- | :--- | :--- |
@@ -254,6 +254,7 @@ mvn help:effective-pom -B
 | **可观测运维** | `io.github.atengk:ateng-boot-observability` | K8s 探针硬分级隔离、`AbstractSafeHealthIndicator`、业务度量与端点守卫 | [README](../ateng-boot-observability/README.md) |
 | **可观测运维** | `io.github.atengk:ateng-boot-openapi` | SpringDoc OpenAPI 3.0 契约治理、五模安全守卫、枚举转换与离线导出 | [README](../ateng-boot-openapi/README.md) |
 | **可观测运维** | `io.github.atengk:ateng-boot-admin` | Spring Boot Admin 监控看板、Sa-Token 守卫、SSRF 注册防火墙 | [README](../ateng-boot-admin/README.md) |
+| **可观测运维** | `io.github.atengk:ateng-boot-audit-diff` | 轻量显式对象级字段变更 Diff、三道 Fail-Safe 脱敏防线与事务后异步留痕 | [README](../ateng-boot-audit-diff/README.md) |
 | **通知触达** | `io.github.atengk:ateng-boot-mail` | 出站 SMTP 多账号、国际化模板、批量合并、测试沙箱与延迟补偿 | [README](../ateng-boot-mail/README.md) |
 | **通知触达** | `io.github.atengk:ateng-boot-notification` | 企微/钉钉/飞书 Webhook 机器人推送、`@NotifyAlert` 防风暴与故障转移 | [README](../ateng-boot-notification/README.md) |
 | **通知触达** | `io.github.atengk:ateng-boot-sms` | 零 SDK 第三方多渠道短信、负载均衡熔断与单日预算硬切断 | [README](../ateng-boot-sms/README.md) |

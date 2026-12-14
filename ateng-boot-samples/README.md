@@ -4,7 +4,7 @@
 
 ---
 
-## 1. 架构定位与解耦矩阵（全量 40 个场景子模块）
+## 1. 架构定位与解耦矩阵（全量 41 个场景子模块）
 
 `ateng-boot-samples` 是 `ateng-boot` 框架的官方自验工程与消费端最佳实践示范矩阵。遵循 [ADR-0028](../docs/adr/0028-samples-modularization-and-incremental-integration-testing.md)，工程全面采用多模块解耦架构：**坚决杜绝胖单体与公共抽离（Zero-Shared-Code），各场景子模块 100% 自包含、开箱即用、一键复制**，并严格满足 `ateng-boot-<module> ↔ ateng-boot-sample-<module>`（及 `ateng-boot-all ↔ ateng-boot-sample-smoke-test`）1:1 映射。
 
@@ -49,6 +49,7 @@
 | **`ateng-boot-sample-openapi`** | **OpenAPI 接口契约治理与安全守卫 Demo**<br/>SpringDoc 3.0 枚举字典增强、`ValidList` 保真、五模访问守卫、CIDR 防火墙与离线契约导出 | OpenAPI / Web | **零 DB 依赖** | [查看](./ateng-boot-sample-openapi/README.md) |
 | **`ateng-boot-sample-observability`** | **云原生可观测性与探针熔断 Demo**<br/>K8s Liveness/Readiness 硬隔离、异步安全探针、`MetricsTemplate` / `@ObservedMetric` 与端点防护 | Observability / MP / Storage / Web / H2 | H2 内存库 | [查看](./ateng-boot-sample-observability/README.md) |
 | **`ateng-boot-sample-admin`** | **Spring Boot Admin 运维监控看板 Demo**<br/>Sa-Token 登录 RBAC 守卫、双层 SSRF 防火墙、端点守卫、防抖告警静默与真实 Client 闭环 | Admin / Observability / Notification / Web | **零 DB 依赖** | [查看](./ateng-boot-sample-admin/README.md) |
+| **`ateng-boot-sample-audit-diff`** | **轻量显式对象变更 Diff 与安全脱敏 Demo**<br/>主子表 `AuditDiffBuilder` 聚合、集合 `elementKey` 对齐下钻、批量字典防 N+1、三道 Fail-Safe 零明文防线、防爆截断与事务提交/回滚对照 | Audit-Diff / Web / Spring-TX | **零 DB 依赖** | [查看](./ateng-boot-sample-audit-diff/README.md) |
 | **`ateng-boot-sample-smoke-test`** | **全家桶 CI 冒烟准出门禁**<br/>`ateng-boot-all` 核心全家桶与代表性扩展 Starter 零冲突装配及跨模块闭环验真 | All / OpenAPI / Storage / Http / Realtime / Encrypt / StateMachine / Tcp / H2 | H2 内存库 | [查看](./ateng-boot-sample-smoke-test/README.md) |
 
 ---

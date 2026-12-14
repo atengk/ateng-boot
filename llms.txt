@@ -1,6 +1,6 @@
 # ateng-boot
 
-> 面向生产就绪的 Spring Boot 3（3.3.13）企业级基础设施与全能中间件 Starter 套件，坚持纯原生、零臃肿依赖与显式强类型契约设计；包含 1 个 BOM、1 个核心聚合全家桶、39 个按需解耦的业务 Starter 与 40 个离线可运行的示例工程。
+> 面向生产就绪的 Spring Boot 3（3.3.13）企业级基础设施与全能中间件 Starter 套件，坚持纯原生、零臃肿依赖与显式强类型契约设计；包含 1 个 BOM、1 个核心聚合全家桶、40 个按需解耦的业务 Starter 与 41 个离线可运行的示例工程。
 
 ## 外部应用集成核心约定 (Consumer Integration Guidelines)
 
@@ -19,7 +19,7 @@
 
 - [ateng-boot-bom](./ateng-boot-bom/README.md): Maven BOM 依赖物料清单、按需组合配方、版本覆盖与冲突排查指南
 - [ateng-boot-all](./ateng-boot-all/README.md) | [全家桶冒烟示例](./ateng-boot-samples/ateng-boot-sample-smoke-test/README.md): 一键聚合 `core` / `web` / `mybatis-plus` / `redis` / `excel` / `satoken` 六大核心底座
-- [ateng-boot-samples](./ateng-boot-samples/README.md): 40 个可独立运行的 Web 示例工程总览（默认离线可跑，支持 `-Dspring-boot.run.profiles=local` 联调真实中间件）
+- [ateng-boot-samples](./ateng-boot-samples/README.md): 41 个可独立运行的 Web 示例工程总览（默认离线可跑，支持 `-Dspring-boot.run.profiles=local` 联调真实中间件）
 
 ## 核心与 Web 运行时底座
 
@@ -80,6 +80,7 @@
 - [ateng-boot-openapi](./ateng-boot-openapi/README.md) | [示例](./ateng-boot-samples/ateng-boot-sample-openapi/README.md): SpringDoc OpenAPI 3.0 契约治理、生产 404/CIDR/Sa-Token 五模守卫、枚举字典增强与离线导出
 - [ateng-boot-observability](./ateng-boot-observability/README.md) | [示例](./ateng-boot-samples/ateng-boot-sample-observability/README.md): K8s Liveness/Readiness 硬隔离、防假死安全探针、`MetricsTemplate` / `@ObservedMetric` 与 Actuator 端点防御
 - [ateng-boot-admin](./ateng-boot-admin/README.md) | [示例](./ateng-boot-samples/ateng-boot-sample-admin/README.md): Spring Boot Admin 运维监控看板、Sa-Token 登录守卫、SSRF 注册防火墙、离线清理与防抖告警
+- [ateng-boot-audit-diff](./ateng-boot-audit-diff/README.md) | [示例](./ateng-boot-samples/ateng-boot-sample-audit-diff/README.md): 轻量显式对象级字段变更 Diff（`AuditDiffTemplate` / `AuditDiffBuilder`）、复合集合 `elementKey` 对齐下钻、批量字典防 N+1、三道 Fail-Safe 零明文防线与事务提交后四维异步留痕
 
 ## Optional
 
