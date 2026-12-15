@@ -177,6 +177,19 @@ class WorkflowMybatisPlusDualDialectIntegrationTest {
             assertThat(v1.getGraph().getNodes()).hasSize(complexGraph.getNodes().size());
             assertThat(v1.getFieldPermissions().get("nodeA1")).containsEntry("amount", FieldPermission.READONLY);
 
+            // 验证 WorkflowEdge.properties 在 MyBatis-Plus 持久化与版本快照往返中无损保留
+            WorkflowEdge persistedDraftEdge = workflowTemplate.getDefinitionByKey("expense_approval")
+                    .getDraftGraph().getEdges().stream()
+                    .filter(e -> "e3".equals(e.getEdgeId()))
+                    .findFirst().orElseThrow();
+            assertThat(persistedDraftEdge.getProperties()).containsEntry("lineColor", "#fa541c");
+            assertThat(persistedDraftEdge.getProperties().get("pointsList")).isInstanceOf(List.class);
+            WorkflowEdge persistedVersionEdge = v1.getGraph().getEdges().stream()
+                    .filter(e -> "e3".equals(e.getEdgeId()))
+                    .findFirst().orElseThrow();
+            assertThat(persistedVersionEdge.getProperties()).containsEntry("lineColor", "#fa541c");
+            assertThat(persistedVersionEdge.getProperties().get("labelOffset")).isEqualTo(Map.of("dx", 10, "dy", -6));
+
             // 隔离租户 tenant_alpha 不得看见 10086 的流程定义
             TenantContextHolder.setTenantId("tenant_alpha");
             UserContextHolder.set("admin_alpha");
@@ -311,7 +324,13 @@ class WorkflowMybatisPlusDualDialectIntegrationTest {
                         WorkflowEdge.builder().edgeId("e3").sourceNodeId("gw").targetNodeId("ccLow").priority(1)
                                 .conditionGroup(ConditionGroup.builder().rules(List.of(
                                         ConditionRule.builder().fieldPath("form.amount").operator(ConditionOperator.LT).value(0).build()
-                                )).build()).build(),
+                                )).build())
+                                .properties(Map.of(
+                                        "pointsList", List.of(Map.of("x", 220, "y", 160), Map.of("x", 360, "y", 240)),
+                                        "labelOffset", Map.of("dx", 10, "dy", -6),
+                                        "lineColor", "#fa541c"
+                                ))
+                                .build(),
                         WorkflowEdge.builder().edgeId("e4").sourceNodeId("gw").targetNodeId("fork").defaultEdge(true).build(),
                         edge("e5", "ccLow", "fork"),
                         edge("e6", "fork", "nodeA1"),

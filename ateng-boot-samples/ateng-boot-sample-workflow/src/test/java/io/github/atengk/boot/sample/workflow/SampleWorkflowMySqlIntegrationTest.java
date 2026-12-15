@@ -14,6 +14,7 @@ import io.github.atengk.boot.sample.workflow.dto.ReturnTaskHttpRequest;
 import io.github.atengk.boot.sample.workflow.dto.SaveDefinitionHttpRequest;
 import io.github.atengk.boot.sample.workflow.dto.SendCcHttpRequest;
 import io.github.atengk.boot.sample.workflow.dto.StartExpenseInstanceHttpRequest;
+import io.github.atengk.boot.sample.workflow.dto.StripHiddenFieldsHttpRequest;
 import io.github.atengk.boot.sample.workflow.dto.ValidateGraphHttpRequest;
 import io.github.atengk.boot.sample.workflow.service.ExpenseWorkflowScenarioService;
 import io.github.atengk.boot.workflow.enums.AssigneeType;
@@ -37,6 +38,7 @@ import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.MvcResult;
 
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
@@ -528,6 +530,221 @@ class SampleWorkflowMySqlIntegrationTest {
                         .header(WorkflowSampleContextFilter.HEADER_USER_ID, "alice"))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.data.total").value(1));
+    }
+
+    @Test
+    @DisplayName("连线扩展属性、明细集合二级列权限与读取侧 HIDDEN 裁剪闭环")
+    void shouldVerifyEdgePropertiesCollectionFieldPermissionsAndVisibleFormData() throws Exception {
+        String tenant = "tenant-col-mysql";
+        bootstrapExpense(tenant);
+
+        // 1. 验证 WorkflowEdge.properties 在 MyBatis-Plus 持久化后经 HTTP 检索无损保留
+        MvcResult versionRes = mockMvc.perform(get("/sample/workflow/definitions/"
+                        + ExpenseWorkflowScenarioService.EXPENSE_PROCESS_KEY + "/versions/1")
+                        .header(WorkflowSampleContextFilter.HEADER_TENANT_ID, tenant)
+                        .header(WorkflowSampleContextFilter.HEADER_USER_ID, "admin"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.graph.edges[?(@.edgeId=='e_high_amount')].properties.pointsList.length()").value(2))
+                .andExpect(jsonPath("$.data.graph.edges[?(@.edgeId=='e_high_amount')].properties.labelOffset.dx").value(12))
+                .andReturn();
+        assertThat(readData(versionRes).get("graph").get("edges").isArray()).isTrue();
+
+        // 2. 发起时携带 HIDDEN 子列 internalCostNote 触发 65022；缺 items.amount 触发 65023
+        StartExpenseInstanceHttpRequest badHiddenStart = new StartExpenseInstanceHttpRequest();
+        badHiddenStart.setProcessKey(ExpenseWorkflowScenarioService.EXPENSE_PROCESS_KEY);
+        badHiddenStart.setBusinessKey("EXP-COL-BAD-1");
+        badHiddenStart.setFormData(Map.of(
+                "amount", 15000,
+                "dept", "RD",
+                "reason", "设备采购",
+                "items", List.of(Map.of("itemName", "机票", "unitPrice", 2000, "amount", 2000, "internalCostNote", "非法注入"))
+        ));
+        mockMvc.perform(post("/sample/workflow/instances/start")
+                        .header(WorkflowSampleContextFilter.HEADER_TENANT_ID, tenant)
+                        .header(WorkflowSampleContextFilter.HEADER_USER_ID, "alice")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(badHiddenStart)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code").value(WorkflowResultCode.FIELD_PERMISSION_VIOLATION.getCode()));
+
+        StartExpenseInstanceHttpRequest missingAmountStart = new StartExpenseInstanceHttpRequest();
+        missingAmountStart.setProcessKey(ExpenseWorkflowScenarioService.EXPENSE_PROCESS_KEY);
+        missingAmountStart.setBusinessKey("EXP-COL-BAD-2");
+        missingAmountStart.setFormData(Map.of(
+                "amount", 15000,
+                "dept", "RD",
+                "reason", "设备采购",
+                "items", List.of(Map.of("itemName", "机票", "unitPrice", 2000))
+        ));
+        mockMvc.perform(post("/sample/workflow/instances/start")
+                        .header(WorkflowSampleContextFilter.HEADER_TENANT_ID, tenant)
+                        .header(WorkflowSampleContextFilter.HEADER_USER_ID, "alice")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(missingAmountStart)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code").value(WorkflowResultCode.FIELD_REQUIRED_MISSING.getCode()));
+
+        // 3. 合法发起带两行明细的高额报销
+        StartExpenseInstanceHttpRequest validStart = new StartExpenseInstanceHttpRequest();
+        validStart.setProcessKey(ExpenseWorkflowScenarioService.EXPENSE_PROCESS_KEY);
+        validStart.setBusinessKey("EXP-COL-OK-1");
+        validStart.setTitle("明细权限全链路报销单");
+        validStart.setFormData(Map.of(
+                "amount", 15000,
+                "dept", "RD",
+                "reason", "差旅与硬件采购",
+                "items", List.of(
+                        Map.of("itemName", "机票", "unitPrice", 2000, "amount", 2000),
+                        Map.of("itemName", "酒店", "unitPrice", 500, "amount", 1000)
+                )
+        ));
+        MvcResult startRes = mockMvc.perform(post("/sample/workflow/instances/start")
+                        .header(WorkflowSampleContextFilter.HEADER_TENANT_ID, tenant)
+                        .header(WorkflowSampleContextFilter.HEADER_USER_ID, "alice")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(validStart)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code").value(200))
+                .andReturn();
+        String instId = readData(startRes).get("id").asText();
+
+        // 4. 部门主管审批：篡改 items[0].unitPrice 触发 65022；漏 items[0].amount 触发 65023
+        String deptTaskId = querySingleTodoTaskId(tenant, "mgr_zhang", instId);
+
+        ApproveTaskHttpRequest tamperUnitPrice = new ApproveTaskHttpRequest();
+        tamperUnitPrice.setFormData(Map.of("items", List.of(
+                Map.of("itemName", "机票", "unitPrice", 1, "amount", 2000),
+                Map.of("itemName", "酒店", "unitPrice", 500, "amount", 1000)
+        )));
+        mockMvc.perform(post("/sample/workflow/tasks/" + deptTaskId + "/approve")
+                        .header(WorkflowSampleContextFilter.HEADER_TENANT_ID, tenant)
+                        .header(WorkflowSampleContextFilter.HEADER_USER_ID, "mgr_zhang")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(tamperUnitPrice)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code").value(WorkflowResultCode.FIELD_PERMISSION_VIOLATION.getCode()));
+
+        ApproveTaskHttpRequest missingRowAmount = new ApproveTaskHttpRequest();
+        missingRowAmount.setFormData(Map.of("items", List.of(
+                Map.of("itemName", "机票", "unitPrice", 2000),
+                Map.of("itemName", "酒店", "unitPrice", 500, "amount", 1000)
+        )));
+        mockMvc.perform(post("/sample/workflow/tasks/" + deptTaskId + "/approve")
+                        .header(WorkflowSampleContextFilter.HEADER_TENANT_ID, tenant)
+                        .header(WorkflowSampleContextFilter.HEADER_USER_ID, "mgr_zhang")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(missingRowAmount)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code").value(WorkflowResultCode.FIELD_REQUIRED_MISSING.getCode()));
+
+        // 原值浮点回传 (2000.00) 并省略第 2 行 unitPrice（自动回填）+ 写入 auditMemo
+        ApproveTaskHttpRequest validDeptApprove = new ApproveTaskHttpRequest();
+        validDeptApprove.setComment("明细合规");
+        validDeptApprove.setFormData(Map.of(
+                "deptRemark", "部门主管核实通过",
+                "items", List.of(
+                        Map.of("itemName", "机票", "unitPrice", 2000.00, "amount", 2000, "auditMemo", "航旅核验一致"),
+                        Map.of("itemName", "酒店", "amount", 1000)
+                )
+        ));
+        mockMvc.perform(post("/sample/workflow/tasks/" + deptTaskId + "/approve")
+                        .header(WorkflowSampleContextFilter.HEADER_TENANT_ID, tenant)
+                        .header(WorkflowSampleContextFilter.HEADER_USER_ID, "mgr_zhang")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(validDeptApprove)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code").value(200));
+
+        // 5. 并行流转：法务通过，财务 fin_li 填写顶层 financeRemark 与行内 internalCostNote
+        String legalTaskId = querySingleTodoTaskId(tenant, "legal_zhao", instId);
+        ApproveTaskHttpRequest legalApprove = new ApproveTaskHttpRequest();
+        legalApprove.setFormData(Map.of("legalRemark", "条款无异议"));
+        mockMvc.perform(post("/sample/workflow/tasks/" + legalTaskId + "/approve")
+                        .header(WorkflowSampleContextFilter.HEADER_TENANT_ID, tenant)
+                        .header(WorkflowSampleContextFilter.HEADER_USER_ID, "legal_zhao")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(legalApprove)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code").value(200));
+
+        String finTaskId = querySingleTodoTaskId(tenant, "fin_li", instId);
+        ApproveTaskHttpRequest finApprove = new ApproveTaskHttpRequest();
+        finApprove.setFormData(Map.of(
+                "financeRemark", "税前核算匹配",
+                "items", List.of(
+                        Map.of("itemName", "机票", "unitPrice", 2000, "amount", 2000, "internalCostNote", "航司协议底价1650"),
+                        Map.of("itemName", "酒店", "unitPrice", 500, "amount", 1000, "internalCostNote", "协议价420")
+                )
+        ));
+        mockMvc.perform(post("/sample/workflow/tasks/" + finTaskId + "/approve")
+                        .header(WorkflowSampleContextFilter.HEADER_TENANT_ID, tenant)
+                        .header(WorkflowSampleContextFilter.HEADER_USER_ID, "fin_li")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(finApprove)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code").value(200));
+
+        // 6. 汇聚后进入 committee_sign（vp_chen）：校验任务视角裁剪、实例节点视角裁剪、防猜值侧信道及内存真明文
+        String vpTaskId = querySingleTodoTaskId(tenant, "vp_chen", instId);
+
+        mockMvc.perform(get("/sample/workflow/tasks/" + vpTaskId + "/visible-form-data")
+                        .header(WorkflowSampleContextFilter.HEADER_TENANT_ID, tenant)
+                        .header(WorkflowSampleContextFilter.HEADER_USER_ID, "vp_chen"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.deptRemark").value("部门主管核实通过"))
+                .andExpect(jsonPath("$.data.financeRemark").doesNotExist())
+                .andExpect(jsonPath("$.data.items[0].internalCostNote").doesNotExist())
+                .andExpect(jsonPath("$.data.items[1].internalCostNote").doesNotExist())
+                .andExpect(jsonPath("$.data.items[0].unitPrice").value(2000));
+
+        mockMvc.perform(get("/sample/workflow/instances/" + instId + "/visible-form-data")
+                        .param("nodeId", "dept_approve")
+                        .header(WorkflowSampleContextFilter.HEADER_TENANT_ID, tenant)
+                        .header(WorkflowSampleContextFilter.HEADER_USER_ID, "mgr_zhang"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.financeRemark").doesNotExist())
+                .andExpect(jsonPath("$.data.items[0].internalCostNote").doesNotExist());
+
+        // 防猜值侧信道：高管虽猜中完全相同的 internalCostNote 原值，仍被 REJECT 拦截 (65022)
+        ApproveTaskHttpRequest guessHiddenReq = new ApproveTaskHttpRequest();
+        guessHiddenReq.setFormData(Map.of("items", List.of(
+                Map.of("itemName", "机票", "unitPrice", 2000, "amount", 2000, "internalCostNote", "航司协议底价1650"),
+                Map.of("itemName", "酒店", "unitPrice", 500, "amount", 1000)
+        )));
+        mockMvc.perform(post("/sample/workflow/tasks/" + vpTaskId + "/approve")
+                        .header(WorkflowSampleContextFilter.HEADER_TENANT_ID, tenant)
+                        .header(WorkflowSampleContextFilter.HEADER_USER_ID, "vp_chen")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(guessHiddenReq)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code").value(WorkflowResultCode.FIELD_PERMISSION_VIOLATION.getCode()));
+
+        // 外置定义端 strip-hidden-fields 接口非破坏性裁剪验证
+        StripHiddenFieldsHttpRequest stripReq = new StripHiddenFieldsHttpRequest();
+        Map<String, Object> rawForm = new LinkedHashMap<>();
+        rawForm.put("amount", 15000);
+        rawForm.put("financeRemark", "保密预算备注");
+        rawForm.put("items", List.of(Map.of("itemName", "机票", "amount", 2000, "internalCostNote", "底价秘密")));
+        stripReq.setFormData(rawForm);
+        mockMvc.perform(post("/sample/workflow/definitions/"
+                        + ExpenseWorkflowScenarioService.EXPENSE_PROCESS_KEY + "/versions/1/nodes/dept_approve/strip-hidden-fields")
+                        .header(WorkflowSampleContextFilter.HEADER_TENANT_ID, tenant)
+                        .header(WorkflowSampleContextFilter.HEADER_USER_ID, "alice")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(stripReq)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.amount").value(15000))
+                .andExpect(jsonPath("$.data.financeRemark").doesNotExist())
+                .andExpect(jsonPath("$.data.items[0].internalCostNote").doesNotExist());
+
+        // 原实例详情接口保持完整内存真明文
+        mockMvc.perform(get("/sample/workflow/instances/" + instId)
+                        .header(WorkflowSampleContextFilter.HEADER_TENANT_ID, tenant)
+                        .header(WorkflowSampleContextFilter.HEADER_USER_ID, "alice"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.formData.financeRemark").value("税前核算匹配"))
+                .andExpect(jsonPath("$.data.formData.items[0].internalCostNote").value("航司协议底价1650"))
+                .andExpect(jsonPath("$.data.formData.items[1].internalCostNote").value("协议价420"));
     }
 
     private void bootstrapExpense(String tenantId) throws Exception {

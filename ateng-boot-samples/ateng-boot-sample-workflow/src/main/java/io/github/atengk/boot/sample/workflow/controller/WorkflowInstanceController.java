@@ -28,6 +28,7 @@ import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 
 import java.util.List;
+import java.util.Map;
 
 /**
  * 流程实例发起、重提、撤回、强终及审计历史查询控制器
@@ -131,6 +132,19 @@ public class WorkflowInstanceController {
     @GetMapping("/{instanceId}")
     public Result<ProcessInstanceVO> getInstance(@PathVariable Long instanceId) {
         return Result.success(workflowTemplate.getInstance(instanceId));
+    }
+
+    /**
+     * 查询流程实例在指定节点视角下的可见表单数据（自动裁剪 HIDDEN 字段）
+     *
+     * @param instanceId 实例 ID
+     * @param nodeId     目标节点编码（可为空，为空时返回完整深拷贝表单）
+     * @return 可见表单数据映射
+     */
+    @GetMapping("/{instanceId}/visible-form-data")
+    public Result<Map<String, Object>> getInstanceVisibleFormData(@PathVariable Long instanceId,
+                                                                  @RequestParam(required = false) String nodeId) {
+        return Result.success(workflowTemplate.getInstanceVisibleFormData(instanceId, nodeId));
     }
 
     /**

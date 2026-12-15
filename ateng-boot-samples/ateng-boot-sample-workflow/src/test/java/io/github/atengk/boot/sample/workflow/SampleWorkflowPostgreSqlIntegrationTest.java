@@ -85,14 +85,21 @@ class SampleWorkflowPostgreSqlIntegrationTest {
                         .header(WorkflowSampleContextFilter.HEADER_USER_ID, "admin_pg"))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.code").value(200))
-                .andExpect(jsonPath("$.data.publishedVersion.versionNo").value(1));
+                .andExpect(jsonPath("$.data.publishedVersion.versionNo").value(1))
+                .andExpect(jsonPath("$.data.publishedVersion.graph.edges[?(@.edgeId=='e_high_amount')].properties.pointsList.length()").value(2))
+                .andExpect(jsonPath("$.data.publishedVersion.graph.edges[?(@.edgeId=='e_high_amount')].properties.labelOffset.dx").value(12));
 
-        // 发起常规金额报销单 (4500 < 10000)，并携带人工抄送接收人
+        // 发起常规金额报销单 (4500 < 10000)，携带明细集合与人工抄送接收人
         StartExpenseInstanceHttpRequest startReq = new StartExpenseInstanceHttpRequest();
         startReq.setProcessKey(ExpenseWorkflowScenarioService.EXPENSE_PROCESS_KEY);
         startReq.setBusinessKey("PG-EXP-001");
         startReq.setTitle("PostgreSQL 方言差旅报销");
-        startReq.setFormData(Map.of("amount", 4500, "dept", "SALES", "reason", "客户巡检差旅"));
+        startReq.setFormData(Map.of(
+                "amount", 4500,
+                "dept", "SALES",
+                "reason", "客户巡检差旅",
+                "items", List.of(Map.of("itemName", "高铁差旅", "unitPrice", 1500, "amount", 4500))
+        ));
         startReq.setCcUserIds(List.of("audit_archiver"));
 
         MvcResult startRes = mockMvc.perform(post("/sample/workflow/instances/start")
@@ -106,8 +113,14 @@ class SampleWorkflowPostgreSqlIntegrationTest {
                 .andReturn();
         String instId = readData(startRes).get("id").asText();
 
-        // SALES 部门 level=1 解析到 mgr_qian
+        // SALES 部门 level=1 解析到 mgr_qian，验证任务视角可见表单接口在 PG 模式可用
         String mgrTaskId = querySingleTodoTaskId(numericTenant, "mgr_qian", instId);
+        mockMvc.perform(get("/sample/workflow/tasks/" + mgrTaskId + "/visible-form-data")
+                        .header(WorkflowSampleContextFilter.HEADER_TENANT_ID, numericTenant)
+                        .header(WorkflowSampleContextFilter.HEADER_USER_ID, "mgr_qian"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.items[0].itemName").value("高铁差旅"));
+
         mockMvc.perform(post("/sample/workflow/tasks/" + mgrTaskId + "/approve")
                         .header(WorkflowSampleContextFilter.HEADER_TENANT_ID, numericTenant)
                         .header(WorkflowSampleContextFilter.HEADER_USER_ID, "mgr_qian")
@@ -128,6 +141,15 @@ class SampleWorkflowPostgreSqlIntegrationTest {
                         .content(objectMapper.writeValueAsString(finApprove)))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.data.status").value("APPROVED"));
+
+        // 验证实例视角按 dept_approve 裁剪了 financeRemark（而原始实例保持真明文）
+        mockMvc.perform(get("/sample/workflow/instances/" + instId + "/visible-form-data")
+                        .param("nodeId", "dept_approve")
+                        .header(WorkflowSampleContextFilter.HEADER_TENANT_ID, numericTenant)
+                        .header(WorkflowSampleContextFilter.HEADER_USER_ID, "bob"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.financeRemark").doesNotExist())
+                .andExpect(jsonPath("$.data.items[0].amount").value(4500));
 
         // audit_archiver 收到 2 条 CC（发起手动 + cc_archive 节点），批量核销已读
         MvcResult ccPage = mockMvc.perform(get("/sample/workflow/cc/page")

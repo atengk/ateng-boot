@@ -38,6 +38,7 @@
 | **保存草稿并发布版本 (`saveDraft` / `publishDefinition`)** | `POST /sample/workflow/definitions/draft` · `/{key}/publish` | `curl -X POST "http://localhost:8080/sample/workflow/definitions/expense_reimbursement/publish" -H "X-Tenant-Id: tenant-demo" -H "X-User-Id: admin"` |
 | **挂起 / 恢复 / 在途防误删 (`suspend` / `resume` / `delete`)** | `POST .../suspend` · `POST .../resume` · `DELETE /{key}` | `curl -X POST "http://localhost:8080/sample/workflow/definitions/expense_reimbursement/suspend" -H "X-Tenant-Id: tenant-demo" -H "X-User-Id: admin"` |
 | **查询定义详情、历史版本与节点字段权限** | `GET /by-id/{id}` · `/{key}` · `/{key}/versions` · `/page` | `curl "http://localhost:8080/sample/workflow/definitions/page?current=1&size=10" -H "X-Tenant-Id: tenant-demo"` |
+| **按节点权限矩阵裁剪 `HIDDEN` 表单字段 (`stripHiddenFields`)** | `POST /{key}/versions/{ver}/nodes/{nodeId}/strip-hidden-fields` | `curl -X POST "http://localhost:8080/sample/workflow/definitions/expense_reimbursement/versions/1/nodes/dept_approve/strip-hidden-fields" -H "Content-Type: application/json" -H "X-Tenant-Id: tenant-demo" -d "{\"formData\":{\"amount\":15000,\"financeRemark\":\"保密\",\"items\":[{\"itemName\":\"机票\",\"amount\":2000,\"internalCostNote\":\"底价\"}]}}"` |
 
 ### 3.2 领域二：流程实例发起、重提、撤回、强终与历史事件 (`WorkflowInstanceController`)
 
@@ -47,6 +48,7 @@
 | **发起人重提 `RETURNED` 暂停态实例 (`resubmit`)** | `POST /sample/workflow/instances/{instanceId}/resubmit` | `curl -X POST "http://localhost:8080/sample/workflow/instances/1001/resubmit" -H "Content-Type: application/json" -H "X-Tenant-Id: tenant-demo" -H "X-User-Id: alice" -d "{\"formData\":{\"amount\":3000},\"comment\":\"调整报销金额重报\"}"` |
 | **发起人撤回与管理员强制终止 (`withdraw` / `terminate`)** | `POST .../{instanceId}/withdraw` · `POST .../{instanceId}/terminate` | `curl -X POST "http://localhost:8080/sample/workflow/instances/1001/withdraw" -H "Content-Type: application/json" -H "X-Tenant-Id: tenant-demo" -H "X-User-Id: alice" -d "{\"comment\":\"填写有误撤回\"}"` |
 | **查询实例详情、分页、操作流水与 `afterCommit` 事件** | `GET /{id}` · `/page` · `/{id}/histories` · `/{id}/events` | `curl "http://localhost:8080/sample/workflow/instances/1001/histories" -H "X-Tenant-Id: tenant-demo"` |
+| **查询实例在指定节点视角下的可见表单 (`getInstanceVisibleFormData`)** | `GET /sample/workflow/instances/{instanceId}/visible-form-data` | `curl "http://localhost:8080/sample/workflow/instances/1001/visible-form-data?nodeId=dept_approve" -H "X-Tenant-Id: tenant-demo"` |
 
 ### 3.3 领域三：待办/已办任务、会签审批、退回、转办与改派 (`WorkflowTaskController`)
 
@@ -55,6 +57,7 @@
 | **查询单条任务详情 (`getTask`)** | `GET /sample/workflow/tasks/{taskId}` | `curl "http://localhost:8080/sample/workflow/tasks/2001" -H "X-Tenant-Id: tenant-demo" -H "X-User-Id: mgr_zhang"` |
 | **查询本人待办 / 已办任务列表 (`pageTodoTasks` / `pageDoneTasks`)** | `GET /sample/workflow/tasks/todo` · `GET /done` | `curl "http://localhost:8080/sample/workflow/tasks/todo" -H "X-Tenant-Id: tenant-demo" -H "X-User-Id: mgr_zhang"` |
 | **查询任务字段权限与合法可退回节点列表** | `GET /{taskId}/field-permissions` · `/{taskId}/returnable-nodes` | `curl "http://localhost:8080/sample/workflow/tasks/2001/returnable-nodes" -H "X-Tenant-Id: tenant-demo" -H "X-User-Id: mgr_zhang"` |
+| **查询待办任务节点视角裁剪后的可见表单 (`getTaskVisibleFormData`)** | `GET /sample/workflow/tasks/{taskId}/visible-form-data` | `curl "http://localhost:8080/sample/workflow/tasks/2001/visible-form-data" -H "X-Tenant-Id: tenant-demo" -H "X-User-Id: mgr_zhang"` |
 | **审批通过 / 驳回 (`approveTask` / `rejectTask`)** | `POST /{taskId}/approve` · `POST /{taskId}/reject` | `curl -X POST "http://localhost:8080/sample/workflow/tasks/2001/approve" -H "Content-Type: application/json" -H "X-Tenant-Id: tenant-demo" -H "X-User-Id: mgr_zhang" -d "{\"comment\":\"同意采购\",\"formData\":{\"deptRemark\":\"核实通过\"}}"` |
 | **退回前置节点或 `START` (`returnTask`)** | `POST /sample/workflow/tasks/{taskId}/return` | `curl -X POST "http://localhost:8080/sample/workflow/tasks/2001/return" -H "Content-Type: application/json" -H "X-Tenant-Id: tenant-demo" -H "X-User-Id: legal_zhao" -d "{\"targetNodeId\":\"start\",\"comment\":\"退回重报\"}"` |
 | **就地转办与管理员改派 (`transferTask` / `reassignTask`)** | `POST /{taskId}/transfer` · `POST /{taskId}/reassign` | `curl -X POST "http://localhost:8080/sample/workflow/tasks/2001/transfer" -H "Content-Type: application/json" -H "X-Tenant-Id: tenant-demo" -H "X-User-Id: fin_li" -d "{\"targetUserId\":\"fin_proxy\",\"comment\":\"休假代办\"}"` |

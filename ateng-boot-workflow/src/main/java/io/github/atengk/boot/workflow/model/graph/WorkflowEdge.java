@@ -6,6 +6,8 @@ import lombok.Data;
 import lombok.NoArgsConstructor;
 
 import java.io.Serializable;
+import java.util.LinkedHashMap;
+import java.util.Map;
 
 /**
  * 流程图有向连线定义模型
@@ -62,4 +64,10 @@ public class WorkflowEdge implements Serializable {
      * 备选受控只读 SpEL 布尔表达式（默认物理关闭，仅在显式开启时生效）
      */
     private String spelExpression;
+
+    /**
+     * 连线扩展属性元数据（如可视化设计器折线拐点、标签偏移或自定义业务元数据）
+     */
+    @Builder.Default
+    private Map<String, Object> properties = new LinkedHashMap<>();
 }

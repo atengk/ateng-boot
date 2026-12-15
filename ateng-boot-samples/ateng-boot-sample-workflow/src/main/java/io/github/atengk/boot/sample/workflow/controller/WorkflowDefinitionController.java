@@ -3,6 +3,7 @@ package io.github.atengk.boot.sample.workflow.controller;
 import io.github.atengk.boot.core.model.PageResult;
 import io.github.atengk.boot.core.model.Result;
 import io.github.atengk.boot.sample.workflow.dto.SaveDefinitionHttpRequest;
+import io.github.atengk.boot.sample.workflow.dto.StripHiddenFieldsHttpRequest;
 import io.github.atengk.boot.sample.workflow.dto.ValidateGraphHttpRequest;
 import io.github.atengk.boot.sample.workflow.service.ExpenseWorkflowScenarioService;
 import io.github.atengk.boot.sample.workflow.vo.ExpenseFlowBootstrapVO;
@@ -187,6 +188,24 @@ public class WorkflowDefinitionController {
                                                                     @PathVariable Integer versionNo,
                                                                     @PathVariable String nodeId) {
         return Result.success(workflowTemplate.getFieldPermissions(processKey, versionNo, nodeId));
+    }
+
+    /**
+     * 按指定版本与节点权限矩阵非破坏性裁剪请求表单中的 HIDDEN 字段
+     *
+     * @param processKey 流程唯一编码
+     * @param versionNo  版本号
+     * @param nodeId     节点标识
+     * @param request    待裁剪表单载荷
+     * @return 剥离隐藏字段后的可变表单视图
+     */
+    @PostMapping("/{processKey}/versions/{versionNo}/nodes/{nodeId}/strip-hidden-fields")
+    public Result<Map<String, Object>> stripHiddenFields(@PathVariable String processKey,
+                                                         @PathVariable Integer versionNo,
+                                                         @PathVariable String nodeId,
+                                                         @Valid @RequestBody(required = false) StripHiddenFieldsHttpRequest request) {
+        Map<String, Object> formData = request != null ? request.getFormData() : null;
+        return Result.success(workflowTemplate.stripHiddenFields(processKey, versionNo, nodeId, formData));
     }
 
     /**

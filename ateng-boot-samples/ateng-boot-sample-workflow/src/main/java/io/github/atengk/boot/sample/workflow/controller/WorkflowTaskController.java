@@ -67,6 +67,17 @@ public class WorkflowTaskController {
     }
 
     /**
+     * 查询指定待办任务所在节点视角下裁剪 HIDDEN 后的可见表单数据
+     *
+     * @param taskId 任务 ID
+     * @return 可见表单数据映射
+     */
+    @GetMapping("/{taskId}/visible-form-data")
+    public Result<Map<String, Object>> getTaskVisibleFormData(@PathVariable Long taskId) {
+        return Result.success(workflowTemplate.getTaskVisibleFormData(taskId));
+    }
+
+    /**
      * 计算指定待办任务当前合法可退回的前置节点列表
      *
      * @param taskId 任务 ID

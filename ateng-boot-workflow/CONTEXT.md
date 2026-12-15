@@ -5,7 +5,7 @@
 ## Language
 
 **WorkflowTemplate**:
-工作流引擎对外唯一无状态编程主操作门面，统一封装流程定义管理与干跑预检、实例发起/重提/撤回、任务审批/驳回/退回/转办、管理员特权改派/强终、抄送与收件箱管理以及只读投影查询（含合法可退回节点与有效字段权限推导）。
+工作流引擎对外唯一无状态编程主操作门面，统一封装流程定义管理与干跑预检、实例发起/重提/撤回、任务审批/驳回/退回/转办、管理员特权改派/强终、抄送与收件箱管理以及只读投影查询（含合法可退回节点、有效字段权限推导及节点可见表单裁剪 `stripHiddenFields`/`getTaskVisibleFormData`/`getInstanceVisibleFormData`）。
 _Avoid_: WorkflowService, FlowEngine, ApprovalManager, WorkflowHelper, ProcessFacade
 
 **ProcessDefinition**:
@@ -17,7 +17,7 @@ _Avoid_: FlowTemplate, WorkflowConfig, BpmDefinition
 _Avoid_: VersionSnapshot, PublishedFlow, FlowRevision
 
 **ProcessGraph**:
-以原生 JSON 表达的严格无环有向审批流程图（DAG），由 7 类标准节点（`START` / `USER_TASK` / `CC_TASK` / `EXCLUSIVE_GATEWAY` / `PARALLEL_GATEWAY` / `SERVICE_TASK` / `END`）及有向连线组成，并满足嵌套平衡 Fork-Join 拓扑不变量。
+以原生 JSON 表达的严格无环有向审批流程图（DAG），由 7 类标准节点（`START` / `USER_TASK` / `CC_TASK` / `EXCLUSIVE_GATEWAY` / `PARALLEL_GATEWAY` / `SERVICE_TASK` / `END`，节点与连线均支持扩展元数据 `properties`）及有向连线组成，并满足嵌套平衡 Fork-Join 拓扑不变量。
 _Avoid_: BpmnModel, FlowXml, NodeTree, DagSchema
 
 **ProcessInstance**:
@@ -45,7 +45,7 @@ _Avoid_: CopyNotice, CarbonCopy, NotifyInbox
 _Avoid_: ExprTree, ScriptRule, FilterNode
 
 **FieldPermission**:
-声明在流程节点与表单字段交叉矩阵上的权限枚举（`EDITABLE` / `READONLY` / `HIDDEN` / `REQUIRED`，实现 `IBaseEnum<String>`），用于前端只读渲染提示与服务端表单写入防越权守卫。
+声明在流程节点与表单字段交叉矩阵上的权限枚举（`EDITABLE` / `READONLY` / `HIDDEN` / `REQUIRED`，实现 `IBaseEnum<String>`），支持顶层字段与两级点分路径（`<parentKey>.<childKey>`，覆盖 `List<Map>` 明细集合子列与单层嵌套 `Map` 子对象），同时驱动前端只读渲染裁剪（剥离 `HIDDEN` 字段）与服务端表单写入防越权守卫。
 _Avoid_: FormFieldAuth, ColumnPrivilege, FieldAccess
 
 **SignType**:

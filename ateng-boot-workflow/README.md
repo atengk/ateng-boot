@@ -10,15 +10,15 @@
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | **流程预检与草稿** | 拓扑干跑校验与草稿编辑 | `WorkflowTemplate` / `ProcessGraphValidator` / `GraphValidationResult` | 无 | `validateDefinition(graph)` / `saveDraft(SaveProcessDefinitionRequest)`（校验单起点、无环 DAG、连通性、排他默认边、嵌套平衡 Fork-Join，乐观锁保存草稿） | `ProcessGraphValidatorTest` / `WorkflowDefinitionController#validateDefinition` |
 | **版本发布与治理** | 不可变快照与模板启停删 | `WorkflowTemplate` / `ProcessDefinitionStatus` / `ProcessPolicy` | 无 | `publishDefinition(processKey)` / `suspendDefinition(processKey)` / `resumeDefinition(processKey)` / `deleteDefinition(processKey)`（存在在途实例拒删 `65009`） | `WorkflowTemplateBasicFlowTest` / `WorkflowDefinitionController` |
-| **定义投影查询** | 模板、版本与节点权限查询 | `WorkflowTemplate` / `ProcessDefinitionQuery` | 无 | `getDefinition(id)` / `getDefinitionByKey(key)` / `getDefinitionVersion(key, ver)` / `listDefinitionVersions(key)` / `pageDefinitions(query)` / `getFieldPermissions(key, ver, nodeId)` | `WorkflowTemplateBasicFlowTest` / `WorkflowDefinitionController` |
+| **定义投影查询** | 模板、版本与节点权限查询 | `WorkflowTemplate` / `ProcessDefinitionQuery` | 无 | `getDefinition(id)` / `getDefinitionByKey(key)` / `getDefinitionVersion(key, ver)` / `listDefinitionVersions(key)` / `pageDefinitions(query)` / `getFieldPermissions(key, ver, nodeId)` / `stripHiddenFields(key, ver, nodeId, formData)` | `WorkflowTemplateBasicFlowTest` / `WorkflowDefinitionController` |
 | **实例发起与重提** | 绑定不可变版本启动与重提 | `WorkflowTemplate` / `StartProcessRequest` / `ResubmitProcessRequest` / `ProcessInstanceStatus` | `max-auto-steps` | `startProcess(request)` / `resubmit(request)`（防重 `businessKey` `65014`、外置实例锁包于单事务、触发 `SERVICE_TASK` 与条件重路由） | `WorkflowTemplateBasicFlowTest` / `WorkflowInstanceController` |
 | **任务审批与会签** | 单人 / 或签 / 会签阈值短路 | `WorkflowTemplate` / `SignType` / `AndSignConfig` / `AndSignThresholdType` / `AndSignRejectPolicy` | 无 | `approveTask(ApproveTaskRequest)` / `rejectTask(RejectTaskRequest)`（`SINGLE`、`OR_SIGN`、`AND_SIGN` `ALL`/`PERCENTAGE`/`COUNT` 通过短路与 `IMPOSSIBLE_TO_PASS`/`ANY_REJECT` 裁决） | `WorkflowParallelAndAndSignTest` / `WorkflowTaskController` |
 | **退回机制与防重** | 合法节点计算与安全回退 | `WorkflowTemplate` / `ReturnTaskRequest` / `ReturnableNodeVO` / `ExecutionTokenStatus` | 无 | `getReturnableNodes(taskId)` / `returnTask(ReturnTaskRequest)`（同作用域/跨上层及 `START` 退回，自动注销未决兄弟分支与任务） | `WorkflowReturnResubmitAndGovernanceTest` / `WorkflowTaskController#returnTask` |
 | **转办撤回与特权** | 就地转办、三态撤回与兜底 | `WorkflowTemplate` / `WithdrawPolicy` / `WorkflowActionType` | 无 | `transferTask(request)` / `withdraw(request)` / `reassignTask(request)` / `terminateInstance(request)`（禁转己及同节点同僚 `65029`，管理员动作独立记流水） | `WorkflowReturnResubmitAndGovernanceTest` / `WorkflowTaskController` & `WorkflowInstanceController` |
-| **抄送与任务查询** | 知会收件箱与待已办投影 | `WorkflowTemplate` / `CcReadStatus` / `WorkflowTaskStatus` | 无 | `ccProcess(req)` / `pageCcRecords(q)` / `countUnreadCc()` / `markCcRead(id)` / `markCcReadBatch(ids)` / `getInstance(id)` / `pageInstances(q)` / `listTaskHistories(id)` / `getTask(id)` / `getTaskFieldPermissions(id)` / `pageTodoTasks(q)` / `pageDoneTasks(q)` | `WorkflowTemplateBasicFlowTest` / `WorkflowCcController` & `WorkflowTaskController` |
-| **双层条件路由** | 零反射 DSL 与受控只读 SpEL | `WorkflowConditionEvaluator` / `ConditionGroup` / `ConditionRule` / `ConditionLogic` / `ConditionOperator` | `max-condition-depth`, `condition.spel-enabled`, `condition.max-spel-length`, `condition.max-spel-ast-depth`, `condition.max-spel-ast-nodes` | 支持 13 类算子与 `form.*`/`vars.*`/`starter.*`/`tenantId` 取数，`BigDecimal` 精确数值比对；SpEL 默认物理关闭，开启时复用 Core `SpelUtil` AST 护栏 | `WorkflowConditionAndFieldPermissionTest` / `ExpenseWorkflowScenarioService` |
+| **抄送与任务查询** | 知会收件箱与待已办投影 | `WorkflowTemplate` / `CcReadStatus` / `WorkflowTaskStatus` | 无 | `ccProcess(req)` / `pageCcRecords(q)` / `countUnreadCc()` / `markCcRead(id)` / `markCcReadBatch(ids)` / `getInstance(id)` / `getInstanceVisibleFormData(id, nodeId)` / `pageInstances(q)` / `listTaskHistories(id)` / `getTask(id)` / `getTaskFieldPermissions(id)` / `getTaskVisibleFormData(id)` / `pageTodoTasks(q)` / `pageDoneTasks(q)` | `WorkflowTemplateBasicFlowTest` / `WorkflowCcController`, `WorkflowInstanceController` & `WorkflowTaskController` |
+| **双层条件路由** | 零反射 DSL、SpEL 与连线元数据 | `WorkflowConditionEvaluator` / `WorkflowEdge`（含 `properties`） / `ConditionGroup` / `ConditionRule` / `ConditionLogic` / `ConditionOperator` | `max-condition-depth`, `condition.spel-enabled`, `condition.max-spel-length`, `condition.max-spel-ast-depth`, `condition.max-spel-ast-nodes` | 支持 13 类算子与 `form.*`/`vars.*`/`starter.*`/`tenantId` 取数，`BigDecimal` 精确数值比对；`WorkflowEdge.properties` 无损持久化设计器拐点/标签；SpEL 默认物理关闭，开启时复用 Core `SpelUtil` AST 护栏 | `WorkflowConditionAndFieldPermissionTest` / `ExpenseWorkflowScenarioService` |
 | **选人来源与兜底** | 8 类选人来源与 4 态空处理 | `WorkflowAssigneeResolver` / `AssigneeType` / `EmptyAssigneePolicy` | `default-empty-assignee-policy`, `default-fallback-assignees` | 原生求解 `USERS`/`STARTER`/`FORM_FIELD`/`STARTER_SELECT`，SPI 扩展 `ROLES`/`DEPT_LEADER`/`REPORT_LINE`/`CUSTOM`；支持 `FAIL_FAST`/`AUTO_PASS`/`AUTO_REJECT`/`FALLBACK_ASSIGNEE` | `WorkflowTemplateBasicFlowTest` / `SampleOrgAssigneeResolver` |
-| **自动节点与护卫** | 白名单服务任务与字段权限 | `WorkflowServiceTaskHandler` / `FieldPermission` / `FieldPermissionMode` | `field-permission-mode`, `max-auto-steps` | `SERVICE_TASK` 按静态 `handlerKey` 同步入事务并注入 `variables`；`FieldPermissionGuard` 拦截篡改 `READONLY`/`HIDDEN`（`65022`）及缺漏 `REQUIRED`（`65023`） | `WorkflowServiceTaskConcurrencyAndObservabilityTest` / `BudgetComplianceServiceTaskHandler` |
+| **自动节点与护卫** | 白名单服务任务与两级字段权限 | `WorkflowServiceTaskHandler` / `FieldPermissionGuard` / `FieldPermission` / `FieldPermissionMode` | `field-permission-mode`, `max-auto-steps` | `SERVICE_TASK` 按静态 `handlerKey` 同步入事务并注入 `variables`；`FieldPermissionGuard` 支持顶层及两级点分路径 `<parentKey>.<childKey>`（`List<Map>` / 嵌套 `Map`）防越权与防猜值侧信道（`65022`/`65023`），并提供 `stripHiddenFields` 非破坏性双重载裁剪 | `WorkflowServiceTaskConcurrencyAndObservabilityTest`, `WorkflowConditionAndFieldPermissionTest` / `BudgetComplianceServiceTaskHandler` |
 | **三轨仓储与前缀** | 动态表前缀 7 表与双库迁移 | `WorkflowTableNames` / `WorkflowTableNameHandler` / `WorkflowTenantIgnoreTableProvider` / `WorkflowStorageMode` / `ProcessDefinitionRepository` / `ProcessDefinitionVersionRepository` / `ProcessInstanceRepository` / `ExecutionTokenRepository` / `WorkflowTaskRepository` / `TaskHistoryRepository` / `CcRecordRepository` | `enabled`, `table-prefix`, `storage-mode`, `in-memory-max-entries`, `flyway.enabled`, `flyway.module-name`, `flyway.history-table` | `自定义 Bean > MyBatis-Plus 7 表 > 内存兜底` 三级装配；表前缀正则 `^[a-z][a-z0-9_]{0,31}$`；协同 `FlywayModuleRegistration` 双库迁移与免全局 `LongValue` 冲突 | `WorkflowMybatisPlusDualDialectIntegrationTest` / `AtengWorkflowAutoConfigurationTest` |
 | **短锁、事务与事件** | 并发保护、事务同步与事件 | `WorkflowLockProvider` / `WorkflowTransactionExecutor` / `WorkflowEventPublisher` / `WorkflowTenantProvider` / `WorkflowOperatorProvider` | `lock.wait-timeout`, `lock.lease-time`, `lock.key-prefix` | `Redis`（Lua `SET NX PX` + 持锁 `DEL`）或 JDK 17 `ReentrantLock`；提交后派发 `ProcessStartedEvent`/`ProcessResubmittedEvent`/`ProcessCompletedEvent`/`TaskCreatedEvent`/`TaskCompletedEvent`/`CcCreatedEvent` | `WorkflowServiceTaskConcurrencyAndObservabilityTest` / `SampleWorkflowEventRecorder` |
 | **低基数度量错误码** | Micrometer 指标与领域状态码 | `WorkflowMetricsRecorder` / `WorkflowMetrics` / `WorkflowResultCode` | `metrics.enabled` | 注册 `ateng.workflow.instances.started`/`completed`、`ateng.workflow.tasks.actions`、`ateng.workflow.lock.conflicts`（Tag 仅 `status`/`action`）；专属号段 `65001 ~ 65035` | `WorkflowResultCodeAndPropertiesTest` / `WorkflowCcController#getMetricsSnapshot` |
@@ -145,7 +145,7 @@ flowchart TB
 1. **严格 DAG 与嵌套平衡 Fork-Join**：流程图必须且仅有 1 个 `START`、至少 1 个 `END`、全图连通无孤岛与环路；并行 `FORK` 与 `JOIN` 严格成对、作用域栈完全对称，严禁未闭合分支直连外部路径或跨并行域直接汇聚。
 2. **主模板与不可变版本快照隔离**：`wf_process_def` 保存可编辑草稿；每次发布在验证全图拓扑合法性后生成不可变 `wf_process_def_version` 快照，在途 `wf_instance` 永久绑定发起版本号，改版零污染在途审批。
 3. **锁包事务外置与提交后事件**：实例级并发修改严格遵守 **“获取 `WorkflowLockProvider` 短锁 -> 开启单事务更新多表 + 状态机推进 -> 提交事务并触发 `TransactionUtil.executeAfterCommit` 派发 6 类事件与低基数指标 -> `finally` 安全释放短锁”**。
-4. **`formData` 与 `variables` 双域安全隔离**：业务表单载荷 `formData` 在入参合并前受 `FieldPermissionGuard` 按节点权限矩阵强制检查或防越权剥离；服务端路由决策变量 `variables` 仅受流程发起参数与白名单 `SERVICE_TASK` 控制，表单提交不可覆盖。
+4. **`formData` 与 `variables` 双域安全隔离**：业务表单载荷 `formData` 在入参合并前受 `FieldPermissionGuard` 按节点权限矩阵（覆盖顶层及 `<parentKey>.<childKey>` 两级集合/嵌套子对象）强制检查或防越权剥离，并通过 `stripHiddenFields` / `getTaskVisibleFormData` / `getInstanceVisibleFormData` 提供读取侧非破坏性 `HIDDEN` 裁剪（`getInstance()` 仍保持内存真明文）；服务端路由决策变量 `variables` 仅受流程发起参数与白名单 `SERVICE_TASK` 控制，表单提交不可覆盖。
 5. **三轨优先级零冲突仓储**：仓储 Bean 始终遵循 **`自定义仓储 Bean > MyBatis-Plus 7 表持久化 > 有界内存参考仓储`** 优先级；设为 `MYBATIS_PLUS` 或 `CUSTOM_ONLY` 时严禁悄悄降级回内存模式，缺持久化即启动期 Fail-Fast。
 6. **显式 `VARCHAR(64)` 租户与免类型强转豁免**：7 张表强制使用 `VARCHAR(64)` 租户列且在 `MyBatis-Plus` 仓储层显式追加 `tenant_id` 等值约束，同时通过 `WorkflowTenantIgnoreTableProvider` 自动跳过全局租户拦截器对纯数字租户改写为 SQL `LongValue` 导致的 PostgreSQL 类型不兼容故障。
 
@@ -273,17 +273,23 @@ ConditionGroup highAmountCondition = ConditionGroup.builder()
 
 WorkflowEdge highAmountEdge = WorkflowEdge.builder()
         .edgeId("e_high_amount")
+        .edgeName("高额费用 (>=10000)")
         .sourceNodeId("amount_gateway")
         .targetNodeId("parallel_fork")
         .priority(10)
         .defaultEdge(Boolean.FALSE)
         .conditionGroup(highAmountCondition)
+        .properties(Map.of(
+                "pointsList", List.of(Map.of("x", 320, "y", 180), Map.of("x", 480, "y", 120)),
+                "labelOffset", Map.of("dx", 12, "dy", -8)
+        ))
         .build();
 ```
 
 #### 机制与边界说明
 
 - **默认纯 Java 条件树 DSL**：零反射点分解析 `form.*`、`vars.*`、`starter.id` 与 `tenantId`（无前缀时先查 `formData` 再查 `variables`），数值比较统一转换 `BigDecimal` 消除浮点与整长型误差，按 `priority` 升序评估，首条命中即短路路由，均未命中则流向唯一 `defaultEdge=true` 默认边；
+- **连线扩展元数据对称支持**：`WorkflowEdge.properties`（默认空 `LinkedHashMap`）与 `WorkflowNode.properties` 完全对称，保障前端可视化设计器导出的折线拐点（`pointsList`）、标签偏移（`labelOffset`）及业务扩展属性在 `ProcessGraph` 序列化与数据库持久往返中无损保留，对未传该字段的旧版 JSON 100% 向后兼容；
 - **SpEL 安全边界**：仅当连线配置了 `spelExpression` 而无 `conditionGroup` 时触发兜底；若 `condition.spel-enabled=false` 立即抛出 `SPEL_DISABLED`（`65021`）；开启时委托 Core `SpelUtil` 以 `SimpleEvaluationContext.forReadOnlyDataBinding()` 阻断任意类实例化、方法/构造器调用及过深表达式。
 
 ### 4.2 嵌套平衡并行 Fork-Join 与同步 `SERVICE_TASK` 自动节点
@@ -406,34 +412,52 @@ ateng:
       field-permission-mode: REJECT     # REJECT: 越权写入 READONLY/HIDDEN 字段报错(65022); IGNORE: 静默剥离
 ```
 
-#### 实战业务示例（提取自 Sample `WorkflowTaskController` / `ExpenseWorkflowScenarioService`）
+#### 实战业务示例（提取自 Sample `ExpenseWorkflowScenarioService`、`WorkflowTaskController`、`WorkflowInstanceController` & `WorkflowDefinitionController`）
 
 ```java
-// 1. 定义各节点字段交叉权限矩阵（节点 -> 表单字段 -> 权限枚举）
+// 1. 定义各节点字段交叉权限矩阵（支持顶层字段与 <parentKey>.<childKey> 两级集合/子对象路径）
 Map<String, Map<String, FieldPermission>> permissions = new LinkedHashMap<>();
 permissions.put("start", Map.of(
         "amount", FieldPermission.REQUIRED,
-        "financeRemark", FieldPermission.HIDDEN));
+        "financeRemark", FieldPermission.HIDDEN,
+        "items.amount", FieldPermission.REQUIRED,
+        "items.internalCostNote", FieldPermission.HIDDEN));
 permissions.put("dept_approve", Map.of(
         "amount", FieldPermission.READONLY,
         "deptRemark", FieldPermission.EDITABLE,
-        "financeRemark", FieldPermission.HIDDEN));
+        "financeRemark", FieldPermission.HIDDEN,
+        "items.unitPrice", FieldPermission.READONLY,
+        "items.amount", FieldPermission.REQUIRED,
+        "items.internalCostNote", FieldPermission.HIDDEN,
+        "items.auditMemo", FieldPermission.EDITABLE));
 
-// 2. 前端动态渲染表单前查询当前待办任务的有效字段权限
+// 2. 前端动态渲染前：查询当前待办任务权限与按节点裁剪 HIDDEN 字段后的可见表单数据
 Map<String, FieldPermission> nodePerms = workflowTemplate.getTaskFieldPermissions(taskId);
+Map<String, Object> taskVisibleForm = workflowTemplate.getTaskVisibleFormData(taskId);
+Map<String, Object> nodeVisibleForm = workflowTemplate.getInstanceVisibleFormData(instanceId, "dept_approve");
+Map<String, Object> strippedManual = workflowTemplate.stripHiddenFields(
+        "expense_reimbursement", 1, "dept_approve", rawFormData);
 
-// 3. 审批提交表单增量：若篡改只读 amount 将触发 FIELD_PERMISSION_VIOLATION (65022)
+// 3. 审批提交表单：校验顶层及集合行内 READONLY/HIDDEN/REQUIRED（改只读或传隐藏列触发 65022）
 workflowTemplate.approveTask(ApproveTaskRequest.builder()
         .taskId(taskId)
-        .comment("同意采购")
-        .formData(Map.of("deptRemark", "同意"))
+        .comment("明细合规")
+        .formData(Map.of(
+                "deptRemark", "部门主管核实通过",
+                "items", List.of(
+                        Map.of("itemName", "机票", "unitPrice", 2000.00, "amount", 2000, "auditMemo", "航旅核验一致"),
+                        Map.of("itemName", "酒店", "amount", 1000)
+                )))
         .build());
 ```
 
 #### 机制与边界说明
 
-- 默认受保护字段遵循节点权限表；当某节点显式声明了权限矩阵时，仅允许写入 `EDITABLE` 与 `REQUIRED` 字段（未在矩阵中声明的自由扩展字段在发起/审批未禁用时可透传，若声明为 `READONLY` 或 `HIDDEN` 则在 `REJECT` 模式立即抛 `65022`，在 `IGNORE` 模式静默丢弃越权键值）；
-- 所有标记为 `REQUIRED` 的字段校验同时覆盖**合并后整张表单**，防止只填一次漏填或绕过必填（缺漏即抛 `FIELD_REQUIRED_MISSING` `65023`）。
+- **两级点分路径与顶层兼容**：支持顶层字段及恰好含一个分隔点的两级路径 `<parentKey>.<childKey>`（同时覆盖 `List<Map>` 明细集合行级子列与单层嵌套 `Map` 子对象；3 级及以上或畸形点键如 `.a`、`a.` 及顶层字面量含点键优先按顶层精确键向后兼容）；
+- **行索引对齐与数值精确判等**：明细集合按纯行索引对齐，`READONLY` 子列使用 `BigDecimal` 进行跨数值类型精确判等（容忍 `2000` 与 `2000.00` 浮点/整型往返漂移，严格拒绝 `"2000"` 与 `2000` 类型混用；含受保护子列时删行或重排引起索引错位视为越权）；新增行（或新建嵌套 `Map`）容忍 `null`/空白占位并自动剥离，但严格拦截含 `0`、`false` 在内的任意真实值；
+- **`HIDDEN` 防猜值侧信道与受保护列回填**：`HIDDEN` 子列采取**“键出现即违规”**零容忍策略（无论改值、猜中相同原值或传 `null` 均按 `REJECT` 抛 `65022` / `IGNORE` 剥离），杜绝猜值 Oracle 侧信道；`List<Map>` 采用“整行快照 + 受保护列回填”（可编辑单元格省略即清空，既有行未提交或被剥离的 `READONLY`/`HIDDEN` 列自动从原行回填保留），单层嵌套 `Map` 采用 Patch 增量合并保留未提及键；
+- **顶层硬门禁、无 Schema 边界与类型混淆防卫**：当顶层 `parentKey` 自身标为 `READONLY` 或 `HIDDEN` 时优先拦截整表写入与整表裁剪并跳过其子列 `REQUIRED` 校验；在无 `formSchema` 约束下 `parentKey` 为 `null`、空 `List` `[]` 或空 `Map` `{}` 时子列 `REQUIRED` 不单独报错（如需强制非空由顶层 `parentKey: REQUIRED` 约束），非空容器任一行/子键缺失立即抛出 `FIELD_REQUIRED_MISSING`（`65023`）；对非空受保护容器提交 `null`、标量、反向容器或非 `Map` 行元素按 `65022` 严格阻断或 `IGNORE` 保留原值；
+- **非破坏性读取裁剪与内存真明文**：`FieldPermissionGuard#stripHiddenFields` 双重载与 `WorkflowTemplate` 裁剪门面（`stripHiddenFields` / `getTaskVisibleFormData` / `getInstanceVisibleFormData`）均基于深度克隆返回新可变 Map、绝不篡改入参或持久化明文，而 `getInstance(instanceId)` 继续返回完整内存真明文保持 100% 向后兼容。
 
 ### 5.2 退回重提、`transferTask` 转办、`withdraw` 撤回与管理员兜底
 

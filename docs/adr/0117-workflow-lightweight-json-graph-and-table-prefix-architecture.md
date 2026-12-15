@@ -81,3 +81,22 @@ flowchart LR
   - 发布期强制要求平衡 Fork-Join 并行拓扑与禁止跨 Join 退入并行块内部，将非结构化自由网状流程排除在首期之外，以此换取状态机零 Join 死锁与可静态预测的 `getReturnableNodes` 计算；
   - 节点表单 `formSchema` 仅托管元数据并配合 `fieldPermissions` 执行服务端写入守卫，不做完整 JSON Schema Draft 语法树校验，复杂跨字段业务校验仍由上层服务层或业务断言承担；
   - `ateng-boot-mybatis-plus` 需增量补齐向后兼容的拦截器定制扩展点，供 `ateng-boot-workflow` 及后续自带持久表的独立 Starter 规范复用。
+
+---
+
+## 4. 增量演进注记 (Incremental Evolution Notes)
+
+### 4.1 2026-12-15：连线扩展元数据与两级点分字段权限守卫（GitHub Issue [`#1255`](https://github.com/atengk/ateng-boot/issues/1255)）
+
+1. **`WorkflowEdge.properties` 对称扩展**：在 `WorkflowEdge` 增补 `@Builder.Default private Map<String, Object> properties = new LinkedHashMap<>();`，与 `WorkflowNode.properties` 完全对称，确保可视化设计器导出的折线拐点（如 `pointsList`）、标签偏移（如 `labelOffset`）及业务扩展元数据经 `JsonUtil.deepClone` 与 `ProcessGraph` 序列化/反序列化往返无损保留，同时保持未传该字段的旧版 JSON 100% 向后兼容。
+2. **两级点分字段路径边界**：`FieldPermissionGuard` 扩展支持恰好包含一个分隔点的两级路径 `<parentKey>.<childKey>`，同时覆盖明细集合 `List<Map<String, Object>>`（行级子列）与单层嵌套 `Map<String, Object>`（子对象属性），暂不做 3 级及以上递归；当顶层 `Map` 自身包含字面量含点键或畸形路径（如 `a.b.c`、`.a`、`a.`）时，保持顶层精确匹配向后兼容。
+3. **纯行索引对齐与数值精确判等**：为避免引擎耦合任何上层明细行主键命名（如 `id`/`rowKey`），明细集合采用 **纯行索引对齐** + **数值类型 `BigDecimal` 精确判等**（兼容 `Integer`/`Double`/`BigDecimal` 经 JSON 往返的类型漂移，同时严格区分字符串与数值）；在存在 `READONLY`/`HIDDEN` 受保护子列时，删除或重排行引发的索引错位导致受保护列值变化视为越权，防止删行替换绕过审计。
+4. **`READONLY` 与 `HIDDEN` 防猜值侧信道分离**：
+   - **`READONLY` 子列**：既有行按“值变更”判定（同值回传放行、省略时自动回填原值不丢失、改值按 `REJECT`/`IGNORE` 处置）；新增行或新建嵌套对象中若仅为前端模板空占位（`isValueMissing` 为 `true`）则放行并从合并结果中剥离，若携带任何非缺失真实值（含 `0` 与 `false`）则拦截或剥离。
+   - **`HIDDEN` 子列**：前端本不应获取隐藏列，因此**无论既有行还是新增行，只要客户端提交载荷中出现该键（即便值为 `null` 或与原值相同）一律判定为违规**，彻底封堵反复试值探知隐藏敏感数据的 Oracle 侧信道攻击；既有行未提交该键时则自动从原行回填保留，防止被静默抹除。
+5. **双容器差异化合并语义**：明细集合 `List<Map>` 采用 **“整行快照 + 受保护列自动回填”**（以提交行作为可写列真源使单元格清空生效，同时回填原行中未提交或被 `IGNORE` 剥离的 `READONLY`/`HIDDEN` 列）；单层嵌套 `Map` 子对象沿用顶层表单一致的 **“Patch 增量合并”**（以既有 `Map` 为底稿保留未提及列）。
+6. **顶层硬门禁、无 Schema `REQUIRED` 与类型混淆防卫**：
+   - 顶层 `parentKey` 声明为 `READONLY` 或 `HIDDEN` 时作为外层硬门禁优先拦截整表写入与整表裁剪（子列 `EDITABLE` 不可穿透写口），并跳过其下所有 `parentKey.*` 的 `REQUIRED` 校验，避免无写权限节点被子列必填死锁；
+   - 在无 `formSchema` 约束前提下，当合并后 `parentKey` 为 `null`、空 `List` `[]` 或空 `Map` `{}` 时，子列 `REQUIRED` 不单独报错（由顶层 `parentKey: REQUIRED` 约束父容器非空）；只要合并后为非空 `List`（逐行校验）或非空 `Map`（子键校验），任一行/子键缺失即抛出 `FIELD_REQUIRED_MISSING`（`65023`）；
+   - 对存在 `READONLY`/`HIDDEN` 子规则的容器提交标量、反向容器、`List` 夹带非 `Map` 元素或将既有非空受保护容器置 `null` 清空，均按容器类型混淆严格拦截（`REJECT` 抛 `65022` / `IGNORE` 保留原值）。
+7. **双层对称只读裁剪与真明文不变式**：遵循 `WorkflowTemplate` 唯一对外门面与 Zero-Entity-Leakage 契约，在 `FieldPermissionGuard` 提供 `stripHiddenFields` 双重载（`ProcessDefinitionVersion` 与 `Map<String, FieldPermission>`）并在 `WorkflowTemplate` 对称暴露 `stripHiddenFields`、`getTaskVisibleFormData` 与 `getInstanceVisibleFormData`，全部采用非破坏性深拷贝且永不修改入参或返回 `null`；既有 `WorkflowTemplate#getInstance` 继续返回完整内存真明文以保持 100% 向后兼容。

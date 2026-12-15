@@ -1521,6 +1521,72 @@ public class WorkflowTemplate {
     }
 
     /**
+     * 按指定流程版本与节点的字段权限矩阵，非破坏性裁剪表单中的 HIDDEN 字段
+     *
+     * @param processKey 流程编码
+     * @param versionNo  版本号
+     * @param nodeId     节点标识
+     * @param formData   原始表单数据
+     * @return 裁剪后的可变表单副本（永不为 null，不修改入参）
+     */
+    public Map<String, Object> stripHiddenFields(String processKey,
+                                                   Integer versionNo,
+                                                   String nodeId,
+                                                   Map<String, Object> formData) {
+        if (CollectionUtils.isEmpty(formData)) {
+            return new LinkedHashMap<>();
+        }
+        if (!StringUtils.hasText(processKey) || versionNo == null || !StringUtils.hasText(nodeId)) {
+            return JsonUtil.deepClone(new LinkedHashMap<>(formData));
+        }
+        ProcessDefinitionVersion version = versionRepository.findByProcessKeyAndVersion(
+                resolveTenantId(), processKey.trim(), versionNo);
+        return fieldPermissionGuard.stripHiddenFields(version, nodeId, formData);
+    }
+
+    /**
+     * 查询指定待办任务所在节点视角下的可见表单数据（自动裁剪 HIDDEN 顶层与集合/子对象字段，不修改持久化明文）
+     *
+     * @param taskId 任务 ID
+     * @return 裁剪后的可见表单数据（永不为 null）
+     */
+    public Map<String, Object> getTaskVisibleFormData(Long taskId) {
+        if (taskId == null) {
+            return Collections.emptyMap();
+        }
+        String tenantId = resolveTenantId();
+        WorkflowTask task = taskRepository.findById(tenantId, taskId);
+        if (task == null) {
+            throw new WorkflowException(WorkflowResultCode.TASK_NOT_FOUND, "待办任务不存在: " + taskId);
+        }
+        ProcessInstance instance = requireInstance(tenantId, task.getInstanceId());
+        ProcessDefinitionVersion version = requireVersion(tenantId, instance.getProcessKey(), instance.getVersionNo());
+        return fieldPermissionGuard.stripHiddenFields(version, task.getNodeId(), instance.getFormData());
+    }
+
+    /**
+     * 查询指定流程实例在特定节点视角下的可见表单数据（nodeId 为空时返回深拷贝完整表单）
+     *
+     * @param instanceId 流程实例 ID
+     * @param nodeId     目标节点标识（可空，例如 START 或任意审批节点）
+     * @return 裁剪后的可见表单数据（永不为 null）
+     */
+    public Map<String, Object> getInstanceVisibleFormData(Long instanceId, String nodeId) {
+        if (instanceId == null) {
+            return Collections.emptyMap();
+        }
+        String tenantId = resolveTenantId();
+        ProcessInstance instance = requireInstance(tenantId, instanceId);
+        if (!StringUtils.hasText(nodeId)) {
+            return instance.getFormData() != null
+                    ? JsonUtil.deepClone(new LinkedHashMap<>(instance.getFormData()))
+                    : new LinkedHashMap<>();
+        }
+        ProcessDefinitionVersion version = requireVersion(tenantId, instance.getProcessKey(), instance.getVersionNo());
+        return fieldPermissionGuard.stripHiddenFields(version, nodeId, instance.getFormData());
+    }
+
+    /**
      * 分页查询待办任务（若未指定 assigneeId 则默认过滤当前操作人）
      *
      * @param query 查询条件

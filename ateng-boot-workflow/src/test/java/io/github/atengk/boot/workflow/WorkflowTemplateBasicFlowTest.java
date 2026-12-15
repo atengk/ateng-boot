@@ -293,4 +293,123 @@ class WorkflowTemplateBasicFlowTest {
                 .build());
         assertThat(rejected.getStatus()).isEqualTo(ProcessInstanceStatus.REJECTED);
     }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void shouldEnforceCollectionPermissionsAndStripHiddenFieldsInTemplate() {
+        TenantContextHolder.setTenantId("tenant_perm");
+        UserContextHolder.set("admin");
+
+        ProcessGraph graph = ProcessGraph.builder()
+                .nodes(List.of(
+                        WorkflowNode.builder().nodeId("start").nodeName("发起").nodeType(WorkflowNodeType.START).build(),
+                        WorkflowNode.builder().nodeId("dept_approve").nodeName("主管审批").nodeType(WorkflowNodeType.USER_TASK)
+                                .assigneeConfig(AssigneeConfig.builder().type(AssigneeType.USERS).values(List.of("mgr_a")).build())
+                                .build(),
+                        WorkflowNode.builder().nodeId("end").nodeName("结束").nodeType(WorkflowNodeType.END).build()
+                ))
+                .edges(List.of(
+                        WorkflowEdge.builder().edgeId("e1").sourceNodeId("start").targetNodeId("dept_approve").build(),
+                        WorkflowEdge.builder().edgeId("e2").sourceNodeId("dept_approve").targetNodeId("end").build()
+                ))
+                .build();
+
+        template.saveDraft(SaveProcessDefinitionRequest.builder()
+                .processKey("item_perm_flow")
+                .name("明细权限流")
+                .graph(graph)
+                .fieldPermissions(Map.of(
+                        "start", Map.of(
+                                "items.amount", FieldPermission.REQUIRED,
+                                "items.secretCost", FieldPermission.HIDDEN
+                        ),
+                        "dept_approve", Map.of(
+                                "financeSecret", FieldPermission.HIDDEN,
+                                "items.unitPrice", FieldPermission.READONLY,
+                                "items.secretCost", FieldPermission.HIDDEN,
+                                "items.amount", FieldPermission.REQUIRED,
+                                "items.auditMemo", FieldPermission.EDITABLE
+                        )
+                ))
+                .build());
+        ProcessDefinitionVersionVO v1 = template.publishDefinition("item_perm_flow");
+
+        // 1. 发起时携带 HIDDEN 子列被拒绝 (65022)
+        UserContextHolder.set("starter_1");
+        assertThatThrownBy(() -> template.startProcess(StartProcessRequest.builder()
+                .processKey("item_perm_flow")
+                .formData(Map.of("items", List.of(Map.of("name", "电脑", "unitPrice", 5000, "amount", 5000, "secretCost", 4200))))
+                .build()))
+                .isInstanceOf(WorkflowException.class)
+                .extracting(ex -> ((WorkflowException) ex).getCode())
+                .isEqualTo(WorkflowResultCode.FIELD_PERMISSION_VIOLATION.getCode());
+
+        // 2. 发起缺 items.amount 被拒 (65023)
+        assertThatThrownBy(() -> template.startProcess(StartProcessRequest.builder()
+                .processKey("item_perm_flow")
+                .formData(Map.of("items", List.of(Map.of("name", "电脑", "unitPrice", 5000))))
+                .build()))
+                .isInstanceOf(WorkflowException.class)
+                .extracting(ex -> ((WorkflowException) ex).getCode())
+                .isEqualTo(WorkflowResultCode.FIELD_REQUIRED_MISSING.getCode());
+
+        // 3. 合法发起（保留顶级隐藏字段 financeSecret 在内存中以验证裁剪）
+        ProcessInstanceVO inst = template.startProcess(StartProcessRequest.builder()
+                .processKey("item_perm_flow")
+                .formData(Map.of(
+                        "financeSecret", "INTERNAL_KEY",
+                        "items", List.of(Map.of("name", "电脑", "unitPrice", 5000, "amount", 5000))
+                ))
+                .build());
+
+        // 验证 getInstance 保留完整真明文
+        ProcessInstanceVO fullInst = template.getInstance(inst.getId());
+        assertThat(fullInst.getFormData()).containsEntry("financeSecret", "INTERNAL_KEY");
+
+        // 验证 getTaskVisibleFormData / getInstanceVisibleFormData / stripHiddenFields 正常裁剪且异常边界准确
+        assertThat(template.getTaskVisibleFormData(null)).isEmpty();
+        assertThat(template.getInstanceVisibleFormData(null, "dept_approve")).isEmpty();
+        assertThatThrownBy(() -> template.getTaskVisibleFormData(999999L))
+                .isInstanceOf(WorkflowException.class)
+                .extracting(ex -> ((WorkflowException) ex).getCode())
+                .isEqualTo(WorkflowResultCode.TASK_NOT_FOUND.getCode());
+        assertThatThrownBy(() -> template.getInstanceVisibleFormData(999999L, "dept_approve"))
+                .isInstanceOf(WorkflowException.class)
+                .extracting(ex -> ((WorkflowException) ex).getCode())
+                .isEqualTo(WorkflowResultCode.INSTANCE_NOT_FOUND.getCode());
+
+        UserContextHolder.set("mgr_a");
+        Long taskId = template.pageTodoTasks(new WorkflowTaskQuery()).getRecords().get(0).getId();
+
+        Map<String, Object> taskVisible = template.getTaskVisibleFormData(taskId);
+        assertThat(taskVisible).doesNotContainKey("financeSecret").containsKey("items");
+
+        Map<String, Object> instVisibleAtDept = template.getInstanceVisibleFormData(inst.getId(), "dept_approve");
+        assertThat(instVisibleAtDept).doesNotContainKey("financeSecret");
+
+        Map<String, Object> instFullCopy = template.getInstanceVisibleFormData(inst.getId(), null);
+        assertThat(instFullCopy).containsEntry("financeSecret", "INTERNAL_KEY");
+
+        Map<String, Object> strippedManual = template.stripHiddenFields(
+                "item_perm_flow", v1.getVersionNo(), "dept_approve",
+                Map.of("financeSecret", "SECRET", "items", List.of(Map.of("name", "电脑", "secretCost", 4200, "amount", 5000))));
+        assertThat(strippedManual).doesNotContainKey("financeSecret");
+        assertThat(((List<Map<String, Object>>) strippedManual.get("items")).get(0)).doesNotContainKey("secretCost");
+
+        // 跨租户不可见任务与实例
+        TenantContextHolder.setTenantId("tenant_other");
+        assertThatThrownBy(() -> template.getTaskVisibleFormData(taskId))
+                .isInstanceOf(WorkflowException.class)
+                .extracting(ex -> ((WorkflowException) ex).getCode())
+                .isEqualTo(WorkflowResultCode.TASK_NOT_FOUND.getCode());
+
+        // 切回原租户：不传 formData 审批（存量行已满 REQUIRED 且 READONLY 未改）应通过
+        TenantContextHolder.setTenantId("tenant_perm");
+        ProcessInstanceVO approved = template.approveTask(ApproveTaskRequest.builder()
+                .taskId(taskId)
+                .comment("核验通过")
+                .build());
+        assertThat(approved.getStatus()).isEqualTo(ProcessInstanceStatus.APPROVED);
+        assertThat(approved.getFormData()).containsEntry("financeSecret", "INTERNAL_KEY");
+    }
 }

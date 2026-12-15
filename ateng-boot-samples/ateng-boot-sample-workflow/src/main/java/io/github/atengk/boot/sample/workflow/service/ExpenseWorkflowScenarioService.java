@@ -283,6 +283,10 @@ public class ExpenseWorkflowScenarioService {
                         .priority(10)
                         .defaultEdge(Boolean.FALSE)
                         .conditionGroup(highAmountCondition)
+                        .properties(Map.of(
+                                "pointsList", List.of(Map.of("x", 320, "y", 180), Map.of("x", 480, "y", 120)),
+                                "labelOffset", Map.of("dx", 12, "dy", -8)
+                        ))
                         .build(),
                 WorkflowEdge.builder()
                         .edgeId("e_normal_default")
@@ -291,6 +295,10 @@ public class ExpenseWorkflowScenarioService {
                         .targetNodeId("finance_fast_audit")
                         .priority(100)
                         .defaultEdge(Boolean.TRUE)
+                        .properties(Map.of(
+                                "pointsList", List.of(Map.of("x", 320, "y", 180), Map.of("x", 480, "y", 260)),
+                                "labelOffset", Map.of("dx", 12, "dy", 10)
+                        ))
                         .build(),
                 edge("e_fork_fin", "parallel_fork", "finance_review"),
                 edge("e_fork_legal", "parallel_fork", "legal_review"),
@@ -325,6 +333,20 @@ public class ExpenseWorkflowScenarioService {
         props.put("financeRemark", Map.of("type", "string", "title", "财务审核意见"));
         props.put("legalRemark", Map.of("type", "string", "title", "法务审核意见"));
         props.put("committeeRemark", Map.of("type", "string", "title", "高管会签意见"));
+        props.put("items", Map.of(
+                "type", "array",
+                "title", "报销费用明细表",
+                "items", Map.of(
+                        "type", "object",
+                        "properties", Map.of(
+                                "itemName", Map.of("type", "string", "title", "费用项名称"),
+                                "unitPrice", Map.of("type", "number", "title", "单价(元)"),
+                                "amount", Map.of("type", "number", "title", "小计金额(元)"),
+                                "internalCostNote", Map.of("type", "string", "title", "财务内部成本注记"),
+                                "auditMemo", Map.of("type", "string", "title", "审批核实备注")
+                        )
+                )
+        ));
 
         Map<String, Object> schema = new LinkedHashMap<>();
         schema.put("type", "object");
@@ -338,30 +360,47 @@ public class ExpenseWorkflowScenarioService {
                 "amount", FieldPermission.REQUIRED,
                 "dept", FieldPermission.REQUIRED,
                 "reason", FieldPermission.REQUIRED,
-                "financeRemark", FieldPermission.HIDDEN
+                "financeRemark", FieldPermission.HIDDEN,
+                "items.amount", FieldPermission.REQUIRED,
+                "items.internalCostNote", FieldPermission.HIDDEN
         ));
         matrix.put("dept_approve", Map.of(
                 "amount", FieldPermission.READONLY,
                 "dept", FieldPermission.READONLY,
                 "reason", FieldPermission.READONLY,
                 "deptRemark", FieldPermission.EDITABLE,
-                "financeRemark", FieldPermission.HIDDEN
+                "financeRemark", FieldPermission.HIDDEN,
+                "items.unitPrice", FieldPermission.READONLY,
+                "items.amount", FieldPermission.REQUIRED,
+                "items.internalCostNote", FieldPermission.HIDDEN,
+                "items.auditMemo", FieldPermission.EDITABLE
         ));
         matrix.put("finance_review", Map.of(
                 "amount", FieldPermission.READONLY,
-                "financeRemark", FieldPermission.REQUIRED
+                "financeRemark", FieldPermission.REQUIRED,
+                "items.unitPrice", FieldPermission.READONLY,
+                "items.amount", FieldPermission.REQUIRED,
+                "items.internalCostNote", FieldPermission.EDITABLE
         ));
         matrix.put("finance_fast_audit", Map.of(
                 "amount", FieldPermission.READONLY,
-                "financeRemark", FieldPermission.REQUIRED
+                "financeRemark", FieldPermission.REQUIRED,
+                "items.unitPrice", FieldPermission.READONLY,
+                "items.amount", FieldPermission.REQUIRED,
+                "items.internalCostNote", FieldPermission.EDITABLE
         ));
         matrix.put("legal_review", Map.of(
                 "amount", FieldPermission.READONLY,
-                "legalRemark", FieldPermission.EDITABLE
+                "legalRemark", FieldPermission.EDITABLE,
+                "items.unitPrice", FieldPermission.READONLY,
+                "items.internalCostNote", FieldPermission.HIDDEN
         ));
         matrix.put("committee_sign", Map.of(
                 "amount", FieldPermission.READONLY,
-                "committeeRemark", FieldPermission.EDITABLE
+                "committeeRemark", FieldPermission.EDITABLE,
+                "financeRemark", FieldPermission.HIDDEN,
+                "items.unitPrice", FieldPermission.READONLY,
+                "items.internalCostNote", FieldPermission.HIDDEN
         ));
         return matrix;
     }
