@@ -1108,7 +1108,8 @@ public class OAuth2ServerTemplate {
                     idTokenHint,
                     expectedIssuer,
                     normalizedClientIdParam,
-                    jwkSetProvider
+                    jwkSetProvider,
+                    properties.getLogout().getTenantClaimName()
             );
         }
 
@@ -1135,13 +1136,9 @@ public class OAuth2ServerTemplate {
         }
 
         OAuth2AuthenticatedSubject currentSubject = subjectResolver.resolveCurrentSubject(httpRequest);
-        String effectiveSubjectId = verifiedHint != null
-                ? verifiedHint.subjectId()
-                : (currentSubject != null ? currentSubject.getSubjectId() : null);
-        String effectiveTenantId = (currentSubject != null && currentSubject.getTenantId() != null)
-                ? currentSubject.getTenantId()
-                : (targetClient != null && targetClient.getTenantId() != null
-                ? targetClient.getTenantId() : TenantContextHolder.getTenantId());
+        String currentSubjectId = currentSubject != null ? normalizeNonBlank(currentSubject.getSubjectId()) : null;
+        String effectiveSubjectId = verifiedHint != null ? verifiedHint.subjectId() : currentSubjectId;
+        String effectiveTenantId = resolveLogoutTenantId(verifiedHint, currentSubject, currentSubjectId, targetClient);
 
         OAuth2LogoutRevocationScope revocationScope = properties.getLogout().getRevocationScope();
         Instant now = clock.instant();
@@ -1196,6 +1193,7 @@ public class OAuth2ServerTemplate {
                 .redirectUri(finalRedirectUri)
                 .clientId(targetClientId)
                 .subjectId(effectiveSubjectId)
+                .tenantId(effectiveTenantId)
                 .revokedFamilyCount(revokedFamilyCount)
                 .primarySessionLoggedOut(primarySessionLoggedOut)
                 .build();
@@ -1698,6 +1696,39 @@ public class OAuth2ServerTemplate {
             granted.add(scope);
         }
         return Collections.unmodifiableSet(granted);
+    }
+
+    private static String resolveLogoutTenantId(OAuth2IdTokenVerifier.VerifiedIdTokenHint verifiedHint,
+                                                OAuth2AuthenticatedSubject currentSubject,
+                                                String currentSubjectId,
+                                                OAuth2Client targetClient) {
+        if (verifiedHint != null) {
+            // 与 verifiedHint.subjectId 保持同源原子配对，避免切租户或同浏览器换号导致双源混拼
+            String hintTenantId = normalizeNonBlank(verifiedHint.tenantId());
+            if (hintTenantId != null) {
+                return hintTenantId;
+            }
+            if (currentSubjectId != null && verifiedHint.subjectId().equals(currentSubjectId)) {
+                String sessionTenantId = normalizeNonBlank(currentSubject.getTenantId());
+                if (sessionTenantId != null) {
+                    return sessionTenantId;
+                }
+            }
+        } else if (currentSubject != null) {
+            String sessionTenantId = normalizeNonBlank(currentSubject.getTenantId());
+            if (sessionTenantId != null) {
+                return sessionTenantId;
+            }
+        }
+        String clientTenantId = targetClient != null ? normalizeNonBlank(targetClient.getTenantId()) : null;
+        if (clientTenantId != null) {
+            return clientTenantId;
+        }
+        return normalizeNonBlank(TenantContextHolder.getTenantId());
+    }
+
+    private static String normalizeNonBlank(String value) {
+        return (value != null && !value.isBlank()) ? value.trim() : null;
     }
 
     private static String resolveAuthorizeTenantId(OAuth2AuthenticatedSubject subject, OAuth2Client client) {

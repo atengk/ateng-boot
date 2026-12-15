@@ -60,6 +60,8 @@ ateng:
         logout:
           revocation-scope: TARGET_CLIENT
           logout-primary-session: true
+          # 从已验签 id_token_hint 提取可选租户声明的键名（置空显式禁用）
+          tenant-claim-name: tenant_id
         satoken:
           enabled: true
           whitelist-enabled: true

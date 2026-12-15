@@ -7,6 +7,7 @@ import io.github.atengk.boot.oauth2.server.exception.OAuth2ProtocolException;
 import io.github.atengk.boot.oauth2.server.model.OAuth2SigningKey;
 import io.github.atengk.boot.oauth2.server.spi.OAuth2JwkSetProvider;
 
+import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
 import java.security.interfaces.RSAPublicKey;
 import java.util.ArrayList;
@@ -14,6 +15,7 @@ import java.util.Collection;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * OIDC {@code id_token_hint} 非对称 {@code RS256} Compact JWS 验签与声明提取器
@@ -31,13 +33,33 @@ import java.util.Map;
  */
 public final class OAuth2IdTokenVerifier {
 
+    /**
+     * 默认从 {@code id_token_hint} 提取可选租户标识的声明键名
+     */
+    public static final String DEFAULT_TENANT_CLAIM_NAME = "tenant_id";
+
     private static final String ALG_RS256 = "RS256";
+
+    private static final Set<String> RESERVED_PROTOCOL_CLAIMS = Set.of(
+            "iss", "sub", "aud", "azp", "exp", "iat", "auth_time", "nonce", "at_hash"
+    );
 
     private OAuth2IdTokenVerifier() {
     }
 
     /**
-     * 验签并提取 {@code id_token_hint} 中的核心主体与受众声明（容忍已过期 {@code exp}）
+     * 判断给定声明键名是否属于 OIDC 核心协议保留声明
+     *
+     * @param claimName 待校验的声明键名
+     * @return 命中保留声明集合返回 {@code true}
+     */
+    public static boolean isReservedProtocolClaim(String claimName) {
+        return claimName != null && !claimName.isBlank()
+                && RESERVED_PROTOCOL_CLAIMS.contains(claimName.trim());
+    }
+
+    /**
+     * 验签并提取 {@code id_token_hint} 中的核心主体、受众与默认 {@code tenant_id} 声明（容忍已过期 {@code exp}）
      *
      * @param rawIdTokenHint   原始 Compact JWS 字符串
      * @param expectedIssuer   当前授权服务器权威发行方 iss
@@ -49,6 +71,36 @@ public final class OAuth2IdTokenVerifier {
                                                         String expectedIssuer,
                                                         String expectedClientId,
                                                         OAuth2JwkSetProvider jwkSetProvider) {
+        return verifyIdTokenHint(
+                rawIdTokenHint,
+                expectedIssuer,
+                expectedClientId,
+                jwkSetProvider,
+                DEFAULT_TENANT_CLAIM_NAME
+        );
+    }
+
+    /**
+     * 验签并提取 {@code id_token_hint} 中的核心主体、受众与可选自定义租户声明（容忍已过期 {@code exp}）
+     *
+     * @param rawIdTokenHint   原始 Compact JWS 字符串
+     * @param expectedIssuer   当前授权服务器权威发行方 iss
+     * @param expectedClientId 可选期望匹配的客户端标识（用于交叉核对 client_id 参数）
+     * @param jwkSetProvider   JWKS 验签公钥提供者
+     * @param tenantClaimName  可选租户声明键名（为 null 或空白时显式禁用提取；禁止使用 OIDC 核心保留声明）
+     * @return 验签通过的核心声明视图
+     */
+    public static VerifiedIdTokenHint verifyIdTokenHint(String rawIdTokenHint,
+                                                        String expectedIssuer,
+                                                        String expectedClientId,
+                                                        OAuth2JwkSetProvider jwkSetProvider,
+                                                        String tenantClaimName) {
+        String normalizedTenantClaimName = (tenantClaimName != null && !tenantClaimName.isBlank())
+                ? tenantClaimName.trim() : null;
+        if (normalizedTenantClaimName != null && isReservedProtocolClaim(normalizedTenantClaimName)) {
+            throw new IllegalArgumentException(
+                    "tenantClaimName 不能使用 OIDC 核心保留声明: " + normalizedTenantClaimName);
+        }
         if (rawIdTokenHint == null || rawIdTokenHint.isBlank()) {
             throw OAuth2ProtocolException.invalidIdTokenHint("id_token_hint 不能为空");
         }
@@ -140,7 +192,21 @@ public final class OAuth2IdTokenVerifier {
             resolvedClientId = audiences.get(0);
         }
 
-        return new VerifiedIdTokenHint(sub, resolvedClientId, audiences, iss);
+        String tenantId = normalizedTenantClaimName != null
+                ? extractOptionalTenantClaim(claims.get(normalizedTenantClaimName))
+                : null;
+        return new VerifiedIdTokenHint(sub, resolvedClientId, audiences, iss, tenantId);
+    }
+
+    private static String extractOptionalTenantClaim(Object obj) {
+        if (obj instanceof String str) {
+            return str.isBlank() ? null : str.trim();
+        }
+        if (obj instanceof Byte || obj instanceof Short || obj instanceof Integer
+                || obj instanceof Long || obj instanceof BigInteger) {
+            return obj.toString();
+        }
+        return null;
     }
 
     private static List<String> extractAudiences(Object audObj) {
@@ -181,12 +247,28 @@ public final class OAuth2IdTokenVerifier {
      * @param clientId  解析出的目标客户端标识
      * @param audiences 受众 aud 列表
      * @param issuer    发行方 iss
+     * @param tenantId  可选租户标识声明（缺失、禁用提取或类型不兼容时为 null）
      */
     public record VerifiedIdTokenHint(
             String subjectId,
             String clientId,
             List<String> audiences,
-            String issuer
+            String issuer,
+            String tenantId
     ) {
+        /**
+         * 向后兼容的四参构造重载（{@code tenantId} 默认为 {@code null}）
+         *
+         * @param subjectId 主体唯一标识 sub
+         * @param clientId  解析出的目标客户端标识
+         * @param audiences 受众 aud 列表
+         * @param issuer    发行方 iss
+         */
+        public VerifiedIdTokenHint(String subjectId,
+                                   String clientId,
+                                   List<String> audiences,
+                                   String issuer) {
+            this(subjectId, clientId, audiences, issuer, null);
+        }
     }
 }

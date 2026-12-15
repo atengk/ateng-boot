@@ -230,6 +230,45 @@ class OAuth2RedisAndMemoryDualStoreContractTest {
         assertThat(remainingRevoked).isEqualTo(1);
         assertThat(tokenStore.findTokenFamily(famC2).isRevoked()).isTrue();
 
+        // 4.1 跨租户同主体分桶隔离（模拟共享客户端 client.tenantId="0" 为不同业务租户签发家族）
+        String famBizAC1 = "fam-ct-a-c1";
+        String famBizAC2 = "fam-ct-a-c2";
+        String famBizBC1 = "fam-ct-b-c1";
+        String famBizBC2 = "fam-ct-b-c2";
+        String famDefaultC1 = "fam-ct-0-c1";
+        String atBizAC1 = OAuth2TokenGenerator.hashToken("at-ct-a-c1");
+        String rtBizAC1 = OAuth2TokenGenerator.hashToken("rt-ct-a-c1");
+        String atBizAC2 = OAuth2TokenGenerator.hashToken("at-ct-a-c2");
+        String atBizBC1 = OAuth2TokenGenerator.hashToken("at-ct-b-c1");
+        String rtBizBC1 = OAuth2TokenGenerator.hashToken("rt-ct-b-c1");
+
+        saveFamilyWithTokens(tokenStore, famBizAC1, "c1", "u-cross", "t-biz-a", atBizAC1, rtBizAC1, now);
+        saveFamilyWithTokens(tokenStore, famBizAC2, "c2", "u-cross", "t-biz-a", atBizAC2, null, now);
+        saveFamilyWithTokens(tokenStore, famBizBC1, "c1", "u-cross", "t-biz-b", atBizBC1, rtBizBC1, now);
+        saveFamilyWithTokens(tokenStore, famBizBC2, "c2", "u-cross", "t-biz-b", null, null, now);
+        saveFamilyWithTokens(tokenStore, famDefaultC1, "c1", "u-cross", "0", null, null, now);
+
+        // TARGET_CLIENT：仅吊销 t-biz-a/c1 及其 AT/RT
+        assertThat(tokenStore.revokeTokenFamiliesBySubject("u-cross", "t-biz-a", "c1", now)).isEqualTo(1);
+        assertThat(tokenStore.findTokenFamily(famBizAC1).isRevoked()).isTrue();
+        assertThat(tokenStore.findAccessTokenByHash(atBizAC1)).isNull();
+        assertThat(tokenStore.findRefreshTokenByHash(rtBizAC1)).isNull();
+        assertThat(tokenStore.findTokenFamily(famBizAC2).isRevoked()).isFalse();
+        assertThat(tokenStore.findAccessTokenByHash(atBizAC2)).isNotNull();
+        assertThat(tokenStore.findTokenFamily(famBizBC1).isRevoked()).isFalse();
+        assertThat(tokenStore.findAccessTokenByHash(atBizBC1)).isNotNull();
+        assertThat(tokenStore.findRefreshTokenByHash(rtBizBC1)).isNotNull();
+        assertThat(tokenStore.findTokenFamily(famBizBC2).isRevoked()).isFalse();
+        assertThat(tokenStore.findTokenFamily(famDefaultC1).isRevoked()).isFalse();
+
+        // ALL_CLIENTS：仅吊销 t-biz-a 剩余家族 famBizAC2，绝不误伤 t-biz-b 与默认租户 0
+        assertThat(tokenStore.revokeTokenFamiliesBySubject("u-cross", "t-biz-a", null, now)).isEqualTo(1);
+        assertThat(tokenStore.findTokenFamily(famBizAC2).isRevoked()).isTrue();
+        assertThat(tokenStore.findAccessTokenByHash(atBizAC2)).isNull();
+        assertThat(tokenStore.findTokenFamily(famBizBC1).isRevoked()).isFalse();
+        assertThat(tokenStore.findTokenFamily(famBizBC2).isRevoked()).isFalse();
+        assertThat(tokenStore.findTokenFamily(famDefaultC1).isRevoked()).isFalse();
+
         // 5. ConsentStore 多租户隔离与 TTL 过期
         consentStore.saveConsent(OAuth2ConsentRecord.builder()
                 .subjectId("u1")
@@ -243,6 +282,34 @@ class OAuth2RedisAndMemoryDualStoreContractTest {
         assertThat(consentStore.findConsent("u1", "t2", "c1")).isNull();
         clock.advanceSeconds(35);
         assertThat(consentStore.findConsent("u1", "t1", "c1")).isNull();
+    }
+
+    private static void saveFamilyWithTokens(OAuth2TokenStore tokenStore,
+                                             String familyId,
+                                             String clientId,
+                                             String subjectId,
+                                             String tenantId,
+                                             String atHash,
+                                             String rtHash,
+                                             Instant now) {
+        tokenStore.saveTokenFamily(OAuth2TokenFamily.builder()
+                .familyId(familyId).clientId(clientId).subjectId(subjectId).tenantId(tenantId)
+                .scopes(Set.of("openid")).currentRefreshTokenHash(rtHash)
+                .issuedAt(now).maxExpiresAt(now.plusSeconds(3600)).revoked(false)
+                .build(), Duration.ofSeconds(3600));
+        if (atHash != null) {
+            tokenStore.saveAccessToken(OAuth2AccessToken.builder()
+                    .tokenHash(atHash).clientId(clientId).subjectId(subjectId).tenantId(tenantId)
+                    .grantType(OAuth2GrantType.AUTHORIZATION_CODE).scopes(Set.of("openid"))
+                    .familyId(familyId).issuedAt(now).expiresAt(now.plusSeconds(1800))
+                    .build(), Duration.ofSeconds(1800));
+        }
+        if (rtHash != null) {
+            tokenStore.saveRefreshToken(OAuth2RefreshToken.builder()
+                    .tokenHash(rtHash).familyId(familyId).clientId(clientId).subjectId(subjectId).tenantId(tenantId)
+                    .scopes(Set.of("openid")).authTime(now).issuedAt(now).expiresAt(now.plusSeconds(3600))
+                    .rotated(false).build(), Duration.ofSeconds(3600));
+        }
     }
 
     private record RotateAttempt(OAuth2RefreshRotateResult.Status status, String atHash, String rtHash) {

@@ -31,13 +31,15 @@ public final class OAuth2LogoutResult {
     private final String redirectUri;
     private final String clientId;
     private final String subjectId;
+    private final String tenantId;
     private final int revokedFamilyCount;
     private final boolean primarySessionLoggedOut;
 
     @Override
     public String toString() {
         return "OAuth2LogoutResult{status=" + status + ", clientId='" + clientId
-                + "', subjectId='" + subjectId + "', revokedFamilyCount=" + revokedFamilyCount
+                + "', subjectId='" + subjectId + "', tenantId='" + tenantId
+                + "', revokedFamilyCount=" + revokedFamilyCount
                 + ", primarySessionLoggedOut=" + primarySessionLoggedOut + '}';
     }
 }

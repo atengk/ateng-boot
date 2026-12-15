@@ -203,5 +203,17 @@ class AtengOAuth2ServerAutoConfigurationTest {
                         "ateng.boot.oauth2.server.jwk.keys[1].private-key-pem=" + pem2
                 )
                 .run(context -> assertThat(context).hasFailed());
+
+        nonWebRunner
+                .withPropertyValues("ateng.boot.oauth2.server.logout.tenant-claim-name=sub")
+                .run(context -> assertThat(context).hasFailed());
+
+        nonWebRunner
+                .withPropertyValues("ateng.boot.oauth2.server.logout.tenant-claim-name=iss")
+                .run(context -> assertThat(context).hasFailed());
+
+        nonWebRunner
+                .withPropertyValues("ateng.boot.oauth2.server.logout.tenant-claim-name=")
+                .run(context -> assertThat(context).hasNotFailed());
     }
 }

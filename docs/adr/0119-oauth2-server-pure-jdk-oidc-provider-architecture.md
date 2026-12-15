@@ -1,6 +1,6 @@
 # ADR-0119: 纯 JDK 17 轻量 OAuth 2.0 / OIDC 1.0 Core 授权服务器底座 ateng-boot-oauth2-server 架构决策
 
-- **状态 (Status)**: `Accepted`（设计与孵化跟踪 GitHub Issue [`#1235`](https://github.com/atengk/ateng-boot/issues/1235)）
+- **状态 (Status)**: `Accepted`（设计与孵化跟踪 GitHub Issue [`#1235`](https://github.com/atengk/ateng-boot/issues/1235)；`2026-12-15` 增量修订跟踪 [`#1254`](https://github.com/atengk/ateng-boot/issues/1254)）
 - **日期 (Date)**: `2026-12-14`
 - **作者 (Author)**: `Ateng`
 - **关联模块 (Modules)**: `ateng-boot-oauth2-server`、`ateng-boot-core`、`ateng-boot-bom`、`ateng-boot-satoken`、`ateng-boot-web`、`ateng-boot-social`、`ateng-boot-samples/ateng-boot-sample-oauth2-server`
@@ -58,6 +58,7 @@ flowchart LR
    - 首期锁定 `RS256` 并复用 Core `RsaUtil` 生成标准 JWK（`ACTIVE` + `RETIRED_VERIFY_ONLY` 双态支持平滑轮换）；通过 `OAuth2JwsSigner` / `OAuth2JwkSetProvider` SPI 支持远端 RPC 签名与授权节点零私钥驻留；
    - **冷启动防御权衡**：未提供自定义 `OAuth2JwsSigner` 且未配置静态密钥时，**默认防御性平滑待命并在首次签发时 Fail-Fast 报错**（防止 K8s 多副本各自隐式生成随机密钥导致 JWKS 飘移），仅在显式开启 `jwk.auto-generate-dev-key=true` 时才自动生成内存临时 RSA 2048 密钥对；
    - **RP-Initiated Logout**：`id_token_hint` 强校 JWS 签名与 `iss`/`aud`（容忍 `exp` 已过期）；携带 `post_logout_redirect_uri` 时必须经 `id_token_hint` 或 `client_id`（双传须一致）精确匹配注册登出回调，否则 HTTP 400 绝不跳转；默认吊销目标客户端令牌家族并联动 `OAuth2SubjectResolver.logoutCurrentSession()`（均支持配置范围/开关）。
+     - **跨租户/共享客户端登出分桶裁决修订（`#1254` / `2026-12-15`）**：令牌家族按 `(subjectId, tenantId)` 分桶存储，而全局共享客户端（`client.tenantId` 为空或全局默认租户）在匿名浏览器顶层跳转登出时缺少主会话上下文，因此支持从已验签 `id_token_hint` 提取可选租户声明（通过 `logout.tenant-claim-name` 配置，默认 `tenant_id`，置空显式禁用，启动期拒绝 OIDC 核心保留声明；仅接受非空字符串与精确整数型数值，其余类型宽容忽略）。为防止同浏览器切租户或换号导致 `subjectId` 与 `tenantId` 双源混拼（漏吊销或跨租户误杀），存在 `id_token_hint` 时采用**同源原子配对优先级**：`verifiedHint.tenantId` >（仅主体与 `verifiedHint.subjectId` 一致时回退 `currentSubject.tenantId`）> `targetClient.tenantId` > `TenantContextHolder.getTenantId()`；无 `id_token_hint` 时依次回退 `currentSubject.tenantId` > `targetClient.tenantId` > `TenantContextHolder.getTenantId()`。明确取舍：① **仅登出侧消费**，不改动 `OAuth2IdTokenBuilder` 默认最小声明契约，避免向外部 RP 隐式暴露内部租户标识；② 保持 `clientLoader.loadByClientId(targetClientId, TenantContextHolder.getTenantId())` 原入参语义，避免破坏将非空 `tenantId` 视为严格过滤条件的自定义客户端加载器加载共享客户端；③ 编程式结果 `OAuth2LogoutResult` 与 `OAuth2LogoutEvent` 对称携带 `tenantId`，但 HTTP 登出 JSON 响应绝不向外暴露租户标识。
 6. **零秘钥委托核验、框架防劫持共生、默认运维参数与错误码**：
    - `OAuth2Client` 公开模型不含 `clientSecret`，校验收敛于 `OAuth2ClientLoader.verifyClientSecret(clientId, rawSecret)`；内置内存加载器支持 Core `PasswordUtil`（`{pbkdf2}`/`{bcrypt}`）并兼容 `{noop}` 供本地测试且恒定时间比对；
    - 协议控制器装配限定范围的专属高优先级 `@RestControllerAdvice`（`@Order(Ordered.HIGHEST_PRECEDENCE + 50)`），并强制对数值时间/有效期字段数值保真；存在 `ateng-boot-satoken` 时默认自动装配 `SaTokenWhitelistProvider`、基于 `#1241` SPI 的 `SaTokenExceptionExclusionMatcher` 与可配 `loginType` 的 `SaTokenOAuth2SubjectResolver`（均可独立开关关闭）；

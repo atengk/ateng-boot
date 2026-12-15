@@ -5,6 +5,7 @@ import io.github.atengk.boot.oauth2.server.enums.OAuth2ClientType;
 import io.github.atengk.boot.oauth2.server.enums.OAuth2GrantType;
 import io.github.atengk.boot.oauth2.server.enums.OAuth2KeyStatus;
 import io.github.atengk.boot.oauth2.server.enums.OAuth2LogoutRevocationScope;
+import io.github.atengk.boot.oauth2.server.support.OAuth2IdTokenVerifier;
 import lombok.Data;
 import org.springframework.boot.context.properties.ConfigurationProperties;
 import org.springframework.boot.context.properties.NestedConfigurationProperty;
@@ -511,9 +512,22 @@ public class OAuth2ServerProperties {
          */
         private String defaultPostLogoutRedirectUri;
 
+        /**
+         * RP-Initiated Logout 从已验签 id_token_hint 提取可选租户标识的声明键名，默认 tenant_id；
+         * 置空或留白表示显式禁用租户声明透传，禁止配置为 OIDC 核心保留声明
+         */
+        private String tenantClaimName = OAuth2IdTokenVerifier.DEFAULT_TENANT_CLAIM_NAME;
+
         public void validate() {
             if (revocationScope == null) {
                 throw new IllegalArgumentException("ateng.boot.oauth2.server.logout.revocation-scope 不能为 null");
+            }
+            if (tenantClaimName != null && !tenantClaimName.isBlank()) {
+                String trimmed = tenantClaimName.trim();
+                if (OAuth2IdTokenVerifier.isReservedProtocolClaim(trimmed)) {
+                    throw new IllegalArgumentException(
+                            "ateng.boot.oauth2.server.logout.tenant-claim-name 不能使用 OIDC 核心保留声明: " + trimmed);
+                }
             }
         }
     }

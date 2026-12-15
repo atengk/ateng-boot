@@ -15,7 +15,7 @@
 | **令牌签发与验真** | `authorization_code` 换码、M2M 与进程内校验 | `OAuth2ServerTemplate` / `OAuth2TokenEndpoint` / `OAuth2TokenResponse` / `OAuth2AccessToken` | `include-user-claims-in-id-token`, `token.authorization-code-ttl`, `token.access-token-ttl`, `token.id-token-ttl` | `exchangeAuthorizationCode(...)` / `issueClientCredentialsToken(...)` / `validateAccessToken(String)` / `requireValidAccessToken(String)` / `signJwt(Map, Map)` / `getClientLoader()`（`expires_in` 强制数值输出） | `OAuth2AuditAndTokenController#validateAccessToken` / `SampleOAuth2ServerIntegrationTest` |
 | **UserInfo 裁剪** | 引擎级 Scope 白名单声明裁剪 | `OAuth2UserClaimsProvider` / `OAuth2UserClaims` / `OAuth2ClaimsFilter` | `custom-scope-claims`, `endpoints.user-info-path` | `getUserInfo(String)` / `loadUserClaims(String, String, Set, String)`；按 `profile`/`email`/`phone`/`address` 及扩展字典强制裁剪，`client_credentials` 返回 `403 insufficient_scope` | `EnterpriseUserClaimsProvider` / `OAuth2AuthorizationCodeAndOidcFlowTest` |
 | **刷新令牌治理** | 零宽限一次一密轮换与 Reuse Detection | `OAuth2ServerTemplate` / `OAuth2RefreshRotateResult` / `OAuth2TokenFamily` / `OAuth2RefreshToken` | `token.refresh-token-ttl`, `token.refresh-token-max-lifetime` | `refreshAccessToken(...)`；原子轮换、家族绝对寿命封顶、Scope 只缩不扩、已消费 RT 重放整族自毁、含 `openid` 时重签新鲜 `id_token`（无 `nonce`） | `OAuth2RefreshRevokeAndLogoutEndpointTest` / `SampleOAuth2ServerIntegrationTest` |
-| **吊销与登出** | RFC 7009 Revoke 与 RP-Initiated Logout | `OAuth2RevokeEndpoint` / `OAuth2LogoutEndpoint` / `OAuth2LogoutResult` / `OAuth2LogoutRevocationScope` / `OAuth2IdTokenVerifier` | `logout.revocation-scope`, `logout.logout-primary-session`, `logout.default-post-logout-redirect-uri`, `endpoints.revoke-path`, `endpoints.logout-path` | `revokeToken(...)`（幂等 `200`、跨客户端静默隔离）；`handleLogout(...)`（`id_token_hint` 容忍过期签名、校验登出回调并联动注销主会话） | `OAuth2RefreshRevokeAndLogoutEndpointTest` / `SampleOAuth2ServerIntegrationTest` |
+| **吊销与登出** | RFC 7009 Revoke 与 RP-Initiated Logout | `OAuth2RevokeEndpoint` / `OAuth2LogoutEndpoint` / `OAuth2LogoutResult` / `OAuth2LogoutRevocationScope` / `OAuth2IdTokenVerifier` | `logout.revocation-scope`, `logout.logout-primary-session`, `logout.default-post-logout-redirect-uri`, `logout.tenant-claim-name`, `endpoints.revoke-path`, `endpoints.logout-path` | `revokeToken(...)`（幂等 `200`、跨客户端静默隔离）；`handleLogout(...)`（`id_token_hint` 容忍过期签名、提取可选字符串/整数型租户声明避免跨租户客户端漏吊销、同源原子配对、校验登出回调并联动注销主会话；`OAuth2LogoutResult.tenantId` 与 `VerifiedIdTokenHint.tenantId` 均向后兼容） | `OAuth2IdTokenVerifierTest` / `OAuth2RefreshRevokeAndLogoutEndpointTest` / `SampleOAuth2ServerIntegrationTest` |
 | **双模原子存储 SPI** | 令牌与同意记忆双模存储 | `OAuth2TokenStore` / `OAuth2ConsentStore` / `RedisOAuth2TokenStore` / `RedisOAuth2ConsentStore` / `InMemoryOAuth2TokenStore` / `InMemoryOAuth2ConsentStore` | `store.redis-enabled`, `store.redis-key-prefix`, `store.max-local-entries` | 存在 `StringRedisTemplate` 时自动启用 Redis 单段 Lua 与 `GETDEL`（零 `KEYS *`）；无 Redis 时平滑降级纯 JDK `ReentrantLock` 有界内存存储 | `OAuth2RedisAndMemoryDualStoreContractTest` |
 | **主体解析与 Sa-Token 共生** | 鉴权白名单、异常豁免与多端主体解析 | `OAuth2SubjectResolver` / `OAuth2AuthenticatedSubject` / `SaTokenOAuth2SubjectResolver` / `OAuth2SaTokenWhitelistProvider` / `OAuth2SaTokenExceptionExclusionMatcher` / `OAuth2ProtocolExceptionHandler` | `satoken.enabled`, `satoken.whitelist-enabled`, `satoken.exception-exclusion-enabled`, `satoken.subject-resolver-enabled`, `satoken.login-type` | 自动放行 7 个标准端点、阻止 `SaTokenExceptionHandler` 改写协议响应为 HTTP 200 `Result`、支持指定 `loginType` 读取主体与联动注销 | `OAuth2SaTokenCoexistenceTest` / `SampleOAuth2ServerIntegrationTest` |
 | **审计事件与契约** | 六类零凭据领域事件、枚举与错码 | `OAuth2TokenIssuedEvent` / `OAuth2TokenRefreshedEvent` / `OAuth2TokenRevokedEvent` / `OAuth2TokenReuseDetectedEvent` / `OAuth2AuthorizationDeniedEvent` / `OAuth2LogoutEvent` / `OAuth2ServerResultCode` | `enabled`（总开关默认 `true`） | 六类 Spring 事件严禁含 Token/秘钥/私钥明文；`OAuth2ClientType` / `OAuth2ClientAuthMethod` / `OAuth2GrantType` / `OAuth2KeyStatus`（实现 `IBaseEnum<String>`）；独占错码 `67001 ~ 67016` | `OAuth2AuditEventRecorder` / `OAuth2AuditAndTokenController#listAuditEvents` |
@@ -385,6 +385,8 @@ ateng:
           logout-primary-session: true
           # 未传 post_logout_redirect_uri 时的可选默认登出完成页回调地址
           default-post-logout-redirect-uri: ""
+          # 从已验签 id_token_hint 提取可选租户声明的键名（置空显式禁用）
+          tenant-claim-name: tenant_id
 ```
 
 **实战业务 Java 示例（1:1 提取自 `SampleOAuth2ServerIntegrationTest` & `OAuth2ConsentBridgeController`）**：
@@ -405,7 +407,7 @@ public Result<PortalSessionVO> currentSession() {
 
 **机制与边界说明**：
 - **RFC 7009 跨客户端隔离与幂等性**：`POST /oauth2/revoke` 强校请求客户端认证（失败返回 HTTP `401 invalid_client`）；认证通过后无论是有效令牌、已过期/无效令牌，还是**提交他人客户端的令牌**，均幂等返回 HTTP `200 OK`（提交他人客户端令牌静默忽略，绝不越权吊销）；吊销 `refresh_token` 自动级联清除整族 `OAuth2TokenFamily`。
-- **RP-Initiated Logout 校验链**：携带 `id_token_hint` 时强制使用 `OAuth2IdTokenVerifier` 验签（同时支持 `ACTIVE` 与 `RETIRED_VERIFY_ONLY` 公钥）并核对 `iss`、`sub` 与 `aud`/`azp`，按规范**容忍已过期的 `exp`**；携带 `post_logout_redirect_uri` 时必须能从 `id_token_hint` 或 `client_id`（同传须一致）解析合法客户端并精确匹配 `postLogoutRedirectUris`，未匹配时直接返回 HTTP `400` 绝不跳转。
+- **RP-Initiated Logout 校验链与跨租户分桶裁决**：携带 `id_token_hint` 时强制使用 `OAuth2IdTokenVerifier` 验签（同时支持 `ACTIVE` 与 `RETIRED_VERIFY_ONLY` 公钥）并核对 `iss`、`sub` 与 `aud`/`azp`，按规范**容忍已过期的 `exp`**，并支持从可选 `logout.tenant-claim-name`（默认 `tenant_id`，置空显式禁用，启动期拒绝 OIDC 核心保留声明）提取非空字符串或精确整数型租户声明（其余非标类型宽容忽略）。存在 `id_token_hint` 时按**同源原子配对优先级**解析有效租户：`verifiedHint.tenantId` >（仅当前主会话 `subjectId` 与 `verifiedHint.subjectId` 一致时回退 `currentSubject.tenantId`）> `targetClient.tenantId` > `TenantContextHolder.getTenantId()`；无 `id_token_hint` 时依次回退 `currentSubject.tenantId` > `targetClient.tenantId` > `TenantContextHolder.getTenantId()`，防止共享/跨租户客户端匿名登出漏吊销或同浏览器切租户/换号误杀他租户令牌家族。编程式结果 `OAuth2LogoutResult` 与 `OAuth2LogoutEvent` 对称携带 `tenantId`，但 HTTP 登出 JSON 响应绝不向外暴露租户标识；携带 `post_logout_redirect_uri` 时必须能从 `id_token_hint` 或 `client_id`（同传须一致）解析合法客户端并精确匹配 `postLogoutRedirectUris`，未匹配时直接返回 HTTP `400` 绝不跳转。
 
 ### 4.3 Redis Lua 双模原子存储与 Sa-Token 零冲突共生
 
@@ -612,6 +614,7 @@ public class OAuth2AuditEventRecorder {
 | `logout.revocation-scope` | `OAuth2LogoutRevocationScope` | `TARGET_CLIENT` | 登出令牌家族吊销范围：`TARGET_CLIENT` / `ALL_CLIENTS` |
 | `logout.logout-primary-session` | `boolean` | `true` | 登出时是否联动注销当前主系统会话 |
 | `logout.default-post-logout-redirect-uri` | `String` | `null` | 未传 `post_logout_redirect_uri` 时的可选默认回跳地址 |
+| `logout.tenant-claim-name` | `String` | `"tenant_id"` | 从已验签 `id_token_hint` 提取可选租户声明的键名（置空显式禁用，拒绝 OIDC 核心保留声明） |
 | `satoken.enabled` | `boolean` | `true` | 是否启用 `ateng-boot-satoken` 自动桥接配置 |
 | `satoken.whitelist-enabled` | `boolean` | `true` | 是否自动将 7 个协议端点加入 Sa-Token 白名单 |
 | `satoken.exception-exclusion-enabled` | `boolean` | `true` | 是否自动注册协议路径 Sa-Token 异常豁免匹配器 |

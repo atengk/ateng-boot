@@ -9,8 +9,8 @@
 _Avoid_: OAuth2Service, OAuth2Manager, OidcServerUtil
 
 **OAuth2Client**:
-已注册第三方接入客户端的零秘钥公开配置模型，承载客户端标识、类型（机密或公开）、允许认证方式、授权类型、精确回调与登出回调列表、允许 Scope、PKCE 与生命周期覆写策略及可选 `tenantId`，绝不包含客户端秘钥或哈希。
-_Avoid_: OAuthApp, ClientDetails, SocialAppConfig
+已注册第三方接入客户端的零秘钥公开配置模型，承载客户端标识、类型（机密或公开）、允许认证方式、授权类型、精确回调与登出回调列表、允许 Scope、PKCE 与生命周期覆写策略及可选归属 `tenantId`（全局/跨租户共享客户端可置空或设为全局默认租户，其归属租户与终端用户的令牌分桶租户相互独立），绝不包含客户端秘钥或哈希。
+_Avoid_: OAuthApp, ClientDetails, SocialAppConfig, SharedTenantClient
 
 **OAuth2ClientLoader**:
 客户端加载与密码学委托核验 SPI，按 `clientId` 解析 `OAuth2Client` 并将 `verifyClientSecret(clientId, rawSecret)` 核验收敛至持久层或远程服务内部，防止秘钥哈希跨边界外泄；默认内置支持运行期对称注册与注销的内存实现。
@@ -25,7 +25,7 @@ _Avoid_: AuthRequest, ConsentTicket, PendingAuth
 _Avoid_: AuthCode, GrantCode, OAuthCode
 
 **OAuth2TokenFamily**:
-锚定同一次用户授权的刷新令牌轮换谱系，记录唯一家族标识、绝对最长生命周期上限与关联的活跃刷新令牌及访问令牌集合，并在触发一次一密 Reuse Detection 或主动吊销时执行全家族原子级联失效。
+锚定同一次用户授权的刷新令牌轮换谱系，按主体与有效租户 `(subjectId, tenantId)` 维度隔离索引，记录唯一家族标识、绝对最长生命周期上限与关联的活跃刷新令牌及访问令牌集合，并在触发一次一密 Reuse Detection 或主动吊销时执行全家族原子级联失效。
 _Avoid_: TokenChain, RefreshGroup, SessionFamily
 
 **OAuth2AccessToken / OAuth2RefreshToken**:

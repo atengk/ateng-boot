@@ -8,6 +8,7 @@ import io.github.atengk.boot.core.util.DigestUtil;
 import io.github.atengk.boot.core.util.JsonUtil;
 import io.github.atengk.boot.oauth2.server.spi.OAuth2ConsentStore;
 import io.github.atengk.boot.oauth2.server.support.OAuth2IdTokenBuilder;
+import io.github.atengk.boot.oauth2.server.template.OAuth2ServerTemplate;
 import io.github.atengk.boot.sample.oauth2.server.service.OAuth2AuditEventRecorder;
 import io.github.atengk.boot.social.config.OidcAppConfig;
 import io.github.atengk.boot.social.config.SocialAppConfig;
@@ -88,6 +89,9 @@ class SampleOAuth2ServerIntegrationTest {
     @Autowired
     private OAuth2ConsentStore consentStore;
 
+    @Autowired
+    private OAuth2ServerTemplate serverTemplate;
+
     private final HttpClient httpClient = HttpClient.newBuilder()
             .followRedirects(HttpClient.Redirect.NEVER)
             .connectTimeout(Duration.ofSeconds(5))
@@ -100,6 +104,7 @@ class SampleOAuth2ServerIntegrationTest {
         auditEventRecorder.clear();
         consentStore.revokeConsent("emp-10086", "tenant-corp", SOCIAL_CLIENT_ID);
         consentStore.revokeConsent("emp-10086", "tenant-corp", SPA_CLIENT_ID);
+        consentStore.revokeConsent("emp-10086", "tenant-subsidiary", SPA_CLIENT_ID);
     }
 
     @Test
@@ -507,6 +512,94 @@ class SampleOAuth2ServerIntegrationTest {
         mockMvc.perform(delete("/sample/oauth2-server/governance/keys/{kid}", oldKid))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.data").value(true));
+    }
+
+    @Test
+    void shouldRevokeCrossTenantSharedClientTokenFamilyViaAnonymousIdTokenHintLogout() throws Exception {
+        String baseUrl = "http://localhost:" + port;
+        auditEventRecorder.clear();
+
+        // 1. 同一员工在母公司与子公司两个业务租户下，分别为共享 SPA 客户端 erp-spa-portal（tenantId=null）签发令牌
+        PortalSession corpSession = portalLogin("emp-10086", "林知秋", "tenant-corp");
+        String atCorp = authorizeApproveAndExchangeSpa(baseUrl, corpSession, "pkce-corp-cross-tenant-001-abcdefghijklmnopqrstuvwxyz", "st-corp");
+
+        PortalSession subSession = portalLogin("emp-10086", "林知秋", "tenant-subsidiary");
+        String atSubsidiary = authorizeApproveAndExchangeSpa(baseUrl, subSession, "pkce-sub-cross-tenant-002-abcdefghijklmnopqrstuvwxyz", "st-sub");
+
+        assertTokenValid(atCorp, true);
+        assertTokenValid(atSubsidiary, true);
+
+        // 2. 使用真实激活签名私钥签发携带 tenant_id=tenant-corp 的 RS256 id_token_hint，模拟浏览器匿名顶层登出请求
+        long nowSec = java.time.Instant.now().getEpochSecond();
+        Map<String, Object> hintClaims = new LinkedHashMap<>();
+        hintClaims.put("iss", baseUrl);
+        hintClaims.put("sub", "emp-10086");
+        hintClaims.put("aud", SPA_CLIENT_ID);
+        hintClaims.put("azp", SPA_CLIENT_ID);
+        hintClaims.put("iat", nowSec);
+        hintClaims.put("exp", nowSec + 3600);
+        hintClaims.put("tenant_id", "tenant-corp");
+        String idTokenHint = serverTemplate.signJwt(null, hintClaims);
+
+        String logoutUrl = baseUrl + "/oauth2/logout?id_token_hint=" + encodeUrl(idTokenHint)
+                + "&post_logout_redirect_uri=" + encodeUrl("http://localhost:3000/logout-complete")
+                + "&state=cross-tenant-bye";
+        HttpResponse<String> logoutResp = sendGet(logoutUrl, null, null);
+        assertThat(logoutResp.statusCode()).isEqualTo(302);
+        assertThat(logoutResp.headers().firstValue(HttpHeaders.LOCATION).orElse(""))
+                .isEqualTo("http://localhost:3000/logout-complete?state=cross-tenant-bye");
+
+        // 3. 仅 tenant-corp 令牌家族被精确吊销，tenant-subsidiary 令牌依然有效，且审计事件记录 tenant-corp
+        assertTokenValid(atCorp, false);
+        assertTokenValid(atSubsidiary, true);
+
+        MvcResult eventsRes = mockMvc.perform(get("/sample/oauth2-server/audit/events"))
+                .andExpect(status().isOk())
+                .andReturn();
+        boolean foundCorpLogout = false;
+        for (JsonNode item : JsonUtil.readTree(eventsRes.getResponse().getContentAsString()).get("data")) {
+            if ("LOGOUT".equals(item.get("eventType").asText())
+                    && "tenant-corp".equals(item.path("tenantId").asText())) {
+                foundCorpLogout = true;
+                break;
+            }
+        }
+        assertThat(foundCorpLogout).isTrue();
+    }
+
+    private String authorizeApproveAndExchangeSpa(String baseUrl,
+                                                  PortalSession session,
+                                                  String verifier,
+                                                  String state) throws Exception {
+        String challenge = computeS256Challenge(verifier);
+        String authorizeUrl = baseUrl + "/oauth2/authorize?client_id=" + SPA_CLIENT_ID
+                + "&redirect_uri=" + encodeUrl(SPA_REDIRECT_URI)
+                + "&response_type=code&scope=" + encodeUrl("openid")
+                + "&state=" + encodeUrl(state)
+                + "&code_challenge=" + challenge + "&code_challenge_method=S256";
+        HttpResponse<String> consentRedirect = sendGet(authorizeUrl, session.tokenName(), session.tokenValue());
+        assertThat(consentRedirect.statusCode()).isEqualTo(302);
+        String authReqId = parseQuery(consentRedirect.headers().firstValue(HttpHeaders.LOCATION).orElseThrow())
+                .get("auth_req_id");
+
+        JsonNode approveRes = postJsonWithAuth("/sample/oauth2-server/consent/approve",
+                Map.of("authReqId", authReqId, "approvedScopes", List.of("openid")),
+                session.tokenName(), session.tokenValue());
+        String code = parseQuery(approveRes.at("/data/redirectUri").asText()).get("code");
+
+        HttpResponse<String> tokenResp = sendFormPost(
+                baseUrl + "/oauth2/token",
+                Map.of(
+                        "grant_type", "authorization_code",
+                        "client_id", SPA_CLIENT_ID,
+                        "code", code,
+                        "redirect_uri", SPA_REDIRECT_URI,
+                        "code_verifier", verifier
+                ),
+                null
+        );
+        assertThat(tokenResp.statusCode()).isEqualTo(200);
+        return JsonUtil.readTree(tokenResp.body()).get("access_token").asText();
     }
 
     private PortalSession portalLogin(String employeeId, String displayName, String tenantId) throws Exception {

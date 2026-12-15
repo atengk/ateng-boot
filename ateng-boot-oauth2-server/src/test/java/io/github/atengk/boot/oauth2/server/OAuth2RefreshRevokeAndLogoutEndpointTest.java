@@ -21,10 +21,13 @@ import io.github.atengk.boot.oauth2.server.event.OAuth2TokenRevokedEvent;
 import io.github.atengk.boot.oauth2.server.model.OAuth2AccessToken;
 import io.github.atengk.boot.oauth2.server.model.OAuth2AuthenticatedSubject;
 import io.github.atengk.boot.oauth2.server.model.OAuth2Client;
+import io.github.atengk.boot.oauth2.server.model.OAuth2LogoutResult;
 import io.github.atengk.boot.oauth2.server.model.OAuth2SigningKey;
+import io.github.atengk.boot.oauth2.server.model.OAuth2UserClaims;
 import io.github.atengk.boot.oauth2.server.spi.OAuth2ClientLoader;
 import io.github.atengk.boot.oauth2.server.spi.OAuth2SubjectResolver;
 import io.github.atengk.boot.oauth2.server.spi.OAuth2TokenStore;
+import io.github.atengk.boot.oauth2.server.spi.OAuth2UserClaimsProvider;
 import io.github.atengk.boot.oauth2.server.support.OAuth2IdTokenBuilder;
 import io.github.atengk.boot.oauth2.server.support.OAuth2ProtocolJsonSupport;
 import io.github.atengk.boot.oauth2.server.support.OAuth2TokenGenerator;
@@ -453,6 +456,228 @@ class OAuth2RefreshRevokeAndLogoutEndpointTest {
                 });
     }
 
+    @Test
+    void shouldRevokeCrossTenantSharedClientFamiliesWithoutTouchingOtherTenants() {
+        // 1. TARGET_CLIENT 匿名登出：共享客户端（client.tenantId="0"），用户跨 tenant-biz-a / tenant-biz-b 持有多套活跃令牌
+        webRunner
+                .withPropertyValues(
+                        "ateng.boot.oauth2.server.issuer=https://auth.example.com",
+                        "ateng.boot.oauth2.server.jwk.auto-generate-dev-key=true",
+                        "ateng.boot.oauth2.server.include-user-claims-in-id-token=true",
+                        "ateng.boot.oauth2.server.custom-scope-claims.openid[0]=tenant_id",
+                        "ateng.boot.oauth2.server.logout.revocation-scope=TARGET_CLIENT"
+                )
+                .withUserConfiguration(CrossTenantLogoutTestConfig.class)
+                .run(context -> {
+                    MockMvc mockMvc = MockMvcBuilders.webAppContextSetup(context).build();
+                    OAuth2TokenStore tokenStore = context.getBean(OAuth2TokenStore.class);
+                    OAuth2ServerTemplate template = context.getBean(OAuth2ServerTemplate.class);
+                    MutableClock clock = context.getBean(MutableClock.class);
+                    MutableSubjectResolver subjectResolver = context.getBean(MutableSubjectResolver.class);
+                    Slice3EventRecorder recorder = context.getBean(Slice3EventRecorder.class);
+
+                    // 为 user-1001 在 tenant-biz-a 下签发共享客户端与第二客户端两套令牌，在 tenant-biz-b 下签发共享客户端令牌
+                    subjectResolver.setSubject("user-1001", "tenant-biz-a", clock.instant().minusSeconds(10));
+                    JsonNode bizAMain = authorizeAndExchange(
+                            mockMvc, "shared-global", "https://shared.example.com/cb", "openid", "nc-ct-a1");
+                    JsonNode bizASec = authorizeAndExchange(
+                            mockMvc, "shared-secondary", "https://sec-shared.example.com/cb", "openid", "nc-ct-a2");
+
+                    subjectResolver.setSubject("user-1001", "tenant-biz-b", clock.instant().minusSeconds(10));
+                    JsonNode bizBMain = authorizeAndExchange(
+                            mockMvc, "shared-global", "https://shared.example.com/cb", "openid", "nc-ct-b1");
+
+                    // 匿名顶层跳转登出（无主会话与 TenantContextHolder）
+                    subjectResolver.clear();
+                    TenantContextHolder.clear();
+
+                    String hintA = bizAMain.get("id_token").asText();
+                    assertThat(parseJwtClaims(hintA).get("tenant_id").asText()).isEqualTo("tenant-biz-a");
+
+                    MvcResult logoutRes = mockMvc.perform(get("/oauth2/logout")
+                                    .param("id_token_hint", hintA)
+                                    .param("post_logout_redirect_uri", "https://shared.example.com/logout-done")
+                                    .param("state", "ct-1"))
+                            .andExpect(status().isFound())
+                            .andExpect(header().string(HttpHeaders.CACHE_CONTROL, OAuth2ProtocolJsonSupport.CACHE_CONTROL_NO_STORE))
+                            .andReturn();
+                    assertThat(logoutRes.getResponse().getHeader(HttpHeaders.LOCATION))
+                            .isEqualTo("https://shared.example.com/logout-done?state=ct-1");
+
+                    // 精确吊销 tenant-biz-a/shared-global，保留 tenant-biz-a/shared-secondary 与 tenant-biz-b/shared-global
+                    assertThat(tokenStore.findAccessTokenByHash(
+                            OAuth2TokenGenerator.hashToken(bizAMain.get("access_token").asText()))).isNull();
+                    assertThat(tokenStore.findRefreshTokenByHash(
+                            OAuth2TokenGenerator.hashToken(bizAMain.get("refresh_token").asText()))).isNull();
+                    assertThat(tokenStore.findAccessTokenByHash(
+                            OAuth2TokenGenerator.hashToken(bizASec.get("access_token").asText()))).isNotNull();
+                    assertThat(tokenStore.findAccessTokenByHash(
+                            OAuth2TokenGenerator.hashToken(bizBMain.get("access_token").asText()))).isNotNull();
+                    assertThat(recorder.logoutEvents).hasSize(1);
+                    assertThat(recorder.logoutEvents.get(0).getTenantId()).isEqualTo("tenant-biz-a");
+
+                    // 同源原子配对防混拼：主会话已切到 tenant-biz-b，持 tenant-biz-a 的 hint 仍只吊销 tenant-biz-a
+                    subjectResolver.setSubject("user-1001", "tenant-biz-a", clock.instant().minusSeconds(10));
+                    JsonNode bizAAgain = authorizeAndExchange(
+                            mockMvc, "shared-global", "https://shared.example.com/cb", "openid", "nc-ct-sw");
+                    subjectResolver.setSubject("user-1001", "tenant-biz-b", clock.instant().minusSeconds(10));
+
+                    OAuth2LogoutResult switchTenantLogout = template.handleLogout(
+                            null, bizAAgain.get("id_token").asText(), null, null, null, "https://auth.example.com");
+                    assertThat(switchTenantLogout.getTenantId()).isEqualTo("tenant-biz-a");
+                    assertThat(switchTenantLogout.getRevokedFamilyCount()).isEqualTo(1);
+                    assertThat(tokenStore.findAccessTokenByHash(
+                            OAuth2TokenGenerator.hashToken(bizAAgain.get("access_token").asText()))).isNull();
+                    assertThat(tokenStore.findAccessTokenByHash(
+                            OAuth2TokenGenerator.hashToken(bizBMain.get("access_token").asText()))).isNotNull();
+
+                    // 同浏览器换号 + 无 tenant_id 旧版 hint：严禁混用新用户 user-2002 的 tenant-biz-b，回退 targetClient.tenantId
+                    subjectResolver.setSubject("user-1001", "tenant-biz-a", clock.instant().minusSeconds(10));
+                    JsonNode boundClientTokens = authorizeAndExchange(
+                            mockMvc, "tenant-a-client", "https://ta.example.com/cb", "openid", "nc-ct-ta");
+                    subjectResolver.setSubject("user-2002", "tenant-biz-b", clock.instant().minusSeconds(10));
+                    String hintWithoutTenant = signCustomHint(
+                            template, "user-1001", "tenant-a-client", clock.instant(), Map.of());
+
+                    OAuth2LogoutResult switchUserLogout = template.handleLogout(
+                            null, hintWithoutTenant, null, null, null, "https://auth.example.com");
+                    assertThat(switchUserLogout.getTenantId()).isEqualTo("tenant-biz-a");
+                    assertThat(switchUserLogout.getRevokedFamilyCount()).isEqualTo(1);
+                    assertThat(tokenStore.findAccessTokenByHash(
+                            OAuth2TokenGenerator.hashToken(boundClientTokens.get("access_token").asText()))).isNull();
+                    assertThat(tokenStore.findAccessTokenByHash(
+                            OAuth2TokenGenerator.hashToken(bizBMain.get("access_token").asText()))).isNotNull();
+                });
+
+        // 2. ALL_CLIENTS 匿名登出 + 数值型 tenant_id 声明 + HTTP JSON 零租户泄漏
+        webRunner
+                .withPropertyValues(
+                        "ateng.boot.oauth2.server.issuer=https://auth.example.com",
+                        "ateng.boot.oauth2.server.jwk.auto-generate-dev-key=true",
+                        "ateng.boot.oauth2.server.logout.revocation-scope=ALL_CLIENTS",
+                        "ateng.boot.oauth2.server.logout.logout-primary-session=false"
+                )
+                .withUserConfiguration(CrossTenantLogoutTestConfig.class)
+                .run(context -> {
+                    MockMvc mockMvc = MockMvcBuilders.webAppContextSetup(context).build();
+                    OAuth2TokenStore tokenStore = context.getBean(OAuth2TokenStore.class);
+                    OAuth2ServerTemplate template = context.getBean(OAuth2ServerTemplate.class);
+                    MutableClock clock = context.getBean(MutableClock.class);
+                    MutableSubjectResolver subjectResolver = context.getBean(MutableSubjectResolver.class);
+
+                    subjectResolver.setSubject("user-1001", "20088", clock.instant().minusSeconds(10));
+                    JsonNode t20088Main = authorizeAndExchange(
+                            mockMvc, "shared-global", "https://shared.example.com/cb", "openid", "nc-num-1");
+                    JsonNode t20088Sec = authorizeAndExchange(
+                            mockMvc, "shared-secondary", "https://sec-shared.example.com/cb", "openid", "nc-num-2");
+
+                    subjectResolver.setSubject("user-1001", "20099", clock.instant().minusSeconds(10));
+                    JsonNode t20099Main = authorizeAndExchange(
+                            mockMvc, "shared-global", "https://shared.example.com/cb", "openid", "nc-num-3");
+
+                    subjectResolver.clear();
+                    TenantContextHolder.clear();
+
+                    String numericTenantHint = signCustomHint(
+                            template, "user-1001", "shared-global", clock.instant(), Map.of("tenant_id", 20088L));
+                    MvcResult logoutRes = mockMvc.perform(post("/oauth2/logout")
+                                    .contentType(MediaType.APPLICATION_FORM_URLENCODED)
+                                    .param("id_token_hint", numericTenantHint))
+                            .andExpect(status().isOk())
+                            .andExpect(jsonPath("$.logged_out").value(true))
+                            .andExpect(jsonPath("$.revoked_families").value(2))
+                            .andExpect(jsonPath("$.primary_session_logged_out").value(false))
+                            .andReturn();
+                    String responseBody = logoutRes.getResponse().getContentAsString();
+                    assertThat(responseBody).doesNotContain("tenant_id").doesNotContain("tenantId").doesNotContain("20088");
+
+                    assertThat(tokenStore.findAccessTokenByHash(
+                            OAuth2TokenGenerator.hashToken(t20088Main.get("access_token").asText()))).isNull();
+                    assertThat(tokenStore.findAccessTokenByHash(
+                            OAuth2TokenGenerator.hashToken(t20088Sec.get("access_token").asText()))).isNull();
+                    assertThat(tokenStore.findAccessTokenByHash(
+                            OAuth2TokenGenerator.hashToken(t20099Main.get("access_token").asText()))).isNotNull();
+                });
+
+        // 3. 自定义声明键名 org_tenant_id 生效验证
+        webRunner
+                .withPropertyValues(
+                        "ateng.boot.oauth2.server.issuer=https://auth.example.com",
+                        "ateng.boot.oauth2.server.jwk.auto-generate-dev-key=true",
+                        "ateng.boot.oauth2.server.logout.tenant-claim-name=org_tenant_id"
+                )
+                .withUserConfiguration(CrossTenantLogoutTestConfig.class)
+                .run(context -> {
+                    MockMvc mockMvc = MockMvcBuilders.webAppContextSetup(context).build();
+                    OAuth2TokenStore tokenStore = context.getBean(OAuth2TokenStore.class);
+                    OAuth2ServerTemplate template = context.getBean(OAuth2ServerTemplate.class);
+                    MutableClock clock = context.getBean(MutableClock.class);
+                    MutableSubjectResolver subjectResolver = context.getBean(MutableSubjectResolver.class);
+
+                    subjectResolver.setSubject("user-1001", "tenant-custom", clock.instant().minusSeconds(10));
+                    JsonNode tokens = authorizeAndExchange(
+                            mockMvc, "shared-global", "https://shared.example.com/cb", "openid", "nc-cust-1");
+                    subjectResolver.clear();
+
+                    String customHint = signCustomHint(
+                            template, "user-1001", "shared-global", clock.instant(),
+                            Map.of("org_tenant_id", "tenant-custom", "tenant_id", "wrong-tenant"));
+                    OAuth2LogoutResult result = template.handleLogout(
+                            null, customHint, null, null, null, "https://auth.example.com");
+                    assertThat(result.getTenantId()).isEqualTo("tenant-custom");
+                    assertThat(result.getRevokedFamilyCount()).isEqualTo(1);
+                    assertThat(tokenStore.findAccessTokenByHash(
+                            OAuth2TokenGenerator.hashToken(tokens.get("access_token").asText()))).isNull();
+                });
+
+        // 4. tenant-claim-name 置空显式禁用提取：忽略 id_token_hint.tenant_id，回落 targetClient.tenantId
+        webRunner
+                .withPropertyValues(
+                        "ateng.boot.oauth2.server.issuer=https://auth.example.com",
+                        "ateng.boot.oauth2.server.jwk.auto-generate-dev-key=true",
+                        "ateng.boot.oauth2.server.logout.tenant-claim-name="
+                )
+                .withUserConfiguration(CrossTenantLogoutTestConfig.class)
+                .run(context -> {
+                    MockMvc mockMvc = MockMvcBuilders.webAppContextSetup(context).build();
+                    OAuth2TokenStore tokenStore = context.getBean(OAuth2TokenStore.class);
+                    OAuth2ServerTemplate template = context.getBean(OAuth2ServerTemplate.class);
+                    MutableClock clock = context.getBean(MutableClock.class);
+                    MutableSubjectResolver subjectResolver = context.getBean(MutableSubjectResolver.class);
+
+                    subjectResolver.setSubject("user-1001", "tenant-biz-b", clock.instant().minusSeconds(10));
+                    JsonNode tokens = authorizeAndExchange(
+                            mockMvc, "tenant-a-client", "https://ta.example.com/cb", "openid", "nc-dis-1");
+                    subjectResolver.clear();
+
+                    String hintWithTenant = signCustomHint(
+                            template, "user-1001", "tenant-a-client", clock.instant(),
+                            Map.of("tenant_id", "tenant-biz-b"));
+                    OAuth2LogoutResult result = template.handleLogout(
+                            null, hintWithTenant, null, null, null, "https://auth.example.com");
+                    assertThat(result.getTenantId()).isEqualTo("tenant-biz-a");
+                    assertThat(result.getRevokedFamilyCount()).isZero();
+                    assertThat(tokenStore.findAccessTokenByHash(
+                            OAuth2TokenGenerator.hashToken(tokens.get("access_token").asText()))).isNotNull();
+                });
+    }
+
+    private static String signCustomHint(OAuth2ServerTemplate template,
+                                         String subjectId,
+                                         String clientId,
+                                         Instant now,
+                                         Map<String, Object> extraClaims) {
+        Map<String, Object> claims = new LinkedHashMap<>();
+        claims.put("iss", "https://auth.example.com");
+        claims.put("sub", subjectId);
+        claims.put("aud", clientId);
+        claims.put("azp", clientId);
+        claims.put("iat", now.getEpochSecond());
+        claims.put("exp", now.plusSeconds(3600).getEpochSecond());
+        claims.putAll(extraClaims);
+        return template.signJwt(null, claims);
+    }
+
     private static JsonNode authorizeAndExchange(MockMvc mockMvc,
                                                  String clientId,
                                                  String redirectUri,
@@ -642,6 +867,99 @@ class OAuth2RefreshRevokeAndLogoutEndpointTest {
                     .allowedScopes(Set.of("openid"))
                     .autoApprove(true)
                     .build(), "{noop}secret-conf");
+
+            return loader;
+        }
+    }
+
+    static final class MutableSubjectResolver implements OAuth2SubjectResolver {
+        private final AtomicReference<OAuth2AuthenticatedSubject> current = new AtomicReference<>();
+
+        void setSubject(String subjectId, String tenantId, Instant authenticatedAt) {
+            current.set(OAuth2AuthenticatedSubject.builder()
+                    .subjectId(subjectId)
+                    .tenantId(tenantId)
+                    .authenticatedAt(authenticatedAt)
+                    .build());
+        }
+
+        void clear() {
+            current.set(null);
+        }
+
+        @Override
+        public OAuth2AuthenticatedSubject resolveCurrentSubject(HttpServletRequest request) {
+            return current.get();
+        }
+
+        @Override
+        public void logoutCurrentSession(HttpServletRequest request) {
+            current.set(null);
+        }
+    }
+
+    @Configuration(proxyBeanMethods = false)
+    static class CrossTenantLogoutTestConfig {
+
+        @Bean
+        MutableClock clock() {
+            return new MutableClock();
+        }
+
+        @Bean
+        MutableSubjectResolver oauth2SubjectResolver() {
+            return new MutableSubjectResolver();
+        }
+
+        @Bean
+        Slice3EventRecorder slice3EventRecorder() {
+            return new Slice3EventRecorder();
+        }
+
+        @Bean
+        OAuth2UserClaimsProvider oauth2UserClaimsProvider() {
+            return (subjectId, tenantId, grantedScopes, clientId) -> OAuth2UserClaims.builder()
+                    .subjectId(subjectId)
+                    .additionalClaims(tenantId != null ? Map.of("tenant_id", tenantId) : Map.of())
+                    .build();
+        }
+
+        @Bean
+        OAuth2ClientLoader oauth2ClientLoader() {
+            InMemoryOAuth2ClientLoader loader = new InMemoryOAuth2ClientLoader();
+            loader.registerPublic(OAuth2Client.builder()
+                    .clientId("shared-global")
+                    .clientType(OAuth2ClientType.PUBLIC)
+                    .tenantId("0")
+                    .tokenEndpointAuthMethods(Set.of(OAuth2ClientAuthMethod.NONE))
+                    .authorizedGrantTypes(Set.of(OAuth2GrantType.AUTHORIZATION_CODE, OAuth2GrantType.REFRESH_TOKEN))
+                    .redirectUris(Set.of("https://shared.example.com/cb"))
+                    .postLogoutRedirectUris(Set.of("https://shared.example.com/logout-done"))
+                    .allowedScopes(Set.of("openid"))
+                    .autoApprove(true)
+                    .build());
+
+            loader.registerPublic(OAuth2Client.builder()
+                    .clientId("shared-secondary")
+                    .clientType(OAuth2ClientType.PUBLIC)
+                    .tenantId(null)
+                    .tokenEndpointAuthMethods(Set.of(OAuth2ClientAuthMethod.NONE))
+                    .authorizedGrantTypes(Set.of(OAuth2GrantType.AUTHORIZATION_CODE, OAuth2GrantType.REFRESH_TOKEN))
+                    .redirectUris(Set.of("https://sec-shared.example.com/cb"))
+                    .allowedScopes(Set.of("openid"))
+                    .autoApprove(true)
+                    .build());
+
+            loader.registerPublic(OAuth2Client.builder()
+                    .clientId("tenant-a-client")
+                    .clientType(OAuth2ClientType.PUBLIC)
+                    .tenantId("tenant-biz-a")
+                    .tokenEndpointAuthMethods(Set.of(OAuth2ClientAuthMethod.NONE))
+                    .authorizedGrantTypes(Set.of(OAuth2GrantType.AUTHORIZATION_CODE, OAuth2GrantType.REFRESH_TOKEN))
+                    .redirectUris(Set.of("https://ta.example.com/cb"))
+                    .allowedScopes(Set.of("openid"))
+                    .autoApprove(true)
+                    .build());
 
             return loader;
         }
