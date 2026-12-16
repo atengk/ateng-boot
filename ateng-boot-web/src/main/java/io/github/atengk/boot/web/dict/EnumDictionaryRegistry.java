@@ -12,8 +12,11 @@ import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.BeanClassLoaderAware;
 import org.springframework.beans.factory.InitializingBean;
 import org.springframework.beans.factory.annotation.AnnotatedBeanDefinition;
+import org.springframework.context.ApplicationEvent;
+import org.springframework.context.ApplicationListener;
 import org.springframework.context.MessageSource;
 import org.springframework.context.MessageSourceAware;
+import org.springframework.context.PayloadApplicationEvent;
 import org.springframework.context.ResourceLoaderAware;
 import org.springframework.context.annotation.ClassPathScanningCandidateComponentProvider;
 import org.springframework.context.i18n.LocaleContextHolder;
@@ -40,7 +43,7 @@ import java.util.concurrent.locks.ReentrantLock;
  * @author Ateng
  * @since 2026-10-28
  */
-public class EnumDictionaryRegistry implements InitializingBean, BeanClassLoaderAware, ResourceLoaderAware, MessageSourceAware {
+public class EnumDictionaryRegistry implements InitializingBean, BeanClassLoaderAware, ResourceLoaderAware, MessageSourceAware, ApplicationListener<ApplicationEvent> {
 
     private static final Logger log = LoggerFactory.getLogger(EnumDictionaryRegistry.class);
     private static final int MAX_LOCALIZED_CACHE_SIZE = 64;
@@ -85,6 +88,71 @@ public class EnumDictionaryRegistry implements InitializingBean, BeanClassLoader
     @Override
     public void afterPropertiesSet() {
         scanAndRegister();
+    }
+
+    /**
+     * 清空全部语种的枚举字典本地化缓存
+     */
+    public void clearLocalizedCache() {
+        this.localizedDictCache.clear();
+    }
+
+    /**
+     * 按指定语种清空枚举字典本地化缓存（当 locale 为 null 时清空全部语种缓存）
+     *
+     * @param locale 待失效的目标语种；为 null 时执行全量清理
+     */
+    public void clearLocalizedCache(Locale locale) {
+        if (locale == null) {
+            this.localizedDictCache.clear();
+            return;
+        }
+        this.localizedDictCache.remove(locale);
+    }
+
+    /**
+     * 监听 Spring 应用事件并在接收到枚举字典刷新或外部多语言词条刷新事件时自动失效受影响语种缓存
+     *
+     * @param event Spring 应用事件
+     */
+    @Override
+    public void onApplicationEvent(ApplicationEvent event) {
+        if (event == null) {
+            return;
+        }
+        if (event instanceof EnumDictionaryRefreshEvent refreshEvent) {
+            clearLocalizedCache(refreshEvent.getLocale());
+            return;
+        }
+        Object payload = (event instanceof PayloadApplicationEvent<?> payloadEvent) ? payloadEvent.getPayload() : event;
+        if (payload instanceof EnumDictionaryRefreshEvent refreshEvent) {
+            clearLocalizedCache(refreshEvent.getLocale());
+            return;
+        }
+        if (isDecoupledI18nRefreshEvent(payload)) {
+            clearLocalizedCache(extractOptionalLocale(payload));
+        }
+    }
+
+    private boolean isDecoupledI18nRefreshEvent(Object eventOrPayload) {
+        if (eventOrPayload == null) {
+            return false;
+        }
+        String simpleName = eventOrPayload.getClass().getSimpleName();
+        return simpleName.endsWith("MessageRefreshEvent")
+                || simpleName.endsWith("MessagesRefreshedEvent")
+                || simpleName.endsWith("I18nRefreshEvent")
+                || simpleName.endsWith("LocaleRefreshEvent");
+    }
+
+    private Locale extractOptionalLocale(Object eventOrPayload) {
+        try {
+            var method = eventOrPayload.getClass().getMethod("getLocale");
+            Object value = method.invoke(eventOrPayload);
+            return (value instanceof Locale locale) ? locale : null;
+        } catch (Exception ignored) {
+            return null;
+        }
     }
 
     /**

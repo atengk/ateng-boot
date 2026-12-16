@@ -7,6 +7,7 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.springframework.context.annotation.AnnotationConfigApplicationContext;
 import org.springframework.context.i18n.LocaleContextHolder;
 import org.springframework.context.support.StaticMessageSource;
 
@@ -171,6 +172,75 @@ class EnumDictionaryI18nTest {
             Locale customLocale = Locale.forLanguageTag("fr-FR-v" + i);
             List<OptionItem<Object>> options = registry.getOptions("sampleStatus", customLocale);
             assertThat(options).isNotNull().hasSize(2);
+        }
+    }
+
+    @Test
+    @DisplayName("调用 clearLocalizedCache(locale) 按语种精准失效缓存并保留其余语种及回退文案")
+    void shouldInvalidateOnlyTargetLocaleAndPreserveFallbackLabels() {
+        // 先预热 US 与 SIMPLIFIED_CHINESE 两个语种缓存
+        assertThat(registry.getOptions("sampleStatus", Locale.US).get(0).getLabel()).isEqualTo("Active");
+        assertThat(registry.getOptions("sampleStatus", Locale.SIMPLIFIED_CHINESE).get(0).getLabel()).isEqualTo("已激活");
+
+        // 动态修改后端 MessageSource 译文（在未清理缓存前应命中旧缓存）
+        messageSource.addMessage("enum.SampleStatusEnum.ACTIVE", Locale.US, "Enabled");
+        messageSource.addMessage("enum.SampleStatusEnum.ACTIVE", Locale.SIMPLIFIED_CHINESE, "正常启用");
+        assertThat(registry.getOptions("sampleStatus", Locale.US).get(0).getLabel()).isEqualTo("Active");
+
+        // 仅清理 US 语种缓存：US 立即刷新，SIMPLIFIED_CHINESE 仍保持原缓存，未配置译文的 INACTIVE 回退默认 label
+        registry.clearLocalizedCache(Locale.US);
+        List<OptionItem<Object>> refreshedUs = registry.getOptions("sampleStatus", Locale.US);
+        assertThat(refreshedUs.get(0).getLabel()).isEqualTo("Enabled");
+        assertThat(refreshedUs.get(1).getLabel()).isEqualTo("已停用");
+        assertThat(registry.getOptions("sampleStatus", Locale.SIMPLIFIED_CHINESE).get(0).getLabel()).isEqualTo("已激活");
+
+        // 传 null 或无参 clearLocalizedCache() 应安全清空全部语种缓存
+        registry.clearLocalizedCache(null);
+        assertThat(registry.getOptions("sampleStatus", Locale.SIMPLIFIED_CHINESE).get(0).getLabel()).isEqualTo("正常启用");
+
+        messageSource.addMessage("enum.SampleStatusEnum.ACTIVE", Locale.US, "Running");
+        registry.clearLocalizedCache();
+        assertThat(registry.getOptions("sampleStatus", Locale.US).get(0).getLabel()).isEqualTo("Running");
+    }
+
+    @Test
+    @DisplayName("通过 Spring 事件发布 EnumDictionaryRefreshEvent 与解耦多语言刷新事件自动清理缓存")
+    void shouldRefreshCacheOnApplicationEvents() {
+        try (AnnotationConfigApplicationContext context = new AnnotationConfigApplicationContext()) {
+            context.registerBean(EnumDictionaryRegistry.class, () -> registry);
+            context.refresh();
+
+            assertThat(registry.getOptions("sampleStatus", Locale.US).get(0).getLabel()).isEqualTo("Active");
+            assertThat(registry.getOptions("sampleStatus", Locale.SIMPLIFIED_CHINESE).get(0).getLabel()).isEqualTo("已激活");
+
+            // 1. 发布指定语种的 EnumDictionaryRefreshEvent
+            messageSource.addMessage("enum.SampleStatusEnum.ACTIVE", Locale.US, "Active-v2");
+            messageSource.addMessage("enum.SampleStatusEnum.ACTIVE", Locale.SIMPLIFIED_CHINESE, "已激活-v2");
+            context.publishEvent(new EnumDictionaryRefreshEvent(this, Locale.US));
+            assertThat(registry.getOptions("sampleStatus", Locale.US).get(0).getLabel()).isEqualTo("Active-v2");
+            assertThat(registry.getOptions("sampleStatus", Locale.SIMPLIFIED_CHINESE).get(0).getLabel()).isEqualTo("已激活");
+
+            // 2. 发布全量 EnumDictionaryRefreshEvent (locale=null)
+            context.publishEvent(new EnumDictionaryRefreshEvent(this));
+            assertThat(registry.getOptions("sampleStatus", Locale.SIMPLIFIED_CHINESE).get(0).getLabel()).isEqualTo("已激活-v2");
+
+            // 3. 发布外部解耦模块的事件（如 *MessageRefreshEvent）自动触发按语种或全量失效
+            messageSource.addMessage("enum.SampleStatusEnum.ACTIVE", Locale.US, "Active-v3");
+            context.publishEvent(new ExternalI18nMessageRefreshEvent(this, Locale.US));
+            assertThat(registry.getOptions("sampleStatus", Locale.US).get(0).getLabel()).isEqualTo("Active-v3");
+        }
+    }
+
+    static class ExternalI18nMessageRefreshEvent extends org.springframework.context.ApplicationEvent {
+        private final Locale locale;
+
+        ExternalI18nMessageRefreshEvent(Object source, Locale locale) {
+            super(source);
+            this.locale = locale;
+        }
+
+        public Locale getLocale() {
+            return locale;
         }
     }
 }

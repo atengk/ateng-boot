@@ -373,5 +373,24 @@ class AtengWebAutoConfigurationTest {
                     assertThat(wrapped.getHeader("X-Untrusted")).isEqualTo("&lt;script&gt;bad&lt;/script&gt;");
                 });
     }
+
+    @Test
+    @DisplayName("自动感知容器中可选 ErrorMessageResolver Bean 并挂载至 GlobalExceptionHandler")
+    void shouldAutoWireOptionalErrorMessageResolverIntoGlobalExceptionHandler() {
+        io.github.atengk.boot.web.handler.ErrorMessageResolver resolver =
+                (key, args, defaultMsg, locale) -> "error.400".equals(key) ? "Translated Bad Request" : defaultMsg;
+
+        contextRunner
+                .withBean(io.github.atengk.boot.web.handler.ErrorMessageResolver.class, () -> resolver)
+                .run(context -> {
+                    assertThat(context).hasSingleBean(GlobalExceptionHandler.class);
+                    GlobalExceptionHandler handler = context.getBean(GlobalExceptionHandler.class);
+                    io.github.atengk.boot.core.model.Result<?> result = handler.handleBusinessException(
+                            new io.github.atengk.boot.core.exception.BusinessException(
+                                    io.github.atengk.boot.core.code.CommonResultCode.BAD_REQUEST)
+                    );
+                    assertThat(result.getMsg()).isEqualTo("Translated Bad Request");
+                });
+    }
 }
 

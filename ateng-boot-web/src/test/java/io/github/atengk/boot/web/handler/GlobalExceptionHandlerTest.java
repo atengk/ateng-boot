@@ -3,7 +3,10 @@ package io.github.atengk.boot.web.handler;
 import io.github.atengk.boot.core.code.CommonResultCode;
 import io.github.atengk.boot.core.exception.BusinessException;
 import io.github.atengk.boot.core.model.Result;
+import jakarta.validation.ConstraintViolationException;
 import jakarta.validation.Valid;
+import jakarta.validation.Validation;
+import jakarta.validation.Validator;
 import jakarta.validation.constraints.NotBlank;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -13,10 +16,15 @@ import org.junit.jupiter.api.extension.ExtendWith;
 import org.slf4j.MDC;
 import org.springframework.boot.test.system.CapturedOutput;
 import org.springframework.boot.test.system.OutputCaptureExtension;
+import org.springframework.context.i18n.LocaleContextHolder;
+import org.springframework.context.support.StaticMessageSource;
 import org.springframework.http.MediaType;
 import org.springframework.http.converter.json.MappingJackson2HttpMessageConverter;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.setup.MockMvcBuilders;
+import org.springframework.validation.BeanPropertyBindingResult;
+import org.springframework.validation.BindException;
+import org.springframework.validation.FieldError;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
@@ -27,6 +35,8 @@ import org.springframework.web.multipart.MultipartException;
 import java.io.EOFException;
 import java.io.IOException;
 import java.nio.file.AccessDeniedException;
+import java.util.Locale;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import static org.junit.jupiter.api.Assertions.*;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
@@ -155,6 +165,27 @@ class GlobalExceptionHandlerTest {
         public Result<Void> triggerCustomDomainException() {
             throw new CustomDomainException("ORD_9999", "订单已被风控拦截取消");
         }
+
+        @GetMapping("/test/business-default-code")
+        public Result<Void> triggerDefaultCodeBusinessException() {
+            throw new BusinessException(CommonResultCode.BAD_REQUEST);
+        }
+
+        @GetMapping("/test/business-i18n-prefix")
+        public Result<Void> triggerI18nPrefixBusinessException() {
+            throw new BusinessException(403, "i18n:account.banned").withArgs("Ateng");
+        }
+
+        @GetMapping("/test/business-message-key")
+        public Result<Void> triggerMessageKeyBusinessException() {
+            throw new BusinessException(CommonResultCode.CONFLICT, "订单冲突默认文案")
+                    .withMessageKey("order.stock.conflict", "ORD-88");
+        }
+
+        @PostMapping("/test/validation-i18n")
+        public Result<Void> triggerValidationI18n(@Valid @RequestBody I18nTestParam param) {
+            return Result.success();
+        }
     }
 
     static class ClientAbortException extends IOException {
@@ -207,9 +238,36 @@ class GlobalExceptionHandlerTest {
         }
     }
 
+    static class I18nTestParam {
+        @NotBlank(message = "i18n:user.name.required")
+        private String username;
+
+        public String getUsername() {
+            return username;
+        }
+
+        public void setUsername(String username) {
+            this.username = username;
+        }
+    }
+
+    static class BraceKeyParam {
+        @NotBlank(message = "{user.email.required}")
+        private String email;
+
+        public String getEmail() {
+            return email;
+        }
+
+        public void setEmail(String email) {
+            this.email = email;
+        }
+    }
+
     @BeforeEach
     void setUp() {
         MDC.clear();
+        LocaleContextHolder.resetLocaleContext();
         GlobalExceptionHandler exceptionHandler = new GlobalExceptionHandler();
         mockMvc = MockMvcBuilders.standaloneSetup(new TestController())
                 .setControllerAdvice(exceptionHandler)
@@ -220,6 +278,7 @@ class GlobalExceptionHandlerTest {
     @AfterEach
     void tearDown() {
         MDC.clear();
+        LocaleContextHolder.resetLocaleContext();
     }
 
     @Test
@@ -664,5 +723,120 @@ class GlobalExceptionHandlerTest {
 
         mockMvc.perform(get("/test/sse-unauthorized").accept(MediaType.TEXT_EVENT_STREAM))
                 .andExpect(status().isUnauthorized());
+    }
+
+    @Test
+    @DisplayName("挂载 ErrorMessageResolver SPI：按语种翻译默认状态码、i18n 前缀与带参 messageKey，并保留显式自定义文案")
+    void shouldTranslateBusinessExceptionsAndPreserveCustomMessagesWithResolver() throws Exception {
+        StaticMessageSource messageSource = new StaticMessageSource();
+        messageSource.addMessage("error.400", Locale.US, "Bad Request");
+        messageSource.addMessage("account.banned", Locale.US, "Account {0} is banned");
+        messageSource.addMessage("order.stock.conflict", Locale.US, "Insufficient stock for {0}");
+        messageSource.addMessage("user.name.required", Locale.US, "Username is required");
+        messageSource.addMessage("error.web.param.not_readable", Locale.US, "Malformed JSON payload");
+
+        AtomicBoolean resolverInvoked = new AtomicBoolean(false);
+        ErrorMessageResolver resolver = (key, args, defaultMsg, locale) -> {
+            resolverInvoked.set(true);
+            Locale target = locale != null ? locale : Locale.getDefault();
+            return messageSource.getMessage(key, args, defaultMsg, target);
+        };
+
+        GlobalExceptionHandler i18nHandler = new GlobalExceptionHandler(resolver);
+        MockMvc i18nMockMvc = MockMvcBuilders.standaloneSetup(new TestController())
+                .setControllerAdvice(i18nHandler)
+                .setMessageConverters(new MappingJackson2HttpMessageConverter())
+                .build();
+
+        LocaleContextHolder.setLocale(Locale.US);
+
+        // 1. 基于 IResultCode 默认文案的异常按 error.400 翻译
+        i18nMockMvc.perform(get("/test/business-default-code"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code").value(400))
+                .andExpect(jsonPath("$.msg").value("Bad Request"));
+
+        // 2. i18n:{key} 前缀带参翻译
+        i18nMockMvc.perform(get("/test/business-i18n-prefix"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code").value(403))
+                .andExpect(jsonPath("$.msg").value("Account Ateng is banned"));
+
+        // 3. 显式 withMessageKey(key, args) 翻译
+        i18nMockMvc.perform(get("/test/business-message-key"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code").value(409))
+                .andExpect(jsonPath("$.msg").value("Insufficient stock for ORD-88"));
+
+        // 4. 显式自定义动态文案（isCustomMessage == true 且非 i18n: 前缀）不得触发翻译覆盖
+        resolverInvoked.set(false);
+        i18nMockMvc.perform(get("/test/business-exception"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code").value(403))
+                .andExpect(jsonPath("$.msg").value("账户已被封禁"));
+        assertFalse(resolverInvoked.get(), "显式自定义文案不应调用 ErrorMessageResolver 避免误覆盖");
+
+        // 5. Bean Validation i18n: 前缀与内置兜底错误键翻译
+        i18nMockMvc.perform(post("/test/validation-i18n")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code").value(400))
+                .andExpect(jsonPath("$.msg").value("Username is required"));
+
+        i18nMockMvc.perform(post("/test/validation")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("invalid-json{"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code").value(400))
+                .andExpect(jsonPath("$.msg").value("Malformed JSON payload"));
+    }
+
+    @Test
+    @DisplayName("Bean Validation 支持 BindException / ConstraintViolationException / HandlerMethodValidationException 多语种键解析与异常安全回退")
+    void shouldResolveAllValidationExceptionsAndFallbackOnBrokenResolver() {
+        StaticMessageSource messageSource = new StaticMessageSource();
+        messageSource.addMessage("user.email.required", Locale.US, "Email cannot be blank");
+        messageSource.addMessage("NotBlank.testParam.username", Locale.US, "Username missing");
+        messageSource.addMessage("param.id.invalid", Locale.US, "Invalid id parameter");
+
+        ErrorMessageResolver resolver = (key, args, defaultMsg, locale) ->
+                messageSource.getMessage(key, args, defaultMsg, locale != null ? locale : Locale.getDefault());
+        GlobalExceptionHandler handler = new GlobalExceptionHandler(resolver);
+        LocaleContextHolder.setLocale(Locale.US);
+
+        // 1. BindException via FieldError codes
+        BeanPropertyBindingResult bindingResult = new BeanPropertyBindingResult(new TestParam(), "testParam");
+        bindingResult.addError(new FieldError("testParam", "username", null, false,
+                new String[]{"NotBlank.testParam.username", "NotBlank"}, null, "用户名不能为空"));
+        Result<?> bindResult = handler.handleBindException(new BindException(bindingResult));
+        assertEquals(400, bindResult.getCode());
+        assertEquals("Username missing", bindResult.getMsg());
+
+        // 2. ConstraintViolationException with {key} template
+        Validator validator = Validation.buildDefaultValidatorFactory().getValidator();
+        var violations = validator.validate(new BraceKeyParam());
+        Result<?> violationResult = handler.handleConstraintViolationException(new ConstraintViolationException(violations));
+        assertEquals(400, violationResult.getCode());
+        assertEquals("Email cannot be blank", violationResult.getMsg());
+
+        // 3. HandlerMethodValidationException via MessageSourceResolvable
+        org.springframework.web.method.annotation.HandlerMethodValidationException methodValidationEx =
+                org.mockito.Mockito.mock(org.springframework.web.method.annotation.HandlerMethodValidationException.class);
+        org.springframework.context.MessageSourceResolvable resolvable =
+                new org.springframework.context.support.DefaultMessageSourceResolvable(
+                        new String[]{"param.id.invalid"}, null, "参数非法");
+        org.mockito.Mockito.doReturn(java.util.List.of(resolvable)).when(methodValidationEx).getAllErrors();
+        Result<?> methodValResult = handler.handleHandlerMethodValidationException(methodValidationEx);
+        assertEquals(400, methodValResult.getCode());
+        assertEquals("Invalid id parameter", methodValResult.getMsg());
+
+        // 4. ErrorMessageResolver 抛出异常时必须安全捕获并回退默认中文文案
+        GlobalExceptionHandler brokenHandler = new GlobalExceptionHandler((key, args, defaultMsg, locale) -> {
+            throw new IllegalStateException("翻译服务不可用");
+        });
+        Result<?> fallbackResult = brokenHandler.handleBusinessException(new BusinessException(CommonResultCode.BAD_REQUEST));
+        assertEquals(400, fallbackResult.getCode());
+        assertEquals("参数校验失败", fallbackResult.getMsg());
     }
 }

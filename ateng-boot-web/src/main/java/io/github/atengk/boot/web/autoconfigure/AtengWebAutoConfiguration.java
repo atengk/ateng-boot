@@ -15,6 +15,7 @@ import io.github.atengk.boot.web.xss.XssCleaner;
 import io.github.atengk.boot.web.xss.XssFilter;
 import io.github.atengk.boot.web.xss.XssStringDeserializer;
 import org.springframework.web.filter.ShallowEtagHeaderFilter;
+import io.github.atengk.boot.web.handler.ErrorMessageResolver;
 import io.github.atengk.boot.web.handler.GlobalExceptionCustomizer;
 import io.github.atengk.boot.web.handler.GlobalExceptionHandler;
 import io.github.atengk.boot.web.ip.properties.IpAccessControlProperties;
@@ -257,15 +258,21 @@ public class AtengWebAutoConfiguration {
 
     /**
      * 注册全局统一异常安全拦截处理器
-     * 自动感知并链式装配容器中的 GlobalExceptionCustomizer 扩展点
+     * 自动感知并链式装配容器中的 GlobalExceptionCustomizer 扩展点与可选 ErrorMessageResolver 多语言翻译 SPI
      *
-     * @param customizerProvider 全局异常定制器提供者
+     * @param customizerProvider           全局异常定制器提供者
+     * @param errorMessageResolverProvider 可选错误消息国际化解析器提供者
      * @return GlobalExceptionHandler 实例
      */
     @Bean
     @ConditionalOnMissingBean(GlobalExceptionHandler.class)
-    public GlobalExceptionHandler globalExceptionHandler(ObjectProvider<GlobalExceptionCustomizer> customizerProvider) {
-        return new GlobalExceptionHandler(customizerProvider.orderedStream().toList());
+    public GlobalExceptionHandler globalExceptionHandler(
+            ObjectProvider<GlobalExceptionCustomizer> customizerProvider,
+            ObjectProvider<ErrorMessageResolver> errorMessageResolverProvider) {
+        return new GlobalExceptionHandler(
+                customizerProvider.orderedStream().toList(),
+                errorMessageResolverProvider.getIfAvailable()
+        );
     }
 
     /**
