@@ -604,15 +604,18 @@ public class PdfTemplate {
             int originalWidth = originalSealImage.getWidth();
             int originalHeight = originalSealImage.getHeight();
             CrossPageSealEdge edge = options.getEdge() != null ? options.getEdge() : CrossPageSealEdge.RIGHT;
+            PDPageContentStream.AppendMode mode = options.getLayer() == WatermarkLayer.UNDERLAY
+                    ? PDPageContentStream.AppendMode.PREPEND
+                    : PDPageContentStream.AppendMode.APPEND;
 
             for (int sliceIndex = 0; sliceIndex < pageCount; sliceIndex++) {
                 int pageIndex = targetPageIndices.get(sliceIndex);
                 PDPage page = doc.getPage(pageIndex);
-                PDRectangle box = page.getCropBox() != null ? page.getCropBox() : page.getMediaBox();
-                float pageWidth = box.getWidth();
-                float pageHeight = box.getHeight();
-                float originX = box.getLowerLeftX();
-                float originY = box.getLowerLeftY();
+                PDRectangle visibleBox = PdfRedactionSupport.resolveVisibleBox(page);
+                int rotation = PdfRedactionSupport.normalizeRotation(page);
+                PdfRedactionSupport.VisualSize visSize = PdfRedactionSupport.resolveVisualSize(visibleBox, rotation);
+                float pageWidth = visSize.width();
+                float pageHeight = visSize.height();
 
                 BufferedImage slice;
                 float slicePdfWidth;
@@ -629,11 +632,11 @@ public class PdfTemplate {
                     slicePdfWidth = options.getWidth();
                     slicePdfHeight = options.getHeight() * ((float) stripHeight / originalHeight);
 
-                    x = originX + (pageWidth - slicePdfWidth) / 2.0f + options.getOffset();
+                    x = (pageWidth - slicePdfWidth) / 2.0f + options.getOffset();
                     if (edge == CrossPageSealEdge.BOTTOM) {
-                        y = originY + options.getMargin();
+                        y = options.getMargin();
                     } else {
-                        y = originY + pageHeight - slicePdfHeight - options.getMargin();
+                        y = pageHeight - slicePdfHeight - options.getMargin();
                     }
                 } else {
                     int startX = (int) Math.round((double) sliceIndex * originalWidth / pageCount);
@@ -644,11 +647,11 @@ public class PdfTemplate {
                     slicePdfWidth = options.getWidth() * ((float) stripWidth / originalWidth);
                     slicePdfHeight = options.getHeight();
 
-                    y = originY + (pageHeight - slicePdfHeight) / 2.0f + options.getOffset();
+                    y = (pageHeight - slicePdfHeight) / 2.0f + options.getOffset();
                     if (edge == CrossPageSealEdge.LEFT) {
-                        x = originX + options.getMargin();
+                        x = options.getMargin();
                     } else {
-                        x = originX + pageWidth - slicePdfWidth - options.getMargin();
+                        x = pageWidth - slicePdfWidth - options.getMargin();
                     }
                 }
 
@@ -661,20 +664,7 @@ public class PdfTemplate {
                 }
 
                 PDImageXObject pdImage = PDImageXObject.createFromByteArray(doc, sliceBytes, "seal-slice-" + sliceIndex);
-
-                PDPageContentStream.AppendMode mode = options.getLayer() == WatermarkLayer.UNDERLAY
-                        ? PDPageContentStream.AppendMode.PREPEND
-                        : PDPageContentStream.AppendMode.APPEND;
-
-                try (PDPageContentStream cs = new PDPageContentStream(doc, page, mode, true, true)) {
-                    if (options.getOpacity() < 1.0f) {
-                        PDExtendedGraphicsState gs = new PDExtendedGraphicsState();
-                        float alpha = Math.max(0.0f, Math.min(1.0f, options.getOpacity()));
-                        gs.setNonStrokingAlphaConstant(alpha);
-                        cs.setGraphicsStateParameters(gs);
-                    }
-                    cs.drawImage(pdImage, x, y, slicePdfWidth, slicePdfHeight);
-                }
+                drawStampImageOnPage(doc, page, pdImage, x, y, slicePdfWidth, slicePdfHeight, options.getOpacity(), mode);
             }
 
             saveDocument(doc, target);
@@ -874,7 +864,7 @@ public class PdfTemplate {
             }
 
             List<TextPositionMatch> matches = PdfRedactionSupport.findTextPositionsInDocument(
-                    doc, options.getKeyword(), options.getTargetPages());
+                    doc, options.getKeyword(), options.getTargetPages(), options.isIgnoreCase());
             if (matches.isEmpty()) {
                 if (options.isFailIfNotFound()) {
                     throw new PdfOperationException(DocumentResultCode.KEYWORD_NOT_FOUND,
@@ -894,9 +884,11 @@ public class PdfTemplate {
 
             for (TextPositionMatch match : selected) {
                 PDPage page = doc.getPage(match.getPageIndex());
+                PDRectangle visibleBox = PdfRedactionSupport.resolveVisibleBox(page);
+                float visualX = match.getX() - visibleBox.getLowerLeftX() + options.getOffsetX();
+                float visualY = match.getY() - visibleBox.getLowerLeftY() + options.getOffsetY();
                 drawStampImageOnPage(doc, page, pdImage,
-                        match.getX() + options.getOffsetX(),
-                        match.getY() + options.getOffsetY(),
+                        visualX, visualY,
                         width, height, options.getOpacity(), mode);
             }
             saveDocument(doc, target);
@@ -1089,13 +1081,18 @@ public class PdfTemplate {
     private void drawStampImageOnPage(PDDocument doc, PDPage page, PDImageXObject pdImage,
                                       float x, float y, float width, float height, float opacity,
                                       PDPageContentStream.AppendMode mode) throws IOException {
+        PDRectangle visibleBox = PdfRedactionSupport.resolveVisibleBox(page);
+        int rotation = PdfRedactionSupport.normalizeRotation(page);
         try (PDPageContentStream cs = new PDPageContentStream(doc, page, mode, true, true)) {
+            cs.saveGraphicsState();
+            PdfRedactionSupport.applyVisualCoordinateTransform(cs, visibleBox, rotation);
             if (opacity < 1.0f) {
                 PDExtendedGraphicsState gs = new PDExtendedGraphicsState();
                 gs.setNonStrokingAlphaConstant(Math.max(0.0f, Math.min(1.0f, opacity)));
                 cs.setGraphicsStateParameters(gs);
             }
             cs.drawImage(pdImage, x, y, width, height);
+            cs.restoreGraphicsState();
         }
     }
 

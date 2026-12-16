@@ -85,6 +85,12 @@ public class KeywordStampOptions {
     private boolean failIfNotFound = true;
 
     /**
+     * 关键字检索匹配时是否忽略英文字母大小写（默认 false）
+     */
+    @Builder.Default
+    private boolean ignoreCase = false;
+
+    /**
      * 打开加密 PDF 文档的密码（可选）
      */
     private String password;

@@ -1,13 +1,17 @@
 package io.github.atengk.boot.document.pdf;
 
 import io.github.atengk.boot.core.context.UserContextHolder;
+import io.github.atengk.boot.document.enums.CrossPageSealEdge;
+import io.github.atengk.boot.document.enums.KeywordStampOccurrence;
 import io.github.atengk.boot.document.enums.PageNumberPosition;
 import io.github.atengk.boot.document.enums.WatermarkLayer;
 import io.github.atengk.boot.document.exception.DocumentFontException;
 import io.github.atengk.boot.document.exception.DocumentResultCode;
 import io.github.atengk.boot.document.exception.PdfOperationException;
 import io.github.atengk.boot.document.font.DocumentFontResolver;
+import io.github.atengk.boot.document.pdf.model.CrossPageSealOptions;
 import io.github.atengk.boot.document.pdf.model.ImageStampOptions;
+import io.github.atengk.boot.document.pdf.model.KeywordStampOptions;
 import io.github.atengk.boot.document.pdf.model.PageNumberOptions;
 import io.github.atengk.boot.document.pdf.model.PdfMetadata;
 import io.github.atengk.boot.document.pdf.model.SecurityOptions;
@@ -26,7 +30,14 @@ import org.apache.pdfbox.pdmodel.font.PDType1Font;
 import org.apache.pdfbox.pdmodel.font.Standard14Fonts;
 import org.apache.pdfbox.pdmodel.graphics.PDXObject;
 import org.apache.pdfbox.pdmodel.graphics.image.PDImageXObject;
+import org.apache.pdfbox.rendering.ImageType;
+import org.apache.pdfbox.rendering.PDFRenderer;
 import org.apache.pdfbox.text.PDFTextStripper;
+
+import javax.imageio.ImageIO;
+import java.awt.Color;
+import java.awt.Graphics2D;
+import java.awt.image.BufferedImage;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.DisplayName;
@@ -1232,6 +1243,190 @@ class PdfTemplateTest {
             }
         }
         return null;
+    }
+
+    @Test
+    @DisplayName("旋转与偏移 CropBox 视觉坐标校准：90°/180°/270° 坐标盖章、关键字盖章与跨页骑缝章渲染落点命中校验")
+    void testStampAndCrossPageSealWithRotationAndCropBoxOffset() throws Exception {
+        byte[] solidRedStamp = createSolidColorPng(100, 100, new Color(220, 20, 20, 255));
+
+        for (int rotation : new int[]{0, 90, 180, 270}) {
+            PDRectangle cropBox = rotation == 0
+                    ? PDRectangle.A4
+                    : new PDRectangle(20, 30, 500, 700);
+            float visW = (rotation == 90 || rotation == 270) ? cropBox.getHeight() : cropBox.getWidth();
+            float visH = (rotation == 90 || rotation == 270) ? cropBox.getWidth() : cropBox.getHeight();
+
+            byte[] twoPageRotatedPdf = createRotatedCropBoxPdf(2, rotation, cropBox, "ANCHOR");
+
+            // 1. 绝对坐标盖章：视觉左下角 (60, 80)，尺寸 40x40
+            byte[] coordStamped = pdfTemplate.addImageStampToBytes(twoPageRotatedPdf,
+                    ImageStampOptions.of(solidRedStamp, 0, 60.0f, 80.0f, 40.0f, 40.0f));
+            try (PDDocument doc = Loader.loadPDF(coordStamped)) {
+                BufferedImage img = new PDFRenderer(doc).renderImageWithDPI(0, 72.0f, ImageType.RGB);
+                assertThat(hasRedPixelNear(img, 80, Math.round(visH - 100.0f), 2)).isTrue();
+                assertThat(isWhitePixel(img, Math.round(visW - 20.0f), 20)).isTrue();
+            }
+
+            // 2. 关键字自动盖章：ANCHOR 位于视觉 (120, 220)，盖印 50x50 红章
+            byte[] keywordStamped = pdfTemplate.stampAtKeywordToBytes(twoPageRotatedPdf,
+                    KeywordStampOptions.builder()
+                            .keyword("ANCHOR")
+                            .stampImage(solidRedStamp)
+                            .width(50.0f)
+                            .height(50.0f)
+                            .occurrence(KeywordStampOccurrence.FIRST)
+                            .build());
+            try (PDDocument doc = Loader.loadPDF(keywordStamped)) {
+                BufferedImage img = new PDFRenderer(doc).renderImageWithDPI(0, 72.0f, ImageType.RGB);
+                assertThat(hasRedPixelNear(img, 145, Math.round(visH - 245.0f), 6)).isTrue();
+                assertThat(isWhitePixel(img, 20, 20)).isTrue();
+            }
+
+            // 3. 跨页骑缝章：右边缘居中贴合，width=80, height=80, margin=0
+            byte[] crossSealed = pdfTemplate.stampCrossPageSealToBytes(twoPageRotatedPdf,
+                    CrossPageSealOptions.builder()
+                            .sealImage(solidRedStamp)
+                            .edge(CrossPageSealEdge.RIGHT)
+                            .width(80.0f)
+                            .height(80.0f)
+                            .margin(0.0f)
+                            .build());
+            try (PDDocument doc = Loader.loadPDF(crossSealed)) {
+                PDFRenderer renderer = new PDFRenderer(doc);
+                for (int p = 0; p < 2; p++) {
+                    BufferedImage img = renderer.renderImageWithDPI(p, 72.0f, ImageType.RGB);
+                    int expectedX = Math.round(visW - 20.0f);
+                    int expectedY = Math.round(visH / 2.0f);
+                    assertThat(hasRedPixelNear(img, expectedX, expectedY, 3)).isTrue();
+                    assertThat(isWhitePixel(img, 20, expectedY)).isTrue();
+                }
+            }
+        }
+    }
+
+    @Test
+    @DisplayName("KeywordStampOptions.ignoreCase 大小写敏感开关正反验证")
+    void testKeywordStampIgnoreCase() throws Exception {
+        byte[] pdfBytes;
+        try (PDDocument doc = new PDDocument(); ByteArrayOutputStream baos = new ByteArrayOutputStream()) {
+            PDPage page = new PDPage(PDRectangle.A4);
+            doc.addPage(page);
+            try (PDPageContentStream cs = new PDPageContentStream(doc, page)) {
+                cs.beginText();
+                cs.setFont(new PDType1Font(Standard14Fonts.FontName.HELVETICA), 12);
+                cs.newLineAtOffset(60, 680);
+                cs.showText("Contract NO: 2026-001");
+                cs.newLineAtOffset(0, -120);
+                cs.showText("contract no: 2026-002");
+                cs.endText();
+            }
+            doc.save(baos);
+            pdfBytes = baos.toByteArray();
+        }
+
+        // 1. 默认 ignoreCase=false：小写查询无法命中 "Contract NO:"
+        assertThatThrownBy(() -> pdfTemplate.stampAtKeywordToBytes(pdfBytes,
+                KeywordStampOptions.builder()
+                        .keyword("Contract no:")
+                        .stampImage("classpath:images/seal.png")
+                        .build()))
+                .isInstanceOf(PdfOperationException.class)
+                .hasFieldOrPropertyWithValue("resultCode", DocumentResultCode.KEYWORD_NOT_FOUND);
+
+        // 2. 显式 ignoreCase=false：依然严格区分大小写
+        assertThatThrownBy(() -> pdfTemplate.stampAtKeywordToBytes(pdfBytes,
+                KeywordStampOptions.builder()
+                        .keyword("CONTRACT NO:")
+                        .stampImage("classpath:images/seal.png")
+                        .ignoreCase(false)
+                        .build()))
+                .isInstanceOf(PdfOperationException.class)
+                .hasFieldOrPropertyWithValue("resultCode", DocumentResultCode.KEYWORD_NOT_FOUND);
+
+        // 3. 开启 ignoreCase=true：成功命中全部混合大小写锚点并压印印章
+        byte[] stamped = pdfTemplate.stampAtKeywordToBytes(pdfBytes,
+                KeywordStampOptions.builder()
+                        .keyword("CONTRACT NO:")
+                        .stampImage("classpath:images/seal.png")
+                        .width(40.0f)
+                        .height(40.0f)
+                        .occurrence(KeywordStampOccurrence.ALL)
+                        .ignoreCase(true)
+                        .build());
+
+        try (PDDocument doc = Loader.loadPDF(stamped)) {
+            assertThat(doc.getPage(0).getResources().getXObjectNames()).isNotEmpty();
+        }
+    }
+
+    private static byte[] createSolidColorPng(int width, int height, Color color) throws IOException {
+        BufferedImage img = new BufferedImage(width, height, BufferedImage.TYPE_INT_ARGB);
+        Graphics2D g = img.createGraphics();
+        try {
+            g.setColor(color);
+            g.fillRect(0, 0, width, height);
+        } finally {
+            g.dispose();
+        }
+        ByteArrayOutputStream baos = new ByteArrayOutputStream();
+        ImageIO.write(img, "PNG", baos);
+        return baos.toByteArray();
+    }
+
+    private static byte[] createRotatedCropBoxPdf(int pages, int rotation, PDRectangle cropBox, String anchorText)
+            throws IOException {
+        try (PDDocument doc = new PDDocument(); ByteArrayOutputStream baos = new ByteArrayOutputStream()) {
+            PDType1Font font = new PDType1Font(Standard14Fonts.FontName.HELVETICA_BOLD);
+            for (int i = 0; i < pages; i++) {
+                PDPage page = new PDPage(PDRectangle.A4);
+                page.setRotation(rotation);
+                page.setCropBox(cropBox);
+                doc.addPage(page);
+
+                try (PDPageContentStream cs = new PDPageContentStream(doc, page)) {
+                    cs.saveGraphicsState();
+                    PdfRedactionSupport.applyVisualCoordinateTransform(cs, cropBox, rotation);
+                    cs.beginText();
+                    cs.setFont(font, 14);
+                    cs.newLineAtOffset(120, 220);
+                    cs.showText(anchorText);
+                    cs.endText();
+                    cs.restoreGraphicsState();
+                }
+            }
+            doc.save(baos);
+            return baos.toByteArray();
+        }
+    }
+
+    private static boolean hasRedPixelNear(BufferedImage img, int centerX, int centerY, int radius) {
+        int minX = Math.max(0, centerX - radius);
+        int maxX = Math.min(img.getWidth() - 1, centerX + radius);
+        int minY = Math.max(0, centerY - radius);
+        int maxY = Math.min(img.getHeight() - 1, centerY + radius);
+        for (int x = minX; x <= maxX; x++) {
+            for (int y = minY; y <= maxY; y++) {
+                int rgb = img.getRGB(x, y);
+                int r = (rgb >> 16) & 0xFF;
+                int g = (rgb >> 8) & 0xFF;
+                int b = rgb & 0xFF;
+                if (r > 180 && g < 80 && b < 80) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private static boolean isWhitePixel(BufferedImage img, int x, int y) {
+        int clampedX = Math.max(0, Math.min(img.getWidth() - 1, x));
+        int clampedY = Math.max(0, Math.min(img.getHeight() - 1, y));
+        int rgb = img.getRGB(clampedX, clampedY);
+        int r = (rgb >> 16) & 0xFF;
+        int g = (rgb >> 8) & 0xFF;
+        int b = rgb & 0xFF;
+        return r > 240 && g > 240 && b > 240;
     }
 
     private static byte[] createSamplePdfWithCJK(String content) {
