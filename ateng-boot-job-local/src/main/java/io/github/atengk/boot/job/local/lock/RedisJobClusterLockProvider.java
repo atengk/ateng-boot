@@ -1,12 +1,12 @@
 package io.github.atengk.boot.job.local.lock;
 
 import io.github.atengk.boot.core.util.IdUtil;
+import io.github.atengk.boot.job.local.util.JobIdentitySupport;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.script.RedisScript;
 
-import java.net.InetAddress;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.Collections;
@@ -248,11 +248,12 @@ public class RedisJobClusterLockProvider implements JobClusterLockProvider {
         return defaultLeaseTime;
     }
 
+    @Override
+    public String getProviderName() {
+        return "REDIS";
+    }
+
     private static String resolveDefaultNodeId() {
-        try {
-            return InetAddress.getLocalHost().getHostName();
-        } catch (Exception e) {
-            return "node-" + IdUtil.fastSimpleUUID().substring(0, 8);
-        }
+        return JobIdentitySupport.generateDefaultNodeId();
     }
 }

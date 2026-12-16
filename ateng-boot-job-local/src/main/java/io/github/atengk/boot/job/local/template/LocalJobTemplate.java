@@ -5,12 +5,15 @@ import io.github.atengk.boot.job.local.model.JobDefinition;
 import io.github.atengk.boot.job.local.model.JobExecutionRecord;
 import io.github.atengk.boot.job.local.model.JobInfo;
 import io.github.atengk.boot.job.local.model.JobResult;
+import io.github.atengk.boot.job.local.model.LocalJobRuntimeInfo;
 
 import java.time.Duration;
 import java.time.Instant;
+import java.time.ZoneId;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
 
 /**
  * 单机定时任务统一操作门面接口
@@ -57,6 +60,32 @@ public interface LocalJobTemplate {
      * @return 执行产物结果
      */
     JobResult trigger(String jobName, Map<String, Object> params);
+
+    /**
+     * 异步触发执行一次指定任务（无传参）
+     *
+     * @param jobName 任务名称
+     * @return 异步执行结果 Future（任务不存在时返回已完成失败结果）
+     */
+    default CompletableFuture<JobResult> triggerAsync(String jobName) {
+        return triggerAsync(jobName, Collections.emptyMap());
+    }
+
+    /**
+     * 异步触发执行一次指定任务（携带自定义业务参数，委托受管 Worker 池并完整透传四维上下文）
+     *
+     * @param jobName 任务名称
+     * @param params  本次调度的自定义业务参数
+     * @return 异步执行结果 Future（Worker 满队拒绝时同步抛出 TaskRejectedException）
+     */
+    CompletableFuture<JobResult> triggerAsync(String jobName, Map<String, Object> params);
+
+    /**
+     * 获取当前定时任务引擎节点的统一运行态自省快照
+     *
+     * @return 节点运行态快照对象
+     */
+    LocalJobRuntimeInfo getRuntimeInfo();
 
     /**
      * 动态修改指定任务的 Cron 周期表达式并立即重新调度
@@ -232,6 +261,19 @@ public interface LocalJobTemplate {
      * @return 按时间正序排列的未来触发时间列表（保证非 null，非法 Cron 或 count <= 0 时保底返回空列表）
      */
     List<Instant> getNextExecutionTimes(String cronExpression, int count, Instant fromTime);
+
+    /**
+     * 计算并预演指定 Cron 表达式在指定时区下从指定起始时钟点开始的未来 N 次触发时间列表
+     *
+     * @param cronExpression Cron 表达式文本
+     * @param count          计算预演的未来触发次数（必须大于 0）
+     * @param fromTime       计算起始时钟点（若为 null 自动使用当前时间）
+     * @param zoneId         目标时区（为 null 时沿用引擎默认时区）
+     * @return 按时间正序排列的未来触发时间列表（保证非 null，非法 Cron 或 count <= 0 时保底返回空列表）
+     */
+    default List<Instant> getNextExecutionTimes(String cronExpression, int count, Instant fromTime, ZoneId zoneId) {
+        return getNextExecutionTimes(cronExpression, count, fromTime);
+    }
 
     /**
      * 滚动清理超出指定保留时长的历史执行记录

@@ -14,6 +14,7 @@ import io.github.atengk.boot.job.local.enums.JobTenantMode;
 import io.github.atengk.boot.job.local.enums.OverlappingStrategy;
 import io.github.atengk.boot.job.local.enums.TriggerType;
 import io.github.atengk.boot.job.local.event.JobClusterLockErrorEvent;
+import io.github.atengk.boot.job.local.event.JobClusterLockRenewFailedEvent;
 import io.github.atengk.boot.job.local.event.JobDiscardedEvent;
 import io.github.atengk.boot.job.local.event.JobFailedEvent;
 import io.github.atengk.boot.job.local.event.JobStartingEvent;
@@ -34,6 +35,7 @@ import io.github.atengk.boot.job.local.properties.JobLocalProperties;
 import io.github.atengk.boot.job.local.storage.JobLogStorageProvider;
 import io.github.atengk.boot.job.local.tenant.DefaultTenantProvider;
 import io.github.atengk.boot.job.local.tenant.TenantProvider;
+import io.github.atengk.boot.job.local.util.JobIdentitySupport;
 import lombok.Getter;
 import lombok.Setter;
 import org.slf4j.Logger;
@@ -48,12 +50,14 @@ import org.springframework.scheduling.support.CronExpression;
 import org.springframework.scheduling.support.CronTrigger;
 import org.springframework.scheduling.support.PeriodicTrigger;
 
+import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.ZoneId;
 import java.time.ZonedDateTime;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Queue;
@@ -102,6 +106,10 @@ public class ScheduledJobTask implements Runnable {
     private final Supplier<List<LocalJobInterceptor>> interceptorsProvider;
     private final Supplier<LocalJobTimeoutFallbackHandler> timeoutFallbackHandlerProvider;
     private final AtomicLong lastLogCleanupEpochMs;
+    private final String nodeId;
+    private final Clock clock;
+    private final AtomicLong scheduleGeneration = new AtomicLong(0L);
+    private final AtomicBoolean pendingDiscardDispatch = new AtomicBoolean(false);
     private final AtomicInteger activeExecutions = new AtomicInteger(0);
 
     @Getter
@@ -234,6 +242,24 @@ public class ScheduledJobTask implements Runnable {
                             Supplier<List<LocalJobInterceptor>> interceptorsProvider,
                             Supplier<LocalJobTimeoutFallbackHandler> timeoutFallbackHandlerProvider,
                             AtomicLong lastLogCleanupEpochMs) {
+        this(definition, handler, taskScheduler, workerExecutor, logStorageProvider, clusterLockProvider,
+                eventPublisher, tenantProvider, properties, interceptorsProvider, timeoutFallbackHandlerProvider,
+                lastLogCleanupEpochMs, null, null);
+    }
+
+    public ScheduledJobTask(JobDefinition definition, JobHandler handler,
+                            ThreadPoolTaskScheduler taskScheduler,
+                            AsyncTaskExecutor workerExecutor,
+                            JobLogStorageProvider logStorageProvider,
+                            JobClusterLockProvider clusterLockProvider,
+                            ApplicationEventPublisher eventPublisher,
+                            TenantProvider tenantProvider,
+                            JobLocalProperties properties,
+                            Supplier<List<LocalJobInterceptor>> interceptorsProvider,
+                            Supplier<LocalJobTimeoutFallbackHandler> timeoutFallbackHandlerProvider,
+                            AtomicLong lastLogCleanupEpochMs,
+                            String nodeId,
+                            Clock clock) {
         this.definition = definition;
         this.handler = handler;
         this.taskScheduler = taskScheduler;
@@ -246,9 +272,14 @@ public class ScheduledJobTask implements Runnable {
         this.interceptorsProvider = interceptorsProvider;
         this.timeoutFallbackHandlerProvider = timeoutFallbackHandlerProvider;
         this.lastLogCleanupEpochMs = lastLogCleanupEpochMs != null ? lastLogCleanupEpochMs : new AtomicLong(0L);
+        this.nodeId = (nodeId != null && !nodeId.isBlank()) ? nodeId.trim() : JobIdentitySupport.resolveNodeId(properties);
+        this.clock = clock != null ? clock : Clock.systemUTC();
         this.status = definition.getStatus() != null ? definition.getStatus()
                 : (definition.isEnabled() ? JobStatus.RUNNING : JobStatus.PAUSED);
-        this.trigger = buildTrigger(definition);
+        ZoneId globalZone = properties != null && properties.getZone() != null && !properties.getZone().isBlank()
+                ? JobIdentitySupport.resolveZoneId(null, properties.getZone())
+                : null;
+        this.trigger = buildTrigger(definition, globalZone);
     }
 
     private List<LocalJobInterceptor> getEffectiveInterceptors() {
@@ -274,8 +305,16 @@ public class ScheduledJobTask implements Runnable {
         return activeExecutions.get();
     }
 
+    public long nextScheduleGeneration() {
+        return scheduleGeneration.incrementAndGet();
+    }
+
+    public long getScheduleGeneration() {
+        return scheduleGeneration.get();
+    }
+
     /**
-     * 触发定时周期执行
+     * 触发定时周期执行（存在受管 Worker 池时非阻塞分发至 Worker 池，避免长任务占满调度池）
      */
     @Override
     public void run() {
@@ -285,12 +324,120 @@ public class ScheduledJobTask implements Runnable {
         }
         TriggerType triggerType = TriggerType.CRON.equals(definition.getTriggerType()) ? TriggerType.CRON
                 : (definition.getFixedRate() != null ? TriggerType.FIXED_RATE : TriggerType.FIXED_DELAY);
+        if (workerExecutor != null) {
+            dispatchScheduledAsync(triggerType, null);
+            return;
+        }
+        runScheduledSynchronously(triggerType);
+    }
+
+    /**
+     * 执行单轮 FIXED_DELAY 周期任务并在完成后触发回调预约下一次执行
+     *
+     * @param expectedGeneration 调度代际号（用于与 pause/remove/update 并发隔离）
+     * @param onComplete         本轮完成后触发的预约回调
+     */
+    public void runFixedDelayCycle(long expectedGeneration, Runnable onComplete) {
+        if (status != JobStatus.RUNNING || scheduleGeneration.get() != expectedGeneration) {
+            log.debug("Job [{}] FIXED_DELAY cycle skipped (status={}, expectedGen={}, actualGen={})",
+                    definition.getJobName(), status, expectedGeneration, scheduleGeneration.get());
+            return;
+        }
+        if (workerExecutor != null) {
+            dispatchScheduledAsync(TriggerType.FIXED_DELAY, onComplete);
+            return;
+        }
         try {
-            executeInternal(triggerType, Collections.emptyMap());
+            runScheduledSynchronously(TriggerType.FIXED_DELAY);
+        } finally {
+            if (onComplete != null) {
+                onComplete.run();
+            }
+        }
+    }
+
+    private void runScheduledSynchronously(TriggerType triggerType) {
+        try {
+            executeInternal(triggerType, Collections.emptyMap(), true, false);
         } catch (JobTimeoutException ex) {
             log.warn("Job [{}] scheduled execution timed out: {}", definition.getJobName(), ex.getMessage());
         } catch (Throwable ex) {
             log.error("Job [{}] scheduled execution failed: {}", definition.getJobName(), ex.getMessage(), ex);
+        }
+    }
+
+    private void dispatchScheduledAsync(TriggerType triggerType, Runnable onComplete) {
+        OverlappingStrategy strategy = definition.getStrategy() != null ? definition.getStrategy() : OverlappingStrategy.DISCARD;
+        final boolean claimedPending = (strategy == OverlappingStrategy.DISCARD);
+        if (claimedPending) {
+            if (lock.isLocked() || !pendingDiscardDispatch.compareAndSet(false, true)) {
+                try {
+                    recordImmediateScheduledDiscard(triggerType);
+                } finally {
+                    invokeOnCompleteSafely(onComplete);
+                }
+                return;
+            }
+        }
+        activeExecutions.incrementAndGet();
+        Runnable rawWorkerTask = () -> {
+            try {
+                executeInternal(triggerType, Collections.emptyMap(), false, true);
+            } catch (JobTimeoutException ex) {
+                log.warn("Job [{}] scheduled execution timed out: {}", definition.getJobName(), ex.getMessage());
+            } catch (Throwable ex) {
+                log.error("Job [{}] scheduled execution failed: {}", definition.getJobName(), ex.getMessage(), ex);
+            } finally {
+                if (claimedPending) {
+                    pendingDiscardDispatch.set(false);
+                }
+                invokeOnCompleteSafely(onComplete);
+            }
+        };
+        try {
+            workerExecutor.execute(AsyncContext.wrap(rawWorkerTask));
+        } catch (Throwable submitEx) {
+            if (claimedPending) {
+                pendingDiscardDispatch.set(false);
+            }
+            activeExecutions.decrementAndGet();
+            log.error("Failed to dispatch scheduled job [{}] onto workerExecutor: {}",
+                    definition.getJobName(), submitEx.getMessage(), submitEx);
+            invokeOnCompleteSafely(onComplete);
+        }
+    }
+
+    private void invokeOnCompleteSafely(Runnable onComplete) {
+        if (onComplete == null) {
+            return;
+        }
+        try {
+            onComplete.run();
+        } catch (Throwable ex) {
+            log.warn("Post-execution callback failed for job [{}]: {}", definition.getJobName(), ex.getMessage(), ex);
+        }
+    }
+
+    private void recordImmediateScheduledDiscard(TriggerType triggerType) {
+        String jobName = definition.getJobName();
+        String traceId = IdUtil.fastSimpleUUID();
+        String previousTraceId = MDC.get("traceId");
+        MDC.put("traceId", traceId);
+        try {
+            log.info("Job [{}] execution skipped due to overlapping DISCARD policy (previous execution is still running)", jobName);
+            this.lastStatus = "DISCARDED";
+            this.lastResultMsg = "Skipped due to overlapping DISCARD policy";
+            Instant now = clock.instant();
+            saveExecutionRecord(traceId, resolveRecordTenantId(null), triggerType, now, now, 0L, "DISCARDED",
+                    "Skipped due to overlapping DISCARD policy", null, null, 0, Collections.emptyList());
+            publishEvent(new JobDiscardedEvent(this, jobName, triggerType, traceId,
+                    DiscardReason.OVERLAPPING_DISCARD, "Skipped due to overlapping DISCARD policy"));
+        } finally {
+            if (previousTraceId != null) {
+                MDC.put("traceId", previousTraceId);
+            } else {
+                MDC.remove("traceId");
+            }
         }
     }
 
@@ -301,15 +448,59 @@ public class ScheduledJobTask implements Runnable {
      * @return 执行产物结果
      */
     public JobResult triggerOnce(Map<String, Object> params) {
-        return executeInternal(TriggerType.MANUAL, params);
+        return executeInternal(TriggerType.MANUAL, params, true, false);
+    }
+
+    /**
+     * 异步手动触发执行一次（透传调用方四维上下文至受管 Worker 池；满队时同步抛出拒绝异常）
+     *
+     * @param params 业务自定义入参
+     * @return 异步结果 Future
+     */
+    public CompletableFuture<JobResult> triggerOnceAsync(Map<String, Object> params) {
+        Map<String, Object> safeParams = params != null
+                ? Collections.unmodifiableMap(new LinkedHashMap<>(params))
+                : Collections.emptyMap();
+        if (workerExecutor == null) {
+            try {
+                return CompletableFuture.completedFuture(executeInternal(TriggerType.MANUAL, safeParams, true, false));
+            } catch (Throwable ex) {
+                CompletableFuture<JobResult> failed = new CompletableFuture<>();
+                failed.completeExceptionally(ex);
+                return failed;
+            }
+        }
+        CompletableFuture<JobResult> future = new CompletableFuture<>();
+        activeExecutions.incrementAndGet();
+        Runnable rawWorkerTask = () -> {
+            try {
+                JobResult result = executeInternal(TriggerType.MANUAL, safeParams, false, true);
+                future.complete(result);
+            } catch (Throwable ex) {
+                future.completeExceptionally(ex);
+            }
+        };
+        try {
+            workerExecutor.execute(AsyncContext.wrap(rawWorkerTask));
+        } catch (Throwable submitEx) {
+            activeExecutions.decrementAndGet();
+            throw submitEx;
+        }
+        return future;
     }
 
     /**
      * 执行任务核心管道（集成四阶并发重叠策略、MDC 链路追踪与全上下文透传防御）
      */
-    protected JobResult executeInternal(TriggerType triggerType, Map<String, Object> params) {
+    protected JobResult executeInternal(TriggerType triggerType, Map<String, Object> runtimeParams) {
+        return executeInternal(triggerType, runtimeParams, true, false);
+    }
+
+    protected JobResult executeInternal(TriggerType triggerType, Map<String, Object> runtimeParams,
+                                        boolean allowNestedWorker, boolean alreadyCounted) {
         OverlappingStrategy strategy = definition.getStrategy() != null ? definition.getStrategy() : OverlappingStrategy.DISCARD;
         String jobName = definition.getJobName();
+        Map<String, Object> params = resolveEffectiveParams(runtimeParams);
 
         // 1. 抓取调用方当前线程上下文现场
         String previousTraceId = MDC.get("traceId");
@@ -352,7 +543,9 @@ public class ScheduledJobTask implements Runnable {
 
         publishEvent(new JobStartingEvent(this, jobName, triggerType, traceId, params));
 
-        activeExecutions.incrementAndGet();
+        if (!alreadyCounted) {
+            activeExecutions.incrementAndGet();
+        }
         try {
             switch (strategy) {
                 case DISCARD:
@@ -360,13 +553,13 @@ public class ScheduledJobTask implements Runnable {
                         log.info("Job [{}] execution skipped due to overlapping DISCARD policy (previous execution is still running)", jobName);
                         this.lastStatus = "DISCARDED";
                         this.lastResultMsg = "Skipped due to overlapping DISCARD policy";
-                        saveExecutionRecord(traceId, triggerType, Instant.now(), Instant.now(), 0L, "DISCARDED",
+                        saveExecutionRecord(traceId, resolveRecordTenantId(params), triggerType, Instant.now(), Instant.now(), 0L, "DISCARDED",
                                 "Skipped due to overlapping DISCARD policy", null, null, 0, Collections.emptyList());
                         publishEvent(new JobDiscardedEvent(this, jobName, triggerType, traceId,
                                 DiscardReason.OVERLAPPING_DISCARD, "Skipped due to overlapping DISCARD policy"));
                         return JobResult.builder().success(false).message("Skipped due to overlapping DISCARD policy").build();
                     }
-                    return executeUnderLock(triggerType, params, traceId);
+                    return executeUnderLock(triggerType, params, traceId, allowNestedWorker);
 
                 case QUEUE:
                     try {
@@ -376,10 +569,10 @@ public class ScheduledJobTask implements Runnable {
                         log.warn("Job [{}] interrupted while waiting for lock in QUEUE policy", jobName);
                         return JobResult.failure("Interrupted while waiting in QUEUE policy");
                     }
-                    return executeUnderLock(triggerType, params, traceId);
+                    return executeUnderLock(triggerType, params, traceId, allowNestedWorker);
 
                 case CONCURRENT:
-                    return executeWithClusterLock(triggerType, params, traceId);
+                    return executeWithClusterLock(triggerType, params, traceId, allowNestedWorker);
 
                 case INTERRUPT:
                     Thread runningThread = executingThread.get();
@@ -394,7 +587,7 @@ public class ScheduledJobTask implements Runnable {
                         log.warn("Job [{}] interrupted while waiting for lock in INTERRUPT policy", jobName);
                         return JobResult.failure("Interrupted while waiting in INTERRUPT policy");
                     }
-                    return executeUnderLock(triggerType, params, traceId);
+                    return executeUnderLock(triggerType, params, traceId, allowNestedWorker);
 
                 default:
                     throw new IllegalStateException("Unsupported overlapping strategy: " + strategy);
@@ -419,9 +612,10 @@ public class ScheduledJobTask implements Runnable {
     /**
      * 在细粒度条带锁保护下安全执行任务并确保锁确定性释放
      */
-    private JobResult executeUnderLock(TriggerType triggerType, Map<String, Object> params, String traceId) {
+    private JobResult executeUnderLock(TriggerType triggerType, Map<String, Object> params,
+                                       String traceId, boolean allowNestedWorker) {
         try {
-            return executeWithClusterLock(triggerType, params, traceId);
+            return executeWithClusterLock(triggerType, params, traceId, allowNestedWorker);
         } finally {
             if (lock.isHeldByCurrentThread()) {
                 lock.unlock();
@@ -430,9 +624,14 @@ public class ScheduledJobTask implements Runnable {
     }
 
     /**
-     * 挂载轻量集群互斥锁防重门禁
+     * 挂载轻量集群互斥锁防重门禁与 Watchdog 自动续期守护
      */
     protected JobResult executeWithClusterLock(TriggerType triggerType, Map<String, Object> params, String traceId) {
+        return executeWithClusterLock(triggerType, params, traceId, true);
+    }
+
+    protected JobResult executeWithClusterLock(TriggerType triggerType, Map<String, Object> params,
+                                               String traceId, boolean allowNestedWorker) {
         if (definition.isClusterLock() && clusterLockProvider != null) {
             Duration leaseTime = resolveClusterLockLeaseTime();
             Duration minHoldTime = resolveClusterLockMinHoldTime();
@@ -456,7 +655,7 @@ public class ScheduledJobTask implements Runnable {
                 publishEvent(new JobClusterLockErrorEvent(this, jobName, triggerType, traceId, policy, errorCause, errorMsg));
 
                 if (policy == ClusterLockFailurePolicy.FAIL_OPEN) {
-                    return doExecute(triggerType, params, traceId);
+                    return doExecute(triggerType, params, traceId, allowNestedWorker, null);
                 }
 
                 Instant now = Instant.now();
@@ -465,7 +664,7 @@ public class ScheduledJobTask implements Runnable {
                 this.lastStatus = "CLUSTER_LOCK_ERROR";
                 this.lastResultMsg = errorMsg;
                 this.lastTraceId = traceId;
-                saveExecutionRecord(traceId, triggerType, now, now, 0L, "CLUSTER_LOCK_ERROR",
+                saveExecutionRecord(traceId, resolveRecordTenantId(params), triggerType, now, now, 0L, "CLUSTER_LOCK_ERROR",
                         errorMsg, errorMsg, getStackTraceString(errorCause), 0, Collections.emptyList());
                 publishEvent(new JobFailedEvent(this, jobName, triggerType, traceId, 0L, 0, errorCause, errorMsg));
                 return JobResult.failure(errorMsg);
@@ -476,16 +675,29 @@ public class ScheduledJobTask implements Runnable {
                 this.lastStatus = "SKIPPED_CLUSTER_LOCKED";
                 this.lastResultMsg = "Skipped: cluster lock held by another node";
                 if (properties != null && properties.isPersistClusterLockedLog()) {
-                    saveExecutionRecord(traceId, triggerType, Instant.now(), Instant.now(), 0L, "SKIPPED_CLUSTER_LOCKED",
+                    saveExecutionRecord(traceId, resolveRecordTenantId(params), triggerType, Instant.now(), Instant.now(), 0L, "SKIPPED_CLUSTER_LOCKED",
                             "Skipped: cluster lock held by another node", null, null, 0, Collections.emptyList());
                 }
                 publishEvent(new JobDiscardedEvent(this, jobName, triggerType, traceId,
                         DiscardReason.CLUSTER_LOCKED, "Skipped: cluster lock held by another node"));
                 return JobResult.builder().success(true).message("Skipped: cluster lock held by another node").build();
             }
+
+            AtomicBoolean lockFinished = new AtomicBoolean(false);
+            AtomicBoolean lockRenewFailed = new AtomicBoolean(false);
+            ScheduledFuture<?> renewFuture = startClusterLockWatchdog(
+                    jobName, triggerType, traceId, lockHandle, leaseTime, lockFinished, lockRenewFailed);
             try {
-                return doExecute(triggerType, params, traceId);
+                return doExecute(triggerType, params, traceId, allowNestedWorker, lockRenewFailed);
             } finally {
+                lockFinished.set(true);
+                if (renewFuture != null) {
+                    renewFuture.cancel(false);
+                }
+                if (lockRenewFailed.get() && isInterruptOnRenewFailure()) {
+                    // 清除仅由续期失败中断置位的中断标志，避免影响 unlock/Redis/JDBC 归还与池化 Worker 复用
+                    Thread.interrupted();
+                }
                 if (minHoldTime != null && !minHoldTime.isZero() && !minHoldTime.isNegative()) {
                     clusterLockProvider.unlock(lockHandle, minHoldTime);
                 } else {
@@ -493,7 +705,103 @@ public class ScheduledJobTask implements Runnable {
                 }
             }
         }
-        return doExecute(triggerType, params, traceId);
+        return doExecute(triggerType, params, traceId, allowNestedWorker, null);
+    }
+
+    private ScheduledFuture<?> startClusterLockWatchdog(String jobName,
+                                                        TriggerType triggerType,
+                                                        String traceId,
+                                                        JobLockHandle lockHandle,
+                                                        Duration leaseTime,
+                                                        AtomicBoolean lockFinished,
+                                                        AtomicBoolean lockRenewFailed) {
+        if (!resolveEffectiveClusterLockAutoRenew() || taskScheduler == null || leaseTime == null) {
+            return null;
+        }
+        long leaseMs = leaseTime.toMillis();
+        if (leaseMs <= 0) {
+            return null;
+        }
+        long renewIntervalMs = leaseMs >= 3000L
+                ? Math.max(1000L, leaseMs / 3L)
+                : Math.max(50L, leaseMs / 3L);
+        Duration maxRenewDuration = resolveMaxRenewDuration();
+        Instant lockStartTime = clock.instant();
+        AtomicReference<ScheduledFuture<?>> renewFutureRef = new AtomicReference<>();
+
+        Runnable renewTask = () -> {
+            if (lockFinished.get()) {
+                return;
+            }
+            if (maxRenewDuration != null && !maxRenewDuration.isZero() && !maxRenewDuration.isNegative()) {
+                Duration heldDuration = Duration.between(lockStartTime, clock.instant());
+                if (heldDuration.compareTo(maxRenewDuration) >= 0) {
+                    log.warn("Cluster lock auto-renew for job [{}] on node [{}] reached max-renew-duration [{}], stopping renew",
+                            jobName, nodeId, maxRenewDuration);
+                    ScheduledFuture<?> rf = renewFutureRef.get();
+                    if (rf != null) {
+                        rf.cancel(false);
+                    }
+                    return;
+                }
+            }
+            try {
+                boolean renewed = clusterLockProvider.renew(lockHandle, leaseTime);
+                if (!renewed) {
+                    handleRenewFailure(jobName, triggerType, traceId, renewFutureRef, lockRenewFailed, null,
+                            "Cluster lock auto-renew returned false for job [" + jobName + "] on node [" + nodeId + "]");
+                }
+            } catch (Throwable ex) {
+                handleRenewFailure(jobName, triggerType, traceId, renewFutureRef, lockRenewFailed, ex,
+                        "Cluster lock auto-renew threw exception for job [" + jobName + "] on node [" + nodeId + "]: " + ex.getMessage());
+            }
+        };
+
+        try {
+            ScheduledFuture<?> future = taskScheduler.scheduleWithFixedDelay(
+                    renewTask, Instant.now().plusMillis(renewIntervalMs), Duration.ofMillis(renewIntervalMs));
+            renewFutureRef.set(future);
+            return future;
+        } catch (Throwable ex) {
+            log.warn("Failed to schedule cluster lock auto-renew watchdog for job [{}]: {}", jobName, ex.getMessage());
+            return null;
+        }
+    }
+
+    private void handleRenewFailure(String jobName,
+                                    TriggerType triggerType,
+                                    String traceId,
+                                    AtomicReference<ScheduledFuture<?>> renewFutureRef,
+                                    AtomicBoolean lockRenewFailed,
+                                    Throwable cause,
+                                    String errorMsg) {
+        lockRenewFailed.set(true);
+        ScheduledFuture<?> rf = renewFutureRef.get();
+        if (rf != null) {
+            rf.cancel(false);
+        }
+        boolean interruptWorker = isInterruptOnRenewFailure();
+        log.error("{} (interruptOnRenewFailure={})", errorMsg, interruptWorker, cause);
+        publishEvent(new JobClusterLockRenewFailedEvent(this, jobName, triggerType, traceId, nodeId, cause, errorMsg));
+        if (interruptWorker) {
+            Thread worker = executingThread.get();
+            if (worker != null && worker.isAlive()) {
+                worker.interrupt();
+            }
+        }
+    }
+
+    private Duration resolveMaxRenewDuration() {
+        if (properties != null && properties.getClusterLock() != null) {
+            return properties.getClusterLock().getMaxRenewDuration();
+        }
+        return Duration.ofHours(2);
+    }
+
+    private boolean isInterruptOnRenewFailure() {
+        return properties != null
+                && properties.getClusterLock() != null
+                && properties.getClusterLock().isInterruptOnRenewFailure();
     }
 
     private Duration resolveClusterLockLeaseTime() {
@@ -530,6 +838,11 @@ public class ScheduledJobTask implements Runnable {
      * 实际调用处理器执行任务并计算统计指标（外层挂载三阶段拦截器，内层支持两级超时降级与信号量多租户并发遍历）
      */
     protected JobResult doExecute(TriggerType triggerType, Map<String, Object> params, String traceId) {
+        return doExecute(triggerType, params, traceId, true, null);
+    }
+
+    protected JobResult doExecute(TriggerType triggerType, Map<String, Object> params, String traceId,
+                                  boolean allowNestedWorker, AtomicBoolean lockRenewFailed) {
         Instant startTime = Instant.now();
         this.lastExecutionTime = startTime;
         this.lastTraceId = traceId;
@@ -538,7 +851,8 @@ public class ScheduledJobTask implements Runnable {
         JobContext outerContext = buildExecutionContext(triggerType, params, traceId, startTime, resolveInitialTenantId(params));
         List<LocalJobInterceptor> activeInterceptors = getEffectiveInterceptors();
         if (activeInterceptors.isEmpty()) {
-            return executeDispatchedBody(triggerType, params, traceId, startTime, outerContext).result();
+            return executeDispatchedBody(triggerType, params, traceId, startTime, outerContext,
+                    allowNestedWorker, lockRenewFailed).result();
         }
 
         int passedIndex = -1;
@@ -561,7 +875,7 @@ public class ScheduledJobTask implements Runnable {
                     this.lastResultMsg = rejectMsg;
                     log.error("LocalJobInterceptor [{}] preHandle failed for job [{}]: {}",
                             interceptor.getClass().getSimpleName(), jobName, preEx.getMessage(), preEx);
-                    saveExecutionRecord(traceId, triggerType, startTime, Instant.now(), duration, "DISCARDED",
+                    saveExecutionRecord(traceId, outerContext.getTenantId(), triggerType, startTime, Instant.now(), duration, "DISCARDED",
                             rejectMsg, preEx.getMessage(), getStackTraceString(preEx), 0, outerContext.getLogs());
                     publishEvent(new JobDiscardedEvent(this, jobName, triggerType, traceId,
                             DiscardReason.INTERCEPTOR_REJECTED, rejectMsg));
@@ -574,7 +888,7 @@ public class ScheduledJobTask implements Runnable {
                     this.lastDurationMs = duration;
                     this.lastStatus = "DISCARDED";
                     this.lastResultMsg = rejectMsg;
-                    saveExecutionRecord(traceId, triggerType, startTime, Instant.now(), duration, "DISCARDED",
+                    saveExecutionRecord(traceId, outerContext.getTenantId(), triggerType, startTime, Instant.now(), duration, "DISCARDED",
                             rejectMsg, null, null, 0, outerContext.getLogs());
                     publishEvent(new JobDiscardedEvent(this, jobName, triggerType, traceId,
                             DiscardReason.INTERCEPTOR_REJECTED, rejectMsg));
@@ -585,7 +899,8 @@ public class ScheduledJobTask implements Runnable {
             }
 
             // 2. 分派单次或全租户遍历执行（内部已完成状态记录与事件发布）
-            ExecutionOutcome outcome = executeDispatchedBody(triggerType, params, traceId, startTime, outerContext);
+            ExecutionOutcome outcome = executeDispatchedBody(triggerType, params, traceId, startTime, outerContext,
+                    allowNestedWorker, lockRenewFailed);
             finalResult = outcome.result();
             executionThrowable = outcome.exception();
 
@@ -614,21 +929,24 @@ public class ScheduledJobTask implements Runnable {
     }
 
     private ExecutionOutcome executeDispatchedBody(TriggerType triggerType, Map<String, Object> params, String traceId,
-                                                   Instant startTime, JobContext outerContext) {
+                                                   Instant startTime, JobContext outerContext,
+                                                   boolean allowNestedWorker, AtomicBoolean lockRenewFailed) {
         if (definition.getTenantMode() == JobTenantMode.ITERATE) {
-            return new ExecutionOutcome(doExecuteIterate(triggerType, params, traceId, startTime), null);
+            return new ExecutionOutcome(doExecuteIterate(triggerType, params, traceId, startTime, lockRenewFailed), null);
         }
-        return doExecuteSingle(triggerType, outerContext, startTime);
+        return doExecuteSingle(triggerType, outerContext, startTime, allowNestedWorker, lockRenewFailed);
     }
 
-    private ExecutionOutcome doExecuteSingle(TriggerType triggerType, JobContext context, Instant startTime) {
+    private ExecutionOutcome doExecuteSingle(TriggerType triggerType, JobContext context, Instant startTime,
+                                             boolean allowNestedWorker, AtomicBoolean lockRenewFailed) {
         String jobName = definition.getJobName();
         String traceId = context.getTraceId();
+        String tenantId = context.getTenantId();
         AtomicInteger retryCount = new AtomicInteger(0);
 
         try {
             log.debug("Executing job [{}] triggered by [{}] with traceId [{}]", jobName, triggerType, traceId);
-            Object result = executeWithRetryAndTimeout(context, retryCount, true);
+            Object result = executeWithRetryAndTimeout(context, retryCount, allowNestedWorker, lockRenewFailed);
 
             long duration = Duration.between(startTime, Instant.now()).toMillis();
             this.lastDurationMs = duration;
@@ -637,7 +955,7 @@ public class ScheduledJobTask implements Runnable {
                 this.lastStatus = "FAILED";
                 String resultMsg = extractResultMessage(jobResult);
                 this.lastResultMsg = resultMsg;
-                saveExecutionRecord(traceId, triggerType, startTime, Instant.now(), duration, "FAILED",
+                saveExecutionRecord(traceId, tenantId, triggerType, startTime, Instant.now(), duration, "FAILED",
                         resultMsg, jobResult.getMessage(), null, retryCount.get(), context.getLogs());
                 publishEvent(new JobFailedEvent(this, jobName, triggerType, traceId, duration, retryCount.get(), null, resultMsg));
                 return new ExecutionOutcome(jobResult, null);
@@ -646,7 +964,7 @@ public class ScheduledJobTask implements Runnable {
             this.lastStatus = "SUCCESS";
             String resultMsg = extractResultMessage(result);
             this.lastResultMsg = resultMsg;
-            saveExecutionRecord(traceId, triggerType, startTime, Instant.now(), duration, "SUCCESS",
+            saveExecutionRecord(traceId, tenantId, triggerType, startTime, Instant.now(), duration, "SUCCESS",
                     resultMsg, null, null, retryCount.get(), context.getLogs());
             publishEvent(new JobSuccessEvent(this, jobName, triggerType, traceId, duration, result));
             JobResult finalResult = (result instanceof JobResult jobResult) ? jobResult : JobResult.success(resultMsg, result);
@@ -658,7 +976,7 @@ public class ScheduledJobTask implements Runnable {
             JobResult jobResult = ex.getResult();
             String resultMsg = extractResultMessage(jobResult);
             this.lastResultMsg = resultMsg;
-            saveExecutionRecord(traceId, triggerType, startTime, Instant.now(), duration, "FAILED",
+            saveExecutionRecord(traceId, tenantId, triggerType, startTime, Instant.now(), duration, "FAILED",
                     resultMsg, jobResult.getMessage(), null, retryCount.get(), context.getLogs());
             publishEvent(new JobFailedEvent(this, jobName, triggerType, traceId, duration, retryCount.get(), null, resultMsg));
             return new ExecutionOutcome(jobResult, null);
@@ -677,13 +995,13 @@ public class ScheduledJobTask implements Runnable {
                     String fallbackSummary = extractResultMessage(fallbackResult);
                     context.log("Timeout fallback executed: " + fallbackSummary);
                     this.lastResultMsg = fallbackSummary;
-                    saveExecutionRecord(traceId, triggerType, startTime, Instant.now(), duration, "TIMEOUT",
+                    saveExecutionRecord(traceId, tenantId, triggerType, startTime, Instant.now(), duration, "TIMEOUT",
                             fallbackSummary, ex.getMessage(), getStackTraceString(ex), retryCount.get(), context.getLogs());
                     return new ExecutionOutcome(fallbackResult, null);
                 }
             } catch (Throwable fallbackEx) {
                 if (fallbackEx == ex) {
-                    saveExecutionRecord(traceId, triggerType, startTime, Instant.now(), duration, "TIMEOUT",
+                    saveExecutionRecord(traceId, tenantId, triggerType, startTime, Instant.now(), duration, "TIMEOUT",
                             ex.getMessage(), ex.getMessage(), getStackTraceString(ex),
                             retryCount.get(), context.getLogs());
                     throw ex;
@@ -695,13 +1013,13 @@ public class ScheduledJobTask implements Runnable {
                 wrappedFallbackEx.addSuppressed(ex);
                 context.log("Timeout fallback execution failed: " + fallbackEx.getMessage());
                 this.lastResultMsg = ex.getMessage() + " (fallback failed: " + fallbackEx.getMessage() + ")";
-                saveExecutionRecord(traceId, triggerType, startTime, Instant.now(), duration, "TIMEOUT",
+                saveExecutionRecord(traceId, tenantId, triggerType, startTime, Instant.now(), duration, "TIMEOUT",
                         this.lastResultMsg, this.lastResultMsg, getStackTraceString(wrappedFallbackEx),
                         retryCount.get(), context.getLogs());
                 throw wrappedFallbackEx;
             }
 
-            saveExecutionRecord(traceId, triggerType, startTime, Instant.now(), duration, "TIMEOUT",
+            saveExecutionRecord(traceId, tenantId, triggerType, startTime, Instant.now(), duration, "TIMEOUT",
                     ex.getMessage(), ex.getMessage(), getStackTraceString(ex), retryCount.get(), context.getLogs());
             throw ex;
         } catch (Throwable ex) {
@@ -710,7 +1028,7 @@ public class ScheduledJobTask implements Runnable {
             this.lastStatus = "FAILED";
             this.lastResultMsg = ex.getMessage();
             log.error("Execution failed for job [{}] with exception: {}", jobName, ex.getMessage(), ex);
-            saveExecutionRecord(traceId, triggerType, startTime, Instant.now(), duration, "FAILED",
+            saveExecutionRecord(traceId, tenantId, triggerType, startTime, Instant.now(), duration, "FAILED",
                     ex.getMessage(), ex.getMessage(), getStackTraceString(ex), retryCount.get(), context.getLogs());
             publishEvent(new JobFailedEvent(this, jobName, triggerType, traceId, duration, retryCount.get(), ex, ex.getMessage()));
             return new ExecutionOutcome(JobResult.failure(ex.getMessage()), ex);
@@ -730,7 +1048,8 @@ public class ScheduledJobTask implements Runnable {
         }
     }
 
-    private JobResult doExecuteIterate(TriggerType triggerType, Map<String, Object> params, String traceId, Instant startTime) {
+    private JobResult doExecuteIterate(TriggerType triggerType, Map<String, Object> params, String traceId,
+                                       Instant startTime, AtomicBoolean lockRenewFailed) {
         String jobName = definition.getJobName();
         TenantProvider provider = this.tenantProvider != null ? this.tenantProvider : new DefaultTenantProvider();
         List<String> rawTenantIds = provider.getTenantIds();
@@ -749,7 +1068,7 @@ public class ScheduledJobTask implements Runnable {
             this.lastDurationMs = duration;
             this.lastStatus = "SUCCESS";
             this.lastResultMsg = msg;
-            saveExecutionRecord(traceId, triggerType, startTime, Instant.now(), duration, "SUCCESS",
+            saveExecutionRecord(traceId, null, triggerType, startTime, Instant.now(), duration, "SUCCESS",
                     msg, null, null, 0, Collections.emptyList());
             publishEvent(new JobSuccessEvent(this, jobName, triggerType, traceId, duration, msg));
             return JobResult.success(msg);
@@ -760,10 +1079,15 @@ public class ScheduledJobTask implements Runnable {
         TenantIterationStats stats = new TenantIterationStats();
 
         if (concurrency > 1 && workerExecutor != null) {
-            doExecuteIterateParallel(tenantIds, concurrency, triggerType, params, traceId, stats);
+            doExecuteIterateParallel(tenantIds, concurrency, triggerType, params, traceId, stats, lockRenewFailed);
         } else {
             for (String tenantId : tenantIds) {
-                executeForSingleTenant(tenantId, triggerType, params, traceId, true, stats);
+                if (lockRenewFailed != null && lockRenewFailed.get() && isInterruptOnRenewFailure()) {
+                    stats.failureCount.incrementAndGet();
+                    stats.errorMessages.add("租户 [" + tenantId + "] 因集群锁续期失败停止调度");
+                    continue;
+                }
+                executeForSingleTenant(tenantId, triggerType, params, traceId, true, stats, lockRenewFailed);
             }
         }
 
@@ -780,7 +1104,7 @@ public class ScheduledJobTask implements Runnable {
         this.lastResultMsg = summary;
 
         List<String> logs = new ArrayList<>(stats.aggregatedLogs);
-        saveExecutionRecord(traceId, triggerType, startTime, Instant.now(), duration, this.lastStatus,
+        saveExecutionRecord(traceId, null, triggerType, startTime, Instant.now(), duration, this.lastStatus,
                 summary, allSuccess ? null : summary, null, stats.totalRetryCount.get(), logs);
 
         if (allSuccess) {
@@ -793,7 +1117,8 @@ public class ScheduledJobTask implements Runnable {
     }
 
     private void doExecuteIterateParallel(List<String> tenantIds, int concurrency, TriggerType triggerType,
-                                          Map<String, Object> params, String traceId, TenantIterationStats stats) {
+                                          Map<String, Object> params, String traceId, TenantIterationStats stats,
+                                          AtomicBoolean lockRenewFailed) {
         Semaphore semaphore = new Semaphore(concurrency);
         List<CompletableFuture<Void>> futures = new ArrayList<>(tenantIds.size());
 
@@ -814,7 +1139,7 @@ public class ScheduledJobTask implements Runnable {
             // 外层已由当前并发分发投入受管 Worker 池执行；超时通过独立调度器延时中断当前 Worker 线程实现，彻底杜绝同池嵌套饥饿死锁
             Runnable rawTenantTask = () -> {
                 try {
-                    executeForSingleTenant(tenantId, triggerType, params, traceId, false, stats);
+                    executeForSingleTenant(tenantId, triggerType, params, traceId, false, stats, lockRenewFailed);
                 } finally {
                     semaphore.release();
                 }
@@ -838,7 +1163,8 @@ public class ScheduledJobTask implements Runnable {
     }
 
     private void executeForSingleTenant(String tenantId, TriggerType triggerType, Map<String, Object> params,
-                                        String traceId, boolean allowNestedWorker, TenantIterationStats stats) {
+                                        String traceId, boolean allowNestedWorker, TenantIterationStats stats,
+                                        AtomicBoolean lockRenewFailed) {
         String jobName = definition.getJobName();
         TenantContextHolder.TenantSnapshot tenantSnapshot = TenantContextHolder.capturePrevious();
         try {
@@ -846,7 +1172,7 @@ public class ScheduledJobTask implements Runnable {
             JobContext tenantContext = buildExecutionContext(triggerType, params, traceId, Instant.now(), tenantId);
             tenantContext.log("Starting execution for tenant [" + tenantId + "]");
             AtomicInteger retryCount = new AtomicInteger(0);
-            Object result = executeWithRetryAndTimeout(tenantContext, retryCount, allowNestedWorker);
+            Object result = executeWithRetryAndTimeout(tenantContext, retryCount, allowNestedWorker, lockRenewFailed);
             stats.totalRetryCount.addAndGet(retryCount.get());
             stats.aggregatedLogs.addAll(tenantContext.getLogs());
 
@@ -915,7 +1241,16 @@ public class ScheduledJobTask implements Runnable {
         private final Queue<String> aggregatedLogs = new ConcurrentLinkedQueue<>();
     }
 
-    private Object executeWithRetryAndTimeout(JobContext context, AtomicInteger retryCount, boolean allowNestedWorker) {
+    private String resolveRecordTenantId(Map<String, Object> params) {
+        if (definition.getTenantMode() == JobTenantMode.IGNORE || definition.getTenantMode() == JobTenantMode.ITERATE) {
+            return null;
+        }
+        String current = TenantContextHolder.getTenantId();
+        return (current != null && !current.isBlank()) ? current : null;
+    }
+
+    private Object executeWithRetryAndTimeout(JobContext context, AtomicInteger retryCount,
+                                             boolean allowNestedWorker, AtomicBoolean lockRenewFailed) {
         int maxRetries = definition.getMaxRetries();
         Duration retryInterval = definition.getRetryInterval() != null ? definition.getRetryInterval() : Duration.ofSeconds(1);
         String jobName = definition.getJobName();
@@ -939,7 +1274,12 @@ public class ScheduledJobTask implements Runnable {
                     .delay(retryInterval)
                     .multiplier(2.0)
                     .maxDelay(Duration.ofSeconds(60))
-                    .retryPredicate(error -> (error instanceof JobTimeoutException) || !(error instanceof BusinessException))
+                    .retryPredicate(error -> {
+                        if (lockRenewFailed != null && lockRenewFailed.get()) {
+                            return false;
+                        }
+                        return (error instanceof JobTimeoutException) || !(error instanceof BusinessException);
+                    })
                     .onRetry((attempt, error) -> {
                         retryCount.incrementAndGet();
                         log.warn("Job [{}] execution attempt [{}] failed ({}), retrying with exponential backoff...",
@@ -1133,11 +1473,13 @@ public class ScheduledJobTask implements Runnable {
                 .fixedRate(definition.getFixedRate())
                 .fixedDelay(definition.getFixedDelay())
                 .initialDelay(definition.getInitialDelay())
+                .zone(resolveEffectiveZoneId().getId())
                 .strategy(definition.getStrategy())
                 .timeout(definition.getTimeout())
                 .maxRetries(definition.getMaxRetries())
                 .clusterLock(definition.isClusterLock())
                 .clusterLockMinHoldTime(definition.getClusterLockMinHoldTime())
+                .clusterLockAutoRenew(resolveEffectiveClusterLockAutoRenew())
                 .fallbackMethod(definition.getFallbackMethod())
                 .tenantConcurrency(resolveTenantConcurrency())
                 .description(definition.getDescription())
@@ -1162,7 +1504,7 @@ public class ScheduledJobTask implements Runnable {
             try {
                 if (definition.getCron() != null && !definition.getCron().isBlank()) {
                     CronExpression cronExpression = CronExpression.parse(definition.getCron().trim());
-                    ZonedDateTime next = cronExpression.next(ZonedDateTime.ofInstant(now, ZoneId.systemDefault()));
+                    ZonedDateTime next = cronExpression.next(ZonedDateTime.ofInstant(now, resolveEffectiveZoneId()));
                     return next != null ? next.toInstant() : null;
                 }
             } catch (Exception ex) {
@@ -1204,11 +1546,20 @@ public class ScheduledJobTask implements Runnable {
      * 根据任务定义构建对应的 Trigger
      */
     public static Trigger buildTrigger(JobDefinition definition) {
+        return buildTrigger(definition, null);
+    }
+
+    /**
+     * 根据任务定义与可选全局默认时区构建对应的 Trigger
+     */
+    public static Trigger buildTrigger(JobDefinition definition, ZoneId fallbackZone) {
         if (TriggerType.MANUAL.equals(definition.getTriggerType())) {
             return null;
         }
         if (definition.getCron() != null && !definition.getCron().isBlank()) {
-            return new CronTrigger(definition.getCron());
+            ZoneId effectiveZone = JobIdentitySupport.resolveZoneId(
+                    definition.getZone(), fallbackZone != null ? fallbackZone.getId() : null);
+            return new CronTrigger(definition.getCron().trim(), effectiveZone);
         }
         if (definition.getFixedRate() != null) {
             PeriodicTrigger periodicTrigger = new PeriodicTrigger(definition.getFixedRate());
@@ -1239,7 +1590,7 @@ public class ScheduledJobTask implements Runnable {
         }
     }
 
-    private void saveExecutionRecord(String traceId, TriggerType triggerType, Instant fireTime, Instant finishTime,
+    private void saveExecutionRecord(String traceId, String tenantId, TriggerType triggerType, Instant fireTime, Instant finishTime,
                                      Long durationMs, String status, String resultMsg, String errorMsg,
                                      String errorStack, int retryCount, List<String> logs) {
         if (logStorageProvider == null) {
@@ -1250,6 +1601,8 @@ public class ScheduledJobTask implements Runnable {
                     .id(IdUtil.fastSimpleUUID())
                     .jobName(definition.getJobName())
                     .traceId(traceId)
+                    .nodeId(nodeId)
+                    .tenantId(tenantId)
                     .triggerType(triggerType)
                     .fireTime(fireTime)
                     .finishTime(finishTime)
@@ -1290,6 +1643,39 @@ public class ScheduledJobTask implements Runnable {
                 return;
             }
         }
+    }
+
+    private ZoneId resolveEffectiveZoneId() {
+        return JobIdentitySupport.resolveZoneId(
+                definition.getZone(), properties != null ? properties.getZone() : null);
+    }
+
+    private boolean resolveEffectiveClusterLockAutoRenew() {
+        if (definition.hasExplicitClusterLockAutoRenew()) {
+            return definition.isClusterLockAutoRenew();
+        }
+        if (properties != null && properties.getClusterLock() != null) {
+            return properties.getClusterLock().isAutoRenew();
+        }
+        return true;
+    }
+
+    private Map<String, Object> resolveEffectiveParams(Map<String, Object> runtimeParams) {
+        Map<String, Object> defaults = definition.getDefaultParams();
+        boolean hasDefaults = defaults != null && !defaults.isEmpty();
+        boolean hasRuntime = runtimeParams != null && !runtimeParams.isEmpty();
+        if (!hasDefaults && !hasRuntime) {
+            return Collections.emptyMap();
+        }
+        if (!hasDefaults) {
+            return Collections.unmodifiableMap(new LinkedHashMap<>(runtimeParams));
+        }
+        if (!hasRuntime) {
+            return Collections.unmodifiableMap(new LinkedHashMap<>(defaults));
+        }
+        Map<String, Object> merged = new LinkedHashMap<>(defaults);
+        merged.putAll(runtimeParams);
+        return Collections.unmodifiableMap(merged);
     }
 
     private Duration resolveLogCleanupInterval() {

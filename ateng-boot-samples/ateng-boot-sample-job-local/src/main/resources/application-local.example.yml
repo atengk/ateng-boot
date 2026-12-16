@@ -18,15 +18,25 @@ ateng:
   boot:
     job:
       local:
+        node-id: "SAMPLE_NODE_01"
+        zone: "Asia/Shanghai"
         cluster-lock:
-          type: REDIS # 显式声明使用 Redis 轻量集群互斥锁 (RedisJobClusterLockProvider)
+          type: REDIS # 显式声明使用 Redis 轻量集群互斥锁（无 Redis 双活可改设为 JDBC 并配置 datasource）
           key-prefix: "ateng:job:lock:"
           default-lease-time: 5m
           default-min-hold-time: 0s
           failure-policy: FAIL_CLOSED
+          auto-renew: true
+          max-renew-duration: 2h
+          # jdbc:
+          #   table-name: ateng_job_lock
+          #   auto-create-table: false
         cluster-sync:
           enabled: true # 开启轻量 Redis Pub/Sub 集群动态同步
           type: REDIS   # 强制校验 Redis 基础设施就绪，缺失则启动期 Fail-Fast
           topic: "ateng:job:local:sync"
-          node-id: "SAMPLE_NODE_01"
           verify-from-repository: true
+        alert:
+          anti-storm:
+            store-type: REDIS
+            key-prefix: "ateng:job:alert:"

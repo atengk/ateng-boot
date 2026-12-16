@@ -9,6 +9,9 @@ import lombok.Setter;
 import lombok.ToString;
 
 import java.time.Duration;
+import java.util.Collections;
+import java.util.LinkedHashMap;
+import java.util.Map;
 
 /**
  * 任务静态与在线可调元数据定义对象
@@ -142,6 +145,23 @@ public class JobDefinition {
      */
     private JobStatus status;
 
+    /**
+     * 任务显式调度时区标识（如 Asia/Shanghai，内部可空表示沿用全局或系统默认时区）
+     */
+    @Getter
+    @Setter
+    private String zone;
+
+    /**
+     * 集群互斥锁看门狗自动续期开关（内部可空以区分未显式赋值，getter 缺省返回 true）
+     */
+    private Boolean clusterLockAutoRenew;
+
+    /**
+     * 静态配置的默认入参字典（内部可空以区分未显式赋值，执行时与运行期传入参数浅合并）
+     */
+    private Map<String, Object> defaultParams;
+
     public JobDefinition() {
     }
 
@@ -235,6 +255,42 @@ public class JobDefinition {
         return status != null;
     }
 
+    public boolean hasExplicitZone() {
+        return zone != null && !zone.isBlank();
+    }
+
+    public Boolean getClusterLockAutoRenew() {
+        return clusterLockAutoRenew;
+    }
+
+    public boolean isClusterLockAutoRenew() {
+        return clusterLockAutoRenew == null || clusterLockAutoRenew;
+    }
+
+    public void setClusterLockAutoRenew(Boolean clusterLockAutoRenew) {
+        this.clusterLockAutoRenew = clusterLockAutoRenew;
+    }
+
+    public boolean hasExplicitClusterLockAutoRenew() {
+        return clusterLockAutoRenew != null;
+    }
+
+    public Map<String, Object> getDefaultParams() {
+        return defaultParams != null ? defaultParams : Collections.emptyMap();
+    }
+
+    public void setDefaultParams(Map<String, Object> defaultParams) {
+        if (defaultParams == null) {
+            this.defaultParams = null;
+        } else {
+            this.defaultParams = Collections.unmodifiableMap(new LinkedHashMap<>(defaultParams));
+        }
+    }
+
+    public boolean hasExplicitDefaultParams() {
+        return defaultParams != null;
+    }
+
     /**
      * 创建当前任务定义的独立浅拷贝（保留所有显式赋值状态）
      *
@@ -261,6 +317,11 @@ public class JobDefinition {
         copy.tenantConcurrency = this.tenantConcurrency;
         copy.tenantMode = this.tenantMode;
         copy.status = this.status;
+        copy.zone = this.zone;
+        copy.clusterLockAutoRenew = this.clusterLockAutoRenew;
+        copy.defaultParams = this.defaultParams != null
+                ? Collections.unmodifiableMap(new LinkedHashMap<>(this.defaultParams))
+                : null;
         return copy;
     }
 
@@ -367,6 +428,21 @@ public class JobDefinition {
 
         public JobDefinitionBuilder status(JobStatus status) {
             instance.setStatus(status);
+            return this;
+        }
+
+        public JobDefinitionBuilder zone(String zone) {
+            instance.setZone(zone);
+            return this;
+        }
+
+        public JobDefinitionBuilder clusterLockAutoRenew(Boolean clusterLockAutoRenew) {
+            instance.setClusterLockAutoRenew(clusterLockAutoRenew);
+            return this;
+        }
+
+        public JobDefinitionBuilder defaultParams(Map<String, Object> defaultParams) {
+            instance.setDefaultParams(defaultParams);
             return this;
         }
 

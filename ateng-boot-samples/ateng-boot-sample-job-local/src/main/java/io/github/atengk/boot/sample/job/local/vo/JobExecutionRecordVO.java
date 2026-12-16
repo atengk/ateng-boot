@@ -39,6 +39,16 @@ public class JobExecutionRecordVO implements Serializable {
     private String traceId;
 
     /**
+     * 执行该轮次的实例节点标识
+     */
+    private String nodeId;
+
+    /**
+     * 本次执行的租户标识
+     */
+    private String tenantId;
+
+    /**
      * 触发类型描述
      */
     private String triggerType;
@@ -97,6 +107,8 @@ public class JobExecutionRecordVO implements Serializable {
                 .id(record.getId())
                 .jobName(record.getJobName())
                 .traceId(record.getTraceId())
+                .nodeId(record.getNodeId())
+                .tenantId(record.getTenantId())
                 .triggerType(record.getTriggerType() != null ? record.getTriggerType().name() : null)
                 .fireTime(record.getFireTime())
                 .finishTime(record.getFinishTime())

@@ -24,6 +24,7 @@ ateng:
     job:
       local:
         enabled: true
+        zone: "Asia/Shanghai"
         pool-size: 5
         in-memory-log-capacity: 50
         max-log-line-length: 2000
@@ -32,9 +33,16 @@ ateng:
         persist-cluster-locked-log: false
         allow-context-override-from-params: false
         shutdown-await-termination-period: 30s
+        worker:
+          mode: AUTO
+          core-pool-size: 4
+          max-pool-size: 8
+          queue-capacity: 200
         cluster-lock:
           type: LOCAL # 默认使用本地单机内存锁保底，CI 与离线模式 100% 自洽
           failure-policy: FAIL_CLOSED
+          auto-renew: true
+          max-renew-duration: 2h
         cluster-sync:
           enabled: false # 默认显式关闭，离线模式装配 Noop 零外部连接；需跨实例实时同步时开启 Redis Pub/Sub
           type: AUTO
@@ -45,6 +53,13 @@ ateng:
         alert:
           enabled: true
           channel: ops-robot
+          anti-storm:
+            store-type: AUTO
+        jobs:
+          manualOrderBackfillJob:
+            params:
+              batchSize: 200
+              source: "sample-yaml"
 
 logging:
   level:

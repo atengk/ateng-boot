@@ -69,4 +69,16 @@ public interface JobClusterLockProvider {
     default boolean isLocked(String jobName) {
         return false;
     }
+
+    /**
+     * 获取当前集群锁驱动提供者标准名称（如 LOCAL / REDIS / JDBC / CUSTOM）
+     * <p>
+     * 供运行时自省视图及上游管控系统无反射、无硬编码类名识别底层锁驱动类型。
+     * </p>
+     *
+     * @return 驱动提供者名称
+     */
+    default String getProviderName() {
+        return "CUSTOM";
+    }
 }

@@ -35,4 +35,9 @@ public class CronPreviewRequest implements Serializable {
     @Max(value = 50, message = "预演数量最多为 50 次")
     @Builder.Default
     private int count = 5;
+
+    /**
+     * 可选目标时区标识（如 Asia/Shanghai、America/New_York，为空时使用引擎默认时区）
+     */
+    private String zone;
 }

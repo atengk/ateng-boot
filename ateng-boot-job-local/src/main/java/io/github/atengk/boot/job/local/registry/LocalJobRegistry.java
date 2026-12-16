@@ -12,6 +12,7 @@ import io.github.atengk.boot.job.local.model.JobDefinition;
 import io.github.atengk.boot.job.local.model.JobExecutionRecord;
 import io.github.atengk.boot.job.local.model.JobInfo;
 import io.github.atengk.boot.job.local.model.JobResult;
+import io.github.atengk.boot.job.local.model.LocalJobRuntimeInfo;
 import io.github.atengk.boot.job.local.properties.JobLocalProperties;
 import io.github.atengk.boot.job.local.storage.InMemoryJobMetadataRepository;
 import io.github.atengk.boot.job.local.storage.JobLogStorageProvider;
@@ -23,6 +24,7 @@ import io.github.atengk.boot.job.local.sync.LocalJobSyncMessage;
 import io.github.atengk.boot.job.local.sync.NoopLocalJobClusterSyncProvider;
 import io.github.atengk.boot.job.local.tenant.DefaultTenantProvider;
 import io.github.atengk.boot.job.local.tenant.TenantProvider;
+import io.github.atengk.boot.job.local.util.JobIdentitySupport;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.DisposableBean;
@@ -37,12 +39,16 @@ import org.springframework.scheduling.support.CronTrigger;
 import org.springframework.scheduling.support.PeriodicTrigger;
 import org.springframework.util.Assert;
 
+import java.time.Clock;
 import java.time.Duration;
+import java.time.Instant;
+import java.time.ZoneId;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.ScheduledFuture;
@@ -84,6 +90,9 @@ public class LocalJobRegistry implements DisposableBean, ApplicationEventPublish
     private final Supplier<LocalJobTimeoutFallbackHandler> timeoutFallbackHandlerProvider;
     private final LocalJobClusterSyncProvider clusterSyncProvider;
     private final Supplier<LocalJobDynamicReloadHandler> dynamicReloadHandlerProvider;
+    private final String effectiveNamespace;
+    private final String effectiveNodeId;
+    private final String workerMode;
     private final AtomicReference<List<LocalJobInterceptor>> resolvedInterceptors = new AtomicReference<>();
     private final AtomicReference<Optional<LocalJobTimeoutFallbackHandler>> resolvedFallbackHandler = new AtomicReference<>();
     private final AtomicReference<Optional<LocalJobDynamicReloadHandler>> resolvedDynamicReloadHandler = new AtomicReference<>();
@@ -168,6 +177,25 @@ public class LocalJobRegistry implements DisposableBean, ApplicationEventPublish
                             Supplier<LocalJobTimeoutFallbackHandler> timeoutFallbackHandlerProvider,
                             LocalJobClusterSyncProvider clusterSyncProvider,
                             Supplier<LocalJobDynamicReloadHandler> dynamicReloadHandlerProvider) {
+        this(taskScheduler, workerExecutor, metadataRepository, logStorageProvider, clusterLockProvider,
+                properties, tenantProvider, interceptorsProvider, timeoutFallbackHandlerProvider,
+                clusterSyncProvider, dynamicReloadHandlerProvider, null, null, null);
+    }
+
+    public LocalJobRegistry(ThreadPoolTaskScheduler taskScheduler,
+                            AsyncTaskExecutor workerExecutor,
+                            JobMetadataRepository metadataRepository,
+                            JobLogStorageProvider logStorageProvider,
+                            JobClusterLockProvider clusterLockProvider,
+                            JobLocalProperties properties,
+                            TenantProvider tenantProvider,
+                            Supplier<List<LocalJobInterceptor>> interceptorsProvider,
+                            Supplier<LocalJobTimeoutFallbackHandler> timeoutFallbackHandlerProvider,
+                            LocalJobClusterSyncProvider clusterSyncProvider,
+                            Supplier<LocalJobDynamicReloadHandler> dynamicReloadHandlerProvider,
+                            String effectiveNamespace,
+                            String effectiveNodeId,
+                            String workerMode) {
         this.taskScheduler = taskScheduler;
         this.workerExecutor = workerExecutor;
         this.metadataRepository = metadataRepository;
@@ -181,7 +209,37 @@ public class LocalJobRegistry implements DisposableBean, ApplicationEventPublish
                 ? clusterSyncProvider
                 : new NoopLocalJobClusterSyncProvider();
         this.dynamicReloadHandlerProvider = dynamicReloadHandlerProvider;
+        this.effectiveNamespace = effectiveNamespace != null
+                ? effectiveNamespace.trim()
+                : JobIdentitySupport.resolveNamespace(properties, null);
+        this.effectiveNodeId = (effectiveNodeId != null && !effectiveNodeId.isBlank())
+                ? effectiveNodeId.trim()
+                : resolveDefaultNodeId(properties, this.clusterSyncProvider);
+        if (workerMode != null && !workerMode.isBlank()) {
+            this.workerMode = workerMode.trim();
+        } else if (properties != null && properties.getWorker() != null && properties.getWorker().getMode() != null) {
+            this.workerMode = properties.getWorker().getMode().name();
+        } else {
+            this.workerMode = "AUTO";
+        }
         this.clusterSyncProvider.subscribe(this::handleSyncMessage);
+    }
+
+    private static String resolveDefaultNodeId(JobLocalProperties properties, LocalJobClusterSyncProvider syncProvider) {
+        if (properties != null) {
+            if (properties.getNodeId() != null && !properties.getNodeId().isBlank()) {
+                return properties.getNodeId().trim();
+            }
+            if (properties.getClusterSync() != null
+                    && properties.getClusterSync().getNodeId() != null
+                    && !properties.getClusterSync().getNodeId().isBlank()) {
+                return properties.getClusterSync().getNodeId().trim();
+            }
+        }
+        if (syncProvider != null && syncProvider.getNodeId() != null && !syncProvider.getNodeId().isBlank()) {
+            return syncProvider.getNodeId().trim();
+        }
+        return JobIdentitySupport.resolveNodeId(properties);
     }
 
     private static ReentrantLock[] createJobLockStripes() {
@@ -278,7 +336,10 @@ public class LocalJobRegistry implements DisposableBean, ApplicationEventPublish
                 throw new IllegalArgumentException("Duplicate job registration detected for job name: " + jobName);
             }
 
-            // 1. preferDatabaseConfig 状态仲裁：若持久层已存在该任务配置，全量合并持久化调优配置并禁止反向覆盖仓储
+            // 1. YAML 任务级外部化覆写（仅作用于本次注册，优先级低于数据库持久化配置）
+            applyYamlOverride(definition, properties);
+
+            // 2. preferDatabaseConfig 状态仲裁：若持久层已存在该任务配置，全量合并持久化调优配置并禁止反向覆盖仓储
             boolean loadedFromRepository = false;
             if (metadataRepository != null && (properties == null || properties.isPreferDatabaseConfig())) {
                 Optional<JobDefinition> persistedOpt = metadataRepository.findByJobName(jobName);
@@ -288,14 +349,15 @@ public class LocalJobRegistry implements DisposableBean, ApplicationEventPublish
                 }
             }
 
-            // 2. 持久化存储元数据：仅在仓储无记录或关闭 preferDatabaseConfig 时写入
+            // 3. 持久化存储元数据：仅在仓储无记录或关闭 preferDatabaseConfig 时写入
             if (metadataRepository != null && !loadedFromRepository) {
                 metadataRepository.save(definition);
             }
 
             ScheduledJobTask task = new ScheduledJobTask(definition, handler, taskScheduler, workerExecutor,
                     logStorageProvider, clusterLockProvider, eventPublisher, tenantProvider, properties,
-                    this::resolveInterceptors, this::resolveTimeoutFallbackHandler, lastLogCleanupEpochMs);
+                    this::resolveInterceptors, this::resolveTimeoutFallbackHandler, lastLogCleanupEpochMs,
+                    effectiveNodeId, Clock.systemUTC());
             ScheduledJobTask existing = taskMap.putIfAbsent(jobName, task);
             if (existing != null) {
                 throw new IllegalArgumentException("Duplicate job registration detected for job name: " + jobName);
@@ -402,6 +464,82 @@ public class LocalJobRegistry implements DisposableBean, ApplicationEventPublish
         if (persisted.hasExplicitTenantMode()) {
             target.setTenantMode(persisted.getTenantMode());
         }
+        if (persisted.hasExplicitZone()) {
+            target.setZone(JobIdentitySupport.normalizeAndValidateZone(persisted.getZone()));
+        }
+        if (persisted.hasExplicitClusterLockAutoRenew()) {
+            target.setClusterLockAutoRenew(persisted.isClusterLockAutoRenew());
+        }
+        if (persisted.hasExplicitDefaultParams()) {
+            target.setDefaultParams(persisted.getDefaultParams());
+        }
+    }
+
+    /**
+     * 应用配置文件 {@code ateng.boot.job.local.jobs.<jobName>.*} 轻量覆写配置
+     */
+    static void applyYamlOverride(JobDefinition target, JobLocalProperties properties) {
+        if (target == null || properties == null || properties.getJobs() == null || properties.getJobs().isEmpty()) {
+            return;
+        }
+        JobLocalProperties.JobOverrideProperties override = properties.getJobs().get(target.getJobName());
+        if (override == null) {
+            return;
+        }
+        if (override.getEnabled() != null) {
+            boolean enabled = override.getEnabled();
+            target.setEnabled(enabled);
+            target.setStatus(enabled ? JobStatus.RUNNING : JobStatus.PAUSED);
+        }
+        if (override.getCron() != null && !override.getCron().isBlank()) {
+            target.setTriggerType(TriggerType.CRON);
+            target.setCron(override.getCron().trim());
+            target.setFixedRate(null);
+            target.setFixedDelay(null);
+        } else if (override.getFixedRate() != null) {
+            target.setTriggerType(TriggerType.FIXED_RATE);
+            target.setFixedRate(override.getFixedRate());
+            target.setCron(null);
+            target.setFixedDelay(null);
+        } else if (override.getFixedDelay() != null) {
+            target.setTriggerType(TriggerType.FIXED_DELAY);
+            target.setFixedDelay(override.getFixedDelay());
+            target.setCron(null);
+            target.setFixedRate(null);
+        }
+        if (override.getInitialDelay() != null) {
+            target.setInitialDelay(override.getInitialDelay());
+        }
+        if (override.getZone() != null && !override.getZone().isBlank()) {
+            target.setZone(JobIdentitySupport.normalizeAndValidateZone(override.getZone()));
+        }
+        if (override.getStrategy() != null) {
+            target.setStrategy(override.getStrategy());
+        }
+        if (override.getTimeout() != null) {
+            target.setTimeout(override.getTimeout());
+        }
+        if (override.getMaxRetries() != null) {
+            target.setMaxRetries(override.getMaxRetries());
+        }
+        if (override.getRetryInterval() != null) {
+            target.setRetryInterval(override.getRetryInterval());
+        }
+        if (override.getClusterLock() != null) {
+            target.setClusterLock(override.getClusterLock());
+        }
+        if (override.getClusterLockLeaseTime() != null) {
+            target.setClusterLockLeaseTime(override.getClusterLockLeaseTime());
+        }
+        if (override.getClusterLockMinHoldTime() != null) {
+            target.setClusterLockMinHoldTime(override.getClusterLockMinHoldTime());
+        }
+        if (override.getClusterLockAutoRenew() != null) {
+            target.setClusterLockAutoRenew(override.getClusterLockAutoRenew());
+        }
+        if (override.getParams() != null) {
+            target.setDefaultParams(override.getParams());
+        }
     }
 
     private static TriggerType inferPersistedTriggerType(JobDefinition persisted) {
@@ -483,23 +621,71 @@ public class LocalJobRegistry implements DisposableBean, ApplicationEventPublish
     }
 
     /**
-     * 将任务调度到底层线程调度器
+     * 将任务调度到底层线程调度器（FIXED_DELAY 在配备受管 Worker 池时采用异步完成回调预约，彻底消除调度池阻塞）
      */
     protected void scheduleTask(ScheduledJobTask task) {
         cancelSchedule(task);
         Trigger trigger = task.getTrigger();
-        if (trigger != null && taskScheduler != null) {
-            ScheduledFuture<?> future = taskScheduler.schedule(task, trigger);
+        if (trigger == null || taskScheduler == null) {
+            return;
+        }
+        JobDefinition def = task.getDefinition();
+        if (workerExecutor != null
+                && TriggerType.FIXED_DELAY.equals(def.getTriggerType())
+                && def.getFixedDelay() != null
+                && !def.getFixedDelay().isZero()
+                && !def.getFixedDelay().isNegative()) {
+            long generation = task.nextScheduleGeneration();
+            Duration initialDelay = def.getInitialDelay();
+            Instant firstFire = (initialDelay != null && !initialDelay.isZero() && !initialDelay.isNegative())
+                    ? Instant.now().plus(initialDelay)
+                    : Instant.now();
+            ScheduledFuture<?> future = taskScheduler.schedule(
+                    () -> task.runFixedDelayCycle(generation, () -> rescheduleFixedDelayIfActive(task, generation)),
+                    firstFire
+            );
             task.setScheduledFuture(future);
             task.setStatus(JobStatus.RUNNING);
-            log.debug("Scheduled job [{}] onto task scheduler", task.getDefinition().getJobName());
+            log.debug("Scheduled non-blocking FIXED_DELAY job [{}] onto task scheduler (gen={})",
+                    def.getJobName(), generation);
+            return;
         }
+        ScheduledFuture<?> future = taskScheduler.schedule(task, trigger);
+        task.setScheduledFuture(future);
+        task.setStatus(JobStatus.RUNNING);
+        log.debug("Scheduled job [{}] onto task scheduler", def.getJobName());
+    }
+
+    private void rescheduleFixedDelayIfActive(ScheduledJobTask task, long expectedGeneration) {
+        String jobName = task.getDefinition().getJobName();
+        executeWithJobLock(jobName, () -> {
+            if (!started.get()
+                    || taskMap.get(jobName) != task
+                    || task.getStatus() != JobStatus.RUNNING
+                    || !TriggerType.FIXED_DELAY.equals(task.getDefinition().getTriggerType())
+                    || task.getScheduleGeneration() != expectedGeneration
+                    || taskScheduler == null) {
+                return null;
+            }
+            Duration delay = task.getDefinition().getFixedDelay();
+            if (delay == null || delay.isZero() || delay.isNegative()) {
+                return null;
+            }
+            Instant nextFire = Instant.now().plus(delay);
+            ScheduledFuture<?> nextFuture = taskScheduler.schedule(
+                    () -> task.runFixedDelayCycle(expectedGeneration, () -> rescheduleFixedDelayIfActive(task, expectedGeneration)),
+                    nextFire
+            );
+            task.setScheduledFuture(nextFuture);
+            return null;
+        });
     }
 
     /**
      * 取消底层线程调度
      */
     protected void cancelSchedule(ScheduledJobTask task) {
+        task.nextScheduleGeneration();
         ScheduledFuture<?> future = task.getScheduledFuture();
         if (future != null && !future.isCancelled()) {
             future.cancel(false);
@@ -610,6 +796,25 @@ public class LocalJobRegistry implements DisposableBean, ApplicationEventPublish
     }
 
     /**
+     * 异步手动触发执行一次（完整透传调用方四维上下文至受管 Worker 池；满队时同步抛出拒绝异常）
+     *
+     * @param jobName 任务名称
+     * @param params  业务入参
+     * @return 异步执行结果 Future
+     */
+    public CompletableFuture<JobResult> triggerAsync(String jobName, Map<String, Object> params) {
+        if (jobName == null || jobName.isBlank()) {
+            return CompletableFuture.completedFuture(JobResult.failure("Job not found: " + jobName));
+        }
+        String trimmedJobName = jobName.trim();
+        ScheduledJobTask task = taskMap.get(trimmedJobName);
+        if (task == null) {
+            return CompletableFuture.completedFuture(JobResult.failure("Job not found: " + trimmedJobName));
+        }
+        return task.triggerOnceAsync(params);
+    }
+
+    /**
      * 动态修改 Cron 周期表达式（并向集群广播 UPDATE_CRON）
      *
      * @param jobName 任务名称
@@ -622,7 +827,7 @@ public class LocalJobRegistry implements DisposableBean, ApplicationEventPublish
         String trimmedJobName = jobName.trim();
         String trimmedCron = newCron.trim();
         // 先实例化并校验 Cron 表达式合法性，防御语法错误导致取消原调度后任务悬挂
-        CronTrigger newTrigger = new CronTrigger(trimmedCron);
+        CronTrigger newTrigger = new CronTrigger(trimmedCron, resolveZoneForJob(trimmedJobName));
         boolean updated = executeWithJobLock(trimmedJobName, () -> {
             boolean localApplied = applyLocalScheduleUpdate(trimmedJobName, newTrigger, def -> {
                 def.setCron(trimmedCron);
@@ -799,7 +1004,8 @@ public class LocalJobRegistry implements DisposableBean, ApplicationEventPublish
                 // 先实例化校验触发器语法（如 Cron 合法性），再落库并切换旧任务，保证异常原子性
                 ScheduledJobTask newTask = new ScheduledJobTask(defCopy, reg.getHandler(), taskScheduler, workerExecutor,
                         logStorageProvider, clusterLockProvider, eventPublisher, tenantProvider, properties,
-                        this::resolveInterceptors, this::resolveTimeoutFallbackHandler, lastLogCleanupEpochMs);
+                        this::resolveInterceptors, this::resolveTimeoutFallbackHandler, lastLogCleanupEpochMs,
+                        effectiveNodeId, Clock.systemUTC());
                 if (metadataRepository != null) {
                     metadataRepository.save(defCopy);
                 }
@@ -821,7 +1027,8 @@ public class LocalJobRegistry implements DisposableBean, ApplicationEventPublish
     private void applyLocalPutRegistration(String jobName, JobDefinition definition, JobHandler handler) {
         ScheduledJobTask newTask = new ScheduledJobTask(definition, handler, taskScheduler, workerExecutor,
                 logStorageProvider, clusterLockProvider, eventPublisher, tenantProvider, properties,
-                this::resolveInterceptors, this::resolveTimeoutFallbackHandler, lastLogCleanupEpochMs);
+                this::resolveInterceptors, this::resolveTimeoutFallbackHandler, lastLogCleanupEpochMs,
+                effectiveNodeId, Clock.systemUTC());
         applyLocalPutTask(jobName, newTask);
     }
 
@@ -935,7 +1142,7 @@ public class LocalJobRegistry implements DisposableBean, ApplicationEventPublish
 
         cancelSchedule(task);
         mergePersistedDefinition(task.getDefinition(), latest);
-        Trigger newTrigger = ScheduledJobTask.buildTrigger(task.getDefinition());
+        Trigger newTrigger = ScheduledJobTask.buildTrigger(task.getDefinition(), getDefaultZoneId());
         if (newTrigger instanceof PeriodicTrigger periodic && task.getDefinition().getInitialDelay() != null) {
             periodic.setInitialDelay(task.getDefinition().getInitialDelay());
         }
@@ -964,7 +1171,7 @@ public class LocalJobRegistry implements DisposableBean, ApplicationEventPublish
                     return "FAILED";
                 }
                 String trimmedCron = message.getCron().trim();
-                CronTrigger trigger = new CronTrigger(trimmedCron);
+                CronTrigger trigger = new CronTrigger(trimmedCron, resolveZoneForJob(jobName));
                 applied = applyLocalScheduleUpdate(jobName, trigger, def -> {
                     def.setCron(trimmedCron);
                     def.setFixedRate(null);
@@ -1029,7 +1236,11 @@ public class LocalJobRegistry implements DisposableBean, ApplicationEventPublish
     }
 
     private String getSyncNodeId() {
-        return clusterSyncProvider != null ? clusterSyncProvider.getNodeId() : null;
+        if (clusterSyncProvider != null && clusterSyncProvider.getNodeId() != null
+                && !clusterSyncProvider.getNodeId().isBlank()) {
+            return clusterSyncProvider.getNodeId();
+        }
+        return effectiveNodeId;
     }
 
     private long nextMonotonicSyncTimestamp() {
@@ -1202,6 +1413,63 @@ public class LocalJobRegistry implements DisposableBean, ApplicationEventPublish
 
     public LocalJobClusterSyncProvider getClusterSyncProvider() {
         return clusterSyncProvider;
+    }
+
+    public ZoneId getDefaultZoneId() {
+        return JobIdentitySupport.resolveZoneId(null, properties != null ? properties.getZone() : null);
+    }
+
+    public String getEffectiveNamespace() {
+        return effectiveNamespace;
+    }
+
+    public String getEffectiveNodeId() {
+        return effectiveNodeId;
+    }
+
+    /**
+     * 获取当前定时任务引擎节点的统一运行态不可变自省快照
+     *
+     * @return LocalJobRuntimeInfo
+     */
+    public LocalJobRuntimeInfo getRuntimeInfo() {
+        boolean lockEnabled = properties == null
+                || properties.getClusterLock() == null
+                || properties.getClusterLock().isEnabled();
+        String lockProviderName = (!lockEnabled || clusterLockProvider == null)
+                ? "NONE"
+                : clusterLockProvider.getProviderName();
+        boolean lockAutoRenew = properties == null
+                || properties.getClusterLock() == null
+                || properties.getClusterLock().isAutoRenew();
+        boolean syncEnabled = clusterSyncProvider != null && clusterSyncProvider.isEnabled();
+        String syncProviderName = clusterSyncProvider != null ? clusterSyncProvider.getProviderName() : "NOOP";
+        String syncTopic = clusterSyncProvider != null
+                ? clusterSyncProvider.getTopic()
+                : JobIdentitySupport.resolveNamespacedTopic(
+                properties != null && properties.getClusterSync() != null ? properties.getClusterSync().getTopic() : null,
+                JobIdentitySupport.DEFAULT_SYNC_TOPIC,
+                effectiveNamespace);
+        return LocalJobRuntimeInfo.builder()
+                .nodeId(effectiveNodeId)
+                .namespace(effectiveNamespace)
+                .zone(getDefaultZoneId().getId())
+                .clusterLockEnabled(lockEnabled)
+                .clusterLockProvider(lockProviderName)
+                .clusterLockAutoRenew(lockAutoRenew)
+                .clusterSyncEnabled(syncEnabled)
+                .clusterSyncProvider(syncProviderName)
+                .clusterSyncTopic(syncTopic)
+                .workerMode(workerMode)
+                .activeExecutionCount(getActiveExecutionCount())
+                .registeredJobCount(taskMap.size())
+                .build();
+    }
+
+    private ZoneId resolveZoneForJob(String jobName) {
+        ScheduledJobTask existing = taskMap.get(jobName);
+        String jobZone = existing != null ? existing.getDefinition().getZone() : null;
+        return JobIdentitySupport.resolveZoneId(jobZone, properties != null ? properties.getZone() : null);
     }
 
     public boolean isStarted() {

@@ -1,10 +1,9 @@
 package io.github.atengk.boot.job.local.lock;
 
-import io.github.atengk.boot.core.util.IdUtil;
+import io.github.atengk.boot.job.local.util.JobIdentitySupport;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-import java.net.InetAddress;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.concurrent.ConcurrentHashMap;
@@ -50,7 +49,7 @@ public class LocalJobClusterLockProvider implements JobClusterLockProvider {
                 ? leaseTime
                 : Duration.ofMinutes(5);
 
-        String owner = nodeId + "@" + Thread.currentThread().getName() + ":" + IdUtil.fastSimpleUUID();
+        String owner = nodeId + "@" + Thread.currentThread().getName() + ":" + io.github.atengk.boot.core.util.IdUtil.fastSimpleUUID();
         Instant now = Instant.now();
         Instant expireAt = now.plus(effectiveLease);
         LockEntry newEntry = new LockEntry(owner, expireAt);
@@ -192,12 +191,13 @@ public class LocalJobClusterLockProvider implements JobClusterLockProvider {
         return nodeId;
     }
 
+    @Override
+    public String getProviderName() {
+        return "LOCAL";
+    }
+
     private static String resolveDefaultNodeId() {
-        try {
-            return InetAddress.getLocalHost().getHostName();
-        } catch (Exception e) {
-            return "node-" + IdUtil.fastSimpleUUID().substring(0, 8);
-        }
+        return JobIdentitySupport.generateDefaultNodeId();
     }
 
     /**

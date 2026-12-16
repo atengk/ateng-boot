@@ -49,10 +49,22 @@ public class RedisLocalJobClusterSyncProvider
     public RedisLocalJobClusterSyncProvider(StringRedisTemplate redisTemplate,
                                             JobLocalProperties.ClusterSyncProperties properties,
                                             ApplicationEventPublisher eventPublisher) {
+        this(redisTemplate, properties, eventPublisher, null, null);
+    }
+
+    public RedisLocalJobClusterSyncProvider(StringRedisTemplate redisTemplate,
+                                            JobLocalProperties.ClusterSyncProperties properties,
+                                            ApplicationEventPublisher eventPublisher,
+                                            String resolvedTopic,
+                                            String resolvedNodeId) {
         Assert.notNull(redisTemplate, "StringRedisTemplate must not be null");
         this.redisTemplate = redisTemplate;
-        this.topic = ClusterSyncNodeIdSupport.resolveTopic(properties != null ? properties.getTopic() : null);
-        this.nodeId = ClusterSyncNodeIdSupport.resolveNodeId(properties != null ? properties.getNodeId() : null);
+        this.topic = (resolvedTopic != null && !resolvedTopic.isBlank())
+                ? resolvedTopic.trim()
+                : ClusterSyncNodeIdSupport.resolveTopic(properties != null ? properties.getTopic() : null);
+        this.nodeId = (resolvedNodeId != null && !resolvedNodeId.isBlank())
+                ? resolvedNodeId.trim()
+                : ClusterSyncNodeIdSupport.resolveNodeId(properties != null ? properties.getNodeId() : null);
         this.eventPublisher = eventPublisher;
         log.info("Initialized RedisLocalJobClusterSyncProvider (nodeId={}, topic={})", this.nodeId, this.topic);
     }

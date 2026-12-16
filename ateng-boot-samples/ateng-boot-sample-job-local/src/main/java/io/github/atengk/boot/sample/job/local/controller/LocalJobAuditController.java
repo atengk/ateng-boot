@@ -9,11 +9,13 @@ import io.github.atengk.boot.job.local.model.JobInfo;
 import io.github.atengk.boot.job.local.sync.LocalJobClusterSyncProvider;
 import io.github.atengk.boot.job.local.template.LocalJobTemplate;
 import io.github.atengk.boot.job.local.util.DurationParser;
+import io.github.atengk.boot.job.local.util.JobIdentitySupport;
 import io.github.atengk.boot.sample.job.local.dto.CronPreviewRequest;
 import io.github.atengk.boot.sample.job.local.vo.ClusterSyncStatusVO;
 import io.github.atengk.boot.sample.job.local.vo.CronPreviewVO;
 import io.github.atengk.boot.sample.job.local.vo.JobExecutionRecordVO;
 import io.github.atengk.boot.sample.job.local.vo.JobInfoVO;
+import io.github.atengk.boot.sample.job.local.vo.LocalJobRuntimeInfoVO;
 import jakarta.validation.Valid;
 import jakarta.validation.constraints.Max;
 import jakarta.validation.constraints.Min;
@@ -33,6 +35,7 @@ import org.springframework.web.bind.annotation.RestController;
 
 import java.time.Duration;
 import java.time.Instant;
+import java.time.ZoneId;
 import java.util.Collections;
 import java.util.List;
 
@@ -129,19 +132,42 @@ public class LocalJobAuditController {
      */
     @PostMapping("/cron/preview")
     public Result<CronPreviewVO> previewCron(@Valid @RequestBody CronPreviewRequest request) {
-        log.info("[LocalJobAuditController] 预演 Cron 表达式: cron={}, count={}",
-                request.getCron(), request.getCount());
+        log.info("[LocalJobAuditController] 预演 Cron 表达式: cron={}, count={}, zone={}",
+                request.getCron(), request.getCount(), request.getZone());
+        ZoneId zoneId = null;
+        String effectiveZone = null;
+        if (request.getZone() != null && !request.getZone().isBlank()) {
+            try {
+                effectiveZone = JobIdentitySupport.normalizeAndValidateZone(request.getZone());
+                zoneId = ZoneId.of(effectiveZone);
+            } catch (IllegalArgumentException e) {
+                throw new BusinessException(CommonResultCode.BAD_REQUEST,
+                        "时区格式非法: " + request.getZone(), e);
+            }
+        }
         boolean valid = localJobTemplate.isValidCron(request.getCron());
         List<Instant> nextTimes = valid
-                ? localJobTemplate.getNextExecutionTimes(request.getCron(), request.getCount())
+                ? localJobTemplate.getNextExecutionTimes(request.getCron(), request.getCount(), null, zoneId)
                 : Collections.emptyList();
 
         CronPreviewVO vo = CronPreviewVO.builder()
                 .cron(request.getCron())
                 .valid(valid)
+                .zone(effectiveZone != null ? effectiveZone : localJobTemplate.getRuntimeInfo().getZone())
                 .nextExecutionTimes(nextTimes)
                 .build();
         return Result.success(vo);
+    }
+
+    /**
+     * 查询当前定时任务引擎节点的统一运行态自省快照
+     *
+     * @return 节点运行态视图对象
+     */
+    @GetMapping("/runtime-info")
+    public Result<LocalJobRuntimeInfoVO> getRuntimeInfo() {
+        log.info("[LocalJobAuditController] 查询任务引擎节点统一运行态自省快照");
+        return Result.success(LocalJobRuntimeInfoVO.from(localJobTemplate.getRuntimeInfo()));
     }
 
     /**
