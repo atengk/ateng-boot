@@ -34,18 +34,23 @@ import org.openxmlformats.schemas.wordprocessingml.x2006.main.CTDrawing;
 import org.openxmlformats.schemas.wordprocessingml.x2006.main.STMerge;
 import org.springframework.core.io.ClassPathResource;
 import org.springframework.core.io.FileSystemResource;
+import org.springframework.util.unit.DataSize;
 
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipOutputStream;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -783,6 +788,69 @@ class WordTemplateTest {
         wordTemplate.renderToPdf(sampleTemplateBytes, model, pdfOut, gotenbergConverter);
         assertThat(pdfOut.toByteArray()).isEqualTo(expectedPdf);
         mockServer.verify();
+    }
+
+    @Test
+    @DisplayName("Zip 炸弹守卫：高膨胀比恶意压缩包前置拦截、条目数/单条目上限防线及正常含图 docx 放行")
+    void testZipBombGuardAndNormalDocxWithImage(@TempDir Path tempDir) throws Exception {
+        // 1. 构造超高压缩比（512KB 重复字节压缩至约 600B，ratio ~ 0.001 < 0.01）的恶意伪造 .docx
+        byte[] highRatioPayload = new byte[512 * 1024];
+        Arrays.fill(highRatioPayload, (byte) 'A');
+        byte[] zipBombDocx;
+        try (ByteArrayOutputStream baos = new ByteArrayOutputStream();
+             ZipOutputStream zos = new ZipOutputStream(baos)) {
+            zos.putNextEntry(new ZipEntry("[Content_Types].xml"));
+            zos.write("<Types/>".getBytes(StandardCharsets.UTF_8));
+            zos.closeEntry();
+            zos.putNextEntry(new ZipEntry("word/bomb.xml"));
+            zos.write(highRatioPayload);
+            zos.closeEntry();
+            zos.finish();
+            zipBombDocx = baos.toByteArray();
+        }
+
+        WordTemplate defaultWordTemplate = new WordTemplate();
+        assertThatThrownBy(() -> defaultWordTemplate.extractText(zipBombDocx))
+                .isInstanceOf(WordRenderException.class)
+                .hasFieldOrPropertyWithValue("resultCode", DocumentResultCode.DOCUMENT_SIZE_EXCEEDED);
+        assertThatThrownBy(() -> defaultWordTemplate.compile(new ByteArrayInputStream(zipBombDocx)))
+                .isInstanceOf(WordRenderException.class)
+                .hasFieldOrPropertyWithValue("resultCode", DocumentResultCode.DOCUMENT_SIZE_EXCEEDED);
+
+        Path bombPath = tempDir.resolve("bomb.docx");
+        Files.write(bombPath, zipBombDocx);
+        assertThatThrownBy(() -> defaultWordTemplate.extractText(bombPath))
+                .isInstanceOf(WordRenderException.class)
+                .hasFieldOrPropertyWithValue("resultCode", DocumentResultCode.DOCUMENT_SIZE_EXCEEDED);
+
+        // 2. 校验 maxEntryCount 与 maxEntrySize 自定义阈值拦截
+        DocumentProperties strictCountProps = new DocumentProperties();
+        strictCountProps.getWord().setMaxEntryCount(2);
+        WordTemplate strictCountTemplate = new WordTemplate(strictCountProps);
+        assertThatThrownBy(() -> strictCountTemplate.extractText(sampleTemplateBytes))
+                .isInstanceOf(WordRenderException.class)
+                .hasFieldOrPropertyWithValue("resultCode", DocumentResultCode.DOCUMENT_SIZE_EXCEEDED);
+
+        DocumentProperties strictEntrySizeProps = new DocumentProperties();
+        strictEntrySizeProps.getWord().setMaxEntrySize(DataSize.ofBytes(256));
+        WordTemplate strictEntrySizeTemplate = new WordTemplate(strictEntrySizeProps);
+        assertThatThrownBy(() -> strictEntrySizeTemplate.extractText(sampleTemplateBytes))
+                .isInstanceOf(WordRenderException.class)
+                .hasFieldOrPropertyWithValue("resultCode", DocumentResultCode.DOCUMENT_SIZE_EXCEEDED);
+
+        // 3. 验证正常含嵌入图片的 .docx 在默认守卫下顺畅解析与提取
+        byte[] normalWithImageDocx;
+        try (XWPFDocument doc = new XWPFDocument();
+             ByteArrayOutputStream baos = new ByteArrayOutputStream();
+             InputStream picIs = new ClassPathResource("images/seal.png").getInputStream()) {
+            doc.createParagraph().createRun().setText("正常含图合同正文");
+            doc.createParagraph().createRun().addPicture(
+                    picIs, org.apache.poi.xwpf.usermodel.Document.PICTURE_TYPE_PNG,
+                    "seal.png", Units.toEMU(50), Units.toEMU(50));
+            doc.write(baos);
+            normalWithImageDocx = baos.toByteArray();
+        }
+        assertThat(defaultWordTemplate.extractText(normalWithImageDocx)).contains("正常含图合同正文");
     }
 
     private String getFullDocumentText(XWPFDocument doc) {

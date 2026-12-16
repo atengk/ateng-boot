@@ -78,6 +78,17 @@ public class RedactOptions {
     private boolean ignoreCase = false;
 
     /**
+     * 单次允许处理的最大页数安全上限（可选，为 null 时回退全局配置 defaultMaxRenderPages）
+     */
+    private Integer maxPages;
+
+    /**
+     * 物理涂黑输出阶段是否同步剥离文档级摘要信息（PDDocumentInformation）与 XMP 元数据流（默认 false）
+     */
+    @Builder.Default
+    private boolean stripMetadata = false;
+
+    /**
      * 解析实际生效的遮罩十六进制颜色
      *
      * @return 非空遮罩颜色值

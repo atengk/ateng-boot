@@ -23,6 +23,7 @@ import org.apache.pdfbox.pdmodel.PDDocument;
 import org.apache.pdfbox.pdmodel.PDDocumentInformation;
 import org.apache.pdfbox.pdmodel.PDPage;
 import org.apache.pdfbox.pdmodel.PDPageContentStream;
+import org.apache.pdfbox.pdmodel.common.PDMetadata;
 import org.apache.pdfbox.pdmodel.common.PDRectangle;
 import org.apache.pdfbox.pdmodel.font.PDFont;
 import org.apache.pdfbox.pdmodel.font.PDType0Font;
@@ -51,6 +52,7 @@ import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Calendar;
@@ -1427,6 +1429,185 @@ class PdfTemplateTest {
         int g = (rgb >> 8) & 0xFF;
         int b = rgb & 0xFF;
         return r > 240 && g > 240 && b > 240;
+    }
+
+    @Test
+    @DisplayName("多操作最大页数安全防线：redact/addWatermark/stampCrossPageSeal/split/merge 超页数快速失败与 Option 覆写")
+    void testOperationMaxPagesGuard(@TempDir Path tempDir) throws Exception {
+        byte[] threePagePdf = createFixedPagesPdf(3);
+        byte[] twoPagePdf = createFixedPagesPdf(2);
+        byte[] onePagePdf = createFixedPagesPdf(1);
+
+        DocumentProperties limitProps = createTestProperties();
+        limitProps.getPdf().setDefaultMaxRenderPages(2);
+        limitProps.getPdf().setMaxOperationPages(2);
+        PdfTemplate limitedTemplate = new PdfTemplate(limitProps);
+
+        // 1. redact 默认受 defaultMaxRenderPages (2) 拦截
+        assertThatThrownBy(() -> limitedTemplate.redactKeywordsToBytes(threePagePdf, List.of("Page")))
+                .isInstanceOf(PdfOperationException.class)
+                .hasFieldOrPropertyWithValue("resultCode", DocumentResultCode.PDF_RENDER_EXCEEDED_MAX_PAGES);
+
+        // 2. addWatermark / stampCrossPageSeal / split / splitToBytes / merge 默认受 maxOperationPages (2) 拦截
+        assertThatThrownBy(() -> limitedTemplate.addWatermarkToBytes(threePagePdf, "CONFIDENTIAL"))
+                .isInstanceOf(PdfOperationException.class)
+                .hasFieldOrPropertyWithValue("resultCode", DocumentResultCode.PDF_RENDER_EXCEEDED_MAX_PAGES);
+
+        assertThatThrownBy(() -> limitedTemplate.stampCrossPageSealToBytes(threePagePdf,
+                CrossPageSealOptions.of("classpath:images/seal.png")))
+                .isInstanceOf(PdfOperationException.class)
+                .hasFieldOrPropertyWithValue("resultCode", DocumentResultCode.PDF_RENDER_EXCEEDED_MAX_PAGES);
+
+        assertThatThrownBy(() -> limitedTemplate.split(threePagePdf, tempDir.toFile(), "sp_", null))
+                .isInstanceOf(PdfOperationException.class)
+                .hasFieldOrPropertyWithValue("resultCode", DocumentResultCode.PDF_RENDER_EXCEEDED_MAX_PAGES);
+
+        assertThatThrownBy(() -> limitedTemplate.splitToBytes(threePagePdf, 1))
+                .isInstanceOf(PdfOperationException.class)
+                .hasFieldOrPropertyWithValue("resultCode", DocumentResultCode.PDF_RENDER_EXCEEDED_MAX_PAGES);
+
+        assertThatThrownBy(() -> limitedTemplate.mergeToBytes(List.of(twoPagePdf, onePagePdf)))
+                .isInstanceOf(PdfOperationException.class)
+                .hasFieldOrPropertyWithValue("resultCode", DocumentResultCode.PDF_RENDER_EXCEEDED_MAX_PAGES);
+
+        // 3. Option 级别 maxPages 显式覆写允许放行
+        assertThat(limitedTemplate.addWatermarkToBytes(threePagePdf,
+                WatermarkOptions.builder().text("ALLOWED").maxPages(5).build())).isNotEmpty();
+        assertThat(limitedTemplate.stampCrossPageSealToBytes(threePagePdf,
+                CrossPageSealOptions.builder().sealImage("classpath:images/seal.png").maxPages(5).build())).isNotEmpty();
+        assertThat(limitedTemplate.redactToBytes(threePagePdf,
+                io.github.atengk.boot.document.pdf.model.RedactOptions.builder()
+                        .keywords(List.of("Page")).maxPages(5).build())).isNotEmpty();
+    }
+
+    @Test
+    @DisplayName("SecurityOptions.password 支持已加密源 PDF 权限重加密与错口令脱敏拦截")
+    void testReProtectEncryptedPdfWithSourcePassword() throws Exception {
+        byte[] rawPdf = createFixedPagesPdf(1);
+        String oldUserPass = "OldUser#Secret99";
+        String oldOwnerPass = "OldOwner#Secret99";
+        byte[] encryptedOnce = pdfTemplate.protectToBytes(rawPdf, SecurityOptions.builder()
+                .userPassword(oldUserPass)
+                .ownerPassword(oldOwnerPass)
+                .canPrint(true)
+                .canCopy(true)
+                .build());
+
+        // 1. 未传源口令或传错口令均被拦截且异常消息不回显敏感明文口令
+        assertThatThrownBy(() -> pdfTemplate.protectToBytes(encryptedOnce, SecurityOptions.builder()
+                .userPassword("NewUser#1")
+                .ownerPassword("NewOwner#1")
+                .build()))
+                .isInstanceOf(PdfOperationException.class)
+                .hasFieldOrPropertyWithValue("resultCode", DocumentResultCode.PASSWORD_ERROR);
+
+        String wrongPass = "WrongSecret#999";
+        assertThatThrownBy(() -> pdfTemplate.protectToBytes(encryptedOnce, SecurityOptions.builder()
+                .password(wrongPass)
+                .userPassword("NewUser#1")
+                .ownerPassword("NewOwner#1")
+                .build()))
+                .isInstanceOf(PdfOperationException.class)
+                .hasFieldOrPropertyWithValue("resultCode", DocumentResultCode.PASSWORD_ERROR)
+                .satisfies(ex -> assertThat(ex.getMessage()).doesNotContain(wrongPass));
+
+        // 2. 传入正确源口令重加密为新策略（禁止打印、禁止复制）
+        String newUserPass = "NewUser#2026";
+        String newOwnerPass = "NewOwner#2026";
+        byte[] reEncrypted = pdfTemplate.protectToBytes(encryptedOnce, SecurityOptions.builder()
+                .password(oldOwnerPass)
+                .userPassword(newUserPass)
+                .ownerPassword(newOwnerPass)
+                .canPrint(false)
+                .canCopy(false)
+                .build());
+
+        assertThatThrownBy(() -> pdfTemplate.inspectMetadata(reEncrypted, oldUserPass))
+                .isInstanceOf(PdfOperationException.class)
+                .hasFieldOrPropertyWithValue("resultCode", DocumentResultCode.PASSWORD_ERROR);
+
+        PdfMetadata newMeta = pdfTemplate.inspectMetadata(reEncrypted, newUserPass);
+        assertThat(newMeta.isEncrypted()).isTrue();
+        assertThat(newMeta.isCanPrint()).isFalse();
+        assertThat(newMeta.isCanExtractContent()).isFalse();
+    }
+
+    @Test
+    @DisplayName("RedactOptions.stripMetadata(true) 物理涂黑同步剥离摘要字典、XMP 元数据与冗余页面资源")
+    void testRedactWithStripMetadataAndResourceCleanup() throws Exception {
+        byte[] pdfWithMetaAndXmp;
+        try (PDDocument doc = new PDDocument(); ByteArrayOutputStream baos = new ByteArrayOutputStream()) {
+            PDDocumentInformation info = new PDDocumentInformation();
+            info.setTitle("内部敏感财务底稿");
+            info.setAuthor("张三-财务总监");
+            info.setSubject("Q4 机密预算");
+            doc.setDocumentInformation(info);
+
+            PDMetadata xmp = new PDMetadata(doc);
+            xmp.importXMPMetadata("<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\"/></x:xmpmeta>"
+                    .getBytes(StandardCharsets.UTF_8));
+            doc.getDocumentCatalog().setMetadata(xmp);
+
+            PDPage page = new PDPage(PDRectangle.A4);
+            doc.addPage(page);
+            try (PDPageContentStream cs = new PDPageContentStream(doc, page)) {
+                cs.beginText();
+                cs.setFont(new PDType1Font(Standard14Fonts.FontName.HELVETICA), 12);
+                cs.newLineAtOffset(50, 700);
+                cs.showText("SensitiveToken-2026 PublicLine");
+                cs.endText();
+            }
+            doc.save(baos);
+            pdfWithMetaAndXmp = baos.toByteArray();
+        }
+
+        // 1. 默认 stripMetadata=false 保留元数据
+        byte[] redactedKeepMeta = pdfTemplate.redactToBytes(pdfWithMetaAndXmp,
+                io.github.atengk.boot.document.pdf.model.RedactOptions.builder()
+                        .keywords(List.of("SensitiveToken-2026"))
+                        .build());
+        PdfMetadata keptMeta = pdfTemplate.inspectMetadata(redactedKeepMeta);
+        assertThat(keptMeta.getTitle()).isEqualTo("内部敏感财务底稿");
+        assertThat(keptMeta.getAuthor()).isEqualTo("张三-财务总监");
+
+        // 2. 开启 stripMetadata=true：剥离摘要字典、Catalog XMP 并清理受影响页冗余字体资源
+        byte[] redactedStripped = pdfTemplate.redactToBytes(pdfWithMetaAndXmp,
+                io.github.atengk.boot.document.pdf.model.RedactOptions.builder()
+                        .keywords(List.of("SensitiveToken-2026"))
+                        .stripMetadata(true)
+                        .build());
+        assertThat(pdfTemplate.extractText(redactedStripped)).doesNotContain("SensitiveToken-2026");
+
+        PdfMetadata strippedMeta = pdfTemplate.inspectMetadata(redactedStripped);
+        assertThat(strippedMeta.getTitle()).isNullOrEmpty();
+        assertThat(strippedMeta.getAuthor()).isNullOrEmpty();
+        assertThat(strippedMeta.getSubject()).isNullOrEmpty();
+
+        try (PDDocument doc = Loader.loadPDF(redactedStripped)) {
+            assertThat(doc.getDocumentCatalog().getMetadata()).isNull();
+            PDPage page = doc.getPage(0);
+            assertThat(page.getResources().getFontNames()).isEmpty();
+            assertThat(page.getResources().getXObjectNames()).hasSize(1);
+        }
+    }
+
+    private static byte[] createFixedPagesPdf(int pageCount) throws IOException {
+        try (PDDocument doc = new PDDocument(); ByteArrayOutputStream baos = new ByteArrayOutputStream()) {
+            PDType1Font font = new PDType1Font(Standard14Fonts.FontName.HELVETICA);
+            for (int i = 0; i < pageCount; i++) {
+                PDPage page = new PDPage(PDRectangle.A4);
+                doc.addPage(page);
+                try (PDPageContentStream cs = new PDPageContentStream(doc, page)) {
+                    cs.beginText();
+                    cs.setFont(font, 12);
+                    cs.newLineAtOffset(50, 700);
+                    cs.showText("Page " + (i + 1));
+                    cs.endText();
+                }
+            }
+            doc.save(baos);
+            return baos.toByteArray();
+        }
     }
 
     private static byte[] createSamplePdfWithCJK(String content) {

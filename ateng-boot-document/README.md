@@ -90,6 +90,9 @@ ateng:
         template-base-dir: "classpath:/templates/word/"
         spring-el-enabled: false
         spring-el-strict: false
+        min-inflate-ratio: 0.01
+        max-entry-size: 50MB
+        max-entry-count: 10000
       pdf:
         font-path: ""
         font-subset-enabled: true
@@ -102,6 +105,7 @@ ateng:
         default-render-dpi: 150.0
         max-render-dpi: 600.0
         default-max-render-pages: 50
+        max-operation-pages: 500
         redaction-dpi: 200.0
       watermark:
         default-text: "#{user.nickname!''} #{now('yyyy-MM-dd')}"
@@ -861,12 +865,16 @@ mvn test -pl ateng-boot-document,ateng-boot-samples/ateng-boot-sample-document -
 | `ateng.boot.document.word.template-base-dir` | `String` | `classpath:/templates/word/` | Word 模板扫描默认基准路径前缀 |
 | `ateng.boot.document.word.spring-el-enabled` | `boolean` | `false` | 是否默认启用 poi-tl SpringEL（默认关闭防范注入） |
 | `ateng.boot.document.word.spring-el-strict` | `boolean` | `false` | 开启 SpringEL 后缺失属性是否严格抛出异常 |
+| `ateng.boot.document.word.min-inflate-ratio` | `double` | `0.01` | OOXML (`.docx`) ZIP 最小允许膨胀比下限（`<= 0` 关闭） |
+| `ateng.boot.document.word.max-entry-size` | `DataSize` | `50MB` | OOXML 单个 ZIP 条目解压后最大允许体积上限 |
+| `ateng.boot.document.word.max-entry-count` | `int` | `10000` | OOXML 压缩包允许的最大条目总数上限 |
 | `ateng.boot.document.pdf.font-path` | `String` | `""` | 自定义中文字体物理路径（支持绝对路径或 `classpath:`） |
 | `ateng.boot.document.pdf.font-subset-enabled` | `boolean` | `true` | 是否开启中文字体子集嵌入（单文件 `.ttf`/`.otf` 与 `.ttc` 通用；关闭可回退全量嵌入） |
 | `ateng.boot.document.pdf.preferred-font-names` | `List<String>` | `SimSun, Microsoft YaHei, Source Han Sans CN, WenQuanYi Micro Hei, PingFang SC` | 系统字体自适应扫描候选偏好名称列表 |
 | `ateng.boot.document.pdf.default-render-dpi` | `float` | `150.0` | PDF 页面转图像默认渲染分辨率 DPI |
 | `ateng.boot.document.pdf.max-render-dpi` | `float` | `600.0` | PDF 页面渲染允许的最大 DPI 安全上限 |
-| `ateng.boot.document.pdf.default-max-render-pages` | `int` | `50` | `renderAllPages*` 单次最多允许渲染页数安全上限 |
+| `ateng.boot.document.pdf.default-max-render-pages` | `int` | `50` | `renderAllPages*` 与 `redact` 默认单次最多允许处理页数安全上限 |
+| `ateng.boot.document.pdf.max-operation-pages` | `int` | `500` | 水印、骑缝章、合并、拆分等常规批量操作单次最大页数上限 |
 | `ateng.boot.document.pdf.redaction-dpi` | `float` | `200.0` | PDF 物理涂黑脱敏光栅化重封默认 DPI |
 | `ateng.boot.document.watermark.default-text` | `String` | `#{user.nickname!''} #{now('yyyy-MM-dd')}` | 默认防泄密水印动态宏文本模板 |
 | `ateng.boot.document.watermark.opacity` | `float` | `0.2` | 水印不透明度（0.0 ~ 1.0） |

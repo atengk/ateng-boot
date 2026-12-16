@@ -118,6 +118,11 @@ public class CrossPageSealOptions {
     private WatermarkLayer layer = WatermarkLayer.OVERLAY;
 
     /**
+     * 单次允许处理的最大页数安全上限（可选，为 null 时回退全局配置 maxOperationPages）
+     */
+    private Integer maxPages;
+
+    /**
      * 打开加密 PDF 文档的密码（可选）
      */
     private String password;

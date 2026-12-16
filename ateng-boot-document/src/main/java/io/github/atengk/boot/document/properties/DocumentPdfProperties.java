@@ -52,6 +52,11 @@ public class DocumentPdfProperties {
     private int defaultMaxRenderPages = 50;
 
     /**
+     * PDF 常规批量治理操作（水印、骑缝章、合并、拆分等）单次允许处理的最大页数安全上限（<= 0 表示不限制）
+     */
+    private int maxOperationPages = 500;
+
+    /**
      * PDF 黑涂脱敏栅格化默认输出 DPI
      */
     private float redactionDpi = 200.0f;

@@ -220,6 +220,8 @@ public class PdfTemplate {
         try (LoadedPdfDocument loadedPdf = loadDocument(source, opts.getPassword())) {
             PDDocument doc = loadedPdf.getDocument();
             ensureEditableUnlocked(doc, opts.getPassword(), "施加水印");
+            int maxPages = opts.getMaxPages() != null ? opts.getMaxPages() : resolveMaxOperationPages();
+            validateMaxPages(doc.getNumberOfPages(), maxPages, "PDF 添加水印");
 
             if (imageMode) {
                 byte[] imageBytes = resolveImageBytes(opts.getImage());
@@ -594,6 +596,8 @@ public class PdfTemplate {
             if (totalPages <= 0) {
                 throw new PdfOperationException(DocumentResultCode.PDF_OPERATION_FAILED, "PDF 文档页数为空");
             }
+            int maxPages = options.getMaxPages() != null ? options.getMaxPages() : resolveMaxOperationPages();
+            validateMaxPages(totalPages, maxPages, "PDF 跨页骑缝章");
 
             List<Integer> targetPageIndices = resolveTargetPages(options, totalPages);
             int pageCount = targetPageIndices.size();
@@ -945,11 +949,12 @@ public class PdfTemplate {
             if (hasKeywords) {
                 ensureExtractAllowed(doc, options.getPassword());
             }
-
             int totalPages = doc.getNumberOfPages();
             if (totalPages <= 0) {
                 throw new PdfOperationException(DocumentResultCode.PDF_OPERATION_FAILED, "PDF 文档页数为空");
             }
+            int maxPages = options.getMaxPages() != null ? options.getMaxPages() : resolveDefaultMaxRenderPages();
+            validateMaxPages(totalPages, maxPages, "PDF 物理涂黑脱敏");
 
             PdfRedactionSupport.RedactionPlan plan = PdfRedactionSupport.collectRedactionPlan(
                     doc, options, padding, totalPages);
@@ -960,6 +965,9 @@ public class PdfTemplate {
             }
             if (!plan.masksByPage().isEmpty()) {
                 PdfRedactionSupport.applyRasterRedactionToPages(doc, plan.masksByPage(), dpi, maskColor);
+            }
+            if (options.isStripMetadata()) {
+                stripDocumentMetadata(doc);
             }
             saveDocument(doc, target);
         } catch (PdfOperationException | IllegalArgumentException e) {
@@ -1428,8 +1436,7 @@ public class PdfTemplate {
             PDDocument doc = loadedPdf.getDocument();
             ensureEditableUnlocked(doc, password, "剥离 PDF 元数据");
 
-            doc.setDocumentInformation(new PDDocumentInformation());
-            doc.getDocumentCatalog().setMetadata(null);
+            stripDocumentMetadata(doc);
             saveDocument(doc, target);
         } catch (PdfOperationException | IllegalArgumentException e) {
             throw e;
@@ -1491,57 +1498,27 @@ public class PdfTemplate {
         }
 
         try {
+            int maxPages = resolveMaxOperationPages();
             PDFMergerUtility merger = new PDFMergerUtility();
-            if (password != null) {
-                List<LoadedPdfDocument> loadedDocs = new ArrayList<>(pdfSources.size());
-                try (PDDocument mergedDoc = new PDDocument()) {
-                    for (int i = 0; i < pdfSources.size(); i++) {
-                        Object src = pdfSources.get(i);
-                        if (src == null) {
-                            throw new IllegalArgumentException("待合并的 PDF 文档项不能为空 (索引: " + i + ")");
-                        }
-                        LoadedPdfDocument loaded = loadDocument(src, password);
-                        loadedDocs.add(loaded);
-                        merger.appendDocument(mergedDoc, loaded.getDocument());
-                    }
-                    saveDocument(mergedDoc, target);
-                } finally {
-                    for (LoadedPdfDocument loaded : loadedDocs) {
-                        try {
-                            loaded.close();
-                        } catch (Exception ignored) {
-                        }
-                    }
-                }
-                return;
-            }
-
-            List<InputStream> openedStreams = new ArrayList<>();
-            try {
+            List<LoadedPdfDocument> loadedDocs = new ArrayList<>(pdfSources.size());
+            try (PDDocument mergedDoc = new PDDocument()) {
+                int totalPages = 0;
                 for (int i = 0; i < pdfSources.size(); i++) {
                     Object src = pdfSources.get(i);
                     if (src == null) {
                         throw new IllegalArgumentException("待合并的 PDF 文档项不能为空 (索引: " + i + ")");
                     }
-                    InputStream is = resolveRawInputStream(src);
-                    openedStreams.add(is);
-                    merger.addSource(new RandomAccessReadBuffer(is));
+                    LoadedPdfDocument loaded = loadDocument(src, password);
+                    loadedDocs.add(loaded);
+                    totalPages += loaded.getDocument().getNumberOfPages();
+                    validateMaxPages(totalPages, maxPages, "PDF 合并");
+                    merger.appendDocument(mergedDoc, loaded.getDocument());
                 }
-
-                OutputStream os = resolveOutputStream(target);
-                try {
-                    merger.setDestinationStream(os);
-                    merger.mergeDocuments(null);
-                    os.flush();
-                } finally {
-                    if (!(target instanceof OutputStream)) {
-                        os.close();
-                    }
-                }
+                saveDocument(mergedDoc, target);
             } finally {
-                for (InputStream is : openedStreams) {
+                for (LoadedPdfDocument loaded : loadedDocs) {
                     try {
-                        is.close();
+                        loaded.close();
                     } catch (Exception ignored) {
                     }
                 }
@@ -1655,6 +1632,7 @@ public class PdfTemplate {
         try (LoadedPdfDocument loadedPdf = loadDocument(source, password)) {
             PDDocument srcDoc = loadedPdf.getDocument();
             ensureEditableUnlocked(srcDoc, password, "拆分 PDF 文档");
+            validateMaxPages(srcDoc.getNumberOfPages(), resolveMaxOperationPages(), "PDF 拆分");
             Splitter splitter = new Splitter();
             splitter.setSplitAtPage(1); // 逐页拆分
             List<PDDocument> pages = splitter.split(srcDoc);
@@ -1734,6 +1712,7 @@ public class PdfTemplate {
         try (LoadedPdfDocument loadedPdf = loadDocument(source, password)) {
             PDDocument srcDoc = loadedPdf.getDocument();
             ensureEditableUnlocked(srcDoc, password, "拆分 PDF 文档");
+            validateMaxPages(srcDoc.getNumberOfPages(), resolveMaxOperationPages(), "PDF 拆分");
             Splitter splitter = new Splitter();
             splitter.setSplitAtPage(splitAtPage);
             List<PDDocument> pages = splitter.split(srcDoc);
@@ -2494,8 +2473,9 @@ public class PdfTemplate {
         Objects.requireNonNull(target, "目标输出 target 不能为空");
         Objects.requireNonNull(options, "安全配置选项 options 不能为空");
 
-        try (LoadedPdfDocument loadedPdf = loadDocument(source)) {
+        try (LoadedPdfDocument loadedPdf = loadDocument(source, options.getPassword())) {
             PDDocument doc = loadedPdf.getDocument();
+            ensureEditableUnlocked(doc, options.getPassword(), "施加安全权限锁");
 
             AccessPermission permissions = new AccessPermission();
             permissions.setCanPrint(options.isCanPrint());
@@ -3448,6 +3428,23 @@ public class PdfTemplate {
         return pdfProps != null && pdfProps.getDefaultMaxRenderPages() > 0
                 ? pdfProps.getDefaultMaxRenderPages()
                 : 50;
+    }
+
+    private int resolveMaxOperationPages() {
+        DocumentPdfProperties pdfProps = documentProperties.getPdf();
+        return pdfProps != null ? pdfProps.getMaxOperationPages() : 500;
+    }
+
+    private void validateMaxPages(int pageCount, int maxPages, String operationName) {
+        if (maxPages > 0 && pageCount > maxPages) {
+            throw new PdfOperationException(DocumentResultCode.PDF_RENDER_EXCEEDED_MAX_PAGES,
+                    String.format("%s页数 (%d) 超出单次安全上限 (%d)", operationName, pageCount, maxPages));
+        }
+    }
+
+    private static void stripDocumentMetadata(PDDocument doc) {
+        doc.setDocumentInformation(new PDDocumentInformation());
+        doc.getDocumentCatalog().setMetadata(null);
     }
 
     private float resolveMaxRenderDpi() {
