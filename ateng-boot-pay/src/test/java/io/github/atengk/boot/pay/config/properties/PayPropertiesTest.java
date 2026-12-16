@@ -35,6 +35,7 @@ class PayPropertiesTest {
             assertThat(properties.getRegistry().getNegativeCacheTtl()).isEqualTo(Duration.ofSeconds(30));
             assertThat(properties.getCallback().getPathPrefix()).isEqualTo("/ateng-pay/callback");
             assertThat(properties.getCallback().getIdempotentTimeout()).isEqualTo(Duration.ofSeconds(10));
+            assertThat(properties.getCallback().isAllowDefaultRoute()).isTrue();
             assertThat(properties.getBarcode().getMaxWaitTime()).isEqualTo(Duration.ofSeconds(30));
             assertThat(properties.getBarcode().getPollInterval()).isEqualTo(Duration.ofSeconds(3));
             assertThat(properties.getBarcode().isAutoCancelOnTimeout()).isTrue();
@@ -78,6 +79,7 @@ class PayPropertiesTest {
                 "ateng.boot.pay.registry.negative-cache-ttl=5s",
                 "ateng.boot.pay.callback.path-prefix=/custom/pay/callback",
                 "ateng.boot.pay.callback.idempotent-timeout=30s",
+                "ateng.boot.pay.callback.allow-default-route=false",
                 "ateng.boot.pay.barcode.max-wait-time=45s",
                 "ateng.boot.pay.barcode.poll-interval=5s",
                 "ateng.boot.pay.barcode.auto-cancel-on-timeout=false",
@@ -116,6 +118,7 @@ class PayPropertiesTest {
             assertThat(properties.getRegistry().getNegativeCacheTtl()).isEqualTo(Duration.ofSeconds(5));
             assertThat(properties.getCallback().getPathPrefix()).isEqualTo("/custom/pay/callback");
             assertThat(properties.getCallback().getIdempotentTimeout()).isEqualTo(Duration.ofSeconds(30));
+            assertThat(properties.getCallback().isAllowDefaultRoute()).isFalse();
             assertThat(properties.getBarcode().getMaxWaitTime()).isEqualTo(Duration.ofSeconds(45));
             assertThat(properties.getBarcode().getPollInterval()).isEqualTo(Duration.ofSeconds(5));
             assertThat(properties.getBarcode().isAutoCancelOnTimeout()).isFalse();

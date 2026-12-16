@@ -257,7 +257,7 @@ class PayCallbackHandlerTest {
     @DisplayName("微信回调: 并发防重锁争抢冲突返回 FAIL 重试应答")
     void testWechatCallbackLockContention() throws Exception {
         String outTradeNo = "WX_ORDER_LOCKED";
-        String lockKey = "WECHAT_PAY:" + outTradeNo;
+        String lockKey = "WECHAT_PAY:default:" + outTradeNo;
 
         // 预先获取防重锁
         assertTrue(payLockManager.tryLock(lockKey, Duration.ofSeconds(10)));
@@ -515,7 +515,7 @@ class PayCallbackHandlerTest {
     @DisplayName("微信退款: 双轨并发防重锁基于 channel:outRefundNo 锁竞争阻断")
     void testWechatRefundCallbackLockContention() throws Exception {
         String outRefundNo = "WX_REFUND_LOCKED_888";
-        String lockKey = "WECHAT_PAY:" + outRefundNo;
+        String lockKey = "WECHAT_PAY:default:" + outRefundNo;
 
         // 预先获取退款防重锁
         assertTrue(payLockManager.tryLock(lockKey, Duration.ofSeconds(10)));
@@ -599,7 +599,7 @@ class PayCallbackHandlerTest {
     @DisplayName("支付宝退款: 双轨并发防重锁基于 channel:outRefundNo 锁竞争阻断")
     void testAlipayRefundCallbackLockContention() throws Exception {
         String outRefundNo = "ALI_R_LOCKED_999";
-        String lockKey = "ALIPAY:" + outRefundNo;
+        String lockKey = "ALIPAY:default:" + outRefundNo;
 
         // 预先获取退款防重锁
         assertTrue(payLockManager.tryLock(lockKey, Duration.ofSeconds(10)));
@@ -927,8 +927,8 @@ class PayCallbackHandlerTest {
         assertNull(notPayResp.getCallback());
         assertFalse(paymentCalled.get());
         assertNull(closedRef.get());
-        assertTrue(payLockManager.tryLock("WECHAT_PAY:WX_NOTPAY_01", Duration.ofSeconds(1)));
-        payLockManager.unlock("WECHAT_PAY:WX_NOTPAY_01");
+        assertTrue(payLockManager.tryLock("WECHAT_PAY:default:WX_NOTPAY_01", Duration.ofSeconds(1)));
+        payLockManager.unlock("WECHAT_PAY:default:WX_NOTPAY_01");
 
         // 2. PAYERROR 拦截
         Map<String, String> payErrHeaders = new HashMap<>();
@@ -940,8 +940,8 @@ class PayCallbackHandlerTest {
         assertTrue(payErrResp.isIgnore());
         assertNull(payErrResp.getCallback());
         assertFalse(paymentCalled.get());
-        assertTrue(payLockManager.tryLock("WECHAT_PAY:WX_PAYERR_02", Duration.ofSeconds(1)));
-        payLockManager.unlock("WECHAT_PAY:WX_PAYERR_02");
+        assertTrue(payLockManager.tryLock("WECHAT_PAY:default:WX_PAYERR_02", Duration.ofSeconds(1)));
+        payLockManager.unlock("WECHAT_PAY:default:WX_PAYERR_02");
 
         // 3. CLOSED 路由至 onOrderClosed 而绝不触发 onPaymentSuccess
         Map<String, String> closedHeaders = new HashMap<>();
@@ -958,8 +958,8 @@ class PayCallbackHandlerTest {
         assertEquals(PayChannel.WECHAT_PAY, closedRef.get().getChannel());
         assertEquals("WX_CLOSED_03", closedRef.get().getOutTradeNo());
         assertEquals(PayTradeState.CLOSED, closedRef.get().getTradeState());
-        assertTrue(payLockManager.tryLock("WECHAT_PAY:CLOSED:WX_CLOSED_03", Duration.ofSeconds(1)));
-        payLockManager.unlock("WECHAT_PAY:CLOSED:WX_CLOSED_03");
+        assertTrue(payLockManager.tryLock("WECHAT_PAY:default:CLOSED:WX_CLOSED_03", Duration.ofSeconds(1)));
+        payLockManager.unlock("WECHAT_PAY:default:CLOSED:WX_CLOSED_03");
     }
 
     @Test
@@ -997,8 +997,8 @@ class PayCallbackHandlerTest {
         assertNull(waitResp.getCallback());
         assertFalse(paymentCalled.get());
         assertNull(closedRef.get());
-        assertTrue(payLockManager.tryLock("ALIPAY:ALI_WAIT_01", Duration.ofSeconds(1)));
-        payLockManager.unlock("ALIPAY:ALI_WAIT_01");
+        assertTrue(payLockManager.tryLock("ALIPAY:default:ALI_WAIT_01", Duration.ofSeconds(1)));
+        payLockManager.unlock("ALIPAY:default:ALI_WAIT_01");
 
         // 2. 纯 TRADE_CLOSED（无 gmt_refund，含 gmt_close 与 refund_fee=0.00）-> 触发 onOrderClosed，不触发 onPaymentSuccess / onRefundSuccess
         Map<String, String> closedRaw = new HashMap<>();
@@ -1026,8 +1026,8 @@ class PayCallbackHandlerTest {
         assertEquals(PayTradeState.CLOSED, closedRef.get().getTradeState());
         assertEquals("TRADE_CLOSED", closedRef.get().getRawTradeState());
         assertEquals("2026-11-18 16:00:00", closedRef.get().getCloseTime());
-        assertTrue(payLockManager.tryLock("ALIPAY:CLOSED:ALI_CLOSED_02", Duration.ofSeconds(1)));
-        payLockManager.unlock("ALIPAY:CLOSED:ALI_CLOSED_02");
+        assertTrue(payLockManager.tryLock("ALIPAY:default:CLOSED:ALI_CLOSED_02", Duration.ofSeconds(1)));
+        payLockManager.unlock("ALIPAY:default:CLOSED:ALI_CLOSED_02");
 
         // 3. 全额退款二次无退款时间戳/单号标识的 TRADE_CLOSED（仅有累计 refund_fee 但无 gmt_refund/out_biz_no/refund_status）-> 防误判为退款
         closedRef.set(null);
@@ -1126,8 +1126,8 @@ class PayCallbackHandlerTest {
         assertEquals(new BigDecimal("123.45"), cb1.getAmount());
         assertEquals("oUpF8uMuAJO_M2pxb1Q9zNjWeS6o", cb1.getPayeeAccount());
         assertEquals("2026-11-18T16:01:00+08:00", cb1.getPayTime());
-        assertTrue(payLockManager.tryLock("WECHAT_PAY:TRANSFER:MCH_BILL_CB_001", Duration.ofSeconds(1)));
-        payLockManager.unlock("WECHAT_PAY:TRANSFER:MCH_BILL_CB_001");
+        assertTrue(payLockManager.tryLock("WECHAT_PAY:default:TRANSFER:MCH_BILL_CB_001", Duration.ofSeconds(1)));
+        payLockManager.unlock("WECHAT_PAY:default:TRANSFER:MCH_BILL_CB_001");
 
         // 2. CANCELLED 撤销转账终态映射
         String cancelledJson = """
@@ -1167,16 +1167,16 @@ class PayCallbackHandlerTest {
         assertTrue(resp3.isFail());
         assertEquals(PayTransferState.FAIL, resp3.getTransferCallback().getStatus());
         assertEquals("PAYEE_ACCOUNT_ABNORMAL", resp3.getTransferCallback().getFailReason());
-        assertTrue(payLockManager.tryLock("WECHAT_PAY:TRANSFER:MCH_BILL_CB_003", Duration.ofSeconds(1)));
-        payLockManager.unlock("WECHAT_PAY:TRANSFER:MCH_BILL_CB_003");
+        assertTrue(payLockManager.tryLock("WECHAT_PAY:default:TRANSFER:MCH_BILL_CB_003", Duration.ofSeconds(1)));
+        payLockManager.unlock("WECHAT_PAY:default:TRANSFER:MCH_BILL_CB_003");
 
         // 4. 转账回调防重锁冲突 -> HTTP 500 FAIL
-        assertTrue(payLockManager.tryLock("WECHAT_PAY:TRANSFER:MCH_BILL_CB_001", Duration.ofSeconds(10)));
+        assertTrue(payLockManager.tryLock("WECHAT_PAY:default:TRANSFER:MCH_BILL_CB_001", Duration.ofSeconds(10)));
         PayCallbackResponse lockConflictResp = handler.handleWechat("default", headers1, body1);
         assertEquals(500, lockConflictResp.getHttpStatus());
         assertTrue(lockConflictResp.isFail());
         assertTrue(lockConflictResp.getResponseBody().contains("并发防重锁冲突"));
-        payLockManager.unlock("WECHAT_PAY:TRANSFER:MCH_BILL_CB_001");
+        payLockManager.unlock("WECHAT_PAY:default:TRANSFER:MCH_BILL_CB_001");
     }
 
     @Test
@@ -1317,5 +1317,52 @@ class PayCallbackHandlerTest {
         assertFalse(logStr.contains(rawOpenId), "toString() 严禁输出完整明文收款账号/OpenID");
         assertFalse(logStr.contains("do_not_dump"), "toString() 不应直接倾泻 rawPayload");
         assertTrue(logStr.contains("*"));
+    }
+
+    @Test
+    @DisplayName("防重锁按 merchantKey 维度隔离：相同 outTradeNo 在不同商户下互不阻塞且监听器读取真实命中 merchantKey")
+    void testLockIsolationAcrossMerchantsAndMerchantKeyPropagation() throws Exception {
+        // 注册第二个微信商户（使用平台证书模式便于离线复用 testCert）
+        WechatMerchantProperties tenantBMch = new WechatMerchantProperties();
+        tenantBMch.setMchId("1900000009");
+        tenantBMch.setAppId("wx_tenant_b");
+        tenantBMch.setApiV3Key(API_V3_KEY);
+        tenantBMch.setMerchantSerialNumber(testCertSerial);
+        tenantBMch.setPrivateKeyPath(CLASSPATH_KEY);
+        merchantRegistry.registerWechatMerchant("tenant_b", tenantBMch);
+        certificateManager.registerCertificates("1900000009", Map.of(testCertSerial, testCert));
+
+        AtomicReference<String> receivedMerchantKey = new AtomicReference<>();
+        listeners.add(callback -> {
+            receivedMerchantKey.set(callback.getMerchantKey());
+            return PayCallbackResult.success();
+        });
+
+        String sharedOutTradeNo = "SHARED_ORDER_20261216_001";
+        // 预先占用 default 商户的防重锁，验证 tenant_b 使用相同 outTradeNo 不会发生锁冲突
+        assertTrue(payLockManager.tryLock("WECHAT_PAY:default:" + sharedOutTradeNo, Duration.ofSeconds(10)));
+        try {
+            String txJson = buildWechatTransactionJson(sharedOutTradeNo, "WX_TX_TB", 1500, "openid_tb", null);
+            Map<String, String> headers = new HashMap<>();
+            String body = buildWechatNotificationBody(txJson, headers);
+
+            PayCallbackResponse respB = handler.handleWechat("tenant_b", headers, body);
+            assertEquals(200, respB.getHttpStatus());
+            assertTrue(respB.isSuccess());
+            assertEquals("tenant_b", respB.getMerchantKey());
+            assertEquals("tenant_b", receivedMerchantKey.get());
+            assertEquals("tenant_b", respB.getCallback().getMerchantKey());
+
+            // 传入 null 走默认商户兜底时，响应与回调模型应透出规范的 "default" 键
+            String txJsonDefault = buildWechatTransactionJson("ORDER_DEFAULT_KEY_01", "WX_TX_DEF", 2000, "openid_def", null);
+            Map<String, String> headersDef = new HashMap<>();
+            String bodyDef = buildWechatNotificationBody(txJsonDefault, headersDef);
+            PayCallbackResponse respDef = handler.handleWechat(null, headersDef, bodyDef);
+            assertEquals(200, respDef.getHttpStatus());
+            assertEquals("default", respDef.getMerchantKey());
+            assertEquals("default", receivedMerchantKey.get());
+        } finally {
+            payLockManager.unlock("WECHAT_PAY:default:" + sharedOutTradeNo);
+        }
     }
 }

@@ -149,7 +149,7 @@ public class PayCallbackHandler {
                     "回调报文解析异常: " + e.getMessage(), PayCallbackResult.fail(e.getMessage()), null, null);
         }
 
-        String lockKey = PayChannel.WECHAT_PAY.name() + ":" + callback.getOutRefundNo();
+        String lockKey = buildLockKey(PayChannel.WECHAT_PAY, callback.getMerchantKey(), null, callback.getOutRefundNo());
         return processWithLock(
                 lockKey,
                 () -> dispatchRefund(callback),
@@ -201,7 +201,7 @@ public class PayCallbackHandler {
         }
         return dispatchWechatWithLock(
                 "transfer",
-                PayChannel.WECHAT_PAY.name() + ":TRANSFER:" + bizNo,
+                buildLockKey(PayChannel.WECHAT_PAY, callback.getMerchantKey(), "TRANSFER", bizNo),
                 bizNo,
                 () -> dispatchTransfer(callback),
                 null, null, null, callback
@@ -234,7 +234,7 @@ public class PayCallbackHandler {
 
         PayTradeState state = callback.getTradeState();
         if (state == PayTradeState.CLOSED || state == PayTradeState.REVOKED) {
-            OrderClosedCallback closedCallback = toWechatOrderClosedCallback(merchantKeyOrId, callback);
+            OrderClosedCallback closedCallback = toWechatOrderClosedCallback(callback.getMerchantKey(), callback);
             String outTradeNo = closedCallback.getOutTradeNo();
             if (!hasText(outTradeNo)) {
                 return buildWechatResponse(HttpStatus.INTERNAL_SERVER_ERROR.value(), "FAIL",
@@ -242,7 +242,7 @@ public class PayCallbackHandler {
             }
             return dispatchWechatWithLock(
                     "close",
-                    PayChannel.WECHAT_PAY.name() + ":CLOSED:" + outTradeNo,
+                    buildLockKey(PayChannel.WECHAT_PAY, closedCallback.getMerchantKey(), "CLOSED", outTradeNo),
                     outTradeNo,
                     () -> dispatchOrderClosed(closedCallback),
                     null, null, closedCallback, null
@@ -263,7 +263,7 @@ public class PayCallbackHandler {
         }
         return dispatchWechatWithLock(
                 "pay",
-                PayChannel.WECHAT_PAY.name() + ":" + outTradeNo,
+                buildLockKey(PayChannel.WECHAT_PAY, callback.getMerchantKey(), null, outTradeNo),
                 outTradeNo,
                 () -> dispatch(callback),
                 callback, null, null, null
@@ -309,8 +309,9 @@ public class PayCallbackHandler {
             throw new PayException(PayResultCode.PAY_PARAM_INVALID,
                     "当前通知为微信商家转账回调 (MCHTRANSFER.*)，请调用 parseAndVerifyWechatTransfer 方法解析");
         }
-        Transaction transaction = parseWechatNotification(merchantKeyOrId, headers, body, "微信支付回调", Transaction.class);
-        return mapWechatTransaction(merchantKeyOrId, transaction);
+        ParsedWechatNotification<Transaction> parsed = parseWechatNotification(
+                merchantKeyOrId, headers, body, "微信支付回调", Transaction.class);
+        return mapWechatTransaction(parsed.resolvedMerchantKey(), parsed.payload());
     }
 
     /**
@@ -323,9 +324,9 @@ public class PayCallbackHandler {
      * @throws PaySignException 当签名验证失败、证书不存在或解密异常时抛出
      */
     public RefundSuccessCallback parseAndVerifyWechatRefund(String merchantKeyOrId, Map<String, String> headers, String body) {
-        RefundNotification refundNotification = parseWechatNotification(
+        ParsedWechatNotification<RefundNotification> parsed = parseWechatNotification(
                 merchantKeyOrId, headers, body, "微信支付退款回调", RefundNotification.class);
-        return mapWechatRefundNotification(merchantKeyOrId, refundNotification);
+        return mapWechatRefundNotification(parsed.resolvedMerchantKey(), parsed.payload());
     }
 
     /**
@@ -338,16 +339,16 @@ public class PayCallbackHandler {
      * @throws PaySignException 当签名验证失败、证书不存在或解密异常时抛出
      */
     public TransferNotifyCallback parseAndVerifyWechatTransfer(String merchantKeyOrId, Map<String, String> headers, String body) {
-        WechatTransferBillNotification notification = parseWechatNotification(
+        ParsedWechatNotification<WechatTransferBillNotification> parsed = parseWechatNotification(
                 merchantKeyOrId, headers, body, "微信商家转账回调", WechatTransferBillNotification.class);
-        return mapWechatTransferNotification(merchantKeyOrId, notification);
+        return mapWechatTransferNotification(parsed.resolvedMerchantKey(), parsed.payload());
     }
 
-    private <T> T parseWechatNotification(String merchantKeyOrId,
-                                          Map<String, String> headers,
-                                          String body,
-                                          String sceneLabel,
-                                          Class<T> targetClass) {
+    private <T> ParsedWechatNotification<T> parseWechatNotification(String merchantKeyOrId,
+                                                                    Map<String, String> headers,
+                                                                    String body,
+                                                                    String sceneLabel,
+                                                                    Class<T> targetClass) {
         if (headers == null || headers.isEmpty()) {
             throw new PaySignException(PayResultCode.PAY_PARAM_INVALID, sceneLabel + " HTTP 标头不能为空");
         }
@@ -355,7 +356,9 @@ public class PayCallbackHandler {
             throw new PaySignException(PayResultCode.PAY_PARAM_INVALID, sceneLabel + "请求体不能为空");
         }
 
-        WechatMerchantProperties merchant = namedMerchantRegistry.resolveWechatMerchant(merchantKeyOrId);
+        NamedMerchantRegistry.ResolvedMerchant<WechatMerchantProperties> resolved =
+                namedMerchantRegistry.resolveWechatMerchantDetail(merchantKeyOrId);
+        WechatMerchantProperties merchant = resolved.properties();
         String serialNumber = getHeaderCaseInsensitive(headers, WECHAT_HEADER_SERIAL);
         String signature = getHeaderCaseInsensitive(headers, WECHAT_HEADER_SIGNATURE);
         String timestamp = getHeaderCaseInsensitive(headers, WECHAT_HEADER_TIMESTAMP);
@@ -381,7 +384,8 @@ public class PayCallbackHandler {
 
         NotificationParser parser = createWechatNotificationParser(merchant, serialNumber);
         try {
-            return parser.parse(requestParam, targetClass);
+            T payload = parser.parse(requestParam, targetClass);
+            return new ParsedWechatNotification<>(payload, resolved.resolvedKey());
         } catch (ValidationException e) {
             throw new PaySignException(PayResultCode.PAY_SIGN_VERIFY_ERROR, sceneLabel + "签名验证失败: " + e.getMessage(), e);
         } catch (DecryptionException e) {
@@ -677,7 +681,7 @@ public class PayCallbackHandler {
                     null, callback, null, null);
         }
 
-        String lockKey = PayChannel.ALIPAY.name() + ":" + callback.getOutRefundNo();
+        String lockKey = buildLockKey(PayChannel.ALIPAY, callback.getMerchantKey(), null, callback.getOutRefundNo());
         return processWithLock(
                 lockKey,
                 () -> dispatchRefund(callback),
@@ -717,14 +721,14 @@ public class PayCallbackHandler {
 
         PayTradeState state = callback.getTradeState();
         if (state == PayTradeState.CLOSED || state == PayTradeState.REVOKED) {
-            OrderClosedCallback closedCallback = toAlipayOrderClosedCallback(appKeyOrId, params, callback);
+            OrderClosedCallback closedCallback = toAlipayOrderClosedCallback(callback.getMerchantKey(), params, callback);
             String outTradeNo = closedCallback.getOutTradeNo();
             if (!hasText(outTradeNo)) {
                 return buildAlipayResponse("fail", PayCallbackResult.fail("缺少商户订单号"), null, null, closedCallback, null);
             }
             return dispatchAlipayWithLock(
                     "close",
-                    PayChannel.ALIPAY.name() + ":CLOSED:" + outTradeNo,
+                    buildLockKey(PayChannel.ALIPAY, closedCallback.getMerchantKey(), "CLOSED", outTradeNo),
                     outTradeNo,
                     () -> dispatchOrderClosed(closedCallback),
                     null, null, closedCallback, null
@@ -745,7 +749,7 @@ public class PayCallbackHandler {
         }
         return dispatchAlipayWithLock(
                 "pay",
-                PayChannel.ALIPAY.name() + ":" + outTradeNo,
+                buildLockKey(PayChannel.ALIPAY, callback.getMerchantKey(), null, outTradeNo),
                 outTradeNo,
                 () -> dispatch(callback),
                 callback, null, null, null
@@ -774,8 +778,8 @@ public class PayCallbackHandler {
      * @throws PaySignException 当验签失败或参数缺失时抛出
      */
     public PaymentSuccessCallback parseAndVerifyAlipay(String appKeyOrId, Map<String, String> params) {
-        verifyAlipaySignature(appKeyOrId, params);
-        return mapAlipayParams(appKeyOrId, params);
+        String resolvedAppKey = verifyAlipaySignature(appKeyOrId, params);
+        return mapAlipayParams(resolvedAppKey, params);
     }
 
     /**
@@ -787,8 +791,8 @@ public class PayCallbackHandler {
      * @throws PaySignException 当验签失败或参数缺失时抛出
      */
     public RefundSuccessCallback parseAndVerifyAlipayRefund(String appKeyOrId, Map<String, String> params) {
-        verifyAlipaySignature(appKeyOrId, params);
-        return mapAlipayRefundParams(appKeyOrId, params);
+        String resolvedAppKey = verifyAlipaySignature(appKeyOrId, params);
+        return mapAlipayRefundParams(resolvedAppKey, params);
     }
 
     /**
@@ -810,12 +814,14 @@ public class PayCallbackHandler {
                 || hasText(params.get("refund_status"));
     }
 
-    private void verifyAlipaySignature(String appKeyOrId, Map<String, String> params) {
+    private String verifyAlipaySignature(String appKeyOrId, Map<String, String> params) {
         if (params == null || params.isEmpty()) {
             throw new PaySignException(PayResultCode.PAY_PARAM_INVALID, "支付宝回调参数列表不能为空");
         }
 
-        AlipayAppProperties app = namedMerchantRegistry.resolveAlipayApp(appKeyOrId);
+        NamedMerchantRegistry.ResolvedMerchant<AlipayAppProperties> resolved =
+                namedMerchantRegistry.resolveAlipayAppDetail(appKeyOrId);
+        AlipayAppProperties app = resolved.properties();
         String charset = app.getCharset() != null && !app.getCharset().isBlank() ? app.getCharset() : "UTF-8";
         String signType = app.getSignType() != null && !app.getSignType().isBlank() ? app.getSignType() : "RSA2";
 
@@ -849,6 +855,7 @@ public class PayCallbackHandler {
         if (!verified) {
             throw new PaySignException(PayResultCode.PAY_SIGN_VERIFY_ERROR, "支付宝回调签名验证失败，可能被篡改");
         }
+        return resolved.resolvedKey();
     }
 
     private PaymentSuccessCallback mapAlipayParams(String appKey, Map<String, String> params) {
@@ -1132,6 +1139,7 @@ public class PayCallbackHandler {
                 .contentType(JSON_CONTENT_TYPE)
                 .responseBody(json)
                 .result(result != null ? result : (httpStatus == 200 ? PayCallbackResult.success() : PayCallbackResult.fail(message)))
+                .merchantKey(extractMerchantKey(callback, refundCallback, orderClosedCallback, transferCallback))
                 .callback(callback)
                 .refundCallback(refundCallback)
                 .orderClosedCallback(orderClosedCallback)
@@ -1156,6 +1164,7 @@ public class PayCallbackHandler {
                 .contentType(TEXT_CONTENT_TYPE)
                 .responseBody(responseText)
                 .result(result != null ? result : ("success".equals(responseText) ? PayCallbackResult.success() : PayCallbackResult.fail("fail")))
+                .merchantKey(extractMerchantKey(callback, refundCallback, orderClosedCallback, transferCallback))
                 .callback(callback)
                 .refundCallback(refundCallback)
                 .orderClosedCallback(orderClosedCallback)
@@ -1167,6 +1176,29 @@ public class PayCallbackHandler {
                                                     PaymentSuccessCallback callback,
                                                     RefundSuccessCallback refundCallback) {
         return buildAlipayResponse(responseText, result, callback, refundCallback, null, null);
+    }
+
+    private static String buildLockKey(PayChannel channel, String merchantKey, String scenePrefix, String bizNo) {
+        String effectiveMerchantKey = hasText(merchantKey) ? merchantKey.trim() : NamedMerchantRegistry.DEFAULT_KEY;
+        if (hasText(scenePrefix)) {
+            return channel.name() + ":" + effectiveMerchantKey + ":" + scenePrefix.trim() + ":" + bizNo;
+        }
+        return channel.name() + ":" + effectiveMerchantKey + ":" + bizNo;
+    }
+
+    private static String extractMerchantKey(PaymentSuccessCallback callback,
+                                             RefundSuccessCallback refundCallback,
+                                             OrderClosedCallback orderClosedCallback,
+                                             TransferNotifyCallback transferCallback) {
+        return firstNonBlankText(
+                callback != null ? callback.getMerchantKey() : null,
+                refundCallback != null ? refundCallback.getMerchantKey() : null,
+                orderClosedCallback != null ? orderClosedCallback.getMerchantKey() : null,
+                transferCallback != null ? transferCallback.getMerchantKey() : null
+        );
+    }
+
+    private record ParsedWechatNotification<T>(T payload, String resolvedMerchantKey) {
     }
 
     private static boolean hasPositiveAmount(String amountText) {

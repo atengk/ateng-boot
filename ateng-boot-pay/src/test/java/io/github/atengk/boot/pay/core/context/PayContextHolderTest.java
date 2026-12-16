@@ -1,10 +1,20 @@
 package io.github.atengk.boot.pay.core.context;
 
+import io.github.atengk.boot.core.context.AsyncContext;
+import io.github.atengk.boot.core.context.AsyncContextSnapshotProvider;
 import io.github.atengk.boot.core.context.TenantContextHolder;
+import io.github.atengk.boot.pay.autoconfigure.AtengPayAutoConfiguration;
+import io.github.atengk.boot.pay.enums.PayChannel;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.springframework.boot.autoconfigure.AutoConfigurations;
+import org.springframework.boot.test.context.runner.ApplicationContextRunner;
 
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -134,5 +144,70 @@ class PayContextHolderTest {
         assertEquals("saas_tenant_03", PayContextHolder.getMerchantKey());
         TenantContextHolder.clear();
         assertNull(PayContextHolder.getMerchantKey());
+    }
+
+    @Test
+    @DisplayName("PayContextSnapshotProvider 联动 AsyncContext 异步透传并还原清理 PayContextHolder")
+    void testAsyncContextSnapshotPropagationAndCleanup() throws Exception {
+        PayContextHolder.setMerchantId("async_mch_01");
+        PayContextHolder.setAppId("async_app_02");
+        PayContextHolder.setChannel(PayChannel.WECHAT_PAY);
+
+        ExecutorService pool = Executors.newSingleThreadExecutor();
+        try {
+            // 预设工作线程原有现场，验证任务结束后精准还原且不泄漏新任务数据
+            pool.submit(() -> {
+                PayContextHolder.setMerchantId("worker_prev_mch");
+                PayContextHolder.setAppId("worker_prev_app");
+                PayContextHolder.setChannel(PayChannel.ALIPAY);
+            }).get(5, TimeUnit.SECONDS);
+
+            AtomicReference<String> capturedMerchant = new AtomicReference<>();
+            AtomicReference<String> capturedApp = new AtomicReference<>();
+            AtomicReference<PayChannel> capturedChannel = new AtomicReference<>();
+
+            Runnable wrapped = AsyncContext.wrap(() -> {
+                capturedMerchant.set(PayContextHolder.getDirectMerchantId());
+                capturedApp.set(PayContextHolder.getDirectAppId());
+                capturedChannel.set(PayContextHolder.getChannel());
+            });
+
+            pool.submit(wrapped).get(5, TimeUnit.SECONDS);
+
+            assertEquals("async_mch_01", capturedMerchant.get());
+            assertEquals("async_app_02", capturedApp.get());
+            assertEquals(PayChannel.WECHAT_PAY, capturedChannel.get());
+
+            // 校验工作线程已恢复至任务前现场，未污染为 async_mch_01
+            Future<String> workerRestored = pool.submit(() -> {
+                String current = PayContextHolder.getDirectMerchantId()
+                        + "|" + PayContextHolder.getDirectAppId()
+                        + "|" + PayContextHolder.getChannel();
+                PayContextHolder.clear();
+                return current;
+            });
+            assertEquals("worker_prev_mch|worker_prev_app|ALIPAY", workerRestored.get(5, TimeUnit.SECONDS));
+
+            // 校验无工作线程前置现场时自动清理归 null
+            PayContextHolder.clear();
+            PayContextHolder.setMerchantId("parent_only");
+            pool.submit(AsyncContext.wrap(() -> assertEquals("parent_only", PayContextHolder.getDirectMerchantId())))
+                    .get(5, TimeUnit.SECONDS);
+            assertNull(pool.submit(PayContextHolder::getDirectMerchantId).get(5, TimeUnit.SECONDS));
+        } finally {
+            pool.shutdownNow();
+        }
+    }
+
+    @Test
+    @DisplayName("AtengPayAutoConfiguration 自动装配 PayContextSnapshotProvider Bean")
+    void testAutoConfigurationRegistersSnapshotProvider() {
+        new ApplicationContextRunner()
+                .withConfiguration(AutoConfigurations.of(AtengPayAutoConfiguration.class))
+                .run(context -> {
+                    assertTrue(context.containsBean("payContextSnapshotProvider"));
+                    assertInstanceOf(PayContextSnapshotProvider.class,
+                            context.getBean(AsyncContextSnapshotProvider.class));
+                });
     }
 }

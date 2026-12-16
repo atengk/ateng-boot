@@ -149,7 +149,7 @@ _Avoid_: 商户工厂, 商户缓存, 多账号管理器, MerchantService
 _Avoid_: MerchantLoader, TenantPayConfigService, DynamicMerchantSpi
 
 **Pay Context Holder (支付上下文持有者)**:
-基于 ThreadLocal 维护当前线程级商户与支付宝应用路由键（MerchantKey），为多租户与微服务环境提供透明请求级商户切源与隔离支持的上下文持有者。
+基于 ThreadLocal 维护当前线程级商户与支付宝应用路由键（MerchantKey），为多租户与微服务环境提供透明请求级商户切源与隔离支持，并配套 `PayContextSnapshotProvider` 对接 Core `AsyncContext` 实现受管线程池异步快照透传与安全还原的上下文持有者。
 _Avoid_: 租户切源器, 商户上下文, PayThreadLocal, MerchantHolder
 
 **Merchant Key (商户路由键)**:

@@ -113,7 +113,8 @@ public final class CurrencyUtil {
         if (amount.compareTo(BigDecimal.ZERO) < 0) {
             throw new PayException(PayResultCode.PAY_AMOUNT_INVALID, "支付金额不能为负数: " + amount);
         }
-        if (amount.scale() > 2) {
+        BigDecimal normalized = amount.stripTrailingZeros();
+        if (normalized.scale() > 2) {
             throw new PayException(PayResultCode.PAY_AMOUNT_INVALID, "支付金额小数位不能超过2位（精确到分）: " + amount);
         }
     }

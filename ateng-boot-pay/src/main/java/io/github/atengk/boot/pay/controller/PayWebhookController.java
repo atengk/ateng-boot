@@ -1,5 +1,6 @@
 package io.github.atengk.boot.pay.controller;
 
+import io.github.atengk.boot.pay.config.properties.PayCallbackProperties;
 import io.github.atengk.boot.pay.core.callback.PayCallbackHandler;
 import io.github.atengk.boot.pay.core.merchant.NamedMerchantRegistry;
 import io.github.atengk.boot.pay.enums.PayChannel;
@@ -31,9 +32,15 @@ public class PayWebhookController {
     private static final Logger log = LoggerFactory.getLogger(PayWebhookController.class);
 
     private final PayCallbackHandler payCallbackHandler;
+    private final PayCallbackProperties callbackProperties;
 
     public PayWebhookController(PayCallbackHandler payCallbackHandler) {
+        this(payCallbackHandler, new PayCallbackProperties());
+    }
+
+    public PayWebhookController(PayCallbackHandler payCallbackHandler, PayCallbackProperties callbackProperties) {
         this.payCallbackHandler = Objects.requireNonNull(payCallbackHandler, "PayCallbackHandler 不能为空");
+        this.callbackProperties = callbackProperties != null ? callbackProperties : new PayCallbackProperties();
     }
 
     /**
@@ -55,14 +62,17 @@ public class PayWebhookController {
             @PathVariable(value = "merchantId", required = false) String merchantId,
             HttpServletRequest request) {
 
-        String effectiveMerchantId = (merchantId != null && !merchantId.isBlank())
-                ? merchantId
-                : NamedMerchantRegistry.DEFAULT_KEY;
-
-        // 若命中了 /{channel}/refund 路径变体且 merchantId 捕获为 "refund"，降级为默认商户 default
-        if ("refund".equalsIgnoreCase(effectiveMerchantId)) {
-            effectiveMerchantId = NamedMerchantRegistry.DEFAULT_KEY;
+        boolean missingExplicitMerchant = (merchantId == null || merchantId.isBlank() || "refund".equalsIgnoreCase(merchantId.trim()));
+        if (missingExplicitMerchant && !callbackProperties.isAllowDefaultRoute()) {
+            log.warn("Rejected default payment webhook route without explicit merchantId: channel=[{}], uri=[{}]",
+                    channel, request != null ? request.getRequestURI() : null);
+            return ResponseEntity.status(HttpStatus.FORBIDDEN)
+                    .body("Default payment callback route is disabled; merchantId path variable is required");
         }
+
+        String effectiveMerchantId = !missingExplicitMerchant
+                ? merchantId.trim()
+                : NamedMerchantRegistry.DEFAULT_KEY;
 
         log.info("Received incoming payment/refund webhook notification: channel=[{}], merchantId=[{}], uri=[{}]",
                 channel, effectiveMerchantId, request != null ? request.getRequestURI() : null);

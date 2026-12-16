@@ -1,5 +1,6 @@
 package io.github.atengk.boot.pay.autoconfigure;
 
+import io.github.atengk.boot.core.context.AsyncContextSnapshotProvider;
 import io.github.atengk.boot.pay.config.properties.PayProperties;
 import io.github.atengk.boot.pay.controller.PayWebhookController;
 import io.github.atengk.boot.pay.core.AlipayTemplate;
@@ -8,6 +9,7 @@ import io.github.atengk.boot.pay.core.WechatPayTemplate;
 import io.github.atengk.boot.pay.core.bill.PayBillParser;
 import io.github.atengk.boot.pay.core.callback.PayCallbackHandler;
 import io.github.atengk.boot.pay.core.certificate.WechatAutoCertificateManager;
+import io.github.atengk.boot.pay.core.context.PayContextSnapshotProvider;
 import io.github.atengk.boot.pay.core.executor.BarcodePayExecutor;
 import io.github.atengk.boot.pay.core.lock.InMemoryPayLockManager;
 import io.github.atengk.boot.pay.core.lock.PayLockManager;
@@ -208,13 +210,24 @@ public class AtengPayAutoConfiguration {
     }
 
     /**
+     * 注册支付上下文异步全链路快照提供者（联动 Core AsyncContext 透传与清理 PayContextHolder）
+     */
+    @Bean
+    @ConditionalOnMissingBean
+    @ConditionalOnClass(AsyncContextSnapshotProvider.class)
+    public PayContextSnapshotProvider payContextSnapshotProvider() {
+        return new PayContextSnapshotProvider();
+    }
+
+    /**
      * 注册统一支付 Webhook 回调端点控制器
      */
     @Bean
     @ConditionalOnMissingBean
     @ConditionalOnWebApplication(type = ConditionalOnWebApplication.Type.SERVLET)
     @ConditionalOnProperty(prefix = "ateng.boot.pay.callback", name = "enabled", havingValue = "true", matchIfMissing = true)
-    public PayWebhookController payWebhookController(PayCallbackHandler payCallbackHandler) {
-        return new PayWebhookController(payCallbackHandler);
+    public PayWebhookController payWebhookController(PayCallbackHandler payCallbackHandler,
+                                                     PayProperties payProperties) {
+        return new PayWebhookController(payCallbackHandler, payProperties.getCallback());
     }
 }

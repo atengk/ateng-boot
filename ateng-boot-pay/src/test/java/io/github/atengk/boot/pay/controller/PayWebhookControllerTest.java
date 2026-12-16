@@ -1,5 +1,6 @@
 package io.github.atengk.boot.pay.controller;
 
+import io.github.atengk.boot.pay.config.properties.PayCallbackProperties;
 import io.github.atengk.boot.pay.core.callback.PayCallbackHandler;
 import io.github.atengk.boot.pay.enums.PayChannel;
 import io.github.atengk.boot.pay.model.callback.PayCallbackResponse;
@@ -14,13 +15,18 @@ import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 import org.springframework.http.HttpStatus;
+import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
+import org.springframework.test.web.servlet.MockMvc;
+import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 
 import java.math.BigDecimal;
 
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.*;
 import static org.mockito.Mockito.*;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 /**
  * 支付 Webhook 回调统配端点控制器单元测试
@@ -169,5 +175,43 @@ class PayWebhookControllerTest {
 
         assertEquals(HttpStatus.OK, result.getStatusCode());
         verify(callbackHandler, times(1)).handleWechat("default", request);
+    }
+
+    @Test
+    @DisplayName("MockMvc 端点: allowDefaultRoute=false 时拒绝无 merchantId 兜底路由并放行显式商户路由")
+    void testRejectDefaultRouteWhenDisabledViaMockMvc() throws Exception {
+        PayCallbackProperties strictProps = new PayCallbackProperties();
+        strictProps.setAllowDefaultRoute(false);
+
+        PayWebhookController strictController = new PayWebhookController(callbackHandler, strictProps);
+        MockMvc mockMvc = MockMvcBuilders.standaloneSetup(strictController).build();
+
+        // 1. 拒绝 /{channel} 与 /{channel}/refund 无参兜底路由
+        mockMvc.perform(post("/ateng-pay/callback/wechat")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{}"))
+                .andExpect(status().isForbidden());
+
+        mockMvc.perform(post("/ateng-pay/callback/alipay/refund")
+                        .contentType(MediaType.APPLICATION_FORM_URLENCODED))
+                .andExpect(status().isForbidden());
+
+        verifyNoInteractions(callbackHandler);
+
+        // 2. 显式传入 {merchantId} 的路由正常放行
+        PayCallbackResponse okResponse = PayCallbackResponse.builder()
+                .httpStatus(200)
+                .contentType("application/json;charset=utf-8")
+                .responseBody("{\"code\":\"SUCCESS\",\"message\":\"成功\"}")
+                .result(PayCallbackResult.success())
+                .build();
+        when(callbackHandler.handleWechat(eq("tenant_001"), any(HttpServletRequest.class))).thenReturn(okResponse);
+
+        mockMvc.perform(post("/ateng-pay/callback/wechat/tenant_001")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{}"))
+                .andExpect(status().isOk());
+
+        verify(callbackHandler, times(1)).handleWechat(eq("tenant_001"), any(HttpServletRequest.class));
     }
 }
