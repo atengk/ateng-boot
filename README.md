@@ -225,7 +225,7 @@ mvn -pl ateng-boot-samples/ateng-boot-sample-ai spring-boot:run
 
 ## 2. 全栈能力版图
 
-`ateng-boot` 共包含 **1 个 BOM 清单**、**1 个核心全家桶** 与 **41 个独立功能 Starter**，全部 Starter 按能力域解耦且配有独立文档和可运行示例：
+`ateng-boot` 共包含 **1 个 BOM 清单**、**1 个核心全家桶** 与 **42 个独立功能 Starter**，全部 Starter 按能力域解耦且配有独立文档和可运行示例：
 
 | 能力域 | 一句话解决什么问题 | 核心代表模块 |
 | :--- | :--- | :--- |
@@ -238,7 +238,7 @@ mvn -pl ateng-boot-samples/ateng-boot-sample-ai spring-boot:run
 | **商业交易、通知、AI 与运维** | 微信/支付宝收单分账、多渠道短信/邮件/机器人通知、大模型 Agent/RAG 与可观测运维 | [`pay`](./ateng-boot-pay/README.md) · [`sms`](./ateng-boot-sms/README.md) · [`mail`](./ateng-boot-mail/README.md) · [`notification`](./ateng-boot-notification/README.md) · [`ai`](./ateng-boot-ai/README.md) · [`openapi`](./ateng-boot-openapi/README.md) · [`observability`](./ateng-boot-observability/README.md) · [`admin`](./ateng-boot-admin/README.md) · [`audit-diff`](./ateng-boot-audit-diff/README.md) |
 
 <details>
-<summary><strong>展开查看全部 41 个 Starter 与对应 Sample 示例索引</strong></summary>
+<summary><strong>展开查看全部 42 个 Starter 与对应 Sample 示例索引</strong></summary>
 
 #### 依赖治理与全局聚合
 
@@ -253,6 +253,7 @@ mvn -pl ateng-boot-samples/ateng-boot-sample-ai spring-boot:run
 | :--- | :--- | :--- |
 | `ateng-boot-core` | 统一响应 `Result<T>` / `PageResult<T>`、业务断言 `BusinessAssert`、受管异步与虚拟线程、雪花发号 `IdUtil`、脱敏 `@FieldSensitive` 与通用枚举 `IBaseEnum<T>` | [文档](./ateng-boot-core/README.md) · [示例](./ateng-boot-samples/ateng-boot-sample-core/README.md) |
 | `ateng-boot-web` | 无锁 MDC `TraceFilter`、全局异常生产脱敏、Long 转 String 防截断、`@Idempotent`、`@RateLimiter`、`@ApiSign`、`@OperateLog` 与动态 CORS | [文档](./ateng-boot-web/README.md) · [示例](./ateng-boot-samples/ateng-boot-sample-web/README.md) |
+| `ateng-boot-i18n` | `DynamicMessageSource`（L1 Caffeine + L2 Redis Hash + SPI + 静态包四级级联）、`I18nTemplate`（ETag 导出/多租户叠加）、Pub/Sub 集群热失效、`AtengLocaleResolver` 与异常/校验/枚举协同 | [文档](./ateng-boot-i18n/README.md) · [示例](./ateng-boot-samples/ateng-boot-sample-i18n/README.md) |
 
 #### 数据持久、缓存与检索
 

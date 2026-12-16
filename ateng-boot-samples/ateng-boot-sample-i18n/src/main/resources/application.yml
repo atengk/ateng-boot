@@ -1,0 +1,69 @@
+server:
+  port: 8080
+
+spring:
+  application:
+    name: ateng-boot-sample-i18n
+  config:
+    import: "optional:classpath:application-local.yml"
+  messages:
+    basename: messages
+    encoding: UTF-8
+
+ateng:
+  boot:
+    web:
+      enum:
+        enabled: true
+        scan-packages:
+          - io.github.atengk.boot.sample.i18n.enums
+    i18n:
+      enabled: true
+      default-scope: default
+      default-locale: zh-CN
+      always-use-message-format: false
+      cache:
+        l1-ttl: 10m
+        l1-max-entries: 1024
+        redis-enabled: true
+        redis-key-prefix: "ateng:sample:i18n:"
+        l2-ttl: 1h
+        l2-empty-ttl: 5m
+        l2-failure-cooldown: 5s
+      locale-resolver:
+        enabled: true
+        query-param-enabled: true
+        query-param-name: lang
+        header-enabled: true
+        header-name: X-Locale
+        accept-language-enabled: true
+        supported-locales:
+          - zh-CN
+          - en-US
+        fallback-to-language: true
+      cluster:
+        enabled: true
+        topic: "ateng:sample:i18n:invalidate"
+      error-resolver:
+        enabled: true
+
+---
+spring:
+  config:
+    activate:
+      on-profile: "!local"
+  autoconfigure:
+    exclude:
+      - org.springframework.boot.autoconfigure.data.redis.RedisAutoConfiguration
+      - org.springframework.boot.autoconfigure.data.redis.RedisRepositoriesAutoConfiguration
+
+---
+spring:
+  config:
+    activate:
+      on-profile: "local"
+  data:
+    redis:
+      host: ${REDIS_HOST:localhost}
+      port: ${REDIS_PORT:6379}
+      password: ${REDIS_PASSWORD:}

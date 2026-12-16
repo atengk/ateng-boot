@@ -1,6 +1,6 @@
 # ateng-boot
 
-> 面向生产就绪的 Spring Boot 3（3.3.13）企业级基础设施与全能中间件 Starter 套件，坚持纯原生、零臃肿依赖与显式强类型契约设计；包含 1 个 BOM、1 个核心聚合全家桶、41 个按需解耦的业务 Starter 与 42 个离线可运行的示例工程。
+> 面向生产就绪的 Spring Boot 3（3.3.13）企业级基础设施与全能中间件 Starter 套件，坚持纯原生、零臃肿依赖与显式强类型契约设计；包含 1 个 BOM、1 个核心聚合全家桶、42 个按需解耦的业务 Starter 与 43 个离线可运行的示例工程。
 
 ## 外部应用集成核心约定 (Consumer Integration Guidelines)
 
@@ -19,12 +19,13 @@
 
 - [ateng-boot-bom](./ateng-boot-bom/README.md): Maven BOM 依赖物料清单、按需组合配方、版本覆盖与冲突排查指南
 - [ateng-boot-all](./ateng-boot-all/README.md) | [全家桶冒烟示例](./ateng-boot-samples/ateng-boot-sample-smoke-test/README.md): 一键聚合 `core` / `web` / `mybatis-plus` / `redis` / `excel` / `satoken` 六大核心底座
-- [ateng-boot-samples](./ateng-boot-samples/README.md): 42 个可独立运行的 Web 示例工程总览（默认离线可跑，支持 `-Dspring-boot.run.profiles=local` 联调真实中间件）
+- [ateng-boot-samples](./ateng-boot-samples/README.md): 43 个可独立运行的 Web 示例工程总览（默认离线可跑，支持 `-Dspring-boot.run.profiles=local` 联调真实中间件）
 
 ## 核心与 Web 运行时底座
 
 - [ateng-boot-core](./ateng-boot-core/README.md) | [示例](./ateng-boot-samples/ateng-boot-sample-core/README.md): 统一响应 `Result<T>`、`PageQuery`/`PageResult<T>`、`BusinessAssert`、`JsonUtil`、自适应虚拟线程与四维上下文透传、Snowflake `IdUtil`、脱敏 `@FieldSensitive` 与通用枚举 `IBaseEnum<T>`
 - [ateng-boot-web](./ateng-boot-web/README.md) | [示例](./ateng-boot-samples/ateng-boot-sample-web/README.md): MDC `TraceFilter`、全局异常脱敏、`Jackson2ObjectMapperBuilderCustomizer`（Long 防失真）、`@Idempotent`、`@RateLimiter`、`@ApiSign`、`@OperateLog`、XSS/IP 防卫与动态 CORS
+- [ateng-boot-i18n](./ateng-boot-i18n/README.md) | [示例](./ateng-boot-samples/ateng-boot-sample-i18n/README.md): `DynamicMessageSource`（L1 Caffeine + L2 Redis Hash 四级级联）、多租户叠加 `I18nTemplate` / ETag、Redis Pub/Sub 集群热失效、`AtengLocaleResolver` 与异常/校验/枚举协同
 
 ## 数据持久、缓存与检索
 

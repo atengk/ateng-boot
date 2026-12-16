@@ -4,7 +4,7 @@
 
 ---
 
-## 1. 架构定位与解耦矩阵（全量 42 个场景子模块）
+## 1. 架构定位与解耦矩阵（全量 43 个场景子模块）
 
 `ateng-boot-samples` 是 `ateng-boot` 框架的官方自验工程与消费端最佳实践示范矩阵。遵循 [ADR-0028](../docs/adr/0028-samples-modularization-and-incremental-integration-testing.md)，工程全面采用多模块解耦架构：**坚决杜绝胖单体与公共抽离（Zero-Shared-Code），各场景子模块 100% 自包含、开箱即用、一键复制**，并严格满足 `ateng-boot-<module> ↔ ateng-boot-sample-<module>`（及 `ateng-boot-all ↔ ateng-boot-sample-smoke-test`）1:1 映射。
 
@@ -12,6 +12,7 @@
 | :--- | :--- | :--- | :---: | :---: |
 | **`ateng-boot-sample-core`** | **通用原语与基础工具底座**<br/>脱敏注解/策略、Jackson 序列化、四维上下文透传、退避重试、切片分批、发号与日志引擎 | Core / Web | **零 DB 依赖** | [查看](./ateng-boot-sample-core/README.md) |
 | **`ateng-boot-sample-web`** | **Web 契约层与全链路追踪**<br/>显式强类型契约、分层参数校验、异常脱敏、双向加签、自适应限流、幂等防重与操作日志 | Web / JSR-303 / Jackson | **零 DB 依赖** | [查看](./ateng-boot-sample-web/README.md) |
+| **`ateng-boot-sample-i18n`** | **动态国际化与多级缓存闭环**<br/>L1/L2 多租户动态词库叠加、`ETag` 增量协商、语言协商优先级、异常/校验占位符、枚举字典联动、受管异步透传与 Excel 表头导出 | I18n / Web / Excel / Redis (local) | **零 DB / 离线内存词库** | [查看](./ateng-boot-sample-i18n/README.md) |
 | **`ateng-boot-sample-mybatis-plus`** | **持久层增强双领域模型**<br/>双轨实体阶梯与正交契约、审计填充、占位软删、透明加密与明文保持、多租户、数据权限、批量 Upsert 与流式游标 | MyBatis-Plus / H2 / Web | H2 内存库 | [查看](./ateng-boot-sample-mybatis-plus/README.md) |
 | **`ateng-boot-sample-datasource`** | **动态多数据源与物理隔离**<br/>SaaS 物理多租户分库、主从读写分离、从库故障熔断自愈、写后即读防延迟与热重载 | Datasource / Web / H2 | H2 多内存库 | [查看](./ateng-boot-sample-datasource/README.md) |
 | **`ateng-boot-sample-flyway`** | **Flyway 版本化迁移与多源协同**<br/>主从锁主库迁移、静态多库隔离迁移、SaaS 物理租户并发与动态建表、`clean` 熔断与 SM4 加密凭据 | Flyway / Datasource / MP / Web | H2 5 内存库 | [查看](./ateng-boot-sample-flyway/README.md) |
