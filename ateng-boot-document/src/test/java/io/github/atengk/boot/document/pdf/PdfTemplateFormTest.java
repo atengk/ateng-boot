@@ -450,6 +450,19 @@ class PdfTemplateFormTest {
         Map<String, String> fields = pdfTemplate.getFormFields(outPath);
         assertThat(fields.get("username")).isEqualTo("张三丰：武当");
         assertThat(fields.get("role")).isEqualTo("架构师：绝密");
+
+        try (PDDocument filledDoc = Loader.loadPDF(outPath.toFile())) {
+            PDResources defaultResources = filledDoc.getDocumentCatalog().getAcroForm().getDefaultResources();
+            boolean hasEmbeddedCjkFont = false;
+            for (COSName name : defaultResources.getFontNames()) {
+                PDFont f = defaultResources.getFont(name);
+                if (f instanceof org.apache.pdfbox.pdmodel.font.PDType0Font && f.isEmbedded()) {
+                    hasEmbeddedCjkFont = true;
+                    break;
+                }
+            }
+            assertThat(hasEmbeddedCjkFont).isTrue();
+        }
     }
 
     /**

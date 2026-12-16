@@ -126,9 +126,21 @@ public class DocumentFontResolver {
      * @throws DocumentFontException 字体解析或加载失败时抛出
      */
     public PDType0Font loadFont(PDDocument document) {
+        return loadFont(document, pdfProperties.isFontSubsetEnabled());
+    }
+
+    /**
+     * 将解析到的中文字体加载至目标 PDFBox 文档实例中（可显式控制是否子集嵌入）
+     *
+     * @param document    目标 PDF 文档
+     * @param embedSubset 是否开启子集嵌入（AcroForm 交互式表单等需立即可用 FontFile2 或支持后续编辑的场景应传 false）
+     * @return 绑定的 Type0 字体实例
+     * @throws DocumentFontException 字体解析或加载失败时抛出
+     */
+    public PDType0Font loadFont(PDDocument document, boolean embedSubset) {
         Objects.requireNonNull(document, "document 不能为空");
         ResolvedFont resolved = resolveFont();
-        return loadType0Font(document, resolved);
+        return loadType0Font(document, resolved, embedSubset);
     }
 
     /**
@@ -140,12 +152,25 @@ public class DocumentFontResolver {
      * @throws DocumentFontException 字体加载失败时抛出
      */
     public PDType0Font loadFont(PDDocument document, String customPath) {
+        return loadFont(document, customPath, pdfProperties.isFontSubsetEnabled());
+    }
+
+    /**
+     * 从指定自定义字体路径加载字体至目标 PDFBox 文档实例中（可显式控制是否子集嵌入）
+     *
+     * @param document    目标 PDF 文档
+     * @param customPath  自定义字体路径（支持绝对路径或 classpath: 前缀，若为空则回退到默认解析）
+     * @param embedSubset 是否开启子集嵌入
+     * @return 绑定的 Type0 字体实例
+     * @throws DocumentFontException 字体加载失败时抛出
+     */
+    public PDType0Font loadFont(PDDocument document, String customPath, boolean embedSubset) {
         Objects.requireNonNull(document, "document 不能为空");
         if (customPath == null || customPath.trim().isEmpty()) {
-            return loadFont(document);
+            return loadFont(document, embedSubset);
         }
         ResolvedFont resolved = resolveExplicitPath(customPath.trim());
-        return loadType0Font(document, resolved);
+        return loadType0Font(document, resolved, embedSubset);
     }
 
     /**
@@ -390,12 +415,11 @@ public class DocumentFontResolver {
     /**
      * 将已解析的中文字体安全绑定至 PDDocument 实例
      */
-    private PDType0Font loadType0Font(PDDocument document, ResolvedFont font) {
+    private PDType0Font loadType0Font(PDDocument document, ResolvedFont font, boolean embedSubset) {
         if (font.isCollection()) {
-            return loadFromTtc(document, font);
+            return loadFromTtc(document, font, embedSubset);
         }
 
-        boolean embedSubset = pdfProperties.isFontSubsetEnabled();
         try {
             if (font.file() != null) {
                 try (InputStream is = new FileInputStream(font.file())) {
@@ -413,7 +437,7 @@ public class DocumentFontResolver {
     /**
      * 从 TrueType Collection (.ttc) 中提取并加载字体
      */
-    private PDType0Font loadFromTtc(PDDocument document, ResolvedFont font) {
+    private PDType0Font loadFromTtc(PDDocument document, ResolvedFont font, boolean embedSubset) {
         try {
             TrueTypeCollection ttc = font.file() != null
                     ? new TrueTypeCollection(font.file())
@@ -429,7 +453,7 @@ public class DocumentFontResolver {
                     throw new DocumentFontException(DocumentResultCode.FONT_NOT_FOUND,
                             "未能从 TrueType Collection 集合 [" + font.location() + "] 中提取出有效字体");
                 }
-                return PDType0Font.load(document, matched[0], pdfProperties.isFontSubsetEnabled());
+                return PDType0Font.load(document, matched[0], embedSubset);
             }
         } catch (IOException e) {
             throw new DocumentFontException(DocumentResultCode.FONT_NOT_FOUND,

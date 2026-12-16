@@ -2909,7 +2909,9 @@ public class PdfTemplate {
                 resources = new PDResources();
                 acroForm.setDefaultResources(resources);
             }
-            PDFont font = resolveFontForText(doc, opts.getCustomFontPath(), sampleText, false);
+            // AcroForm AppearanceGeneratorHelper 会通过 PDResources.getFont 重建字体实例，需立即写入 FontFile2（embedSubset=false），
+            // 否则在无中文字体的 Linux/容器环境中因未落盘字形流触发 FontMapper 兜底失败
+            PDFont font = resolveFontForText(doc, opts.getCustomFontPath(), sampleText, false, false);
             fontHolder.font = font;
             fontHolder.fontName = resources.add(font);
         }
@@ -3669,11 +3671,21 @@ public class PdfTemplate {
     }
 
     private PDFont resolveFontForText(PDDocument doc, String customFontPath, String sampleText, boolean boldFallback) {
+        return resolveFontForText(doc, customFontPath, sampleText, boldFallback, null);
+    }
+
+    private PDFont resolveFontForText(PDDocument doc, String customFontPath, String sampleText,
+                                      boolean boldFallback, Boolean embedSubsetOverride) {
         if (customFontPath != null && !customFontPath.trim().isEmpty()) {
-            return fontResolver.loadFont(doc, customFontPath.trim());
+            String trimmed = customFontPath.trim();
+            return embedSubsetOverride != null
+                    ? fontResolver.loadFont(doc, trimmed, embedSubsetOverride)
+                    : fontResolver.loadFont(doc, trimmed);
         }
         try {
-            return fontResolver.loadFont(doc);
+            return embedSubsetOverride != null
+                    ? fontResolver.loadFont(doc, embedSubsetOverride)
+                    : fontResolver.loadFont(doc);
         } catch (DocumentFontException e) {
             if (isWinAnsiCompatible(sampleText)) {
                 log.warn("未检测到可用 CJK 字体，但输出内容均为 ASCII/WinAnsi 字符，安全回退标准西文字体: {}", e.getMessage());
