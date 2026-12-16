@@ -2,6 +2,7 @@ package io.github.atengk.boot.i18n.template;
 
 import io.github.atengk.boot.core.exception.BusinessException;
 import io.github.atengk.boot.core.util.DigestUtil;
+import io.github.atengk.boot.i18n.broadcaster.I18nInvalidationBroadcaster;
 import io.github.atengk.boot.i18n.core.DynamicMessageSource;
 import io.github.atengk.boot.i18n.exception.I18nResultCode;
 import io.github.atengk.boot.i18n.properties.I18nProperties;
@@ -29,10 +30,18 @@ public class I18nTemplate {
 
     private final DynamicMessageSource messageSource;
     private final I18nProperties properties;
+    private final I18nInvalidationBroadcaster invalidationBroadcaster;
 
     public I18nTemplate(DynamicMessageSource messageSource, I18nProperties properties) {
+        this(messageSource, properties, null);
+    }
+
+    public I18nTemplate(DynamicMessageSource messageSource,
+                        I18nProperties properties,
+                        I18nInvalidationBroadcaster invalidationBroadcaster) {
         this.messageSource = Objects.requireNonNull(messageSource, "messageSource must not be null");
         this.properties = properties != null ? properties : new I18nProperties();
+        this.invalidationBroadcaster = invalidationBroadcaster;
     }
 
     /**
@@ -194,38 +203,64 @@ public class I18nTemplate {
     }
 
     /**
-     * 失效指定作用域与语种缓存
+     * 失效指定作用域与语种缓存并触发本地及可选集群广播
      *
      * @param scope  作用域（null 表示全部作用域）
      * @param locale 语种（null 表示全部语种）
      */
     public void invalidate(String scope, Locale locale) {
         messageSource.invalidate(scope, locale);
+        broadcastInvalidation(scope, locale);
     }
 
     /**
-     * 失效指定作用域全部语种缓存
+     * 失效指定作用域全部语种缓存并广播
      *
      * @param scope 目标作用域
      */
     public void invalidateScope(String scope) {
         messageSource.invalidateScope(scope);
+        broadcastInvalidation(scope, null);
     }
 
     /**
-     * 失效指定语种全部作用域缓存
+     * 失效指定语种全部作用域缓存并广播
      *
      * @param locale 目标语种
      */
     public void invalidateLocale(Locale locale) {
         messageSource.invalidateLocale(locale);
+        broadcastInvalidation(null, locale);
     }
 
     /**
-     * 清空全量缓存
+     * 清空全量缓存并广播
      */
     public void invalidateAll() {
         messageSource.invalidateAll();
+        broadcastInvalidation(null, null);
+    }
+
+    /**
+     * 显式探测外部加载器版本变化；若发生变化则清理对应 L1/L2 缓存并触发刷新广播
+     *
+     * @param scope  目标作用域（null 时使用默认作用域）
+     * @param locale 目标语种（null 时使用当前或默认语种）
+     * @return 若检测到变更并触发刷新返回 true，否则返回 false
+     */
+    public boolean refreshIfChanged(String scope, Locale locale) {
+        boolean changed = messageSource.refreshIfChanged(scope, locale);
+        if (changed) {
+            String broadcastScope = StringUtils.hasText(scope) ? scope.trim() : properties.getDefaultScope();
+            broadcastInvalidation(broadcastScope, resolveTargetLocale(locale));
+        }
+        return changed;
+    }
+
+    private void broadcastInvalidation(String scope, Locale locale) {
+        if (invalidationBroadcaster != null) {
+            invalidationBroadcaster.broadcast(scope, locale);
+        }
     }
 
     /**

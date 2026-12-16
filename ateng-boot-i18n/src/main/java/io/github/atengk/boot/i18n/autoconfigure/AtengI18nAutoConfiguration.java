@@ -1,5 +1,8 @@
 package io.github.atengk.boot.i18n.autoconfigure;
 
+import io.github.atengk.boot.i18n.broadcaster.I18nInvalidationBroadcaster;
+import io.github.atengk.boot.i18n.broadcaster.LocalI18nInvalidationBroadcaster;
+import io.github.atengk.boot.i18n.cache.I18nL2CacheStore;
 import io.github.atengk.boot.i18n.core.DynamicMessageSource;
 import io.github.atengk.boot.i18n.properties.I18nProperties;
 import io.github.atengk.boot.i18n.spi.I18nMessageLoader;
@@ -8,6 +11,8 @@ import io.github.atengk.boot.i18n.spi.NoOpI18nMessageLoader;
 import io.github.atengk.boot.i18n.template.I18nTemplate;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.boot.autoconfigure.AutoConfiguration;
+import org.springframework.boot.autoconfigure.AutoConfigureAfter;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnBean;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnClass;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
@@ -15,8 +20,11 @@ import org.springframework.boot.autoconfigure.context.MessageSourceAutoConfigura
 import org.springframework.boot.autoconfigure.context.MessageSourceProperties;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.boot.context.properties.bind.Binder;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.context.MessageSource;
 import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
+import org.springframework.context.annotation.Import;
 import org.springframework.context.annotation.Primary;
 import org.springframework.context.support.AbstractApplicationContext;
 import org.springframework.context.support.ResourceBundleMessageSource;
@@ -37,9 +45,14 @@ import java.time.Duration;
  * @since 2026-12-16
  */
 @AutoConfiguration(before = MessageSourceAutoConfiguration.class)
+@AutoConfigureAfter(name = "org.springframework.boot.autoconfigure.data.redis.RedisAutoConfiguration")
 @ConditionalOnClass(DynamicMessageSource.class)
 @ConditionalOnProperty(prefix = "ateng.boot.i18n", name = "enabled", havingValue = "true", matchIfMissing = true)
 @EnableConfigurationProperties(I18nProperties.class)
+@Import({
+        AtengI18nAutoConfiguration.RedisL2CacheConfiguration.class,
+        AtengI18nAutoConfiguration.RedisClusterBroadcasterConfiguration.class
+})
 public class AtengI18nAutoConfiguration {
 
     /**
@@ -82,24 +95,125 @@ public class AtengI18nAutoConfiguration {
                                                      I18nScopeResolver scopeResolver,
                                                      I18nProperties properties,
                                                      Environment environment,
+                                                     ObjectProvider<I18nL2CacheStore> l2CacheStoreProvider,
                                                      ObjectProvider<MessageSource> customParentProviders) {
-        DynamicMessageSource dynamicMessageSource = new DynamicMessageSource(messageLoader, scopeResolver, properties);
+        DynamicMessageSource dynamicMessageSource = new DynamicMessageSource(
+                messageLoader,
+                scopeResolver,
+                properties,
+                l2CacheStoreProvider != null ? l2CacheStoreProvider.getIfAvailable() : null
+        );
         MessageSource staticParent = buildStaticParentMessageSource(environment, customParentProviders);
         dynamicMessageSource.setParentMessageSource(staticParent);
         return dynamicMessageSource;
     }
 
     /**
+     * 当未启用或未装配 Redis 集群广播器时，装配进程内本地事件广播器兜底
+     *
+     * @param eventPublisher Spring 事件发布器
+     * @return {@link LocalI18nInvalidationBroadcaster} 实例
+     */
+    @Bean
+    @ConditionalOnMissingBean(I18nInvalidationBroadcaster.class)
+    public I18nInvalidationBroadcaster localI18nInvalidationBroadcaster(ApplicationEventPublisher eventPublisher) {
+        return new LocalI18nInvalidationBroadcaster(eventPublisher);
+    }
+
+    /**
      * 注册对外编程式对称操作门面 {@link I18nTemplate}
      *
-     * @param dynamicMessageSource 动态消息源内核
-     * @param properties           国际化配置属性
+     * @param dynamicMessageSource    动态消息源内核
+     * @param properties              国际化配置属性
+     * @param invalidationBroadcaster 缓存失效广播器
      * @return {@link I18nTemplate} 实例
      */
     @Bean
     @ConditionalOnMissingBean(I18nTemplate.class)
-    public I18nTemplate i18nTemplate(DynamicMessageSource dynamicMessageSource, I18nProperties properties) {
-        return new I18nTemplate(dynamicMessageSource, properties);
+    public I18nTemplate i18nTemplate(DynamicMessageSource dynamicMessageSource,
+                                     I18nProperties properties,
+                                     ObjectProvider<I18nInvalidationBroadcaster> invalidationBroadcaster) {
+        return new I18nTemplate(
+                dynamicMessageSource,
+                properties,
+                invalidationBroadcaster != null ? invalidationBroadcaster.getIfAvailable() : null
+        );
+    }
+
+    /**
+     * 基于 Spring Data Redis Hash 的可选二级共享缓存配置
+     */
+    @Configuration(proxyBeanMethods = false)
+    @ConditionalOnClass(name = "org.springframework.data.redis.core.StringRedisTemplate")
+    @ConditionalOnBean(type = "org.springframework.data.redis.core.StringRedisTemplate")
+    @ConditionalOnProperty(prefix = "ateng.boot.i18n.cache", name = "redis-enabled", havingValue = "true", matchIfMissing = true)
+    static class RedisL2CacheConfiguration {
+
+        @Bean
+        @ConditionalOnMissingBean(I18nL2CacheStore.class)
+        public I18nL2CacheStore redisI18nL2CacheStore(
+                org.springframework.data.redis.core.StringRedisTemplate redisTemplate,
+                I18nProperties properties) {
+            return new io.github.atengk.boot.i18n.cache.RedisI18nL2CacheStore(redisTemplate, properties);
+        }
+    }
+
+    /**
+     * 基于 Redis Pub/Sub 的跨节点集群缓存失效广播配置
+     */
+    @Configuration(proxyBeanMethods = false)
+    @ConditionalOnClass(name = "org.springframework.data.redis.core.StringRedisTemplate")
+    @ConditionalOnBean(type = "org.springframework.data.redis.core.StringRedisTemplate")
+    @ConditionalOnProperty(prefix = "ateng.boot.i18n.cluster", name = "enabled", havingValue = "true", matchIfMissing = true)
+    @Import(RedisPubSubListenerConfiguration.class)
+    static class RedisClusterBroadcasterConfiguration {
+
+        @Bean
+        @ConditionalOnMissingBean(I18nInvalidationBroadcaster.class)
+        public io.github.atengk.boot.i18n.broadcaster.RedisI18nInvalidationBroadcaster redisI18nInvalidationBroadcaster(
+                org.springframework.data.redis.core.StringRedisTemplate redisTemplate,
+                DynamicMessageSource dynamicMessageSource,
+                ApplicationEventPublisher eventPublisher,
+                I18nProperties properties) {
+            String topic = properties.getCluster() != null ? properties.getCluster().getTopic() : null;
+            return new io.github.atengk.boot.i18n.broadcaster.RedisI18nInvalidationBroadcaster(
+                    redisTemplate,
+                    dynamicMessageSource,
+                    eventPublisher,
+                    topic
+            );
+        }
+    }
+
+    /**
+     * Redis Pub/Sub 集群失效监听容器配置（隔离 RedisConnectionFactory 反射扫描边界）
+     */
+    @Configuration(proxyBeanMethods = false)
+    @ConditionalOnClass(name = {
+            "org.springframework.data.redis.connection.RedisConnectionFactory",
+            "org.springframework.data.redis.listener.RedisMessageListenerContainer"
+    })
+    @ConditionalOnBean(type = {
+            "org.springframework.data.redis.connection.RedisConnectionFactory",
+            "io.github.atengk.boot.i18n.broadcaster.RedisI18nInvalidationBroadcaster"
+    })
+    @ConditionalOnProperty(prefix = "ateng.boot.i18n.cluster", name = "enabled", havingValue = "true", matchIfMissing = true)
+    static class RedisPubSubListenerConfiguration {
+
+        @Bean(name = "i18nInvalidationRedisMessageListenerContainer")
+        @ConditionalOnMissingBean(name = "i18nInvalidationRedisMessageListenerContainer")
+        public org.springframework.data.redis.listener.RedisMessageListenerContainer i18nInvalidationRedisMessageListenerContainer(
+                org.springframework.data.redis.connection.RedisConnectionFactory connectionFactory,
+                io.github.atengk.boot.i18n.broadcaster.RedisI18nInvalidationBroadcaster broadcaster) {
+            org.springframework.data.redis.listener.RedisMessageListenerContainer container =
+                    new org.springframework.data.redis.listener.RedisMessageListenerContainer();
+            container.setConnectionFactory(connectionFactory);
+            container.addMessageListener(
+                    broadcaster,
+                    new org.springframework.data.redis.listener.ChannelTopic(broadcaster.getTopic())
+            );
+            return container;
+        }
     }
 
     private MessageSource buildStaticParentMessageSource(Environment environment,

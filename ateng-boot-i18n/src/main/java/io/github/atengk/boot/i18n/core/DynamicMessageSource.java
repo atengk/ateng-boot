@@ -2,6 +2,7 @@ package io.github.atengk.boot.i18n.core;
 
 import io.github.atengk.boot.core.concurrent.ConcurrentLruCache;
 import io.github.atengk.boot.core.exception.BusinessException;
+import io.github.atengk.boot.i18n.cache.I18nL2CacheStore;
 import io.github.atengk.boot.i18n.exception.I18nResultCode;
 import io.github.atengk.boot.i18n.properties.I18nProperties;
 import io.github.atengk.boot.i18n.spi.I18nMessageLoader;
@@ -48,6 +49,7 @@ public class DynamicMessageSource extends AbstractMessageSource {
     private final I18nMessageLoader messageLoader;
     private final I18nScopeResolver scopeResolver;
     private final I18nProperties properties;
+    private final I18nL2CacheStore l2CacheStore;
     private final String defaultScope;
 
     private final ConcurrentLruCache<CacheKey, BucketEntry> l1Cache;
@@ -60,12 +62,20 @@ public class DynamicMessageSource extends AbstractMessageSource {
     public DynamicMessageSource(I18nMessageLoader messageLoader,
                                 I18nScopeResolver scopeResolver,
                                 I18nProperties properties) {
+        this(messageLoader, scopeResolver, properties, null);
+    }
+
+    public DynamicMessageSource(I18nMessageLoader messageLoader,
+                                I18nScopeResolver scopeResolver,
+                                I18nProperties properties,
+                                I18nL2CacheStore l2CacheStore) {
         this.properties = properties != null ? properties : new I18nProperties();
         this.defaultScope = normalizeScopeToken(this.properties.getDefaultScope()) != null
                 ? normalizeScopeToken(this.properties.getDefaultScope())
                 : I18nScopeResolver.DEFAULT_SCOPE;
         this.messageLoader = messageLoader != null ? messageLoader : new NoOpI18nMessageLoader();
         this.scopeResolver = scopeResolver != null ? scopeResolver : I18nScopeResolver.single(this.defaultScope);
+        this.l2CacheStore = l2CacheStore;
 
         I18nProperties.CacheProperties cacheProps = this.properties.getCache();
         int maxEntries = (cacheProps != null && cacheProps.getL1MaxEntries() > 0) ? cacheProps.getL1MaxEntries() : 1024;
@@ -196,7 +206,7 @@ public class DynamicMessageSource extends AbstractMessageSource {
     }
 
     /**
-     * 失效指定作用域与语种的 L1 本地缓存（任一参数为 null 时按对应维度级联清理）
+     * 失效指定作用域与语种的 L1 与可选 L2 缓存（任一参数为 null 时按对应维度级联清理）
      *
      * @param scope  作用域（null 表示匹配全部作用域）
      * @param locale 语种（null 表示匹配全部语种）
@@ -208,7 +218,11 @@ public class DynamicMessageSource extends AbstractMessageSource {
             return;
         }
         if (normalizedScope != null && locale != null) {
-            l1Cache.remove(new CacheKey(normalizedScope, toLocaleTag(locale)));
+            String localeTag = toLocaleTag(locale);
+            l1Cache.remove(new CacheKey(normalizedScope, localeTag));
+            if (l2CacheStore != null) {
+                l2CacheStore.evict(normalizedScope, localeTag);
+            }
             return;
         }
         if (normalizedScope != null) {
@@ -219,7 +233,30 @@ public class DynamicMessageSource extends AbstractMessageSource {
     }
 
     /**
-     * 失效指定作用域下所有语种的 L1 缓存
+     * 仅清理本节点 L1 本地缓存而不操作 L2（供集群广播远端接收端避免重复删库）
+     *
+     * @param scope  作用域（null 表示匹配全部作用域）
+     * @param locale 语种（null 表示匹配全部语种）
+     */
+    public void invalidateLocal(String scope, Locale locale) {
+        String normalizedScope = StringUtils.hasText(scope) ? normalizeScopeToken(scope) : null;
+        if (normalizedScope == null && locale == null) {
+            invalidateLocalAll();
+            return;
+        }
+        if (normalizedScope != null && locale != null) {
+            l1Cache.remove(new CacheKey(normalizedScope, toLocaleTag(locale)));
+            return;
+        }
+        if (normalizedScope != null) {
+            invalidateLocalScope(normalizedScope);
+            return;
+        }
+        invalidateLocalLocale(locale);
+    }
+
+    /**
+     * 失效指定作用域下所有语种的 L1 与 L2 缓存
      *
      * @param scope 目标作用域
      */
@@ -228,15 +265,14 @@ public class DynamicMessageSource extends AbstractMessageSource {
         if (normalizedScope == null) {
             return;
         }
-        if (scopeEpochs.size() >= MAX_EPOCH_TRACKED_KEYS && !scopeEpochs.containsKey(normalizedScope)) {
-            invalidateAll();
-            return;
+        invalidateLocalScope(normalizedScope);
+        if (l2CacheStore != null) {
+            l2CacheStore.evictScope(normalizedScope);
         }
-        scopeEpochs.computeIfAbsent(normalizedScope, k -> new AtomicLong(0L)).incrementAndGet();
     }
 
     /**
-     * 失效指定语种下所有作用域的 L1 缓存
+     * 失效指定语种下所有作用域的 L1 与 L2 缓存
      *
      * @param locale 目标语种
      */
@@ -244,18 +280,65 @@ public class DynamicMessageSource extends AbstractMessageSource {
         if (locale == null) {
             return;
         }
+        invalidateLocalLocale(locale);
+        if (l2CacheStore != null) {
+            l2CacheStore.evictLocale(toLocaleTag(locale));
+        }
+    }
+
+    /**
+     * 清空全部 L1 与 L2 缓存
+     */
+    public void invalidateAll() {
+        invalidateLocalAll();
+        if (l2CacheStore != null) {
+            l2CacheStore.evictAll();
+        }
+    }
+
+    /**
+     * 显式探测外部加载器版本标识，若与本地缓存版本不一致则自动清理受影响 L1 与 L2 缓存
+     *
+     * @param scope  目标作用域（为空时回退默认作用域）
+     * @param locale 目标语种（为空时回退当前上下文或默认语种）
+     * @return 若检测到版本变更并触发了缓存失效返回 true，否则返回 false
+     */
+    public boolean refreshIfChanged(String scope, Locale locale) {
+        String effectiveScope = StringUtils.hasText(scope) ? normalizeScopeToken(scope) : defaultScope;
+        if (effectiveScope == null) {
+            effectiveScope = defaultScope;
+        }
+        Locale targetLocale = normalizeLocale(locale);
+        String latestVersion = captureVersionSafely(effectiveScope, targetLocale);
+        if (latestVersion == null) {
+            return false;
+        }
+        String cachedVersion = getCachedVersion(effectiveScope, targetLocale);
+        if (latestVersion.equals(cachedVersion)) {
+            return false;
+        }
+        invalidate(effectiveScope, targetLocale);
+        return true;
+    }
+
+    private void invalidateLocalScope(String normalizedScope) {
+        if (scopeEpochs.size() >= MAX_EPOCH_TRACKED_KEYS && !scopeEpochs.containsKey(normalizedScope)) {
+            invalidateLocalAll();
+            return;
+        }
+        scopeEpochs.computeIfAbsent(normalizedScope, k -> new AtomicLong(0L)).incrementAndGet();
+    }
+
+    private void invalidateLocalLocale(Locale locale) {
         String localeTag = toLocaleTag(locale);
         if (localeEpochs.size() >= MAX_EPOCH_TRACKED_KEYS && !localeEpochs.containsKey(localeTag)) {
-            invalidateAll();
+            invalidateLocalAll();
             return;
         }
         localeEpochs.computeIfAbsent(localeTag, k -> new AtomicLong(0L)).incrementAndGet();
     }
 
-    /**
-     * 清空全部 L1 本地缓存
-     */
-    public void invalidateAll() {
+    private void invalidateLocalAll() {
         globalEpoch.incrementAndGet();
         l1Cache.clear();
         scopeEpochs.clear();
@@ -308,6 +391,21 @@ public class DynamicMessageSource extends AbstractMessageSource {
             if (isEpochFresh(doubleChecked, key)) {
                 return doubleChecked;
             }
+            if (l2CacheStore != null) {
+                I18nL2CacheStore.L2LookupResult l2Result = l2CacheStore.get(scope, localeTag);
+                if (l2Result != null && l2Result.hit()) {
+                    Map<String, String> l2Messages = copyNonNullMessages(l2Result.messages());
+                    BucketEntry fromL2 = new BucketEntry(
+                            l2Messages,
+                            null,
+                            globalEpoch.get(),
+                            currentScopeEpoch(scope),
+                            currentLocaleEpoch(localeTag)
+                    );
+                    l1Cache.put(key, fromL2);
+                    return fromL2;
+                }
+            }
             LoadOutcome outcome = loadFromSourceSafely(scope, locale);
             BucketEntry fresh = new BucketEntry(
                     outcome.messages(),
@@ -316,9 +414,12 @@ public class DynamicMessageSource extends AbstractMessageSource {
                     currentScopeEpoch(scope),
                     currentLocaleEpoch(localeTag)
             );
-            // 仅当加载成功时写入 L1（含空集合哨兵），避免瞬时故障污染缓存
+            // 仅当加载成功时写入 L1/L2（含空集合哨兵），避免瞬时故障污染缓存
             if (outcome.cacheable()) {
                 l1Cache.put(key, fresh);
+                if (l2CacheStore != null) {
+                    l2CacheStore.put(scope, localeTag, outcome.messages());
+                }
             }
             return fresh;
         } finally {
