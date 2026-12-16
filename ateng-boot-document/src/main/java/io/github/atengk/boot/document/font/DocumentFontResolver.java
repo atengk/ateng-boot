@@ -395,13 +395,14 @@ public class DocumentFontResolver {
             return loadFromTtc(document, font);
         }
 
+        boolean embedSubset = pdfProperties.isFontSubsetEnabled();
         try {
             if (font.file() != null) {
                 try (InputStream is = new FileInputStream(font.file())) {
-                    return PDType0Font.load(document, is, false);
+                    return PDType0Font.load(document, is, embedSubset);
                 }
             } else {
-                return PDType0Font.load(document, new ByteArrayInputStream(font.fontBytes()), false);
+                return PDType0Font.load(document, new ByteArrayInputStream(font.fontBytes()), embedSubset);
             }
         } catch (IOException e) {
             throw new DocumentFontException(DocumentResultCode.FONT_NOT_FOUND,
@@ -428,7 +429,7 @@ public class DocumentFontResolver {
                     throw new DocumentFontException(DocumentResultCode.FONT_NOT_FOUND,
                             "未能从 TrueType Collection 集合 [" + font.location() + "] 中提取出有效字体");
                 }
-                return PDType0Font.load(document, matched[0], true);
+                return PDType0Font.load(document, matched[0], pdfProperties.isFontSubsetEnabled());
             }
         } catch (IOException e) {
             throw new DocumentFontException(DocumentResultCode.FONT_NOT_FOUND,

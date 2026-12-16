@@ -3,6 +3,7 @@ package io.github.atengk.boot.document.pdf;
 import io.github.atengk.boot.core.context.UserContextHolder;
 import io.github.atengk.boot.document.enums.PageNumberPosition;
 import io.github.atengk.boot.document.enums.WatermarkLayer;
+import io.github.atengk.boot.document.exception.DocumentFontException;
 import io.github.atengk.boot.document.exception.DocumentResultCode;
 import io.github.atengk.boot.document.exception.PdfOperationException;
 import io.github.atengk.boot.document.font.DocumentFontResolver;
@@ -13,11 +14,14 @@ import io.github.atengk.boot.document.pdf.model.SecurityOptions;
 import io.github.atengk.boot.document.pdf.model.WatermarkOptions;
 import io.github.atengk.boot.document.properties.DocumentProperties;
 import org.apache.pdfbox.Loader;
+import org.apache.pdfbox.cos.COSName;
 import org.apache.pdfbox.pdmodel.PDDocument;
 import org.apache.pdfbox.pdmodel.PDDocumentInformation;
 import org.apache.pdfbox.pdmodel.PDPage;
 import org.apache.pdfbox.pdmodel.PDPageContentStream;
 import org.apache.pdfbox.pdmodel.common.PDRectangle;
+import org.apache.pdfbox.pdmodel.font.PDFont;
+import org.apache.pdfbox.pdmodel.font.PDType0Font;
 import org.apache.pdfbox.pdmodel.font.PDType1Font;
 import org.apache.pdfbox.pdmodel.font.Standard14Fonts;
 import org.apache.pdfbox.pdmodel.graphics.PDXObject;
@@ -1122,6 +1126,112 @@ class PdfTemplateTest {
                         .dpi(120.0f)
                         .build());
         assertThat(pdfTemplate.extractText(redacted)).doesNotContain("SecretToken-Alpha").doesNotContain("Confidential");
+    }
+
+    @Test
+    @DisplayName("WatermarkOptions.customFontPath 指定与缺省回退及单文件 TTF 水印子集嵌入体积收敛验证")
+    void testWatermarkCustomFontPathAndSubsetEmbedding(@TempDir Path tempDir) throws Exception {
+        // 构建仅使用标准西文字体的空白底板 PDF，排除底板正文对嵌入式 Type0 字体统计的干扰
+        byte[] asciiBasePdf;
+        try (PDDocument doc = new PDDocument(); ByteArrayOutputStream baos = new ByteArrayOutputStream()) {
+            PDPage page = new PDPage(PDRectangle.A4);
+            doc.addPage(page);
+            try (PDPageContentStream cs = new PDPageContentStream(doc, page)) {
+                cs.beginText();
+                cs.setFont(new PDType1Font(Standard14Fonts.FontName.HELVETICA), 12);
+                cs.newLineAtOffset(50, 750);
+                cs.showText("Base Document");
+                cs.endText();
+            }
+            doc.save(baos);
+            asciiBasePdf = baos.toByteArray();
+        }
+
+        // 1. 验证单文件 TTF 水印默认启用子集嵌入，体积与字体流显著小于全量嵌入模式
+        DocumentProperties fullProps = createTestProperties();
+        fullProps.getPdf().setFontSubsetEnabled(false);
+        PdfTemplate fullFontPdfTemplate = new PdfTemplate(fullProps);
+
+        WatermarkOptions subsetCheckOpts = WatermarkOptions.builder()
+                .text("内部机密")
+                .build();
+        byte[] subsetWatermarked = pdfTemplate.addWatermarkToBytes(asciiBasePdf, subsetCheckOpts);
+        byte[] fullWatermarked = fullFontPdfTemplate.addWatermarkToBytes(asciiBasePdf, subsetCheckOpts);
+
+        assertThat(subsetWatermarked.length).isLessThan(fullWatermarked.length);
+        assertThat(pdfTemplate.extractText(subsetWatermarked).replaceAll("\\s+", "")).contains("内部机密");
+
+        try (PDDocument subsetDoc = Loader.loadPDF(subsetWatermarked);
+             PDDocument fullDoc = Loader.loadPDF(fullWatermarked)) {
+            PDType0Font subsetType0 = findFirstType0Font(subsetDoc);
+            PDType0Font fullType0 = findFirstType0Font(fullDoc);
+            assertThat(subsetType0).isNotNull();
+            assertThat(fullType0).isNotNull();
+            assertThat(subsetType0.getName()).matches("^[A-Z]{6}\\+.*");
+            assertThat(fullType0.getName()).doesNotMatch("^[A-Z]{6}\\+.*");
+            assertThat(subsetType0.getDescendantFont().getFontDescriptor().getFontFile2().getLength())
+                    .isLessThan(fullType0.getDescendantFont().getFontDescriptor().getFontFile2().getLength());
+        }
+
+        // 2. 验证在全局无可用中文字体的隔离环境下，通过 WatermarkOptions.customFontPath 指定 classpath 与物理字体路径
+        DocumentProperties noFontProps = new DocumentProperties();
+        noFontProps.getPdf().setFontPath("");
+        DocumentFontResolver emptyDirResolver = new DocumentFontResolver(noFontProps.getPdf(), List.of(tempDir.toString()));
+        PdfTemplate isolatedTemplate = new PdfTemplate(noFontProps, emptyDirResolver);
+
+        byte[] classpathCustomWatermarked = isolatedTemplate.addWatermarkToBytes(asciiBasePdf,
+                WatermarkOptions.builder()
+                        .text("专项自定义字体水印")
+                        .customFontPath("classpath:fonts/test-cjk.ttf")
+                        .build());
+        assertThat(isolatedTemplate.extractText(classpathCustomWatermarked).replaceAll("\\s+", ""))
+                .contains("专项自定义字体水印");
+
+        Path physicalCustomFont = tempDir.resolve("wm-custom.ttf");
+        try (InputStream is = getClass().getResourceAsStream("/fonts/test-cjk.ttf")) {
+            assertThat(is).isNotNull();
+            Files.copy(is, physicalCustomFont);
+        }
+        WatermarkOptions setterOptions = WatermarkOptions.ofText("本地路径水印");
+        setterOptions.setCustomFontPath(physicalCustomFont.toAbsolutePath().toString());
+        byte[] physicalCustomWatermarked = isolatedTemplate.addWatermarkToBytes(asciiBasePdf, setterOptions);
+        assertThat(isolatedTemplate.extractText(physicalCustomWatermarked).replaceAll("\\s+", ""))
+                .contains("本地路径水印");
+
+        // 3. 验证 customFontPath 留空/空白时正确回退默认策略，指定非法路径时快速失败抛出 DocumentFontException
+        WatermarkOptions blankCustomFontAscii = WatermarkOptions.builder()
+                .text("FALLBACK-ASCII")
+                .customFontPath("   ")
+                .build();
+        byte[] fallbackAscii = isolatedTemplate.addWatermarkToBytes(asciiBasePdf, blankCustomFontAscii);
+        assertThat(isolatedTemplate.extractText(fallbackAscii)).contains("FALLBACK-ASCII");
+
+        WatermarkOptions blankCustomFontCjk = WatermarkOptions.builder()
+                .text("缺省回退中文")
+                .customFontPath(" ")
+                .build();
+        assertThatThrownBy(() -> isolatedTemplate.addWatermarkToBytes(asciiBasePdf, blankCustomFontCjk))
+                .isInstanceOf(DocumentFontException.class)
+                .hasFieldOrPropertyWithValue("resultCode", DocumentResultCode.FONT_NOT_FOUND);
+
+        WatermarkOptions missingCustomFont = WatermarkOptions.builder()
+                .text("缺失自定义字体")
+                .customFontPath("classpath:fonts/not-exists.ttf")
+                .build();
+        assertThatThrownBy(() -> isolatedTemplate.addWatermarkToBytes(asciiBasePdf, missingCustomFont))
+                .isInstanceOf(DocumentFontException.class)
+                .hasFieldOrPropertyWithValue("resultCode", DocumentResultCode.FONT_NOT_FOUND);
+    }
+
+    private PDType0Font findFirstType0Font(PDDocument document) throws IOException {
+        PDPage page = document.getPage(0);
+        for (COSName fontName : page.getResources().getFontNames()) {
+            PDFont font = page.getResources().getFont(fontName);
+            if (font instanceof PDType0Font type0Font) {
+                return type0Font;
+            }
+        }
+        return null;
     }
 
     private static byte[] createSamplePdfWithCJK(String content) {

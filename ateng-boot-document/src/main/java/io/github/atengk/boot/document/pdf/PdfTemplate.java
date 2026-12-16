@@ -230,7 +230,7 @@ public class PdfTemplate {
                     }
                 }
             } else {
-                PDFont font = resolveFontForText(doc, null, parsedText, true);
+                PDFont font = resolveFontForText(doc, opts.getCustomFontPath(), parsedText, true);
                 Color parsedColor = parseColor(opts.getColor());
                 for (int i = 0; i < doc.getNumberOfPages(); i++) {
                     if (shouldApplyWatermark(i, opts)) {

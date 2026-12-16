@@ -4,11 +4,14 @@ import io.github.atengk.boot.document.exception.DocumentFontException;
 import io.github.atengk.boot.document.exception.DocumentResultCode;
 import io.github.atengk.boot.document.properties.DocumentPdfProperties;
 import org.apache.pdfbox.Loader;
+import org.apache.pdfbox.cos.COSName;
 import org.apache.pdfbox.pdmodel.PDDocument;
 import org.apache.pdfbox.pdmodel.PDPage;
 import org.apache.pdfbox.pdmodel.PDPageContentStream;
 import org.apache.pdfbox.pdmodel.common.PDRectangle;
+import org.apache.pdfbox.pdmodel.font.PDFont;
 import org.apache.pdfbox.pdmodel.font.PDType0Font;
+import org.apache.pdfbox.text.PDFTextStripper;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -324,5 +327,94 @@ class DocumentFontResolverTest {
         assertThatThrownBy(() -> resolver.loadFont(null, "classpath:fonts/test-cjk.ttf"))
                 .isInstanceOf(NullPointerException.class)
                 .hasMessageContaining("document 不能为空");
+    }
+
+    @Test
+    @DisplayName("子集嵌入收敛验证：单文件 TTF 默认开启子集嵌入，PDF 体积与嵌入式字体流显著收敛且可开关回退")
+    void testSingleTtfFontSubsetEmbeddingAndConfigToggle(@TempDir Path tempDir) throws Exception {
+        Path physicalFont = tempDir.resolve("subset-test.ttf");
+        try (InputStream is = getClass().getResourceAsStream("/fonts/test-cjk.ttf")) {
+            assertThat(is).isNotNull();
+            Files.copy(is, physicalFont);
+        }
+
+        // 1. 默认开启 fontSubsetEnabled=true（涵盖 classpath 字节数组路径与物理文件流路径）
+        DocumentPdfProperties subsetProps = new DocumentPdfProperties();
+        subsetProps.setFontPath("classpath:fonts/test-cjk.ttf");
+        DocumentFontResolver subsetResolver = new DocumentFontResolver(subsetProps);
+
+        DocumentPdfProperties physicalSubsetProps = new DocumentPdfProperties();
+        physicalSubsetProps.setFontPath(physicalFont.toAbsolutePath().toString());
+        DocumentFontResolver physicalSubsetResolver = new DocumentFontResolver(physicalSubsetProps);
+
+        // 2. 显式关闭 fontSubsetEnabled=false（全量嵌入模式）
+        DocumentPdfProperties fullProps = new DocumentPdfProperties();
+        fullProps.setFontPath("classpath:fonts/test-cjk.ttf");
+        fullProps.setFontSubsetEnabled(false);
+        DocumentFontResolver fullResolver = new DocumentFontResolver(fullProps);
+
+        byte[] subsetPdfBytes = renderSampleTextWithResolver(subsetResolver, "测试子集");
+        byte[] physicalSubsetPdfBytes = renderSampleTextWithResolver(physicalSubsetResolver, "测试子集");
+        byte[] fullPdfBytes = renderSampleTextWithResolver(fullResolver, "测试子集");
+
+        // 体积与嵌入式字体流长度均应显著收敛
+        assertThat(subsetPdfBytes.length).isLessThan(fullPdfBytes.length);
+        assertThat(physicalSubsetPdfBytes.length).isLessThan(fullPdfBytes.length);
+
+        try (PDDocument subsetDoc = Loader.loadPDF(subsetPdfBytes);
+             PDDocument physicalSubsetDoc = Loader.loadPDF(physicalSubsetPdfBytes);
+             PDDocument fullDoc = Loader.loadPDF(fullPdfBytes)) {
+            PDType0Font subsetType0 = findFirstType0Font(subsetDoc);
+            PDType0Font physicalSubsetType0 = findFirstType0Font(physicalSubsetDoc);
+            PDType0Font fullType0 = findFirstType0Font(fullDoc);
+
+            assertThat(subsetType0).isNotNull();
+            assertThat(physicalSubsetType0).isNotNull();
+            assertThat(fullType0).isNotNull();
+
+            // 子集嵌入字体在保存后的 BaseFont 名称应带有 6 位大写字母+加号前缀（如 ABCDEF+SimSun）
+            assertThat(subsetType0.getName()).matches("^[A-Z]{6}\\+.*");
+            assertThat(physicalSubsetType0.getName()).matches("^[A-Z]{6}\\+.*");
+            assertThat(fullType0.getName()).doesNotMatch("^[A-Z]{6}\\+.*");
+
+            int subsetStreamLen = subsetType0.getDescendantFont().getFontDescriptor().getFontFile2().getLength();
+            int fullStreamLen = fullType0.getDescendantFont().getFontDescriptor().getFontFile2().getLength();
+            assertThat(subsetStreamLen).isLessThan(fullStreamLen);
+
+            String extractedText = new PDFTextStripper().getText(subsetDoc);
+            assertThat(extractedText).contains("测试子集");
+        }
+    }
+
+    private byte[] renderSampleTextWithResolver(DocumentFontResolver resolver, String text) throws Exception {
+        try (PDDocument document = new PDDocument();
+             ByteArrayOutputStream baos = new ByteArrayOutputStream()) {
+            PDPage page = new PDPage(PDRectangle.A4);
+            document.addPage(page);
+
+            PDType0Font font = resolver.loadFont(document);
+            assertThat(font.willBeSubset()).isEqualTo(resolver.getPdfProperties().isFontSubsetEnabled());
+
+            try (PDPageContentStream stream = new PDPageContentStream(document, page)) {
+                stream.beginText();
+                stream.setFont(font, 18);
+                stream.newLineAtOffset(50, 700);
+                stream.showText(text);
+                stream.endText();
+            }
+            document.save(baos);
+            return baos.toByteArray();
+        }
+    }
+
+    private PDType0Font findFirstType0Font(PDDocument document) throws Exception {
+        PDPage page = document.getPage(0);
+        for (COSName fontName : page.getResources().getFontNames()) {
+            PDFont font = page.getResources().getFont(fontName);
+            if (font instanceof PDType0Font type0Font) {
+                return type0Font;
+            }
+        }
+        return null;
     }
 }

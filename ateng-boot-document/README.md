@@ -22,7 +22,7 @@
 | **PDF 编排与图转** | 合并、拆分、提取、删除、重排、插入、旋转与图转 PDF | `PdfTemplate`<br>`ImageToPdfOptions`<br>`PageNumberOptions`<br>`PageNumberPosition` | - | `merge(...)` / `mergeToBytes(pdfSources[, password])`；`split(...)` / `splitToBytes(source[, splitAtPage, password])`；`extractPageRange*` / `extractPages*`；`deletePages*`；`reorderPages*`；`insertPages*`；`imagesToPdf(imageSources, target[, options])` / `imagesToPdfToBytes(...)`；`rotatePages*`；`addPageNumbers*`（支持全量 `password` 穿透） | `PdfTemplateTest`<br>`PdfPageOpsController` |
 | **PDF 安全与渲染** | 256 位 AES 权限锁（随机默认管理密码）与防 OOM 渲染 | `PdfTemplate`<br>`SecurityOptions`<br>`PdfRenderOptions`<br>`PageImageConsumer` | `pdf.default-render-dpi`<br>`pdf.max-render-dpi`<br>`pdf.default-max-render-pages` | `protect(source, target, options\|userPassword, ownerPassword)` / `protectToBytes(...)`（未传 `ownerPassword` 时以 `SecureRandom` 随机生成）；`unprotect*` / `isEncrypted`；`renderPageToImage*` / `renderPageToPng*` / `renderPageToImageBytes` / `renderPageToBytes(source[, pageIndex, options])` / `renderAllPagesToPng*` / `renderAllPagesToBytes(source, options)` / `renderPages*` | `PdfTemplateRenderTest`<br>`PdfFormSecurityController`<br>`PdfPageOpsController` |
 | **PDF 转档桥接** | DOCX / HTML 转 PDF 跨格式门面桥接 | `PdfTemplate`<br>`DocumentConverter` | `converter.gotenberg.*` | `fromDocx(docxSource, target[, converter])` / `fromDocxToBytes(...)`；`fromHtml(htmlSource, target[, converter])` / `fromHtmlToBytes(...)` | `PdfTemplateTest`<br>`DocumentConvertController` |
-| **中文字体探测** | CJK 云原生三级探测（虚拟线程安全 `ReentrantLock`） | `DocumentFontResolver`<br>`ResolvedFont`<br>`FontResolutionTier` | `pdf.font-path`<br>`pdf.preferred-font-names` | `resolveFont()` / `loadFont(document[, customPath])` / `isFontAvailable()` / `clearCache()` / `getCachedFont()`；`FontResolutionTier`（实现 `IBaseEnum<String>`：`CONFIG` / `SYSTEM`）；纯 ASCII 回退、含中文缺失字形快速失败抛出 `57003` | `DocumentFontResolverTest`<br>`PdfPageOpsController` |
+| **中文字体探测** | CJK 云原生三级探测（虚拟线程安全 `ReentrantLock`） | `DocumentFontResolver`<br>`ResolvedFont`<br>`FontResolutionTier` | `pdf.font-path`<br>`pdf.font-subset-enabled`<br>`pdf.preferred-font-names` | `resolveFont()` / `loadFont(document[, customPath])` / `isFontAvailable()` / `clearCache()` / `getCachedFont()`；`FontResolutionTier`（实现 `IBaseEnum<String>`：`CONFIG` / `SYSTEM`）；默认开启 TTF/OTF/TTC 子集嵌入收敛 PDF 体积；纯 ASCII 回退、含中文缺失字形快速失败抛出 `57003` | `DocumentFontResolverTest`<br>`PdfPageOpsController` |
 | **水印宏解析器** | 动态操作人、租户、时间宏解析与手机号脱敏掩码 | `WatermarkMacroParser` | `watermark.default-text` | `parse(templateString, variables)`；支持 `#{user.name}` / `#{user.nickname}`、`#{user.code}` / `#{user.username}`、`#{user.phone}` / `#{user.mobile}`（脱敏掩码）、`#{tenantId}`、`#{traceId}`、`#{now('pattern')}` 及 `!'默认值'` 回退 | `WatermarkMacroParserTest`<br>`PdfWatermarkSealController` |
 | **跨格式转换 SPI** | Gotenberg `RestClient` 条件装配适配器与默认防卫 | `DocumentConverter`<br>`DefaultDocumentConverter`<br>`GotenbergDocumentConverter` | `converter.gotenberg.enabled`<br>`converter.gotenberg.base-url`<br>`converter.gotenberg.connect-timeout`<br>`converter.gotenberg.read-timeout` | `docxToPdf(InputStream)` / `htmlToPdf(InputStream)`；`GotenbergDocumentConverter` 以 `@ConditionalOnClass(RestClient.class)` + 属性开关条件装配，`Duration` 超时 + `maxDocumentSize` 容量熔断；缺省 `DefaultDocumentConverter` 快速失败抛 `57004` | `GotenbergDocumentConverterTest`<br>`DocumentConvertController` |
 | **浏览器流式响应** | Word / PDF / 渲染图像 RFC 6266 流式直出 | `WordWebUtil`<br>`PdfWebUtil` | - | `WordWebUtil`：`prepareResponse` / `write` / `download` / `writeToResponse`；`PdfWebUtil`：`prepareResponse` / `prepareImageResponse` / `write` / `download` / `preview` / `writeToResponse` / `writeImageToResponse` / `previewImage` / `downloadImage`（自动识别 PNG/JPEG MIME 与防缓存头） | `WordWebUtilTest`<br>`PdfWebUtilTest`<br>`PdfPageOpsController` |
@@ -92,6 +92,7 @@ ateng:
         spring-el-strict: false
       pdf:
         font-path: ""
+        font-subset-enabled: true
         preferred-font-names:
           - "SimSun"
           - "Microsoft YaHei"
@@ -438,7 +439,7 @@ byte[] imgWatermarkedPdf = pdfTemplate.addWatermarkToBytes(STATEMENT_TEMPLATE_PA
 ```
 
 #### 核心机制与边界说明
-- **文本/图片双模**：`WatermarkOptions.image` 非空时优先按矩阵平铺图片水印（亦提供 `addImageWatermark*` 便捷重载）；文本水印支持 `\n` 多行拆分绘制，消除多行水印崩溃；
+- **文本/图片双模**：`WatermarkOptions.image` 非空时优先按矩阵平铺图片水印（亦提供 `addImageWatermark*` 便捷重载）；文本水印支持 `\n` 多行拆分绘制，消除多行水印崩溃，并支持通过 `customFontPath`（`classpath:` 或受控本地路径）覆写单次水印专用字体；
 - **旋转与 CropBox 对齐**：水印坐标系优先对齐 `page.getCropBox()`（回退 `MediaBox`）并自适应补偿 `page.getRotation()`（90°/180°/270° 扫描件不倒置偏移）；含非 ASCII 中文而缺失中文字体时前置 Fail-Fast 抛出 `57003 DocumentFontException`；
 - **动态宏与脱敏掩码规则（`WatermarkMacroParser`）**：
 
@@ -733,6 +734,7 @@ ateng:
     document:
       pdf:
         font-path: "" # 支持物理绝对路径或 classpath:fonts/sample-cjk.ttf
+        font-subset-enabled: true # 默认开启单文件 TTF/OTF 与 TTC 字体子集嵌入
         preferred-font-names:
           - "SimSun"
           - "Microsoft YaHei"
@@ -859,6 +861,7 @@ mvn test -pl ateng-boot-document,ateng-boot-samples/ateng-boot-sample-document -
 | `ateng.boot.document.word.spring-el-enabled` | `boolean` | `false` | 是否默认启用 poi-tl SpringEL（默认关闭防范注入） |
 | `ateng.boot.document.word.spring-el-strict` | `boolean` | `false` | 开启 SpringEL 后缺失属性是否严格抛出异常 |
 | `ateng.boot.document.pdf.font-path` | `String` | `""` | 自定义中文字体物理路径（支持绝对路径或 `classpath:`） |
+| `ateng.boot.document.pdf.font-subset-enabled` | `boolean` | `true` | 是否开启中文字体子集嵌入（单文件 `.ttf`/`.otf` 与 `.ttc` 通用；关闭可回退全量嵌入） |
 | `ateng.boot.document.pdf.preferred-font-names` | `List<String>` | `SimSun, Microsoft YaHei, Source Han Sans CN, WenQuanYi Micro Hei, PingFang SC` | 系统字体自适应扫描候选偏好名称列表 |
 | `ateng.boot.document.pdf.default-render-dpi` | `float` | `150.0` | PDF 页面转图像默认渲染分辨率 DPI |
 | `ateng.boot.document.pdf.max-render-dpi` | `float` | `600.0` | PDF 页面渲染允许的最大 DPI 安全上限 |

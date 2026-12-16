@@ -39,6 +39,7 @@ class DocumentPropertiesTest {
         // PDF 属性
         assertThat(properties.getPdf()).isNotNull();
         assertThat(properties.getPdf().getFontPath()).isEmpty();
+        assertThat(properties.getPdf().isFontSubsetEnabled()).isTrue();
         assertThat(properties.getPdf().getPreferredFontNames())
                 .containsExactly("SimSun", "Microsoft YaHei", "Source Han Sans CN", "WenQuanYi Micro Hei", "PingFang SC");
         assertThat(properties.getPdf().getDefaultRenderDpi()).isEqualTo(150.0f);
@@ -82,7 +83,9 @@ class DocumentPropertiesTest {
         assertThat(properties.getWord().getTemplateBaseDir()).isEqualTo("file:/opt/templates/");
 
         properties.getPdf().setFontPath("/fonts/custom.ttf");
+        properties.getPdf().setFontSubsetEnabled(false);
         assertThat(properties.getPdf().getFontPath()).isEqualTo("/fonts/custom.ttf");
+        assertThat(properties.getPdf().isFontSubsetEnabled()).isFalse();
 
         properties.getWatermark().setLayer(WatermarkLayer.UNDERLAY);
         properties.getWatermark().setColor("#000000");
