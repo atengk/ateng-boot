@@ -20,7 +20,7 @@
 | **思考链提炼** | DeepSeek-R1 `<think>` 状态机 | `ReasonerTokenExtractor` | - | `feed(String)` / `finish()` / `hasThinking()`，三状态机精准解耦思考链与正文，最长后缀匹配防断字残片泄露 | `ReasonerTokenExtractorTest` / `ChatControllerIntegrationTest` |
 | **SSE 桥接器** | 双通道流式响应桥接驱动 | `SseTokenStreamBridge` | - | `onNext(String)` / `onComplete(Response)` / `onError(Throwable)` / `withGuardrail(AiGuardrail)` / `onGuardrailReplaced(safeContent, reason)`，`reasoning` 与 `text` 双通道独立推流，`[DONE]` 安全闭合 | `SseTokenStreamBridgeTest` / `ChatControllerIntegrationTest` |
 | **流式取消熔断** | OkHttp 物理连接级流式取消 | `ActiveStreamRegistry`<br>`StreamCancellationInterceptor` | - | `register(id, call)` / `cancel(id)` / `getActiveCount()`，客户端断连时触发底层 `call.cancel()` 物理切断连接终止云端计费 | `ActiveStreamRegistryTest` / `ChatControllerIntegrationTest` |
-| **模型注册表** | 多模型纳管与实例缓存 | `AiModelRegistry` | `ateng.boot.ai.models.*` | `register(name, chatModel, streamModel)` / `getChatModel(name)` / `getStreamingChatModel(name)` / `listModels()` | `AiModelRegistryTest` |
+| **模型注册表** | 多模型纳管、懒加载、有界淘汰与回收 | `AiModelRegistry`<br>`AiModelProvider`<br>`OpenAiModelFactory` | `ateng.boot.ai.models.*`<br>`ateng.boot.ai.registry.max-size`<br>`ateng.boot.ai.registry.ttl` | `register`/`registerStatic`/`getChatModel`/`unregister`/`evictExpired`/`closeModel`，支持并发防穿透懒加载、豁免静态模型淘汰与 `OkHttpClient` 优雅关闭 | `AiModelRegistryTest`<br>`OpenAiModelFactoryTest` |
 | **动态切源** | 线程级模型动态切源持有者 | `AiContextHolder` | - | `AiContextHolder.useModel(String)` (AutoCloseable 作用域) / `setModelName(String)` / `clear()`，ThreadLocal 无状态安全还原 | `AiContextHolderTest` / `AiTemplateTest` |
 | **退避重试** | 429 限流与超时指数退避重试 | `AiTemplate`<br>`AiExceptionTranslator` | `ateng.boot.ai.model.max-retries` | 接入 Core 模块 `RetryUtil`，遇 429 / 连接超时自动执行带 Jitter 的指数退避重试，401/403 快速失败 | `AiExceptionTranslatorTest` / `AiTemplateTest` |
 | **因果异常体系** | 业务异常转译与强类型错误码 | `AiException`<br>`AiResultCode` | - | 底层驱动网络与 HTTP 异常统一转译为 `AiException`，100% 保留原始 cause 因果链，严禁 Log-and-Throw 双重污染 | `AiExceptionTranslatorTest` |
@@ -57,7 +57,7 @@
 | **Token 滑动窗口** | 基于 Token 数量会话记忆窗口截断 | `ChatMemoryProperties`<br>`ChatMemoryManager` | `ateng.boot.ai.chat-memory.window-type`<br>`ateng.boot.ai.chat-memory.max-tokens` | 支持 `MESSAGE`/`TOKEN` 双模式滑动裁剪，结合 `TokenWindowChatMemory` 与 `HeuristicTokenizer` 保底，保留首条系统指令防止上下文击穿 | `ChatMemoryManagerTest` |
 | **双向内容安全护栏** | 企业级 AI 双向内容安全护栏体系（含流式实时截断） | `AiGuardrail`<br>`DefaultAiGuardrail`<br>`GuardrailResult`<br>`StreamingGuardrailSession`<br>`GuardrailedTokenStream` | `ateng.boot.ai.guardrail.enabled`<br>`ateng.boot.ai.guardrail.mode`<br>`ateng.boot.ai.guardrail.max-prompt-length`<br>`ateng.boot.ai.guardrail.banned-keywords`<br>`ateng.boot.ai.guardrail.whitelist` | `inspectPrompt(prompt, context)` / `inspectResponse(text, context)`；前置防越狱注入（含 POJO 入参）与后置 Trie 树极速匹配；流式 `onNext` 实时增量校验并触发 `ActiveStreamRegistry.cancel()` 物理断流，`REPLACE` 下发 `event: guardrail_replaced` | `DefaultAiGuardrailTest` / `AiGuardrailIntegrationTest` / `GuardrailControllerIntegrationTest` / `GuardrailStreamingReplaceIntegrationTest` |
 | **向量化门面** | 统一命令式向量化计算与对称入库门面 | `EmbeddingTemplate` | `ateng.boot.ai.rag.model-name`<br>`ateng.boot.ai.rag.dimensions` | `embed(String)` / `embed(List<String>)` / `embed(TextSegment)` / `embedVector(String)` / `ingest(...)` / `remove(...)` / `removeAll(...)`，具备完备对称操作与指数退避重试 | `EmbeddingTemplateTest` / `RagControllerIntegrationTest` |
-| **多向量模型** | 多模型命名 Embedding 统一注册表与维度自省 | `EmbeddingModelRegistry` | `ateng.boot.ai.rag.embeddings.<name>.*` | `register(name, model)` / `getModel(name)` / `getDefaultModel()` / `listModels()` / `hasModel(name)`，支持多嵌入模型动态并发计算与自省 | `EmbeddingModelRegistryTest` / `RagControllerIntegrationTest` |
+| **多向量模型** | 多模型命名 Embedding 注册中心、懒加载与回收 | `EmbeddingModelRegistry`<br>`EmbeddingModelProvider` | `ateng.boot.ai.rag.embeddings.<name>.*`<br>`ateng.boot.ai.rag.registry.max-size`<br>`ateng.boot.ai.rag.registry.ttl` | `register`/`registerStatic`/`getModel`/`unregister`/`evictExpired`，支持动态懒加载、有界 LRU/TTL 淘汰与客户端资源释放 | `EmbeddingModelRegistryTest` / `RagControllerIntegrationTest` |
 | **异构文档解析** | 多源异构文档解析与结构化抽取门面 | `DocumentParserManager`<br>`DocumentParser`<br>`ParseOptions`<br>`ParsedDocument` | - | `parse(InputStream, ParseOptions)` / `parse(Resource)` / `findParser(DocumentFormat, String)`，开箱支持 TXT/MD/HTML/Word/PDF/Excel 统一调度与解析 | `DocumentParserManagerTest` / `RagControllerIntegrationTest` |
 | **ETL 摄取管道** | 端到端 ETL Ingestion 摄取管道与生命周期治理 | `RagIngestionTemplate`<br>`IngestOptions`<br>`IngestResult`<br>`DeduplicationPolicy` | `ateng.boot.ai.rag.*` | `ingest(Resource, IngestOptions)` / `ingest(InputStream, ...)` / `ingest(String, ...)` / `ingestAsync(...)` / `deleteDocument(docId)`，自动化“格式嗅探 -> 结构化解析 -> 元数据治理 -> 智能分块 -> 向量化计算 -> 幂等入库”，支持 `OVERWRITE`/`SKIP` 去重与四维上下文透传 | `RagIngestionTemplateTest` |
 | **多向量库适配** | 多向量数据库统一适配与平滑回退 | `VectorStoreProperties`<br>`VectorStoreType`<br>`VectorStoreFactory` | `ateng.boot.ai.rag.store.type`<br>`ateng.boot.ai.rag.store.redis.*`<br>`ateng.boot.ai.rag.store.pgvector.*`<br>`ateng.boot.ai.rag.store.elasticsearch.*` | 支持 `auto`, `in-memory`, `milvus`, `redis`, `pgvector`, `elasticsearch`, `custom` 七大模式，与 `ateng-boot-milvus` 零冲突共存，无外部库时 100% 离线自洽回退 | `AtengAiRagAutoConfigurationTest` |
@@ -281,6 +281,52 @@ public class CustomerSupportService {
 #### 核心机制与边界防御
 - **平滑探测待命**：若未配置 `api-key`，自动装配组件在启动时打印诊断日志并保持待命，避免无外部凭据时导致宿主应用启动崩溃；
 - **强类型超时**：`timeout` 统配强类型 `Duration`，彻底取缔无量纲裸数值，消除时间单位歧义。
+
+---
+
+### 3.5 动态模型懒加载、有界淘汰与客户端回收 (`AiModelProvider` / `EmbeddingModelProvider`)
+
+#### 本节专属 YAML 配置
+```yaml
+ateng:
+  boot:
+    ai:
+      registry:
+        # 动态模型最大缓存数量上限 (<= 0 表示无限制，默认 0；default 与 YAML 静态模型豁免淘汰)
+        max-size: 128
+        # 动态模型空闲过期时间 (默认不启用过期)
+        ttl: 30m
+      rag:
+        registry:
+          max-size: 64
+          ttl: 30m
+```
+
+#### 实战业务 Java 示例
+```java
+@Component
+public class TenantDynamicAiModelProvider implements AiModelProvider {
+
+    @Override
+    public AiModelConfig loadConfig(String name) {
+        // 按租户/业务模型标识从配置中心或凭证仓库动态组装配置；
+        // 返回有效 AiModelConfig 后，注册表自动通过 OpenAiModelFactory 绑定监听器与流式取消能力
+        if (!"tenant-custom-qwen".equals(name)) {
+            return null;
+        }
+        AiModelConfig config = new AiModelConfig();
+        config.setBaseUrl("https://dashscope.aliyuncs.com/compatible-mode/v1");
+        config.setApiKey("YOUR_DASHSCOPE_API_KEY");
+        config.setModelName("qwen-plus");
+        return config;
+    }
+}
+```
+
+#### 核心机制与边界防御
+- **细粒度防穿透加载**：缓存未命中时仅对目标 `name` 加锁构建一次，高并发穿透零重复建连，且不阻塞其他模型的读取与加载；
+- **静态基线免淘汰**：`default` 主模型及其别名、YAML 静态装配的模型通过 `registerStatic` 固定，绝对豁免 LRU/TTL 逐出；
+- **连接池确定性回收**：动态模型被覆盖、显式 `unregister`/`remove`、LRU/TTL 逐出或容器销毁时，自动经由 `OpenAiModelFactory.closeModel` 执行 `Dispatcher` 优雅停机（放行在途流）并清理空闲连接池，且仅在同引用不再被其他别名持有时触发关闭。
 
 ---
 
@@ -3796,6 +3842,13 @@ ateng:
         #   openai-large:
         #     model-name: text-embedding-3-large
         #     dimensions: 3072
+
+      # 动态模型注册表容量与过期淘汰配置
+      registry:
+        # 动态模型最大缓存数量 (<= 0 表示无限制，默认 0)
+        max-size: 0
+        # 动态模型过期时间 (默认不启用过期)
+        # ttl: 30m
 
       # 命名多模型拓扑配置 (Map<String, AiModelConfig>)
       models:

@@ -45,6 +45,7 @@ import io.github.atengk.boot.ai.rag.splitter.TableSplitter;
 import io.github.atengk.boot.ai.rag.splitter.TokenCharacterSplitter;
 import io.github.atengk.boot.ai.rag.store.VectorStoreFactory;
 import io.github.atengk.boot.ai.registry.AiModelRegistry;
+import io.github.atengk.boot.ai.registry.EmbeddingModelProvider;
 import io.github.atengk.boot.ai.registry.EmbeddingModelRegistry;
 import io.github.atengk.boot.ai.template.AiTemplate;
 import io.github.atengk.boot.ai.template.EmbeddingTemplate;
@@ -177,18 +178,29 @@ public class AtengAiRagAutoConfiguration {
     @ConditionalOnMissingBean(EmbeddingModelRegistry.class)
     public EmbeddingModelRegistry embeddingModelRegistry(
             ObjectProvider<EmbeddingModel> defaultEmbeddingModelProvider,
+            ObjectProvider<EmbeddingModelProvider> embeddingProvidersProvider,
             AtengAiProperties properties) {
-        EmbeddingModelRegistry registry = new EmbeddingModelRegistry();
         AtengAiRagProperties rag = properties.getRag();
+        io.github.atengk.boot.ai.properties.AiRegistryProperties regProps =
+                (rag != null && rag.getRegistry() != null && (rag.getRegistry().getMaxSize() > 0 || rag.getRegistry().getTtl() != null))
+                        ? rag.getRegistry()
+                        : properties.getRegistry();
+        int maxSize = regProps != null ? regProps.getMaxSize() : 0;
+        java.time.Duration ttl = regProps != null ? regProps.getTtl() : null;
+        EmbeddingModelRegistry registry = new EmbeddingModelRegistry(
+                maxSize,
+                ttl,
+                embeddingProvidersProvider.orderedStream().toList()
+        );
 
-        // 1. 注册默认主模型 (若存在)
+        // 1. 注册默认主模型 (若存在，标记为静态基础模型豁免淘汰)
         EmbeddingModel defaultModel = defaultEmbeddingModelProvider.getIfAvailable();
         if (defaultModel != null) {
             String defaultAlias = rag != null && StringUtils.hasText(rag.getModelName()) ? rag.getModelName() : null;
             registry.registerDefault(defaultModel, defaultAlias);
         }
 
-        // 2. 遍历装配命名 embeddings 字典
+        // 2. 遍历装配命名 embeddings 字典（标记为静态基础模型，豁免淘汰）
         if (rag != null && rag.getEmbeddings() != null && !rag.getEmbeddings().isEmpty()) {
             for (Map.Entry<String, AiModelConfig> entry : rag.getEmbeddings().entrySet()) {
                 String name = entry.getKey();
@@ -200,9 +212,9 @@ public class AtengAiRagAutoConfiguration {
                 if (effectiveConfig.isConfigured() || StringUtils.hasText(effectiveConfig.getApiKey())) {
                     Integer dim = effectiveConfig.getDimensions();
                     EmbeddingModel namedModel = OpenAiModelFactory.createEmbeddingModel(effectiveConfig, dim);
-                    registry.register(name, namedModel);
+                    registry.registerStatic(name, namedModel);
                     if (StringUtils.hasText(effectiveConfig.getModelName()) && !name.equalsIgnoreCase(effectiveConfig.getModelName())) {
-                        registry.register(effectiveConfig.getModelName(), namedModel);
+                        registry.registerStatic(effectiveConfig.getModelName(), namedModel);
                     }
                     log.info("自动装配命名 EmbeddingModel [name={}, modelName={}, baseUrl={}, dimension={}]",
                             name, effectiveConfig.getModelName(), effectiveConfig.getBaseUrl(), dim);

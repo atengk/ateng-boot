@@ -139,4 +139,64 @@ class EmbeddingModelRegistryTest {
         assertThat(registry.getModel("bge-large")).isNull();
         assertThat(registry.listModels()).isEmpty();
     }
+
+    @Test
+    @DisplayName("EmbeddingModelProvider 懒加载、LRU/TTL 有界淘汰豁免默认模型及客户端优雅回收")
+    void testLazyLoadBoundedEvictionAndCloseCallback() {
+        java.util.concurrent.atomic.AtomicInteger loadCount = new java.util.concurrent.atomic.AtomicInteger(0);
+        java.util.List<Object> closedModels = new java.util.ArrayList<>();
+        java.util.concurrent.atomic.AtomicLong nowMs = new java.util.concurrent.atomic.AtomicLong(5_000_000L);
+        java.time.Clock mutableClock = new java.time.Clock() {
+            @Override public java.time.ZoneId getZone() { return java.time.ZoneOffset.UTC; }
+            @Override public java.time.Clock withZone(java.time.ZoneId zone) { return this; }
+            @Override public long millis() { return nowMs.get(); }
+            @Override public java.time.Instant instant() { return java.time.Instant.ofEpochMilli(nowMs.get()); }
+        };
+
+        EmbeddingModelProvider provider = new EmbeddingModelProvider() {
+            @Override
+            public EmbeddingModel loadEmbeddingModel(String name) {
+                loadCount.incrementAndGet();
+                return "lazy-emb".equals(name) ? mock(EmbeddingModel.class) : null;
+            }
+        };
+
+        EmbeddingModelRegistry managedRegistry = new EmbeddingModelRegistry(
+                2,
+                java.time.Duration.ofMinutes(5),
+                java.util.List.of(provider),
+                closedModels::add,
+                mutableClock
+        );
+
+        managedRegistry.registerDefault(defaultModel, "default-alias");
+        EmbeddingModel loaded = managedRegistry.getModel("lazy-emb");
+        assertThat(loaded).isNotNull();
+        assertThat(managedRegistry.getModel("lazy-emb")).isSameAs(loaded);
+        assertThat(loadCount.get()).isEqualTo(1);
+
+        EmbeddingModel dyn2 = mock(EmbeddingModel.class);
+        EmbeddingModel dyn3 = mock(EmbeddingModel.class);
+        managedRegistry.register("dyn-2", dyn2);
+        // 访问 lazy-emb 刷新 LRU，插入 dyn-3 应逐出 dyn-2
+        assertThat(managedRegistry.getModel("lazy-emb")).isSameAs(loaded);
+        managedRegistry.register("dyn-3", dyn3);
+
+        assertThat(managedRegistry.hasModel("dyn-2")).isFalse();
+        assertThat(closedModels).containsExactly(dyn2);
+        assertThat(managedRegistry.hasModel("default")).isTrue();
+
+        // 推进时钟超出 TTL，动态条目过期回收，默认静态条目保留
+        nowMs.addAndGet(java.time.Duration.ofMinutes(6).toMillis());
+        assertThat(managedRegistry.evictExpired()).isEqualTo(2);
+        assertThat(closedModels).contains(dyn2, loaded, dyn3);
+        assertThat(managedRegistry.hasModel("default")).isTrue();
+        assertThat(closedModels).doesNotContain(defaultModel);
+
+        // 注销别名不关闭仍被引用的 defaultModel；destroy 时彻底关闭
+        managedRegistry.unregister("default-alias");
+        assertThat(closedModels).doesNotContain(defaultModel);
+        managedRegistry.destroy();
+        assertThat(closedModels).contains(defaultModel);
+    }
 }

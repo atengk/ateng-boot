@@ -263,6 +263,12 @@ public class AtengAiRagProperties {
     private Map<String, AiModelConfig> embeddings = new LinkedHashMap<>();
 
     /**
+     * 动态向量模型注册表容量与过期淘汰配置
+     */
+    @NestedConfigurationProperty
+    private AiRegistryProperties registry = new AiRegistryProperties();
+
+    /**
      * 解析最终生效的 Embedding 模型配置
      * 若未在 rag.model 中指定 apiKey/baseUrl，平滑回退继承 rootModel 的 apiKey 与 baseUrl
      *

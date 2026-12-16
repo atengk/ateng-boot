@@ -42,6 +42,7 @@ import io.github.atengk.boot.ai.properties.ChatMemoryWindowType;
 import io.github.atengk.boot.ai.ratelimit.AiRateLimiter;
 import io.github.atengk.boot.ai.ratelimit.DefaultAiRateLimiter;
 import io.github.atengk.boot.ai.ratelimit.RedisAiRateLimiter;
+import io.github.atengk.boot.ai.registry.AiModelProvider;
 import io.github.atengk.boot.ai.registry.AiModelRegistry;
 import io.github.atengk.boot.ai.streaming.ActiveStreamRegistry;
 import io.github.atengk.boot.ai.template.AiTemplate;
@@ -184,10 +185,18 @@ public class AtengAiAutoConfiguration {
             ObjectProvider<ChatLanguageModel> defaultChatModelProvider,
             ObjectProvider<StreamingChatLanguageModel> defaultStreamingChatModelProvider,
             ObjectProvider<ChatModelListener> listenersProvider,
-            ObjectProvider<ActiveStreamRegistry> activeStreamRegistryProvider) {
-        AiModelRegistry registry = new AiModelRegistry();
+            ObjectProvider<ActiveStreamRegistry> activeStreamRegistryProvider,
+            ObjectProvider<AiModelProvider> modelProvidersProvider) {
         List<ChatModelListener> listeners = listenersProvider.orderedStream().toList();
         ActiveStreamRegistry activeStreamRegistry = activeStreamRegistryProvider.getIfAvailable();
+        List<AiModelProvider> providers = modelProvidersProvider.orderedStream().toList();
+        AiModelRegistry registry = new AiModelRegistry(
+                properties.getRegistry() != null ? properties.getRegistry().getMaxSize() : 0,
+                properties.getRegistry() != null ? properties.getRegistry().getTtl() : null,
+                providers,
+                listeners,
+                activeStreamRegistry
+        );
 
         // 1. 注册默认模型 (若已由 Spring 容器装配或独立配置，优先使用唯一/Primary Bean，多 Bean 时平滑退避首个)
         ChatLanguageModel defaultChatModel = defaultChatModelProvider.getIfUnique();
@@ -208,13 +217,13 @@ public class AtengAiAutoConfiguration {
             registry.registerDefault(chatModel, streamingChatModel, properties.getModel().getModelName());
         }
 
-        // 2. 注册命名多模型拓扑
+        // 2. 注册命名多模型拓扑（标记为静态基础模型，豁免动态 LRU/TTL 淘汰）
         if (properties.getModels() != null && !properties.getModels().isEmpty()) {
             properties.getModels().forEach((name, config) -> {
                 if (config != null && config.isConfigured()) {
                     OpenAiChatModel chatModel = OpenAiModelFactory.createChatModel(config, listeners);
                     OpenAiStreamingChatModel streamingChatModel = OpenAiModelFactory.createStreamingChatModel(config, listeners, activeStreamRegistry);
-                    registry.register(name, chatModel, streamingChatModel);
+                    registry.registerStatic(name, chatModel, streamingChatModel);
                 } else {
                     log.warn("跳过未配置有效 apiKey 的命名大模型: {}", name);
                 }
@@ -224,7 +233,7 @@ public class AtengAiAutoConfiguration {
         // 3. 构建多模型故障自动转移 (Failover) 包装代理
         applyFailoverWrappers(registry, properties);
 
-        if (!registry.hasModels()) {
+        if (!registry.hasModels() && providers.isEmpty()) {
             log.info("ateng-boot-ai 未检测到任何有效的大模型 API Key 配置，模型注册表处于待命状态。");
         }
         return registry;
@@ -274,7 +283,7 @@ public class AtengAiAutoConfiguration {
 
             if (chatCandidates.size() > 1) {
                 FailoverChatLanguageModel failoverChatModel = new FailoverChatLanguageModel(chatCandidates, totalTimeout);
-                registry.registerChatModel(primaryName, failoverChatModel);
+                registry.registerChatModel(primaryName, failoverChatModel, false);
                 log.info("已为大模型 [{}] 启用 FailoverChatLanguageModel 故障自动转移 [候选序列={}, totalTimeout={}]",
                         primaryName, chatCandidates.stream().map(NamedModel::name).toList(), totalTimeout);
             }
@@ -296,7 +305,7 @@ public class AtengAiAutoConfiguration {
 
             if (streamingCandidates.size() > 1) {
                 FailoverStreamingChatLanguageModel failoverStreamingModel = new FailoverStreamingChatLanguageModel(streamingCandidates, totalTimeout);
-                registry.registerStreamingChatModel(primaryName, failoverStreamingModel);
+                registry.registerStreamingChatModel(primaryName, failoverStreamingModel, false);
                 log.info("已为大模型 [{}] 启用 FailoverStreamingChatLanguageModel 故障自动转移 [候选序列={}, totalTimeout={}]",
                         primaryName, streamingCandidates.stream().map(NamedModel::name).toList(), totalTimeout);
             }

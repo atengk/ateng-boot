@@ -157,4 +157,131 @@ class AiModelRegistryTest {
         registry.clear();
         assertThat(registry.hasModels()).isFalse();
     }
+
+    @Test
+    @DisplayName("AiModelProvider 懒加载与多线程并发防穿透仅构建一次")
+    void testLazyLoadingAndConcurrentSingleBuild() throws Exception {
+        java.util.concurrent.atomic.AtomicInteger loadCount = new java.util.concurrent.atomic.AtomicInteger(0);
+        io.github.atengk.boot.ai.registry.AiModelProvider provider = new io.github.atengk.boot.ai.registry.AiModelProvider() {
+            @Override
+            public io.github.atengk.boot.ai.properties.AiModelConfig loadConfig(String name) {
+                if (!"tenant-qwen".equals(name)) {
+                    return null;
+                }
+                loadCount.incrementAndGet();
+                io.github.atengk.boot.ai.properties.AiModelConfig cfg = new io.github.atengk.boot.ai.properties.AiModelConfig();
+                cfg.setBaseUrl("https://api.openai.com/v1");
+                cfg.setApiKey("lazy-key");
+                cfg.setModelName("qwen-plus");
+                return cfg;
+            }
+        };
+
+        AiModelRegistry lazyRegistry = new AiModelRegistry(
+                0,
+                null,
+                java.util.List.of(provider),
+                java.util.Collections.emptyList(),
+                null
+        );
+
+        int threads = 8;
+        java.util.concurrent.ExecutorService pool = java.util.concurrent.Executors.newFixedThreadPool(threads);
+        java.util.concurrent.CountDownLatch startGate = new java.util.concurrent.CountDownLatch(1);
+        java.util.List<java.util.concurrent.Future<ChatLanguageModel>> futures = new java.util.ArrayList<>();
+        for (int i = 0; i < threads; i++) {
+            futures.add(pool.submit(() -> {
+                startGate.await();
+                return lazyRegistry.getChatModel("tenant-qwen");
+            }));
+        }
+        startGate.countDown();
+        ChatLanguageModel first = futures.get(0).get();
+        for (var f : futures) {
+            assertThat(f.get()).isSameAs(first);
+        }
+        pool.shutdown();
+
+        assertThat(loadCount.get()).isEqualTo(1);
+        assertThat(lazyRegistry.hasStreamingChatModel("tenant-qwen")).isTrue();
+        lazyRegistry.destroy();
+        assertThat(io.github.atengk.boot.ai.factory.OpenAiModelFactory.extractOkHttpClient(first)
+                .dispatcher().executorService().isShutdown()).isTrue();
+    }
+
+    @Test
+    @DisplayName("有界 LRU 与 TTL 淘汰豁免默认静态模型并在逐出、覆盖与注销时关闭旧 OkHttpClient")
+    void testBoundedEvictionTtlAndClientCleanup() {
+        java.util.concurrent.atomic.AtomicLong nowMs = new java.util.concurrent.atomic.AtomicLong(1_000_000L);
+        java.time.Clock mutableClock = new java.time.Clock() {
+            @Override public java.time.ZoneId getZone() { return java.time.ZoneOffset.UTC; }
+            @Override public java.time.Clock withZone(java.time.ZoneId zone) { return this; }
+            @Override public long millis() { return nowMs.get(); }
+            @Override public java.time.Instant instant() { return java.time.Instant.ofEpochMilli(nowMs.get()); }
+        };
+
+        AiModelRegistry boundedRegistry = new AiModelRegistry(
+                2,
+                java.time.Duration.ofMinutes(10),
+                java.util.Collections.emptyList(),
+                java.util.Collections.emptyList(),
+                null,
+                io.github.atengk.boot.ai.factory.OpenAiModelFactory::closeModel,
+                mutableClock
+        );
+
+        io.github.atengk.boot.ai.properties.AiModelConfig cfg = new io.github.atengk.boot.ai.properties.AiModelConfig();
+        cfg.setBaseUrl("https://api.openai.com/v1");
+        cfg.setApiKey("test-key");
+        cfg.setModelName("gpt-4o");
+
+        var staticChat = io.github.atengk.boot.ai.factory.OpenAiModelFactory.createChatModel(cfg);
+        var m1 = io.github.atengk.boot.ai.factory.OpenAiModelFactory.createChatModel(cfg);
+        var m2 = io.github.atengk.boot.ai.factory.OpenAiModelFactory.createChatModel(cfg);
+        var m3 = io.github.atengk.boot.ai.factory.OpenAiModelFactory.createChatModel(cfg);
+        var m3Replacement = io.github.atengk.boot.ai.factory.OpenAiModelFactory.createChatModel(cfg);
+
+        boundedRegistry.registerDefault(staticChat, null, "gpt-4o");
+        boundedRegistry.register("dyn-1", m1, null);
+        boundedRegistry.register("dyn-2", m2, null);
+        // 访问 dyn-1 刷新 LRU 次序，随后插入 dyn-3 应逐出最久未用的 dyn-2
+        assertThat(boundedRegistry.getChatModel("dyn-1")).isSameAs(m1);
+        boundedRegistry.register("dyn-3", m3, null);
+
+        assertThat(boundedRegistry.hasChatModel("default")).isTrue();
+        assertThat(boundedRegistry.hasChatModel("gpt-4o")).isTrue();
+        assertThat(boundedRegistry.hasChatModel("dyn-1")).isTrue();
+        assertThat(boundedRegistry.hasChatModel("dyn-2")).isFalse();
+        assertThat(boundedRegistry.hasChatModel("dyn-3")).isTrue();
+        assertThat(io.github.atengk.boot.ai.factory.OpenAiModelFactory.extractOkHttpClient(m2)
+                .dispatcher().executorService().isShutdown()).isTrue();
+        assertThat(io.github.atengk.boot.ai.factory.OpenAiModelFactory.extractOkHttpClient(staticChat)
+                .dispatcher().executorService().isShutdown()).isFalse();
+
+        // 覆盖 dyn-3 应回收旧 m3
+        boundedRegistry.register("dyn-3", m3Replacement, null);
+        assertThat(io.github.atengk.boot.ai.factory.OpenAiModelFactory.extractOkHttpClient(m3)
+                .dispatcher().executorService().isShutdown()).isTrue();
+
+        // 推进时钟超出 TTL：动态模型被清理关闭，静态 default/gpt-4o 豁免淘汰
+        nowMs.addAndGet(java.time.Duration.ofMinutes(11).toMillis());
+        int evicted = boundedRegistry.evictExpired();
+        assertThat(evicted).isEqualTo(2);
+        assertThat(boundedRegistry.hasChatModel("default")).isTrue();
+        assertThat(io.github.atengk.boot.ai.factory.OpenAiModelFactory.extractOkHttpClient(m1)
+                .dispatcher().executorService().isShutdown()).isTrue();
+        assertThat(io.github.atengk.boot.ai.factory.OpenAiModelFactory.extractOkHttpClient(m3Replacement)
+                .dispatcher().executorService().isShutdown()).isTrue();
+        assertThat(io.github.atengk.boot.ai.factory.OpenAiModelFactory.extractOkHttpClient(staticChat)
+                .dispatcher().executorService().isShutdown()).isFalse();
+
+        // 注销别名 gpt-4o 不应关闭仍被 default 持有的 staticChat
+        boundedRegistry.unregister("gpt-4o");
+        assertThat(io.github.atengk.boot.ai.factory.OpenAiModelFactory.extractOkHttpClient(staticChat)
+                .dispatcher().executorService().isShutdown()).isFalse();
+
+        boundedRegistry.destroy();
+        assertThat(io.github.atengk.boot.ai.factory.OpenAiModelFactory.extractOkHttpClient(staticChat)
+                .dispatcher().executorService().isShutdown()).isTrue();
+    }
 }
