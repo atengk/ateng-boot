@@ -28,17 +28,18 @@
 | **微信分账** | 微信 V3 资金分账全生命周期服务 | `WechatProfitSharingService` | `ateng.boot.pay.profit-sharing.enabled` | `addReceiver` / `deleteReceiver`、`createOrder` / `queryOrder`、`unfreezeOrder`、`createReturnOrder` / `queryReturnOrder`、`queryOrderAmount`、`queryMerchantRatio`、`getProfitsharingService()` | `WechatProfitSharingServiceTest` / `PaySampleIntegrationTest` |
 | **微信转账** | 微信新版用户确认商家转账与撤销 | `WechatPayTemplate` | `ateng.boot.pay.transfer.enabled`<br>`ateng.boot.pay.wechat.default-transfer-scene-id` | `transfer(WechatTransferRequest)`（主链 `/v3/fund-app/mch-transfer/transfer-bills`，`legacyBatchMode=true` 兼容旧版批次）；`queryTransfer(String, String, String)`；`cancelTransfer(String)` / `cancelTransfer(String, String)` | `WechatPayTemplateTest` / `PaySampleIntegrationTest` |
 | **微信公钥与证书**| 公钥直连、平台证书轮换与灰度双轨 | `WechatPayTemplate` / `WechatAutoCertificateManager` | `ateng.boot.pay.wechat.merchants.<key>.wechat-pay-public-key*`<br>`ateng.boot.pay.wechat.merchants.<key>.auto-certificate` | 配置静态公钥（`wechat-pay-public-key` 或 `wechat-pay-public-key-path`）优先直连；同时开启 `auto-certificate=true` 时，回调支持公钥 ID 与已注册平台证书灰度双轨并行验签 | `WechatPayTemplateTest` / `WechatAutoCertificateManagerTest` / `PayCallbackHandlerTest` |
-| **微信逃生舱** | 原生客户端与测试桩注入 | `WechatPayTemplate` | - | `getClient()` / `getClient(String)` / `getHttpClient()` / `getHttpClient(String)` / `getWechatConfig()` / `getWechatConfig(String)` / `setCustomHttpClient(HttpClient)` | `WechatPayTemplateTest` |
+| **微信逃生舱** | 原生客户端、缓存热驱逐与测试桩注入 | `WechatPayTemplate` | - | `getClient()` / `getClient(String)` / `getHttpClient()` / `getHttpClient(String)` / `getWechatConfig()` / `getWechatConfig(String)`、`evictMerchant(String)` / `clearClientCache()`、`setCustomHttpClient(HttpClient)` | `WechatPayTemplateTest` / `DynamicMerchantHotEvictionTest` |
 | **支付宝专有** | Page / Wap / App / 小程序 / Qr / 条码与退转单 | `AlipayTemplate` | `ateng.boot.pay.alipay.enabled`<br>`ateng.boot.pay.alipay.http.*`<br>`ateng.boot.pay.alipay.apps.<key>.*` | `payPage`、`payWap`、`payApp`、`payJsapi`、`payQr`（支持 `royaltyFreeze` 前置冻结）、`payBarcode`、`queryOrder`、`closeOrder`、`cancelOrder`、`refund`、`queryRefund`、`transfer`、`queryTransfer`、`queryBillDownloadUrl`、`downloadBillStream` | `AlipayTemplateTest` / `PaySampleIntegrationTest` |
 | **支付宝分账** | 支付宝交易分账与 ISV 透传服务 | `AlipayProfitSharingService` | `ateng.boot.pay.profit-sharing.enabled` | `bindRelation`、`unbindRelation`、`batchQueryRelation`、`confirmSettle`、`orderSettle`、`queryOrderSettle`、`getAlipayClient()` / `getAlipayClient(String)`，全方法重载支持 `appKey` 与 ISV `appAuthToken` | `AlipayProfitSharingServiceTest` / `PaySampleIntegrationTest` |
-| **支付宝逃生舱** | 原生客户端与缓存重置 | `AlipayTemplate` | - | `getClient()` / `getClient(String)` / `getAlipayClient()` / `getAlipayClient(String)`、`clearClientCache()` | `AlipayTemplateTest` |
+| **支付宝逃生舱** | 原生客户端与按键热驱逐 | `AlipayTemplate` | - | `getClient()` / `getClient(String)` / `getAlipayClient()` / `getAlipayClient(String)`、`evictApp(String)` / `clearClientCache()` | `AlipayTemplateTest` / `DynamicMerchantHotEvictionTest` |
 | **回调网关** | 统一 Webhook 端点 | `PayWebhookController` | `ateng.boot.pay.callback.enabled`<br>`ateng.boot.pay.callback.path-prefix` | 暴露 `/ateng-pay/callback/{channel}/{merchantId}`，自动拦截、验签、解密与并发防重 | `PayWebhookControllerTest` / `PaySampleIntegrationTest` |
 | **回调处理** | 编程式回调处理门面 | `PayCallbackHandler` | `ateng.boot.pay.callback.idempotent-timeout` | `handleWechat(...)`、`handleWechatTransfer(...)`、`handleAlipay(...)`、`parseAndVerifyWechat(...)`、`parseAndVerifyWechatRefund(...)`、`parseAndVerifyWechatTransfer(...)`、`parseAndVerifyAlipay(...)`、`dispatchOrderClosed(...)`、`dispatchTransfer(...)` | `PayCallbackHandlerTest` / `PaySampleIntegrationTest` |
 | **回调监听 SPI**| 全生命周期异步回调监听器 | `PayCallbackListener` | - | `onPaymentSuccess(PaymentSuccessCallback)`（必填）、`onRefundSuccess(RefundSuccessCallback)`、`onOrderClosed(OrderClosedCallback)`、`onTransferNotify(TransferNotifyCallback)`（均含 `supports(...)` 默认方法） | `OrderPaymentCallbackListener` / `PaySampleIntegrationTest` |
 | **证书扩展 SPI**| 外部密钥证书提供器 | `PayCertificateProvider` | - | 实现 `supports(String)` 与 `loadBytes(String)` 对接 KMS / Vault / 数据库动态加载私钥与证书字节 | `PayKeyLoaderTest` |
-| **多商户注册** | 命名多商户多应用管理 | `NamedMerchantRegistry` | `ateng.boot.pay.wechat.merchants.*`<br>`ateng.boot.pay.alipay.apps.*` | 动态注册与热更新商户/应用，三级降级查找（显式键 -> 默认键 -> 首个已注册） | `NamedMerchantRegistryTest` |
+| **动态商户 SPI**| 多租户商户配置按需加载 | `PayMerchantConfigProvider` | `ateng.boot.pay.registry.*` | `loadWechatMerchant(String)` 与 `loadAlipayApp(String)`（均带 `default Optional.empty()`），支持多 Bean 有序聚合与动静隔离懒加载 | `NamedMerchantRegistryTest` / `DynamicMerchantHotEvictionTest` |
+| **多商户注册** | 命名多商户多应用管理与热驱逐 | `NamedMerchantRegistry` | `ateng.boot.pay.registry.fallback-to-default`<br>`ateng.boot.pay.registry.dynamic-cache-*`<br>`ateng.boot.pay.wechat.merchants.*`<br>`ateng.boot.pay.alipay.apps.*` | 动态注册与热更新/注销（`register*` / `unregister*`）、热驱逐（`evict` / `evictWechatMerchant` / `evictAlipayApp` / `evictAll`）及三级查找（`fallback-to-default=false` 严格 Fail-Closed） | `NamedMerchantRegistryTest` / `DynamicMerchantHotEvictionTest` |
 | **线程切源** | 线程级动态切源持有者 | `PayContextHolder` | - | `setMerchantId`/`getMerchantId`、`setMerchantKey`/`getMerchantKey`、`setAppId`/`getAppId`、`setChannel`/`getChannel`、`runWithMerchant(...)`、`runWithChannel(...)`、`clear()` | `PayContextHolderTest` |
-| **密钥解析** | 四模自适应密钥加载器 | `PayKeyLoader` | - | 自动识别 `classpath:`、`file:`、行内 PEM 与 Base64；提供 `loadPrivateKey`、`loadPublicKey`、`loadCertificate`、`clearPublicKeyCache()` 等 | `PayKeyLoaderTest` |
+| **密钥解析** | 四模自适应密钥加载器 | `PayKeyLoader` | - | 自动识别 `classpath:`、`file:`、行内 PEM 与 Base64；提供 `loadPrivateKey`、`loadPublicKey`、`loadCertificate`、`evictPublicKey(String)`、`clearPublicKeyCache()` 等 | `PayKeyLoaderTest` / `DynamicMerchantHotEvictionTest` |
 | **防重并发锁** | 双轨分布式防重锁门面 | `PayLockManager` | `ateng.boot.pay.callback.idempotent-timeout` | `tryLock(String, Duration)` 与 `unlock(String)`，Redis 存在优先装配分布式锁，无 Redis 内存锁保底 | `InMemoryPayLockManagerTest` / `RedisPayLockManagerTest` |
 | **货币工具** | 元/分无损高精度换算 | `CurrencyUtil` | - | `yuanToFen(BigDecimal)`、`yuanToFenInt(BigDecimal)`、`fenToYuan(long)`、`yuanToAlipayString(BigDecimal)`、`alipayStringToYuan(String)`、`validateAmount(BigDecimal)` | `CurrencyUtilTest` |
 
@@ -883,27 +884,39 @@ public class OrderPaymentCallbackListener implements PayCallbackListener {
 
 ## 10. 生产扩展接管与高级定制 (Customization & Extensibility)
 
-### 10.1 多商户多应用动态注册 (`NamedMerchantRegistry`)
+### 10.1 多商户多应用动态注册、懒加载 SPI 与热驱逐 (`NamedMerchantRegistry` / `PayMerchantConfigProvider`)
 
-支持在运行时动态注册或热更新微信商户与支付宝应用配置，三级降级查找（显式传入路由键 -> 配置默认键 -> 首个已注册商户/应用）：
+支持启动期静态配置、运行期动态注册，以及基于 `PayMerchantConfigProvider` SPI 的多租户数据库/配置中心按需懒加载与级联热驱逐：
+
+```yaml
+ateng:
+  boot:
+    pay:
+      registry:
+        # 多租户严格隔离场景强烈建议设为 false，未命中直接 Fail-Closed 严防资金串户
+        fallback-to-default: false
+        dynamic-cache-max-size: 1024
+        dynamic-cache-ttl: 30m
+        negative-cache-ttl: 30s
+```
 
 ```java
-@Autowired
-private NamedMerchantRegistry merchantRegistry;
+@Component
+public class TenantPayMerchantConfigProvider implements PayMerchantConfigProvider {
 
-public void registerTenantWechat(String tenantId, String mchId, String appId,
-                                 String privateKeyPath, String pubKeyPath, String pubKeyId) {
-    WechatMerchantProperties props = new WechatMerchantProperties();
-    props.setMchId(mchId);
-    props.setAppId(appId);
-    props.setPrivateKeyPath(privateKeyPath);
-    props.setWechatPayPublicKeyPath(pubKeyPath);
-    props.setWechatPayPublicKeyId(pubKeyId);
-    props.setAutoCertificate(false);
-
-    merchantRegistry.registerWechatMerchant(tenantId, props);
+    @Override
+    public Optional<WechatMerchantProperties> loadWechatMerchant(String merchantKey) {
+        return merchantRepo.findActiveWechat(merchantKey);
+    }
 }
+
+// 密钥轮换或停用租户商户时，调用注册表即可自动联动驱逐模板客户端、微信自动证书任务与单租户公钥缓存
+merchantRegistry.evict("tenant_saas_001");
+// 彻底注销（同时清除静态注册项）
+merchantRegistry.unregisterWechatMerchant("tenant_saas_001");
 ```
+
+- **防串户与并发隔离边界**：`fallback-to-default=false` 时禁用默认商户回退且禁止自动升格首个注册商户；动态加载按 `(渠道, merchantKey)` 执行 Single-Flight 防击穿，异常保留 `cause` 转译为 `PayException` 且绝不污染负缓存。
 
 ### 10.2 线程级商户切源与上下文隔离 (`PayContextHolder`)
 
@@ -944,7 +957,7 @@ public class CloudKmsCertificateProvider implements PayCertificateProvider {
 - `payTemplate.getWechatClient()` / `wechatPayTemplate.getHttpClient(merchantKey)`：获取腾讯官方 `HttpClient`；
 - `payTemplate.getAlipayClient()` / `alipayTemplate.getAlipayClient(appKey)` / `alipayProfitSharingService.getAlipayClient(appKey)`：获取蚂蚁金服官方 `AlipayClient`；
 - `payTemplate.getWechatPayTemplate()` / `payTemplate.getAlipayTemplate()` / `wechatProfitSharingService.getProfitsharingService()`：直接访问专有高阶门面与官方分账服务；
-- `alipayTemplate.clearClientCache()` 与 `wechatPayTemplate.setCustomHttpClient(...)`：运行时缓存刷新与集成测试自定义 HTTP 桩重定向。
+- `alipayTemplate.evictApp(keyOrAppId)` / `alipayTemplate.clearClientCache()`、`wechatPayTemplate.evictMerchant(keyOrMchId)` / `wechatPayTemplate.clearClientCache()` 与 `wechatPayTemplate.setCustomHttpClient(...)`：单商户/应用热驱逐与集成测试自定义 HTTP 桩重定向。
 
 ---
 
@@ -973,6 +986,10 @@ public class CloudKmsCertificateProvider implements PayCertificateProvider {
 | 配置属性路径 | 类型 | 默认值 | 详细中文说明与生产建议 |
 | :--- | :---: | :---: | :--- |
 | `ateng.boot.pay.enabled` | `Boolean` | `true` | 支付底座全局总开关（`matchIfMissing=true`），缺省即装配统一门面 `PayTemplate` |
+| `ateng.boot.pay.registry.fallback-to-default` | `Boolean` | `true` | 未命中指定或上下文商户时是否允许回退到默认商户（多租户严禁串户场景建议设为 `false`） |
+| `ateng.boot.pay.registry.dynamic-cache-max-size` | `Integer` | `1024` | 动态懒加载商户配置本地有界 LRU 缓存上限（`<= 0` 关闭动态缓存） |
+| `ateng.boot.pay.registry.dynamic-cache-ttl` | `Duration` | `30m` | 动态加载商户配置过期时长（强类型 `Duration`，`0` 表示仅按 LRU 容量淘汰） |
+| `ateng.boot.pay.registry.negative-cache-ttl` | `Duration` | `30s` | 动态加载未命中短时负缓存时长（强类型 `Duration`，`0` 关闭；Provider 异常不写负缓存） |
 | `ateng.boot.pay.callback.enabled` | `Boolean` | `true` | 统一 Webhook 异步回调网关开关（`matchIfMissing=true`） |
 | `ateng.boot.pay.callback.path-prefix` | `String` | `/ateng-pay/callback` | Webhook 回调统一路由前缀 |
 | `ateng.boot.pay.callback.idempotent-timeout` | `Duration` | `10s` | 回调入站并发防重排队锁租期（强类型 `Duration`） |

@@ -18,6 +18,7 @@ import io.github.atengk.boot.pay.core.profitsharing.WechatProfitSharingService;
 import io.github.atengk.boot.pay.core.transfer.PayTransferService;
 import io.github.atengk.boot.pay.spi.PayCallbackListener;
 import io.github.atengk.boot.pay.spi.PayCertificateProvider;
+import io.github.atengk.boot.pay.spi.PayMerchantConfigProvider;
 import io.github.atengk.boot.pay.util.PayKeyLoader;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.ObjectProvider;
@@ -55,12 +56,14 @@ public class AtengPayAutoConfiguration {
     }
 
     /**
-     * 注册命名多商户与多应用注册表
+     * 注册命名多商户与多应用注册表（自动聚合可选动态配置提供器 SPI）
      */
     @Bean
     @ConditionalOnMissingBean
-    public NamedMerchantRegistry namedMerchantRegistry(PayProperties payProperties) {
-        return new NamedMerchantRegistry(payProperties);
+    public NamedMerchantRegistry namedMerchantRegistry(
+            PayProperties payProperties,
+            ObjectProvider<PayMerchantConfigProvider> merchantConfigProviders) {
+        return new NamedMerchantRegistry(payProperties, merchantConfigProviders.orderedStream().toList());
     }
 
     /**

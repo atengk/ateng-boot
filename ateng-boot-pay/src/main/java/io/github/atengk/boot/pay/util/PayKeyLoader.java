@@ -274,8 +274,9 @@ public final class PayKeyLoader {
         if (locationOrContent == null || locationOrContent.isBlank()) {
             throw new PayException(PayResultCode.PAY_PARAM_INVALID, "公钥定位符或内容不能为空");
         }
+        String cacheKey = locationOrContent.trim();
         if (customProvider == null) {
-            PublicKey cached = PUBLIC_KEY_CACHE.get(locationOrContent);
+            PublicKey cached = PUBLIC_KEY_CACHE.get(cacheKey);
             if (cached != null) {
                 return cached;
             }
@@ -291,7 +292,7 @@ public final class PayKeyLoader {
                 if (PUBLIC_KEY_CACHE.size() >= MAX_CACHE_SIZE) {
                     PUBLIC_KEY_CACHE.clear();
                 }
-                PUBLIC_KEY_CACHE.put(locationOrContent, publicKey);
+                PUBLIC_KEY_CACHE.put(cacheKey, publicKey);
             }
             return publicKey;
         } catch (NoSuchAlgorithmException e) {
@@ -299,6 +300,19 @@ public final class PayKeyLoader {
         } catch (IllegalArgumentException | InvalidKeySpecException e) {
             throw new PaySignException(PayResultCode.PAY_PARAM_INVALID, "RSA 公钥格式非法或损坏: " + locationOrContent, e);
         }
+    }
+
+    /**
+     * 按密钥定位符或内容精准驱逐公钥内存缓存（用于单商户密钥轮换热更新，避免误清其他租户缓存）
+     *
+     * @param locationOrContent 公钥资源路径、PEM 字符串或自定义标识符
+     * @return true 表示命中并移除了缓存条目
+     */
+    public static boolean evictPublicKey(String locationOrContent) {
+        if (locationOrContent == null || locationOrContent.isBlank()) {
+            return false;
+        }
+        return PUBLIC_KEY_CACHE.remove(locationOrContent.trim()) != null;
     }
 
     /**

@@ -141,8 +141,12 @@ _Avoid_: 网页支付, 预下单, 支付宝JSAPI
 _Avoid_: 买家账号, openid, 支付宝账号
 
 **Named Merchant Registry (多商户多应用命名注册表)**:
-在运行时管理和提供动态注册、热更新及多级降级查找（显式键 -> 默认键 -> 首个已注册）多商户/多应用配置的命名注册中心。
+在运行时统一纳管静态与动态多商户/多应用配置的命名注册中心，支持动静隔离懒加载、按逻辑键热驱逐（联动模板、自动证书与公钥缓存清理）及受控默认兜底开关（`fallbackToDefault=false` 时阻断隐式默认回退，严防多租户资金串户）。
 _Avoid_: 商户工厂, 商户缓存, 多账号管理器, MerchantService
+
+**Pay Merchant Config Provider (动态商户配置提供器)**:
+面向多租户数据库或配置中心的按需懒加载 SPI 契约，在注册表本地静态映射与有界 LRU 动态缓存均未命中 `MerchantKey` 时提供线程安全单飞回源加载能力。
+_Avoid_: MerchantLoader, TenantPayConfigService, DynamicMerchantSpi
 
 **Pay Context Holder (支付上下文持有者)**:
 基于 ThreadLocal 维护当前线程级商户与支付宝应用路由键（MerchantKey），为多租户与微服务环境提供透明请求级商户切源与隔离支持的上下文持有者。

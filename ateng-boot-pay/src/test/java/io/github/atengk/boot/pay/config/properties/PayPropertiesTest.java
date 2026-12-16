@@ -29,6 +29,10 @@ class PayPropertiesTest {
             PayProperties properties = context.getBean(PayProperties.class);
 
             assertThat(properties.isEnabled()).isTrue();
+            assertThat(properties.getRegistry().isFallbackToDefault()).isTrue();
+            assertThat(properties.getRegistry().getDynamicCacheMaxSize()).isEqualTo(1024);
+            assertThat(properties.getRegistry().getDynamicCacheTtl()).isEqualTo(Duration.ofMinutes(30));
+            assertThat(properties.getRegistry().getNegativeCacheTtl()).isEqualTo(Duration.ofSeconds(30));
             assertThat(properties.getCallback().getPathPrefix()).isEqualTo("/ateng-pay/callback");
             assertThat(properties.getCallback().getIdempotentTimeout()).isEqualTo(Duration.ofSeconds(10));
             assertThat(properties.getBarcode().getMaxWaitTime()).isEqualTo(Duration.ofSeconds(30));
@@ -68,6 +72,10 @@ class PayPropertiesTest {
     void testCustomPropertiesBinding() {
         runner.withPropertyValues(
                 "ateng.boot.pay.enabled=true",
+                "ateng.boot.pay.registry.fallback-to-default=false",
+                "ateng.boot.pay.registry.dynamic-cache-max-size=256",
+                "ateng.boot.pay.registry.dynamic-cache-ttl=10m",
+                "ateng.boot.pay.registry.negative-cache-ttl=5s",
                 "ateng.boot.pay.callback.path-prefix=/custom/pay/callback",
                 "ateng.boot.pay.callback.idempotent-timeout=30s",
                 "ateng.boot.pay.barcode.max-wait-time=45s",
@@ -102,6 +110,10 @@ class PayPropertiesTest {
             assertThat(context).hasSingleBean(PayProperties.class);
             PayProperties properties = context.getBean(PayProperties.class);
 
+            assertThat(properties.getRegistry().isFallbackToDefault()).isFalse();
+            assertThat(properties.getRegistry().getDynamicCacheMaxSize()).isEqualTo(256);
+            assertThat(properties.getRegistry().getDynamicCacheTtl()).isEqualTo(Duration.ofMinutes(10));
+            assertThat(properties.getRegistry().getNegativeCacheTtl()).isEqualTo(Duration.ofSeconds(5));
             assertThat(properties.getCallback().getPathPrefix()).isEqualTo("/custom/pay/callback");
             assertThat(properties.getCallback().getIdempotentTimeout()).isEqualTo(Duration.ofSeconds(30));
             assertThat(properties.getBarcode().getMaxWaitTime()).isEqualTo(Duration.ofSeconds(45));

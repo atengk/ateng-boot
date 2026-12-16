@@ -208,3 +208,19 @@ flowchart TD
 ### 后续演进 Roadmap（预授权与合单支付规划）
 - **资金预授权 (Pre-Authorization)**：后续按冻结-扣款/解冻异步结算模型扩展支付宝预授权与微信押金分阶段门面；
 - **微信合单支付 (Combine Pay)**：针对平台跨多子商户购物车合并下单场景，后续按独立聚合请求/子单模型演进而不破坏现有单笔收单抽象。
+
+---
+
+## 增量演进（2026-12）：多租户动态懒加载、防串户 Fail-Closed 与级联热驱逐 (#1260)
+
+针对 SaaS 多租户通过数据库/配置中心动态托管支付凭据并支持运行期密钥轮换与停用的生产诉求，在保持静态 YAML 默认行为 100% 向后兼容的前提下落地以下架构约束与权衡：
+
+1. **防串户 Fail-Closed 总开关 (`ateng.boot.pay.registry.fallback-to-default`)**：
+   - 默认值保持 `true` 兼容存量单商户/兜底模式；多租户严格隔离场景设为 `false` 后，彻底禁用第 3 步默认商户回退及“首个静态/动态商户自动升格默认”，未传键或未命中立即 Fail-Closed 抛出 `PAY_MERCHANT_NOT_CONFIGURED`，阻断租户停用或上下文缺失引发的收款串户风险。
+2. **动静双轨隔离与 `PayMerchantConfigProvider` 单飞懒加载**：
+   - 静态 YAML 与显式 `register*` 保持既有别名与 `mchId`/`appId` 索引；`PayMerchantConfigProvider` 懒加载条目严格以归一化逻辑 `merchantKey` 写入独立有界 LRU+TTL 缓存（默认 `1024` / `30m`），**拒绝将动态租户的 `mchId`/`appId` 反写进全局别名表**，防止服务商同号多门店或轮换场景互相覆盖；
+   - 按 `(渠道, merchantKey)` 采用引用计数 `ReentrantLock` 执行 Single-Flight 并发控制，配套独立有界短时负缓存（默认 `30s`）防穿透；Provider 抛出运行时异常时保留原始 `cause` 转译为 `PayException` 且绝不污染负缓存。
+3. **注册表-模板-自动证书-公钥四层对称热驱逐闭环**：
+   - `NamedMerchantRegistry` 区分 `evict*`（清动态缓存与负缓存、保 YAML 静态配置）与 `unregister*`（全清静态/动态/负缓存），并通过轻量驱逐监听器自动联动 `WechatPayTemplate`、`AlipayTemplate`、`WechatAutoCertificateManager` 与 `PayKeyLoader`；
+   - 双模板 `holderCache` 优先以 `resolvedKey` 隔离（同步修正 `AlipayTemplate` 跳过 `PayContextHolder.getAppId()` 的偏差），且直接调用 `WechatPayTemplate.evictMerchant` / `AlipayTemplate.evictApp` 对称触发证书任务注销与单租户 `PayKeyLoader.evictPublicKey` 清理；
+   - `WechatAutoCertificateManager` 引入按商户号代际计数原子守卫，防止在途定时拉取任务在热驱逐后回写陈旧平台证书。

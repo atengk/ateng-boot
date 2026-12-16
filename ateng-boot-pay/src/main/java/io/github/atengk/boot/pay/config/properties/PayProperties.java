@@ -48,6 +48,12 @@ public class PayProperties implements Serializable {
     private PayProfitSharingProperties profitSharing = new PayProfitSharingProperties();
 
     /**
+     * 多商户多应用注册表动态加载与防串户策略配置
+     */
+    @NestedConfigurationProperty
+    private PayRegistryProperties registry = new PayRegistryProperties();
+
+    /**
      * 微信支付专属配置
      */
     @NestedConfigurationProperty

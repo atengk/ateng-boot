@@ -187,6 +187,11 @@ class PayKeyLoaderTest {
         assertNotSame(pubKey1, pubKeyReloaded);
         assertArrayEquals(pubKey1.getEncoded(), pubKeyReloaded.getEncoded());
 
+        // 按指定定位符精准驱逐单个公钥缓存
+        assertTrue(PayKeyLoader.evictPublicKey(pubKeyContent));
+        assertFalse(PayKeyLoader.evictPublicKey(pubKeyContent));
+        assertNotSame(pubKeyReloaded, PayKeyLoader.loadPublicKey(pubKeyContent));
+
         // 清洗后纯 Base64 加载
         String cleanedPem = PayKeyLoader.loadPublicKeyPem(CLASSPATH_PUBKEY);
         assertFalse(cleanedPem.contains("-----BEGIN"));

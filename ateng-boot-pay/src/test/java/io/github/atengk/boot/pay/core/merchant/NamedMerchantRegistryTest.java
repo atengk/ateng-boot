@@ -3,14 +3,30 @@ package io.github.atengk.boot.pay.core.merchant;
 import io.github.atengk.boot.core.context.TenantContextHolder;
 import io.github.atengk.boot.pay.config.properties.*;
 import io.github.atengk.boot.pay.core.context.PayContextHolder;
+import io.github.atengk.boot.pay.enums.PayResultCode;
 import io.github.atengk.boot.pay.exception.PayException;
+import io.github.atengk.boot.pay.spi.PayMerchantConfigProvider;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
+import java.time.Clock;
+import java.time.Duration;
+import java.time.Instant;
+import java.time.ZoneId;
+import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
+import java.util.Optional;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -159,5 +175,257 @@ class NamedMerchantRegistryTest {
         NamedMerchantRegistry emptyRegistry = new NamedMerchantRegistry(new PayProperties());
         assertThrows(PayException.class, () -> emptyRegistry.resolveWechatMerchant(null));
         assertThrows(PayException.class, () -> emptyRegistry.resolveAlipayApp(null));
+    }
+
+    @Test
+    @DisplayName("fallbackToDefault=false 严格 Fail-Closed 阻断任何默认或首个商户回退")
+    void testFailClosedWhenFallbackToDefaultDisabled() {
+        PayProperties strictProps = new PayProperties();
+        strictProps.getRegistry().setFallbackToDefault(false);
+
+        WechatMerchantProperties defaultMch = new WechatMerchantProperties();
+        defaultMch.setMchId("1900000001");
+        strictProps.getWechat().getMerchants().put("default", defaultMch);
+        WechatMerchantProperties tenantA = new WechatMerchantProperties();
+        tenantA.setMchId("1900000002");
+        strictProps.getWechat().getMerchants().put("tenant_a", tenantA);
+
+        AlipayAppProperties defaultApp = new AlipayAppProperties();
+        defaultApp.setAppId("2021000000000001");
+        strictProps.getAlipay().getApps().put("default", defaultApp);
+
+        NamedMerchantRegistry strictRegistry = new NamedMerchantRegistry(strictProps);
+
+        // 1. 无显式键且无上下文时禁止回退 default
+        PayException wxEmptyEx = assertThrows(PayException.class, () -> strictRegistry.resolveWechatMerchant(null));
+        assertEquals(PayResultCode.PAY_MERCHANT_NOT_CONFIGURED, wxEmptyEx.getResultCode());
+        PayException aliEmptyEx = assertThrows(PayException.class, () -> strictRegistry.resolveAlipayApp(null));
+        assertEquals(PayResultCode.PAY_MERCHANT_NOT_CONFIGURED, aliEmptyEx.getResultCode());
+
+        // 2. 上下文指定未配置租户时禁止静默回退 default（严防串户）
+        TenantContextHolder.setTenantId("tenant_missing");
+        assertThrows(PayException.class, () -> strictRegistry.resolveWechatMerchant(null));
+        assertThrows(PayException.class, () -> strictRegistry.resolveAlipayApp(null));
+
+        // 3. 动态注册非 default 商户不会自动升格为默认商户
+        WechatMerchantProperties nonDefault = new WechatMerchantProperties();
+        nonDefault.setMchId("1900000099");
+        strictRegistry.registerWechatMerchant("tenant_b", nonDefault);
+        assertNull(strictRegistry.getDefaultWechatMerchant());
+
+        // 4. 命中自身租户或显式指定 "default" 均可正常解析
+        TenantContextHolder.setTenantId("tenant_a");
+        assertEquals("1900000002", strictRegistry.resolveWechatMerchant(null).getMchId());
+        assertEquals("1900000001", strictRegistry.resolveWechatMerchant("default").getMchId());
+        assertEquals("2021000000000001", strictRegistry.resolveAlipayApp("default").getAppId());
+    }
+
+    @Test
+    @DisplayName("PayMerchantConfigProvider 多源按需懒加载、has/get 联动与负缓存及异常不污染负缓存")
+    void testDynamicProviderLazyLoadAndNegativeCache() {
+        PayProperties props = new PayProperties();
+        props.getRegistry().setFallbackToDefault(false);
+        props.getRegistry().setDynamicCacheTtl(Duration.ofMinutes(10));
+        props.getRegistry().setNegativeCacheTtl(Duration.ofSeconds(30));
+
+        MutableClock clock = new MutableClock(Instant.parse("2026-12-16T10:00:00Z"));
+        AtomicInteger wxLoadCount = new AtomicInteger(0);
+        AtomicInteger aliLoadCount = new AtomicInteger(0);
+        AtomicInteger missLoadCount = new AtomicInteger(0);
+        AtomicReference<RuntimeException> failTrigger = new AtomicReference<>();
+
+        PayMerchantConfigProvider primaryProvider = new PayMerchantConfigProvider() {
+            @Override
+            public Optional<WechatMerchantProperties> loadWechatMerchant(String merchantKey) {
+                if ("tenant_err".equals(merchantKey) && failTrigger.get() != null) {
+                    throw failTrigger.get();
+                }
+                if ("tenant_wx".equals(merchantKey)) {
+                    wxLoadCount.incrementAndGet();
+                    WechatMerchantProperties mch = new WechatMerchantProperties();
+                    mch.setMchId("1900100001");
+                    return Optional.of(mch);
+                }
+                if ("tenant_missing".equals(merchantKey)) {
+                    missLoadCount.incrementAndGet();
+                }
+                return Optional.empty();
+            }
+        };
+        PayMerchantConfigProvider secondaryProvider = new PayMerchantConfigProvider() {
+            @Override
+            public Optional<AlipayAppProperties> loadAlipayApp(String merchantKey) {
+                if ("tenant_ali".equals(merchantKey)) {
+                    aliLoadCount.incrementAndGet();
+                    AlipayAppProperties app = new AlipayAppProperties();
+                    app.setAppId("2021100000000001");
+                    return Optional.of(app);
+                }
+                return Optional.empty();
+            }
+        };
+
+        NamedMerchantRegistry dynRegistry = new NamedMerchantRegistry(
+                props, List.of(primaryProvider, secondaryProvider), clock);
+
+        // 1. has / get / resolve 均触发懒加载且命中缓存
+        assertTrue(dynRegistry.hasWechatMerchant(" tenant_wx "));
+        assertEquals("1900100001", dynRegistry.getWechatMerchant("tenant_wx").getMchId());
+        assertEquals("1900100001", dynRegistry.resolveWechatMerchant("tenant_wx").getMchId());
+        assertEquals(1, wxLoadCount.get(), "命中动态缓存后不应重复调用 Provider");
+
+        assertEquals("2021100000000001", dynRegistry.resolveAlipayApp("tenant_ali").getAppId());
+        assertEquals(1, aliLoadCount.get());
+
+        // 2. 负缓存生效，避免未配置租户反复打穿 Provider；TTL 到期后重新探测
+        assertFalse(dynRegistry.hasWechatMerchant("tenant_missing"));
+        assertNull(dynRegistry.getWechatMerchant("tenant_missing"));
+        assertEquals(1, missLoadCount.get(), "负缓存窗口内应拦截重复回源");
+
+        clock.advance(Duration.ofSeconds(31));
+        assertNull(dynRegistry.getWechatMerchant("tenant_missing"));
+        assertEquals(2, missLoadCount.get(), "负缓存过期后应允许重新回源");
+
+        // 3. Provider 抛异常保留原始 cause 转译且绝不污染负缓存
+        failTrigger.set(new IllegalStateException("db timeout"));
+        PayException loadEx = assertThrows(PayException.class, () -> dynRegistry.resolveWechatMerchant("tenant_err"));
+        assertEquals(PayResultCode.PAY_MERCHANT_NOT_CONFIGURED, loadEx.getResultCode());
+        assertNotNull(loadEx.getCause());
+        assertEquals("db timeout", loadEx.getCause().getMessage());
+
+        failTrigger.set(null);
+        assertNull(dynRegistry.getWechatMerchant("tenant_err"), "异常未进负缓存，恢复后可立即正常回源");
+
+        // 4. 动态 TTL 到期后重新拉取
+        clock.advance(Duration.ofMinutes(11));
+        assertEquals("1900100001", dynRegistry.resolveWechatMerchant("tenant_wx").getMchId());
+        assertEquals(2, wxLoadCount.get(), "动态缓存 TTL 到期后应重新向 Provider 加载");
+    }
+
+    @Test
+    @DisplayName("并发 Single-Flight 懒加载幂等性验证：同 key 并发仅触发一次 Provider 调用")
+    void testConcurrentSingleFlightLoading() throws Exception {
+        PayProperties props = new PayProperties();
+        AtomicInteger calls = new AtomicInteger(0);
+        CountDownLatch entered = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+
+        PayMerchantConfigProvider provider = new PayMerchantConfigProvider() {
+            @Override
+            public Optional<WechatMerchantProperties> loadWechatMerchant(String merchantKey) {
+                calls.incrementAndGet();
+                entered.countDown();
+                try {
+                    release.await(5, TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+                WechatMerchantProperties mch = new WechatMerchantProperties();
+                mch.setMchId("1900999001");
+                return Optional.of(mch);
+            }
+        };
+
+        NamedMerchantRegistry dynRegistry = new NamedMerchantRegistry(props, provider);
+        int threads = 8;
+        ExecutorService pool = Executors.newFixedThreadPool(threads);
+        try {
+            List<Future<WechatMerchantProperties>> futures = new ArrayList<>();
+            for (int i = 0; i < threads; i++) {
+                futures.add(pool.submit(() -> dynRegistry.resolveWechatMerchant("concurrent_tenant")));
+            }
+            assertTrue(entered.await(5, TimeUnit.SECONDS));
+            release.countDown();
+            for (Future<WechatMerchantProperties> future : futures) {
+                assertEquals("1900999001", future.get(5, TimeUnit.SECONDS).getMchId());
+            }
+            assertEquals(1, calls.get(), "Single-Flight 应保证并发冷加载同键仅回源一次");
+        } finally {
+            pool.shutdownNow();
+        }
+    }
+
+    @Test
+    @DisplayName("有界 LRU 淘汰、evict/evictAll 保留静态配置与 unregister 全量移除")
+    void testLruEvictionAndStaticDynamicIsolation() {
+        PayProperties props = new PayProperties();
+        props.getRegistry().setDynamicCacheMaxSize(2);
+        props.getRegistry().setDynamicCacheTtl(Duration.ZERO);
+        props.getRegistry().setNegativeCacheTtl(Duration.ZERO);
+
+        WechatMerchantProperties staticMch = new WechatMerchantProperties();
+        staticMch.setMchId("1900000010");
+        props.getWechat().getMerchants().put("static_mch", staticMch);
+
+        AtomicInteger version = new AtomicInteger(1);
+        PayMerchantConfigProvider provider = new PayMerchantConfigProvider() {
+            @Override
+            public Optional<WechatMerchantProperties> loadWechatMerchant(String merchantKey) {
+                WechatMerchantProperties mch = new WechatMerchantProperties();
+                mch.setMchId("dyn_" + merchantKey + "_v" + version.get());
+                return Optional.of(mch);
+            }
+
+            @Override
+            public Optional<AlipayAppProperties> loadAlipayApp(String merchantKey) {
+                AlipayAppProperties app = new AlipayAppProperties();
+                app.setAppId("ali_" + merchantKey + "_v" + version.get());
+                return Optional.of(app);
+            }
+        };
+
+        List<MerchantEvictEvent> events = new ArrayList<>();
+        NamedMerchantRegistry dynRegistry = new NamedMerchantRegistry(props, provider);
+        dynRegistry.addEvictListener(events::add);
+
+        // 1. 有界 LRU 容量上限测试（maxSize=2）
+        assertEquals("dyn_k1_v1", dynRegistry.resolveWechatMerchant("k1").getMchId());
+        assertEquals("dyn_k2_v1", dynRegistry.resolveWechatMerchant("k2").getMchId());
+        assertEquals("dyn_k3_v1", dynRegistry.resolveWechatMerchant("k3").getMchId());
+        assertEquals(2, dynRegistry.dynamicWechatSize());
+
+        // 2. evict(key) 热驱逐重加载最新配置，同时保留静态配置
+        version.set(2);
+        dynRegistry.evict("k3");
+        assertEquals("dyn_k3_v2", dynRegistry.resolveWechatMerchant("k3").getMchId());
+        assertEquals("1900000010", dynRegistry.resolveWechatMerchant("static_mch").getMchId());
+
+        // 3. evictAll() 清空动态缓存但保留静态 YAML 商户
+        dynRegistry.evictAll();
+        assertEquals(0, dynRegistry.dynamicWechatSize());
+        assertEquals(0, dynRegistry.dynamicAlipaySize());
+        assertEquals("1900000010", dynRegistry.resolveWechatMerchant("static_mch").getMchId());
+        assertTrue(events.stream().anyMatch(MerchantEvictEvent::clearAll));
+
+        // 4. unregisterWechatMerchant 同时移除静态配置与动态缓存
+        assertNotNull(dynRegistry.unregisterWechatMerchant("static_mch"));
+        assertFalse(dynRegistry.hasWechatMerchant("static_mch"));
+    }
+
+    private static final class MutableClock extends Clock {
+        private Instant instant;
+
+        private MutableClock(Instant initial) {
+            this.instant = initial;
+        }
+
+        private void advance(Duration duration) {
+            this.instant = this.instant.plus(duration);
+        }
+
+        @Override
+        public ZoneId getZone() {
+            return ZoneId.of("UTC");
+        }
+
+        @Override
+        public Clock withZone(ZoneId zone) {
+            return this;
+        }
+
+        @Override
+        public Instant instant() {
+            return instant;
+        }
     }
 }
