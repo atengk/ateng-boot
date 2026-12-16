@@ -47,6 +47,11 @@
 - **`delta.reasoning_content` 透明适配**：新增 `ReasoningContentSseInterceptor` 挂载于 `OpenAiModelFactory` 流式客户端，自动将 `choices[*].delta.reasoning_content` 转换为标准 `<think>...</think>` 分片，配合 `ReasonerTokenExtractor#feed(reasoning, content)`（支持文本态二次重入 `<think>`）与 `SseTokenStreamBridge#onReasoning` 无损下发 `event: reasoning`。
 - **SSE 反向代理防缓冲控制**：新增 `AtengAiStreamingProperties`（`ateng.boot.ai.streaming.anti-buffering-enabled=true` 默认生效），通过 `SseTokenStreamBridge.createEmitter(...)`（覆写 `SseEmitter#extendResponse`）、`toResponseEntity(...)` 与 `applyAntiBufferingHeaders(...)` 默认注入 `X-Accel-Buffering: no` 与 `Cache-Control: no-cache, no-transform`。
 
+### 2.7 RAG 多租户隔离修复、单文档防 OOM 守卫与可插拔 VectorStoreProvider / BM25 分片 SPI（#1269 增量修订）
+- **查重与删除租户/Scope 强制隔离**：修复 `RagIngestionTemplate#checkDocumentHashExists` 与 `#deleteDocument` 仅按 `doc_hash`/`doc_id` 查询与清理的安全缺陷；在存在活跃租户（非 `ignoreTenant`）时强制叠拼 `tenant_id` 与显式 `IngestOptions#scopeMetadata`（如 `kb_id`）过滤条件，同步下推至 Redis 降级路径及 `Bm25KeywordRetriever`。
+- **单文档体积上限守卫**：新增 `AtengAiRagProperties.IngestionProperties#maxDocumentSize`（`DataSize`，默认 `50MB`）与 `AI_DOCUMENT_TOO_LARGE`（`61028`），在文件与有界流读取前即刻 Fail-Fast 拦截超大载荷防止堆 OOM。
+- **持久化向量加载与 BM25 分片装卸 SPI**：新增 `VectorStoreProvider` SPI 接入 `VectorStoreFactory`（`AUTO` 无外部引擎或 `CUSTOM` 时按需恢复自定义向量存储），并为 `Bm25KeywordRetriever` 增加线程安全的 `loadAll`、`clearByFilter(Predicate<Metadata>)` 与 `removeByDocId(docId, tenantId)` 分片辅助方法。
+
 ---
 
 ## 3. 后果与权衡 (Consequences & Trade-offs)

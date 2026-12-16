@@ -2,6 +2,7 @@ package io.github.atengk.boot.ai.properties;
 
 import lombok.Data;
 import org.springframework.boot.context.properties.NestedConfigurationProperty;
+import org.springframework.util.unit.DataSize;
 
 import java.util.LinkedHashMap;
 import java.util.Map;
@@ -90,6 +91,50 @@ public class AtengAiRagProperties {
      */
     @NestedConfigurationProperty
     private HybridProperties hybrid = new HybridProperties();
+
+    /**
+     * 文档摄取流水线与单文档大小上限守卫配置
+     */
+    @NestedConfigurationProperty
+    private IngestionProperties ingestion = new IngestionProperties();
+
+    /**
+     * RAG 文档摄取 (Ingestion) 治理与防 OOM 配置属性
+     */
+    @Data
+    public static class IngestionProperties {
+        /**
+         * 默认单文档最大字节上限 (50MB)
+         */
+        public static final long DEFAULT_MAX_DOCUMENT_BYTES = 50L * 1024 * 1024L;
+
+        /**
+         * 单文档最大体积限制 (默认 50MB；<= 0 表示使用默认兜底或配合 maxDocumentBytes 控制)
+         */
+        private DataSize maxDocumentSize = DataSize.ofMegabytes(50);
+
+        /**
+         * 解析最终生效的单文档最大字节上限
+         *
+         * @return 最大允许字节数
+         */
+        public long resolveMaxDocumentBytes() {
+            return (maxDocumentSize != null && maxDocumentSize.toBytes() > 0)
+                    ? maxDocumentSize.toBytes()
+                    : DEFAULT_MAX_DOCUMENT_BYTES;
+        }
+
+        /**
+         * 按字节数设置单文档最大体积限制便捷方法
+         *
+         * @param maxDocumentBytes 最大字节数 (大于 0 生效)
+         */
+        public void setMaxDocumentBytes(long maxDocumentBytes) {
+            if (maxDocumentBytes > 0) {
+                this.maxDocumentSize = DataSize.ofBytes(maxDocumentBytes);
+            }
+        }
+    }
 
     /**
      * 混合检索强类型配置属性

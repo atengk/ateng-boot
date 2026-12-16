@@ -358,4 +358,25 @@ class AtengAiRagAutoConfigurationTest {
             assertThat(context.getBean(io.github.atengk.boot.ai.rag.eval.RagEvaluator.class).isAvailable()).isFalse();
         });
     }
+
+    @Test
+    @DisplayName("注册自定义 VectorStoreProvider SPI 时在 AUTO 模式下优先注入自定义存储且绑定摄取字节上限")
+    void testCustomVectorStoreProviderSpiAndMaxDocumentSizeBinding() {
+        InMemoryEmbeddingStore<TextSegment> customProvidedStore = new InMemoryEmbeddingStore<>();
+        io.github.atengk.boot.ai.rag.store.VectorStoreProvider provider = props -> customProvidedStore;
+
+        contextRunner
+                .withBean(io.github.atengk.boot.ai.rag.store.VectorStoreProvider.class, () -> provider)
+                .withPropertyValues(
+                        "ateng.boot.ai.model.api-key=test-key",
+                        "ateng.boot.ai.rag.store.type=AUTO",
+                        "ateng.boot.ai.rag.ingestion.max-document-size=2MB"
+                )
+                .run(context -> {
+                    assertThat(context).hasNotFailed();
+                    assertThat(context.getBean(EmbeddingStore.class)).isSameAs(customProvidedStore);
+                    RagIngestionTemplate ingestion = context.getBean(RagIngestionTemplate.class);
+                    assertThat(ingestion.getMaxDocumentBytes()).isEqualTo(2L * 1024 * 1024);
+                });
+    }
 }

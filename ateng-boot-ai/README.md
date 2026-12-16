@@ -59,10 +59,10 @@
 | **向量化门面** | 统一命令式向量化计算与对称入库门面 | `EmbeddingTemplate` | `ateng.boot.ai.rag.model-name`<br>`ateng.boot.ai.rag.dimensions` | `embed(String)` / `embed(List<String>)` / `embed(TextSegment)` / `embedVector(String)` / `ingest(...)` / `remove(...)` / `removeAll(...)`，具备完备对称操作与指数退避重试 | `EmbeddingTemplateTest` / `RagControllerIntegrationTest` |
 | **多向量模型** | 多模型命名 Embedding 注册中心、懒加载与回收 | `EmbeddingModelRegistry`<br>`EmbeddingModelProvider` | `ateng.boot.ai.rag.embeddings.<name>.*`<br>`ateng.boot.ai.rag.registry.max-size`<br>`ateng.boot.ai.rag.registry.ttl` | `register`/`registerStatic`/`getModel`/`unregister`/`evictExpired`，支持动态懒加载、有界 LRU/TTL 淘汰与客户端资源释放 | `EmbeddingModelRegistryTest` / `RagControllerIntegrationTest` |
 | **异构文档解析** | 多源异构文档解析与结构化抽取门面 | `DocumentParserManager`<br>`DocumentParser`<br>`ParseOptions`<br>`ParsedDocument` | - | `parse(InputStream, ParseOptions)` / `parse(Resource)` / `findParser(DocumentFormat, String)`，开箱支持 TXT/MD/HTML/Word/PDF/Excel 统一调度与解析 | `DocumentParserManagerTest` / `RagControllerIntegrationTest` |
-| **ETL 摄取管道** | 端到端 ETL Ingestion 摄取管道与生命周期治理 | `RagIngestionTemplate`<br>`IngestOptions`<br>`IngestResult`<br>`DeduplicationPolicy` | `ateng.boot.ai.rag.*` | `ingest(Resource, IngestOptions)` / `ingest(InputStream, ...)` / `ingest(String, ...)` / `ingestAsync(...)` / `deleteDocument(docId)`，自动化“格式嗅探 -> 结构化解析 -> 元数据治理 -> 智能分块 -> 向量化计算 -> 幂等入库”，支持 `OVERWRITE`/`SKIP` 去重与四维上下文透传 | `RagIngestionTemplateTest` |
-| **多向量库适配** | 多向量数据库统一适配与平滑回退 | `VectorStoreProperties`<br>`VectorStoreType`<br>`VectorStoreFactory` | `ateng.boot.ai.rag.store.type`<br>`ateng.boot.ai.rag.store.redis.*`<br>`ateng.boot.ai.rag.store.pgvector.*`<br>`ateng.boot.ai.rag.store.elasticsearch.*` | 支持 `auto`, `in-memory`, `milvus`, `redis`, `pgvector`, `elasticsearch`, `custom` 七大模式，与 `ateng-boot-milvus` 零冲突共存，无外部库时 100% 离线自洽回退 | `AtengAiRagAutoConfigurationTest` |
+| **ETL 摄取管道** | 端到端 ETL Ingestion 摄取管道与多租户防 OOM 治理 | `RagIngestionTemplate`<br>`IngestOptions`<br>`IngestResult`<br>`DeduplicationPolicy` | `ateng.boot.ai.rag.ingestion.max-document-size` | `ingest(...)` / `ingestAsync(...)` / `deleteDocument(docId, scopeMetadata)`，支持 `SKIP`/`OVERWRITE` 强制叠拼 `tenant_id` 与自定义 Scope（如 `kb_id`）防串扰、`DataSize` 有界流读取防 OOM 与 BM25 隔离同步 | `RagIngestionTemplateTest` |
+| **多向量库适配** | 多向量数据库统一适配与可插拔加载 SPI | `VectorStoreProperties`<br>`VectorStoreType`<br>`VectorStoreFactory`<br>`VectorStoreProvider` | `ateng.boot.ai.rag.store.type`<br>`ateng.boot.ai.rag.store.redis.*`<br>`ateng.boot.ai.rag.store.pgvector.*`<br>`ateng.boot.ai.rag.store.elasticsearch.*` | 支持 `auto`, `in-memory`, `milvus`, `redis`, `pgvector`, `elasticsearch`, `custom` 七大模式；无外部库时优先回调 `VectorStoreProvider` SPI 加载宿主持久化索引分片后再回落内存 | `AtengAiRagAutoConfigurationTest` |
 | **动态权限过滤** | 动态元数据权限过滤与多租户安全下推 | `DynamicFilterContextHolder`<br>`DynamicFilterContentRetriever`<br>`EmbeddingTemplate#search` | `ateng.boot.ai.rag.*` | `useFilter(Filter)` / `resolveFilter(...)` / `search(..., Filter)`，自动感知 `TenantContextHolder` 并复合下推 `tenant_id`，杜绝跨租户与越权脏读 | `DynamicFilterTest` |
-| **混合检索融合** | 稠密与稀疏混合检索及 RRF 倒数排名融合 | `HybridContentRetriever`<br>`ReciprocalRankFuser`<br>`Bm25KeywordRetriever` | `ateng.boot.ai.rag.hybrid.enabled`<br>`ateng.boot.ai.rag.hybrid.dense-weight`<br>`ateng.boot.ai.rag.hybrid.sparse-weight`<br>`ateng.boot.ai.rag.hybrid.rrf-k` | `fuse(...)` / `retrieve(Query)`；`Bm25KeywordRetriever` 基于 `ReentrantLock` 倒排索引支持 `addSegments` / `removeByDocId` / `rebuild` / `clear` / `size` 并与 `RagIngestionTemplate` 自动联动，强制下推 `TenantContextHolder` 与 `DynamicFilterContextHolder` 过滤，RRF 无监督加权融合并支持单路降级 | `ReciprocalRankFuserTest` / `HybridContentRetrieverTest` / `Bm25KeywordRetrieverTest` / `HybridBm25AutoSyncIntegrationTest` |
+| **混合检索融合** | 稠密与稀疏混合检索及 RRF 倒数排名融合 | `HybridContentRetriever`<br>`ReciprocalRankFuser`<br>`Bm25KeywordRetriever` | `ateng.boot.ai.rag.hybrid.enabled`<br>`ateng.boot.ai.rag.hybrid.dense-weight`<br>`ateng.boot.ai.rag.hybrid.sparse-weight`<br>`ateng.boot.ai.rag.hybrid.rrf-k` | `fuse(...)` / `retrieve(Query)`；`Bm25KeywordRetriever` 基于 `ReentrantLock` 支持 `addSegments`/`loadAll`/`removeByDocId`/`clearByFilter`/`rebuild`/`clear`/`size` 分片装卸与 `RagIngestionTemplate` 隔离联动，强制下推 `TenantContextHolder` 与动态过滤 | `ReciprocalRankFuserTest`<br>`HybridContentRetrieverTest`<br>`Bm25KeywordRetrieverTest`<br>`HybridBm25AutoSyncIntegrationTest` |
 | **RAG 自动装配** | 向量知识库自适应装配与单机回退 | `AtengAiRagAutoConfiguration` | `ateng.boot.ai.rag.enabled` | 自动探测并注入外部 `EmbeddingStore`（如 `ateng-boot-milvus`），缺省自动平滑降级单机内存向量库 `InMemoryEmbeddingStore` | `AtengAiRagAutoConfigurationTest` |
 | **知识库检索器** | 统一知识库向量检索器受管 Bean | `ContentRetriever`<br>`EmbeddingStoreContentRetriever` | `ateng.boot.ai.rag.max-results`<br>`ateng.boot.ai.rag.min-score` | 自动根据配置组装 `ContentRetriever` Bean，支持 `@AiAgent(contentRetriever = "...")` 与编程式检索 | `AtengAiRagAutoConfigurationTest` / `RagControllerIntegrationTest` |
 | **文档分块切片** | 原生轻量长文档分块切片门面 | `DocumentSplitter`<br>`RecursiveCharacterSplitter`<br>`MarkdownHeaderSplitter` | `ateng.boot.ai.rag.chunk-size`<br>`ateng.boot.ai.rag.chunk-overlap` | `split(String)` / `split(Resource)` / `split(InputStream)`，支持递归字符分块与 Markdown 语义标题两级分块 | `DocumentSplitterTest` / `RagControllerIntegrationTest` |
@@ -3121,11 +3121,12 @@ ateng:
 
 `RagIngestionTemplate` 提供了全自动化的一站式 ETL Ingestion 摄取管道：
 - **端到端流程编排**：依据文件扩展名/MIME 自动嗅探，委派 `DocumentParserManager` 执行纯文本、HTML 或多模态 Office/PDF 结构化解析，规范化注入六维治理元数据 (`doc_id`, `doc_name`, `doc_hash`, `tenant_id`, `created_at`, `chunk_index`)，智能切片并批量向量化入库；
-- **全生命周期幂等去重策略 (`DeduplicationPolicy`)**：
-  - `OVERWRITE`（默认）：入库前基于 `doc_id` 自动级联清空向量库中旧版本的全部已有分块，再原子追加新切片，杜绝文档更新引发的脏分块碎片堆积；
-  - `SKIP`：入库前精确比对文档内容 SHA-256 哈希，若一致则秒级幂等跳过，免除无意义的大模型 Embedding API 调用与计算开销；
+- **全生命周期幂等去重与多租户/作用域严苛隔离 (`DeduplicationPolicy`)**：
+  - `OVERWRITE`（默认）：入库前基于 `doc_id` 并强制组合活跃 `tenant_id` 与显式 `scopeMetadata`（如 `kb_id`）级联清空旧分块，彻底阻断同 `doc_id` 跨租户越权删除；
+  - `SKIP`：入库前基于 `doc_hash + tenant_id + scopeMetadata` 组合过滤精确比对 SHA-256 哈希，同内容在不同租户或知识库下互不误判跳过；
   - `APPEND`：纯追加模式，不触发历史分块探测与删除；
-- **完备对称物理级联清理**：提供 `deleteDocument(docId)` 与 `deleteDocument(store, docId)` 对称管理接口；
+- **单文档有界流防 OOM 守卫 (`ingestion.max-document-size`)**：通过 `ateng.boot.ai.rag.ingestion.max-document-size`（默认 `50MB`）或 `IngestOptions.maxDocumentBytes`，在解析与堆内存分配前流式拦截超大文档流并抛出 `AI_DOCUMENT_TOO_LARGE`（`61028`）；
+- **完备对称物理级联清理与可插拔向量 SPI**：提供 `deleteDocument(docId)`、`deleteDocument(docId, scopeMetadata)` 及按租户/知识库精准清除 BM25 分片（`loadAll` / `clearByFilter`）能力，并支持通过 `VectorStoreProvider` SPI 在无外部向量引擎时恢复托管持久化向量存储；
 - **全链路四维上下文透传异步摄取**：`ingestAsync(...)` 接入 Core 模块受管线程池设施，自动捕获 $\langle\text{MDC } traceId, \text{UserContext}, \text{TenantContext}, \text{IgnoreTenant}\rangle$ 快照并在任务完成后可靠清理。
 
 #### 本节专属 YAML 配置
@@ -3141,6 +3142,9 @@ ateng:
         chunk-overlap: 50
         # 默认 Embedding 向量化模型
         model-name: text-embedding-3-small
+        # 文档摄取体积上限守卫 (默认 50MB)
+        ingestion:
+          max-document-size: 50MB
 ```
 
 #### 实战业务场景示例：企业知识文档自动化摄取与生命周期管理
@@ -3867,6 +3871,10 @@ ateng:
           sparse-weight: 1.0
           # RRF 倒数排名融合常数 K (默认 60)
           rrf-k: 60
+        # 文档摄取防 OOM 守卫配置
+        ingestion:
+          # 单文档最大允许读取体积 (默认 50MB，超限抛出 61028 异常)
+          max-document-size: 50MB
         # 统一向量存储库专属配置
         store:
           # 存储模式: auto (默认), in-memory, milvus, redis, pgvector, elasticsearch, custom

@@ -55,7 +55,27 @@ public final class VectorStoreFactory {
      * @return EmbeddingStore 实例
      */
     public static EmbeddingStore<TextSegment> createEmbeddingStore(VectorStoreProperties properties) {
+        return createEmbeddingStore(properties, null);
+    }
+
+    /**
+     * 根据强类型配置属性与可选自定义 {@link VectorStoreProvider} SPI 创建或平滑回退适配对应的 EmbeddingStore 实例
+     *
+     * @param properties 向量数据库统一配置属性
+     * @param provider   可选的自定义向量存储提供者 SPI（在 {@code AUTO} 未探测到外部库或 {@code CUSTOM} 模式下触发）
+     * @return EmbeddingStore 实例
+     */
+    public static EmbeddingStore<TextSegment> createEmbeddingStore(VectorStoreProperties properties,
+                                                                   VectorStoreProvider provider) {
         if (properties == null || properties.getType() == null) {
+            if (provider != null) {
+                EmbeddingStore<TextSegment> provided = provider.getEmbeddingStore(properties);
+                if (provided != null) {
+                    log.info("未显式配置向量存储类型，采用自定义 VectorStoreProvider 提供的实例 [{}]",
+                            provided.getClass().getSimpleName());
+                    return provided;
+                }
+            }
             log.info("未显式配置向量存储类型，默认创建单机内存向量库 (InMemoryEmbeddingStore)");
             return new InMemoryEmbeddingStore<>();
         }
@@ -71,6 +91,14 @@ public final class VectorStoreFactory {
             case ELASTICSEARCH -> createElasticsearchStore(properties.getElasticsearch());
             case MILVUS -> createMilvusStore(properties.getMilvus());
             case CUSTOM -> {
+                if (provider != null) {
+                    EmbeddingStore<TextSegment> provided = provider.getEmbeddingStore(properties);
+                    if (provided != null) {
+                        log.info("配置 CUSTOM 模式，使用自定义 VectorStoreProvider 提供的实例 [{}]",
+                                provided.getClass().getSimpleName());
+                        yield provided;
+                    }
+                }
                 log.info("配置显式指定 CUSTOM 自定义向量库模式，跳过框架默认向量库装配");
                 yield null;
             }
@@ -78,6 +106,14 @@ public final class VectorStoreFactory {
                 EmbeddingStore<TextSegment> externalStore = tryAutoDetectExternalStore(properties);
                 if (externalStore != null) {
                     yield externalStore;
+                }
+                if (provider != null) {
+                    EmbeddingStore<TextSegment> provided = provider.getEmbeddingStore(properties);
+                    if (provided != null) {
+                        log.info("AUTO 自动探测未命中外部持久化向量库，采用 VectorStoreProvider 加载持久化向量存储 [{}]",
+                                provided.getClass().getSimpleName());
+                        yield provided;
+                    }
                 }
                 log.info("AUTO 自动探测模式未命中或未配置外部持久化向量库连接，平滑降级创建单机内存向量库 (InMemoryEmbeddingStore)");
                 yield new InMemoryEmbeddingStore<>();

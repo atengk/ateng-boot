@@ -147,7 +147,12 @@ public enum AiResultCode implements IResultCode {
     /**
      * 未找到指定名称的专工 Worker
      */
-    AI_SUPERVISOR_WORKER_NOT_FOUND(61027, "未找到指定名称的专工 Worker");
+    AI_SUPERVISOR_WORKER_NOT_FOUND(61027, "未找到指定名称的专工 Worker"),
+
+    /**
+     * 摄取文档体积超出最大允许限制
+     */
+    AI_DOCUMENT_TOO_LARGE(61028, "摄取文档体积超出最大允许限制");
 
     private final Integer code;
     private final String msg;

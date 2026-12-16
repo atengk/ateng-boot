@@ -44,6 +44,7 @@ import io.github.atengk.boot.ai.rag.splitter.RecursiveCharacterSplitter;
 import io.github.atengk.boot.ai.rag.splitter.TableSplitter;
 import io.github.atengk.boot.ai.rag.splitter.TokenCharacterSplitter;
 import io.github.atengk.boot.ai.rag.store.VectorStoreFactory;
+import io.github.atengk.boot.ai.rag.store.VectorStoreProvider;
 import io.github.atengk.boot.ai.registry.AiModelRegistry;
 import io.github.atengk.boot.ai.registry.EmbeddingModelProvider;
 import io.github.atengk.boot.ai.registry.EmbeddingModelRegistry;
@@ -235,12 +236,13 @@ public class AtengAiRagAutoConfiguration {
     @Bean
     @ConditionalOnMissingBean(EmbeddingStore.class)
     @Conditional(VectorStoreCondition.class)
-    public EmbeddingStore<TextSegment> embeddingStore(AtengAiProperties properties) {
+    public EmbeddingStore<TextSegment> embeddingStore(AtengAiProperties properties,
+                                                      ObjectProvider<VectorStoreProvider> vectorStoreProvider) {
         AtengAiRagProperties rag = properties.getRag();
         VectorStoreProperties storeProps = rag != null && rag.getStore() != null
                 ? rag.getStore()
                 : new VectorStoreProperties();
-        return VectorStoreFactory.createEmbeddingStore(storeProps);
+        return VectorStoreFactory.createEmbeddingStore(storeProps, vectorStoreProvider.getIfAvailable());
     }
 
     /**
@@ -598,15 +600,19 @@ public class AtengAiRagAutoConfiguration {
             DocumentSplitter documentSplitter,
             ObjectProvider<EmbeddingStore<TextSegment>> defaultStoreProvider,
             ObjectProvider<Executor> executorProvider,
-            ObjectProvider<Bm25KeywordRetriever> bm25RetrieverProvider) {
+            ObjectProvider<Bm25KeywordRetriever> bm25RetrieverProvider,
+            AtengAiProperties properties) {
         log.info("自动装配 RAG 端到端 ETL Ingestion 摄取管道与生命周期治理门面 (RagIngestionTemplate)");
+        AtengAiRagProperties.IngestionProperties ingestionProps =
+                properties != null && properties.getRag() != null ? properties.getRag().getIngestion() : null;
         return new RagIngestionTemplate(
                 parserManager,
                 embeddingTemplate,
                 documentSplitter,
                 defaultStoreProvider,
                 executorProvider.getIfAvailable(),
-                bm25RetrieverProvider.getIfAvailable()
+                bm25RetrieverProvider.getIfAvailable(),
+                ingestionProps
         );
     }
 
