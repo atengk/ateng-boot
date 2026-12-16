@@ -41,4 +41,9 @@ public final class MessageHeaderConstants {
      * 消息业务唯一标识 (供防重幂等与运维排障追溯)
      */
     public static final String BIZ_KEY = "X-Biz-Key";
+
+    /**
+     * 标准语言偏好请求/消息头 (遵循 RFC 9110 / BCP 47，如 zh-CN, en-US)
+     */
+    public static final String ACCEPT_LANGUAGE = "Accept-Language";
 }
