@@ -19,6 +19,7 @@ import java.util.Set;
 @AllArgsConstructor
 public class AiPromptDefinitionVo {
 
+    private String scope;
     private String code;
     private String version;
     private String label;

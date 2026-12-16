@@ -19,6 +19,7 @@ public final class PromptDefinition {
 
     public static final String DEFAULT_VERSION = "default";
 
+    private final String scope;
     private final String code;
     private final String version;
     private final String label;
@@ -33,6 +34,7 @@ public final class PromptDefinition {
         if (!StringUtils.hasText(builder.content)) {
             throw new AiException(AiResultCode.AI_CONFIG_ERROR, "提示词定义 content 不能为空 [code=" + builder.code + "]");
         }
+        this.scope = StringUtils.hasText(builder.scope) ? builder.scope.trim() : null;
         this.code = builder.code.trim();
         this.version = StringUtils.hasText(builder.version) ? builder.version.trim() : DEFAULT_VERSION;
         this.label = StringUtils.hasText(builder.label) ? builder.label.trim() : null;
@@ -51,8 +53,20 @@ public final class PromptDefinition {
         return builder().code(code).version(version).label(label).content(content).build();
     }
 
+    public static PromptDefinition ofScoped(String scope, String code, String version, String label, String content) {
+        return builder().scope(scope).code(code).version(version).label(label).content(content).build();
+    }
+
     public static Builder builder() {
         return new Builder();
+    }
+
+    public String getScope() {
+        return scope;
+    }
+
+    public boolean isGlobal() {
+        return scope == null;
     }
 
     public String getCode() {
@@ -96,7 +110,8 @@ public final class PromptDefinition {
         if (!(o instanceof PromptDefinition that)) {
             return false;
         }
-        return Objects.equals(code, that.code)
+        return Objects.equals(scope, that.scope)
+                && Objects.equals(code, that.code)
                 && Objects.equals(version, that.version)
                 && Objects.equals(label, that.label)
                 && Objects.equals(content, that.content)
@@ -106,13 +121,14 @@ public final class PromptDefinition {
 
     @Override
     public int hashCode() {
-        return Objects.hash(code, version, label, content, requiredVariables, description);
+        return Objects.hash(scope, code, version, label, content, requiredVariables, description);
     }
 
     @Override
     public String toString() {
         return "PromptDefinition{" +
-                "code='" + code + '\'' +
+                "scope='" + scope + '\'' +
+                ", code='" + code + '\'' +
                 ", version='" + version + '\'' +
                 ", label='" + label + '\'' +
                 ", requiredVariables=" + requiredVariables +
@@ -121,6 +137,7 @@ public final class PromptDefinition {
 
     public static final class Builder {
 
+        private String scope;
         private String code;
         private String version;
         private String label;
@@ -129,6 +146,11 @@ public final class PromptDefinition {
         private String description;
 
         private Builder() {
+        }
+
+        public Builder scope(String scope) {
+            this.scope = scope;
+            return this;
         }
 
         public Builder code(String code) {

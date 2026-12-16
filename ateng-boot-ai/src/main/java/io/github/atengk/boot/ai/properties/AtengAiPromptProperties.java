@@ -37,4 +37,14 @@ public class AtengAiPromptProperties {
      * 提示词定义缓存刷新 TTL（0s 表示仅启动加载与显式调用 refresh 时刷新，> 0s 时到期自动回源拉取）
      */
     private Duration cacheTtl = Duration.ZERO;
+
+    /**
+     * 是否启用基于 Redis Pub/Sub 的多实例提示词失效集群同步（需容器中存在 Redis 连接设施，默认 true）
+     */
+    private boolean clusterSyncEnabled = true;
+
+    /**
+     * 多实例提示词失效同步 Redis Pub/Sub 广播频道主题
+     */
+    private String clusterSyncTopic = "ateng:ai:prompt:invalidate";
 }

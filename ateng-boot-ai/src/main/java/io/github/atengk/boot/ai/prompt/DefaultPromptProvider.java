@@ -285,6 +285,10 @@ public class DefaultPromptProvider implements PromptProvider {
                 ? String.valueOf(codeObj).trim()
                 : fallbackCode;
         PromptDefinition.Builder builder = PromptDefinition.builder().code(code);
+        Object scopeObj = map.get("scope") != null ? map.get("scope") : map.get("tenantId");
+        if (scopeObj != null && StringUtils.hasText(String.valueOf(scopeObj))) {
+            builder.scope(String.valueOf(scopeObj));
+        }
         if (map.get("version") != null) {
             builder.version(String.valueOf(map.get("version")));
         }

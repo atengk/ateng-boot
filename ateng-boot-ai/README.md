@@ -87,7 +87,7 @@
 | **确定性顺序流水线** | 基于 LangGraph4j 的确定性多阶段流水线认知工作流 | `SequentialPipelineWorkflow<S>`<br>`PipelineStage<S>`<br>`PipelineState`<br>`StageHandler<S>` | `ateng.boot.ai.graph.enabled` | `PipelineStage.of(...)` / `start(S)` / `resume(threadId, approvalData)`，确定性多阶段流水线、条件式前瞻跳过（Lookahead skip）、前置静态挂起中断（HITL）与断点恢复 | `SequentialPipelineWorkflowTest` / `AiSequentialWorkflowControllerIntegrationTest` |
 | **对抗式辩论共识** | 基于 LangGraph4j 的对抗式多智能体评审与共识裁决工作流 | `DebateConsensusWorkflow<S>`<br>`DebateParticipant<S>`<br>`DebateSpeech`<br>`DebateState`<br>`DebateHandler<S>` | `ateng.boot.ai.graph.enabled` | `DebateParticipant.of(...)` / `checkConsensus(state)` / `adjudicate(state)` / `onWatchdogFallback(state)`，红蓝多方轮转辩论、收敛判定与仲裁员终局裁决，强置 `maxDebateTurns` 硬看门狗安全熔断 | `DebateConsensusWorkflowTest` / `AiDebateWorkflowControllerIntegrationTest` |
 | **双级语义缓存** | 精确 Hash 与向量语义双级响应缓存（防串话/PII豁免） | `AiSemanticCache`<br>`AiCacheStore`<br>`InMemoryAiCacheStore`<br>`RedisAiCacheStore`<br>`AiContextHolder#bypassCache` | `ateng.boot.ai.cache.enabled`<br>`ateng.boot.ai.cache.type`<br>`ateng.boot.ai.cache.exact-enabled`<br>`ateng.boot.ai.cache.semantic-enabled`<br>`ateng.boot.ai.cache.similarity-threshold`<br>`ateng.boot.ai.cache.ttl`<br>`ateng.boot.ai.cache.max-entries`<br>`ateng.boot.ai.cache.max-cacheable-temperature`<br>`ateng.boot.ai.cache.cache-pii` | `get(model, messages)` / `put(model, messages, reply)` / `evictByTenant(tenantId)` / `clearAll()` / `size()` / `openHitTracker()`，强绑定租户+模型+采样+系统提示词防串话，上报 `ateng.ai.cache.requests.total` | `AiSemanticCacheTest` / `CacheControllerIntegrationTest` |
-| **动态提示词托管** | 集中提示词注册中心、版本/标签路由与严格变量校验 | `PromptRegistry`<br>`PromptProvider`<br>`PromptDefinition`<br>`PromptTemplate#renderStrict`<br>`AiTemplate#chatByPromptCode`<br>`AiTemplate#streamByPromptCode` | `ateng.boot.ai.prompt.enabled`<br>`ateng.boot.ai.prompt.locations`<br>`ateng.boot.ai.prompt.strict-validation`<br>`ateng.boot.ai.prompt.cache-ttl` | `register(def)` / `get(code, versionOrLabel)` / `find(...)` / `render(...)` / `renderStrict(...)` / `refresh([code])` / `refreshAll()` / `listDefinitions()`，支持 `@AiAgent(promptCode=...)` 与运行期热更新 | `PromptRegistryTest` / `PromptControllerIntegrationTest` |
+| **动态提示词托管** | 集中提示词注册中心、多作用域隔离与集群刷新同步 | `PromptRegistry`<br>`PromptProvider`<br>`PromptDefinition`<br>`PromptInvalidationListener`<br>`PromptRefreshedEvent`<br>`PromptTemplate#renderStrict`<br>`AiTemplate#chatByPromptCode`<br>`AiTemplate#streamByPromptCode` | `ateng.boot.ai.prompt.enabled`<br>`ateng.boot.ai.prompt.locations`<br>`ateng.boot.ai.prompt.strict-validation`<br>`ateng.boot.ai.prompt.cache-ttl`<br>`ateng.boot.ai.prompt.cluster-sync-enabled`<br>`ateng.boot.ai.prompt.cluster-sync-topic` | `register`/`getScoped`/`findForCurrentTenant`/`renderScoped`/`renderStrictScoped`/`refresh(scope, code)`/`invalidate(scope, code)`/`invalidateAll()`，支持作用域优先回退全局与可选 Redis Pub/Sub 集群同步 | `PromptRegistryTest` / `PromptControllerIntegrationTest` |
 | **并行扇出工作流** | 基于 LangGraph4j 与 Core 受管线程池的并行认知状态图 | `ParallelFanOutWorkflow<S>`<br>`ParallelBranch<S>`<br>`BranchHandler<S>`<br>`ParallelState`<br>`BranchFailureStrategy` | `ateng.boot.ai.graph.enabled` | `registerBranches()` / `aggregate(state, branchResults)`，多路并发隔离快照执行并依托 `AsyncContext` 透传 4D 上下文，支持单分支 `Duration` 超时及 `FAIL_FAST` / `BEST_EFFORT` 策略 | `ParallelFanOutWorkflowTest` / `ParallelWorkflowControllerIntegrationTest` |
 | **按需 RAG 评测** | 显式按需 LLM-as-a-Judge 多维 RAG 质量评测器 | `RagEvaluator`<br>`RagEvaluationRequest`<br>`RagEvaluationReport` | `ateng.boot.ai.rag.enabled` | `evaluate(RagEvaluationRequest)` / `isAvailable()`，基于 `AiTemplate.chatForObject` 产出 `faithfulness`、`answerRelevance`、`contextRecall`、`overallScore`（`[0.0, 1.0]`）与 `reasoning`，热路径零介入 | `RagEvaluatorTest` / `RagControllerIntegrationTest` |
 
@@ -612,6 +612,10 @@ ateng:
         strict-validation: true
         # 提示词缓存自动刷新周期 (0s 表示仅启动加载与显式调用 refresh/refreshAll 时刷新)
         cache-ttl: 0s
+        # 是否启用基于 Redis Pub/Sub 的多实例失效同步广播 (默认 true)
+        cluster-sync-enabled: true
+        # 多实例提示词失效广播频道主题
+        cluster-sync-topic: "ateng:ai:prompt:invalidate"
 ```
 
 #### 实战业务 Java 示例（1:1 提取自 Sample `AiPromptController`）
@@ -649,6 +653,8 @@ public class AiPromptController {
 ```
 
 #### 核心机制与边界防御
+- **多作用域与多租户隔离 (`scope`)**：`PromptDefinition` 支持可选 `scope` 维度，`getScoped` / `findScoped` / `renderScoped` 与 `findForCurrentTenant` 按“指定作用域优先 -> 全局基线兜底”解析，同时保持单参 `find(code)`/`get(code)` 纯全局基线语义不受隐式上下文干扰；
+- **跨节点热失效与防回环同步 (`PromptInvalidationListener`)**：支持 `invalidate(scope, code)` / `invalidateAll()` 触发本地监听与 `PromptRefreshedEvent` 领域事件；存在 Redis 时自动通过 `RedisPromptInvalidationBroadcaster` 附带 `nodeId` 防回环广播同步各节点；
 - **多源加载与运行期热刷新**：内置本地 YAML/Markdown Classpath 提供者，支持注册自定义 `PromptProvider` Bean 无侵入对接 Nacos、数据库等外部配置中心；声明式 `@AiAgent(promptCode = "customer-support")` 同样原生接入动态提示词解析；
 - **严格变量卫语句 (`renderStrict`)**：开启 `strict-validation: true` 后，任何必填变量缺失或为 `null` 时立即抛出 `AiException(AiResultCode.AI_INVALID_PAYLOAD)`，彻底杜绝未渲染占位符透传给大模型。
 
@@ -3622,6 +3628,10 @@ ateng:
         strict-validation: true
         # 提示词定义缓存刷新周期 (默认 0s，仅启动加载及显式刷新)
         cache-ttl: 0s
+        # 是否启用基于 Redis Pub/Sub 的跨节点提示词失效同步 (默认 true)
+        cluster-sync-enabled: true
+        # 多实例提示词失效广播频道主题
+        cluster-sync-topic: "ateng:ai:prompt:invalidate"
 
       # 远程 MCP (Model Context Protocol) 客户端配置
       mcp:

@@ -72,8 +72,11 @@ import org.springframework.context.annotation.Import;
 import io.github.atengk.boot.ai.observability.AiAuditLogHandler;
 import io.github.atengk.boot.ai.observability.AtengAiObservabilityListener;
 import io.github.atengk.boot.ai.prompt.DefaultPromptProvider;
+import io.github.atengk.boot.ai.prompt.PromptInvalidationBroadcaster;
+import io.github.atengk.boot.ai.prompt.PromptInvalidationListener;
 import io.github.atengk.boot.ai.prompt.PromptProvider;
 import io.github.atengk.boot.ai.prompt.PromptRegistry;
+import io.github.atengk.boot.ai.prompt.RedisPromptInvalidationBroadcaster;
 import io.github.atengk.boot.ai.properties.AiCacheProperties;
 import io.github.atengk.boot.ai.quota.AiQuotaChecker;
 import io.github.atengk.boot.ai.quota.DefaultAiQuotaChecker;
@@ -686,9 +689,72 @@ public class AtengAiAutoConfiguration {
     @ConditionalOnMissingBean(PromptRegistry.class)
     @ConditionalOnProperty(prefix = "ateng.boot.ai.prompt", name = "enabled", havingValue = "true", matchIfMissing = true)
     public PromptRegistry promptRegistry(AtengAiProperties properties,
-                                         ObjectProvider<PromptProvider> promptProviders) {
+                                         ObjectProvider<PromptProvider> promptProviders,
+                                         ObjectProvider<PromptInvalidationListener> invalidationListeners,
+                                         ApplicationContext applicationContext) {
         List<PromptProvider> providerList = promptProviders.orderedStream().toList();
-        return new PromptRegistry(properties.getPrompt(), providerList, true);
+        PromptRegistry registry = new PromptRegistry(properties.getPrompt(), providerList, true);
+        registry.addInvalidationListeners(invalidationListeners.orderedStream().toList());
+        registry.setApplicationEventPublisher(applicationContext);
+        return registry;
+    }
+
+    /**
+     * 挂载自定义 PromptInvalidationBroadcaster 到 PromptRegistry（避免构造期循环依赖）
+     */
+    @Bean
+    @ConditionalOnProperty(prefix = "ateng.boot.ai.prompt", name = "enabled", havingValue = "true", matchIfMissing = true)
+    public SmartInitializingSingleton promptBroadcasterBinder(
+            ObjectProvider<PromptRegistry> promptRegistryProvider,
+            ObjectProvider<PromptInvalidationBroadcaster> broadcasterProvider) {
+        return () -> {
+            PromptRegistry registry = promptRegistryProvider.getIfAvailable();
+            PromptInvalidationBroadcaster broadcaster = broadcasterProvider.getIfAvailable();
+            if (registry != null && broadcaster != null) {
+                registry.setBroadcaster(broadcaster);
+            }
+        };
+    }
+
+    /**
+     * 基于 Redis Pub/Sub 的跨节点提示词缓存失效同步配置（仅当类路径存在 Redis 监听容器且开启集群同步时生效）
+     */
+    @Configuration(proxyBeanMethods = false)
+    @ConditionalOnClass(name = {
+            "org.springframework.data.redis.core.StringRedisTemplate",
+            "org.springframework.data.redis.listener.RedisMessageListenerContainer"
+    })
+    @ConditionalOnProperty(prefix = "ateng.boot.ai.prompt", name = "cluster-sync-enabled", havingValue = "true", matchIfMissing = true)
+    static class RedisPromptSyncConfiguration {
+
+        @Bean
+        @ConditionalOnMissingBean(PromptInvalidationBroadcaster.class)
+        @org.springframework.boot.autoconfigure.condition.ConditionalOnBean({StringRedisTemplate.class, PromptRegistry.class})
+        public RedisPromptInvalidationBroadcaster redisPromptInvalidationBroadcaster(
+                StringRedisTemplate redisTemplate,
+                PromptRegistry promptRegistry,
+                AtengAiProperties properties) {
+            String topic = properties.getPrompt() != null
+                    ? properties.getPrompt().getClusterSyncTopic()
+                    : RedisPromptInvalidationBroadcaster.DEFAULT_TOPIC;
+            return new RedisPromptInvalidationBroadcaster(redisTemplate, promptRegistry, topic);
+        }
+
+        @Bean
+        @ConditionalOnMissingBean(name = "promptInvalidationRedisMessageListenerContainer")
+        @org.springframework.boot.autoconfigure.condition.ConditionalOnBean({
+                org.springframework.data.redis.connection.RedisConnectionFactory.class,
+                RedisPromptInvalidationBroadcaster.class
+        })
+        public org.springframework.data.redis.listener.RedisMessageListenerContainer promptInvalidationRedisMessageListenerContainer(
+                org.springframework.data.redis.connection.RedisConnectionFactory connectionFactory,
+                RedisPromptInvalidationBroadcaster broadcaster) {
+            org.springframework.data.redis.listener.RedisMessageListenerContainer container =
+                    new org.springframework.data.redis.listener.RedisMessageListenerContainer();
+            container.setConnectionFactory(connectionFactory);
+            container.addMessageListener(broadcaster, new org.springframework.data.redis.listener.ChannelTopic(broadcaster.getTopic()));
+            return container;
+        }
     }
 
     /**

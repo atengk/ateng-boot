@@ -37,6 +37,25 @@ public interface PromptProvider {
     }
 
     /**
+     * 按作用域（或租户标识）与提示词编码加载匹配的版本定义（scope 为 null/空白时仅匹配全局基线）
+     *
+     * @param scope 作用域或租户标识（null 表示全局基线）
+     * @param code  提示词唯一编码
+     * @return 匹配的提示词定义列表
+     */
+    default List<PromptDefinition> loadByCode(String scope, String code) {
+        if (code == null || code.isBlank()) {
+            return List.of();
+        }
+        String normalizedScope = (scope != null && !scope.isBlank()) ? scope.trim() : null;
+        String targetCode = code.trim();
+        return loadAll().stream()
+                .filter(def -> targetCode.equals(def.getCode())
+                        && java.util.Objects.equals(normalizedScope, def.getScope()))
+                .toList();
+    }
+
+    /**
      * 提供者标识名称（用于日志诊断与来源排查）
      *
      * @return 提供者名称
