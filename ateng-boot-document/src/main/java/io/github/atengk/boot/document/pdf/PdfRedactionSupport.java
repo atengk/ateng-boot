@@ -171,7 +171,11 @@ final class PdfRedactionSupport {
                         continue;
                     }
                     float gx = llx + tp.getXDirAdj();
-                    float gBottomY = lly + (tp.getPageHeight() - tp.getYDirAdj());
+                    float dir = tp.getDir();
+                    float dirPageHeight = (Float.compare(dir, 90.0f) == 0 || Float.compare(dir, 270.0f) == 0)
+                            ? tp.getPageWidth()
+                            : tp.getPageHeight();
+                    float gBottomY = lly + (dirPageHeight - tp.getYDirAdj());
                     float gRightX = gx + tp.getWidthDirAdj();
                     float gTopY = gBottomY + tp.getHeightDir();
 
