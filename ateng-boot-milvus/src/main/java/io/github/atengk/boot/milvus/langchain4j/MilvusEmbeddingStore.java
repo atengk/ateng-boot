@@ -80,6 +80,9 @@ public class MilvusEmbeddingStore implements EmbeddingStore<TextSegment> {
     @Builder.Default
     private final boolean autoCreateCollection = true;
 
+    @Builder.Default
+    private final boolean enableTenantPartitionKey = false;
+
     @Getter(AccessLevel.NONE)
     private final ReentrantLock initLock = new ReentrantLock();
 
@@ -114,9 +117,11 @@ public class MilvusEmbeddingStore implements EmbeddingStore<TextSegment> {
         try {
             if (!initializedCollections.contains(collectionKey)) {
                 if (autoCreateCollection && !template.hasCollection(collectionName)) {
-                    log.info("LangChain4j 向量存储: 集合 [{}] (key={}) 不存在，正在极简初始化 (dim={}, metric={}, index={})",
-                            collectionName, collectionKey, dimension, metricType, indexType);
-                    template.createCollectionAndIndex(collectionName, vectorFieldName, dimension, metricType, indexType);
+                    log.info("LangChain4j 向量存储: 集合 [{}] (key={}) 不存在，正在极简初始化 (dim={}, metric={}, index={}, partitionKey={})",
+                            collectionName, collectionKey, dimension, metricType, indexType, enableTenantPartitionKey);
+                    template.createCollectionAndIndex(
+                            collectionName, vectorFieldName, dimension, metricType, indexType,
+                            tenantFieldName, enableTenantPartitionKey);
                 }
                 initializedCollections.add(collectionKey);
             }
@@ -171,6 +176,12 @@ public class MilvusEmbeddingStore implements EmbeddingStore<TextSegment> {
             }
         }
         MilvusTenantHelper.fillRecordTenantField(row, tenantFieldName, false);
+        if (enableTenantPartitionKey) {
+            String tf = StringUtils.hasText(tenantFieldName)
+                    ? tenantFieldName.trim()
+                    : MilvusTenantHelper.DEFAULT_TENANT_FIELD;
+            row.putIfAbsent(tf, "default");
+        }
         return row;
     }
 

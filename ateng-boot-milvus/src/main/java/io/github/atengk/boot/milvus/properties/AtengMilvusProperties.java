@@ -2,6 +2,7 @@ package io.github.atengk.boot.milvus.properties;
 
 import lombok.Data;
 import org.springframework.boot.context.properties.ConfigurationProperties;
+import org.springframework.util.StringUtils;
 
 import java.time.Duration;
 
@@ -19,6 +20,11 @@ public class AtengMilvusProperties {
      * 是否启用 Milvus 自动装配
      */
     private boolean enabled = true;
+
+    /**
+     * 按需装配开关（默认 false；设为 true 时仅在显式配置了 uri、非默认本地 host 或认证凭据时才装配客户端与健康探针）
+     */
+    private boolean onlyWhenConfigured = false;
 
     /**
      * Milvus 节点连接地址 (若配置 uri 则优先使用 uri，如 "http://127.0.0.1:19530")
@@ -131,5 +137,23 @@ public class AtengMilvusProperties {
         }
         String protocol = secure ? "https" : "http";
         return String.format("%s://%s:%d", protocol, host, port);
+    }
+
+    /**
+     * 判断是否显式配置了远端 Milvus 连接端点或认证凭据
+     *
+     * @return 若配置了 uri、非本机默认 host 或 token/username 则返回 true
+     */
+    public boolean hasExplicitEndpoint() {
+        if (StringUtils.hasText(uri)) {
+            return true;
+        }
+        if (StringUtils.hasText(host)) {
+            String h = host.trim();
+            if (!"127.0.0.1".equals(h) && !"localhost".equalsIgnoreCase(h)) {
+                return true;
+            }
+        }
+        return StringUtils.hasText(token) || StringUtils.hasText(username);
     }
 }

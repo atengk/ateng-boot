@@ -203,7 +203,7 @@ class MilvusEmbeddingStoreTest {
         // 触发自愈初始化
         store.ensureCollectionExists();
 
-        verify(template).createCollectionAndIndex(eq("rag_kb"), eq("vector"), eq(3), any(), any());
+        verify(template).createCollectionAndIndex(eq("rag_kb"), eq("vector"), eq(3), any(), any(), eq("tenant_id"), eq(false));
     }
 
     @Test
@@ -220,7 +220,7 @@ class MilvusEmbeddingStoreTest {
             Thread.sleep(30);
             createCalls.incrementAndGet();
             return null;
-        }).when(template).createCollectionAndIndex(eq("rag_kb"), eq("vector"), eq(3), any(), any());
+        }).when(template).createCollectionAndIndex(eq("rag_kb"), eq("vector"), eq(3), any(), any(), eq("tenant_id"), eq(false));
 
         int threads = 8;
         ThreadPoolTaskExecutor pool = new ThreadPoolTaskExecutor();
@@ -264,20 +264,20 @@ class MilvusEmbeddingStoreTest {
         store.ensureCollectionExists();
         store.ensureCollectionExists();
         assertThat(store.isInitialized()).isTrue();
-        verify(template, times(1)).createCollectionAndIndex(eq("rag_kb"), eq("vector"), eq(3), any(), any());
+        verify(template, times(1)).createCollectionAndIndex(eq("rag_kb"), eq("vector"), eq(3), any(), any(), eq("tenant_id"), eq(false));
 
         // 2. 切换至 db_beta 后自动为新库补建同名集合
         when(template.resolveCurrentDatabase()).thenReturn("db_beta");
         assertThat(store.isInitialized()).isFalse();
         store.ensureCollectionExists();
         assertThat(store.isInitialized()).isTrue();
-        verify(template, times(2)).createCollectionAndIndex(eq("rag_kb"), eq("vector"), eq(3), any(), any());
+        verify(template, times(2)).createCollectionAndIndex(eq("rag_kb"), eq("vector"), eq(3), any(), any(), eq("tenant_id"), eq(false));
 
         // 3. 调用 resetInitialized 后允许重新触发初始化探测
         store.resetInitialized();
         assertThat(store.isInitialized()).isFalse();
         store.ensureCollectionExists();
-        verify(template, times(3)).createCollectionAndIndex(eq("rag_kb"), eq("vector"), eq(3), any(), any());
+        verify(template, times(3)).createCollectionAndIndex(eq("rag_kb"), eq("vector"), eq(3), any(), any(), eq("tenant_id"), eq(false));
     }
 
     @Test
@@ -287,7 +287,7 @@ class MilvusEmbeddingStoreTest {
         when(template.hasCollection("rag_kb")).thenReturn(false);
         doThrow(new BusinessException("建表 RPC 瞬态超时"))
                 .doNothing()
-                .when(template).createCollectionAndIndex(eq("rag_kb"), eq("vector"), eq(3), any(), any());
+                .when(template).createCollectionAndIndex(eq("rag_kb"), eq("vector"), eq(3), any(), any(), eq("tenant_id"), eq(false));
 
         assertThatThrownBy(() -> store.ensureCollectionExists())
                 .isInstanceOf(BusinessException.class);
@@ -296,6 +296,6 @@ class MilvusEmbeddingStoreTest {
         // 第二次调用能够成功获取锁并完成自愈
         store.ensureCollectionExists();
         assertThat(store.isInitialized()).isTrue();
-        verify(template, times(2)).createCollectionAndIndex(eq("rag_kb"), eq("vector"), eq(3), any(), any());
+        verify(template, times(2)).createCollectionAndIndex(eq("rag_kb"), eq("vector"), eq(3), any(), any(), eq("tenant_id"), eq(false));
     }
 }

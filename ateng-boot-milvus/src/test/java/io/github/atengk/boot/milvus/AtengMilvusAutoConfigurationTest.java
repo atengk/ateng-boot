@@ -334,6 +334,19 @@ class AtengMilvusAutoConfigurationTest {
         }
     }
 
+    @Test
+    @DisplayName("测试开启 only-when-configured=true 且未配置连接端点时跳过装配不抢占健康检查")
+    void testOnlyWhenConfiguredSkipsWhenNoExplicitEndpoint() {
+        contextRunner
+                .withPropertyValues("ateng.boot.milvus.only-when-configured=true")
+                .run(context -> {
+                    assertThat(context).hasNotFailed();
+                    assertThat(context).doesNotHaveBean(MilvusClientV2.class);
+                    assertThat(context).doesNotHaveBean(MilvusTemplate.class);
+                    assertThat(context).doesNotHaveBean(MilvusHealthIndicator.class);
+                });
+    }
+
     @Configuration
     static class CustomMilvusConfig {
 

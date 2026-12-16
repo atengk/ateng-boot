@@ -10,7 +10,7 @@
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | **基础装配** | 客户端连接与多库动态路由 | `AtengMilvusAutoConfiguration`<br>`ManagedMilvusClientV2`<br>`MilvusDatabaseClientManager`<br>`MilvusDynamicRpcInterceptor` | `ateng.boot.milvus.enabled`<br>`ateng.boot.milvus.uri`<br>`ateng.boot.milvus.host`<br>`ateng.boot.milvus.port`<br>`ateng.boot.milvus.token`<br>`ateng.boot.milvus.username`<br>`ateng.boot.milvus.password`<br>`ateng.boot.milvus.database`<br>`ateng.boot.milvus.secure` | 单共享 `ManagedChannel` 按每次 RPC 动态注入单一 `dbname` 头；`MilvusTemplate#getClient()` / `getProperties()` / `resolveCurrentDatabase()` | `AtengMilvusAutoConfigurationTest`<br>`AtengMilvusResilientChannelTest`<br>`MilvusTemplateBasicTest` |
 | **通道与超时** | gRPC 通道治理与连接定制 SPI | `MilvusClientCustomizer`<br>`AtengMilvusProperties` | `ateng.boot.milvus.connect-timeout`<br>`ateng.boot.milvus.keep-alive-time`<br>`ateng.boot.milvus.keep-alive-timeout`<br>`ateng.boot.milvus.idle-timeout`<br>`ateng.boot.milvus.rpc-deadline` | ``MilvusClientCustomizer#customize(ConnectConfig.ConnectConfigBuilder<?, ?>, AtengMilvusProperties)`` 无损调整连接配置；默认建连 `10s`、保活 `55s/20s`、空闲 `24h`、单次 RPC 超时 `30s` | `AtengMilvusAutoConfigurationTest`<br>`AtengMilvusPropertiesTest` |
-| **可观测探针** | 云原生健康探针与版本探测 | `MilvusHealthIndicator`<br>`MilvusTemplate` | `management.health.milvus.enabled` | `testConnection()` / `getServerVersion()`，向 Actuator `/actuator/health` 上报 `UP/DOWN`、数据库与一致级别 | `MilvusHealthIndicatorTest`<br>`MilvusLifecycleController` |
+| **可观测探针** | 云原生健康探针与按需未配置静默隔离 | `MilvusHealthIndicator`<br>`MilvusTemplate` | `management.health.milvus.enabled`<br>`ateng.boot.milvus.only-when-configured` | `testConnection()` / `getServerVersion()`；当 `enabled=false` 或 `only-when-configured=true` 未配置端点时返回 `UNKNOWN`（不触发宿主健康检查 `DOWN`） | `MilvusHealthIndicatorTest`<br>`AtengMilvusAutoConfigurationTest` |
 | **异常与枚举** | 因果异常转译与三级一致性 | `MilvusException`<br>`MilvusResultCode`<br>`MilvusExceptionTranslator`<br>`MilvusConsistencyLevel` | `ateng.boot.milvus.consistency-level` | `MilvusConsistencyLevel` 实现 `IBaseEnum<String>`（`STRONG`/`BOUNDED`/`EVENTUALLY`，`fromValue`）；`translate(...)` 100% 保留原始 `cause` 链 | `MilvusResultCodeAndExceptionTest`<br>`AtengMilvusPropertiesTest` |
 | **声明式映射** | 实体元数据与动态字段映射 | `@MilvusCollection`<br>`@MilvusId`<br>`@MilvusVector`<br>`@MilvusField`<br>`@MilvusPartitionKey`<br>`@MilvusDynamic` | - | `@MilvusCollection`（`name`/`description`/`enableDynamicField`/`numShards`/`ttlSeconds`/`mmap`/`replicaNumber`）；`@MilvusId`（`autoId`/`maxLength`）；`@MilvusVector`（`dimension`/`metricType`/`indexType`）；`@MilvusField`（`dataType`/`indexType`/`indexName`/`tenantField`）；`@MilvusPartitionKey`（`tenantField`）；`@MilvusDynamic`（`$meta` 扩展列双向编解码，配合 `MilvusEntityMetadata`/`MilvusEntityConverter`） | `MilvusEntityMetadataTest`<br>`MilvusEntityConverterTest`<br>`MilvusLifecycleAndRoutingTest` |
 | **集合运维** | 集合生命周期与原生落盘 | `MilvusTemplate` | - | `hasCollection` / `createCollection` / `alterCollection` / `dropCollection` / `listCollections` / `describeCollection` / `getCollectionStats` / `loadCollection` / `releaseCollection` / `isCollectionLoaded` / `createCollectionAndIndex` / `flush(String)` / `flush(Class<?>)` / `flush(List<String>)`（原生 gRPC `FlushRequest`） | `MilvusTemplateLifecycleTest`<br>`MilvusLifecycleController` |
@@ -26,7 +26,7 @@
 | **游标遍历** | 受管游标流式拉取防 OOM | `MilvusTemplate` | `ateng.boot.milvus.batch-size` | `streamingQuery` / `streamingQueryEntities`，基于 `QueryIterator` 突破 `16384` 分页上限并在 `finally` 确定性关流 | `MilvusTemplateAdvancedOperationsTest`<br>`MilvusAdvancedSearchController` |
 | **SaaS 多租户** | 租户隔离列与物理分区正交协同 | `MilvusTenantHelper`<br>`TenantContextHolder` | `ateng.boot.milvus.tenant-field-name`<br>`ateng.boot.milvus.tenant-database-routing` | `weaveTenantFilter` / `weaveEntityTenantFilter` / `resolveEffectiveTenantField` / `fillRecordTenantField` / `fillEntityTenantField`；区分 `tenantField` 隔离列与 `@MilvusPartitionKey` 物理分区键 | `MilvusTenantHelperTest`<br>`MilvusTenantController` |
 | **原生穿透** | 原生驱动逃逸回调 | `MilvusTemplate` | - | `execute(String operation, Function<MilvusClientV2, T>)`，统一异常转译且保留原始 `cause` | `MilvusTemplateBasicTest` |
-| **LangChain4j** | `EmbeddingStore` 条件装配桥接 | `MilvusEmbeddingStore`<br>`MilvusLangChain4jAutoConfiguration`<br>`MilvusFilterMapper` | `ateng.boot.milvus.langchain4j.enabled`<br>`ateng.boot.milvus.langchain4j.collection-name`<br>`ateng.boot.milvus.langchain4j.vector-field-name`<br>`ateng.boot.milvus.langchain4j.id-field-name`<br>`ateng.boot.milvus.langchain4j.text-field-name`<br>`ateng.boot.milvus.langchain4j.tenant-field-name`<br>`ateng.boot.milvus.langchain4j.partition-name`<br>`ateng.boot.milvus.langchain4j.dimension`<br>`ateng.boot.milvus.langchain4j.metric-type`<br>`ateng.boot.milvus.langchain4j.index-type`<br>`ateng.boot.milvus.langchain4j.auto-create-collection`<br>`ateng.boot.milvus.langchain4j.consistency-level` | 实现 `EmbeddingStore<TextSegment>`；支持 `MilvusFilterMapper#map(Filter)` 表达式递归映射、`ReentrantLock` 并发防卫初始化、`isInitialized()` / `resetInitialized()` | `MilvusEmbeddingStoreTest`<br>`MilvusFilterMapperTest`<br>`MilvusLangChain4jAutoConfigurationTest` |
+| **LangChain4j** | `EmbeddingStore` 条件装配、动态工厂与 `PartitionKey` | `MilvusEmbeddingStore`<br>`MilvusEmbeddingStoreFactory`<br>`MilvusLangChain4jAutoConfiguration`<br>`MilvusFilterMapper` | `ateng.boot.milvus.langchain4j.enabled`<br>`ateng.boot.milvus.langchain4j.collection-name`<br>`ateng.boot.milvus.langchain4j.dimension`<br>`ateng.boot.milvus.langchain4j.enable-tenant-partition-key` | 支持 `MilvusEmbeddingStoreFactory#getOrCreate(collectionName, dimension)` 动态多集合缓存与 `evict`/`clear`；可选静态 `tenant_id` `PartitionKey` 建表；禁用 `enabled=false` 时不抢占 `@Primary EmbeddingStore` | `MilvusEmbeddingStoreTest`<br>`MilvusEmbeddingStoreFactoryTest`<br>`MilvusFilterMapperTest`<br>`MilvusLangChain4jAutoConfigurationTest` |
 
 ---
 
@@ -585,13 +585,15 @@ public MilvusClientCustomizer customMilvusClientCustomizer() {
 #### 方式二：完全覆盖默认 Bean
 `MilvusClientV2`、`MilvusDatabaseClientManager`、`MilvusTemplate` 与 `MilvusHealthIndicator` 均标注 `@ConditionalOnMissingBean`，业务侧可通过注册自定义 Bean 整体接管。
 
-#### 方式三：LangChain4j `EmbeddingStore` 弱依赖适配器
-仅当类路径存在 `dev.langchain4j.store.embedding.EmbeddingStore` 且 `ateng.boot.milvus.langchain4j.enabled=true` 时自动装配 `MilvusEmbeddingStore`（复用同一共享通道、多租户过滤与 `MilvusFilterMapper` 表达式递归转换）：
+#### 方式三：LangChain4j `EmbeddingStore` 弱依赖适配器与动态多集合工厂
+仅当类路径存在 `dev.langchain4j.store.embedding.EmbeddingStore` 且 `ateng.boot.milvus.enabled=true` 与 `ateng.boot.milvus.langchain4j.enabled=true` 时自动装配 `MilvusEmbeddingStore` 与 `MilvusEmbeddingStoreFactory`（禁用或不配置远端且开启 `only-when-configured=true` 时不抢占 `@Primary EmbeddingStore`，健康探针安全返回 `UNKNOWN`）：
 
 ```yaml
 ateng:
   boot:
     milvus:
+      # 可选开启仅在显式配置远端端点/凭据时激活，零环境开发不劫持主 EmbeddingStore 也不报 DOWN
+      only-when-configured: false
       langchain4j:
         enabled: true
         collection-name: langchain4j_embeddings
@@ -599,6 +601,14 @@ ateng:
         metric-type: COSINE
         index-type: AUTOINDEX
         auto-create-collection: true
+        # 新建集合时是否将 tenant_id 声明为静态 VARCHAR PartitionKey (默认 false 保持兼容)
+        enable-tenant-partition-key: false
+```
+
+```java
+// 通过 MilvusEmbeddingStoreFactory 动态管理多集合与不同向量维度（如 1024 维 BGE 与 1536 维 OpenAI 并存）
+MilvusEmbeddingStore bgeStore = milvusEmbeddingStoreFactory.getOrCreate("kb_bge_large", 1024);
+MilvusEmbeddingStore openAiStore = milvusEmbeddingStoreFactory.getOrCreate("kb_openai_small", 1536);
 ```
 
 ### 5.2 核心生产边界与非功能语义
@@ -621,6 +631,8 @@ ateng:
     milvus:
       # 是否启用 Milvus 基础设施自动装配 (默认 true)
       enabled: true
+      # 按需装配开关：仅当显式配置 uri、非本机 host 或凭据时才激活客户端与探针 (默认 false)
+      only-when-configured: false
       # 统一连接端点 URI (若配置则优先于 host/port，如 http://localhost:19530)
       uri:
       # 服务端主机地址 (uri 为空时生效，默认 127.0.0.1)
@@ -685,6 +697,8 @@ ateng:
         index-type: AUTOINDEX
         # 集合不存在时是否自动创建 Schema、索引并加载 (默认 true)
         auto-create-collection: true
+        # 是否在新建集合时将 tenant_id 显式声明为静态 VARCHAR PartitionKey 字段 (默认 false)
+        enable-tenant-partition-key: false
         # 专属读写一致性级别 (可选，默认继承全局配置)
         consistency-level:
 

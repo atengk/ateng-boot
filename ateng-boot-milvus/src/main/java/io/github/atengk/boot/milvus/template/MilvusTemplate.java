@@ -832,25 +832,75 @@ public class MilvusTemplate {
     public void createCollectionAndIndex(String collectionName, String vectorFieldName,
                                          int dimension, IndexParam.MetricType metricType,
                                          IndexParam.IndexType indexType) {
+        createCollectionAndIndex(collectionName, vectorFieldName, dimension, metricType, indexType, null, false);
+    }
+
+    /**
+     * 一站式快捷建表、建立向量索引并自动加载到内存（支持可选将租户列声明为原生 PartitionKey 字段）
+     *
+     * @param collectionName           集合名称
+     * @param vectorFieldName          向量字段名称 (如 "vector")
+     * @param dimension                向量维度 (如 1536)
+     * @param metricType               距离度量类型 (如 COSINE)
+     * @param indexType                索引算法类型 (如 AUTOINDEX / HNSW)
+     * @param tenantFieldName          多租户标识字段名称 (如 "tenant_id")
+     * @param enableTenantPartitionKey 是否将多租户字段声明为静态 PartitionKey 字段（开启后新建集合启用分区键物理隔离）
+     */
+    public void createCollectionAndIndex(String collectionName, String vectorFieldName,
+                                         int dimension, IndexParam.MetricType metricType,
+                                         IndexParam.IndexType indexType,
+                                         String tenantFieldName,
+                                         boolean enableTenantPartitionKey) {
         Assert.hasText(collectionName, "collectionName must not be empty");
         Assert.hasText(vectorFieldName, "vectorFieldName must not be empty");
         Assert.isTrue(dimension > 0, "dimension must be positive");
         Assert.notNull(metricType, "metricType must not be null");
         Assert.notNull(indexType, "indexType must not be null");
 
-        // 1. 若不存在则创建集合 (显式携带 vectorFieldName 与 metricType)
+        // 1. 若不存在则创建集合
         if (!hasCollection(collectionName)) {
-            log.info("一键建表: 集合 [{}] 不存在，正在创建 (dim={}, vectorField={})", collectionName, dimension, vectorFieldName);
-            CreateCollectionReq req = CreateCollectionReq.builder()
-                    .collectionName(collectionName)
-                    .dimension(dimension)
-                    .vectorFieldName(vectorFieldName)
-                    .metricType(metricType.name())
-                    .idType(io.milvus.v2.common.DataType.VarChar)
-                    .maxLength(64)
-                    .autoID(false)
-                    .enableDynamicField(true)
-                    .build();
+            log.info("一键建表: 集合 [{}] 不存在，正在创建 (dim={}, vectorField={}, partitionKey={})",
+                    collectionName, dimension, vectorFieldName, enableTenantPartitionKey);
+            CreateCollectionReq req;
+            if (enableTenantPartitionKey && StringUtils.hasText(tenantFieldName)) {
+                CreateCollectionReq.CollectionSchema schema = CreateCollectionReq.CollectionSchema.builder().build();
+                List<CreateCollectionReq.FieldSchema> fields = new ArrayList<>();
+                fields.add(CreateCollectionReq.FieldSchema.builder()
+                        .name("id")
+                        .dataType(io.milvus.v2.common.DataType.VarChar)
+                        .maxLength(64)
+                        .isPrimaryKey(true)
+                        .autoID(false)
+                        .build());
+                fields.add(CreateCollectionReq.FieldSchema.builder()
+                        .name(vectorFieldName.trim())
+                        .dataType(io.milvus.v2.common.DataType.FloatVector)
+                        .dimension(dimension)
+                        .build());
+                fields.add(CreateCollectionReq.FieldSchema.builder()
+                        .name(tenantFieldName.trim())
+                        .dataType(io.milvus.v2.common.DataType.VarChar)
+                        .maxLength(128)
+                        .isPartitionKey(true)
+                        .build());
+                schema.setFieldSchemaList(fields);
+                req = CreateCollectionReq.builder()
+                        .collectionName(collectionName)
+                        .collectionSchema(schema)
+                        .enableDynamicField(true)
+                        .build();
+            } else {
+                req = CreateCollectionReq.builder()
+                        .collectionName(collectionName)
+                        .dimension(dimension)
+                        .vectorFieldName(vectorFieldName)
+                        .metricType(metricType.name())
+                        .idType(io.milvus.v2.common.DataType.VarChar)
+                        .maxLength(64)
+                        .autoID(false)
+                        .enableDynamicField(true)
+                        .build();
+            }
             createCollection(req);
         }
 

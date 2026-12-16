@@ -70,4 +70,17 @@ class MilvusHealthIndicatorTest {
         assertThat(health.getStatus()).isEqualTo(Status.DOWN);
         assertThat(health.getDetails()).containsEntry("error", "java.lang.RuntimeException: 网络物理中断");
     }
+
+    @Test
+    @DisplayName("测试当停用或按需模式未配置端点时健康探针返回 UNKNOWN 而非 DOWN")
+    void testHealthUnknownWhenDisabledOrUnconfigured() {
+        properties.setEnabled(false);
+        Health disabledHealth = healthIndicator.health();
+        assertThat(disabledHealth.getStatus()).isEqualTo(Status.UNKNOWN);
+
+        properties.setEnabled(true);
+        properties.setOnlyWhenConfigured(true);
+        Health unconfiguredHealth = healthIndicator.health();
+        assertThat(unconfiguredHealth.getStatus()).isEqualTo(Status.UNKNOWN);
+    }
 }

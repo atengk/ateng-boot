@@ -55,3 +55,7 @@ _Avoid_: SingleSearchRequest, SearchQuery, VectorQueryReq
 **MilvusAlias (集合别名与蓝绿平滑切表机制)**:
 将业务逻辑别名绑定至实际物理向量集合的动态指针抽象，用于实现全量数据离线重建后的毫秒级流量切换、蓝绿发布与零停机冷热平滑切表。
 _Avoid_: CollectionPointer, VectorAlias, TableAlias
+
+**MilvusEmbeddingStoreFactory (动态多集合向量存储工厂)**:
+按 `(collectionName, dimension, metricType, indexType, enableTenantPartitionKey)` 组合键按需建表、初始化索引并缓存多个 `MilvusEmbeddingStore` 实例的多集合管理工厂，支持对称 `evict` 与 `clear` 缓存管理及静态 `tenant_id` `PartitionKey` Schema 构建。
+_Avoid_: MilvusStorePool, DynamicStoreManager, CollectionFactory
