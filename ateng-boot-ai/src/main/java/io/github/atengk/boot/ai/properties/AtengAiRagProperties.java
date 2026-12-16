@@ -213,12 +213,18 @@ public class AtengAiRagProperties {
         private boolean enabled = false;
 
         /**
-         * Rerank 服务接口地址 (例如 https://api.siliconflow.cn/v1/rerank 或 http://localhost:8080/rerank)
+         * Rerank 服务接口地址 (例如 https://api.siliconflow.cn/v1/rerank 或百炼原生重排端点)
          */
         private String baseUrl;
 
         /**
-         * Rerank 服务认证令牌 API Key (可选；未配置时继承全局主模型 API Key)
+         * Rerank 服务通信协议方言 (默认 AUTO 自动探测；可选 OPENAI_COMPATIBLE, DASHSCOPE)
+         */
+        private io.github.atengk.boot.ai.rag.rerank.RerankProtocol protocol =
+                io.github.atengk.boot.ai.rag.rerank.RerankProtocol.AUTO;
+
+        /**
+         * Rerank 服务认证令牌 API Key (可选；未配置时依次继承 rag.model.api-key 与 ai.model.api-key)
          */
         private String apiKey;
 

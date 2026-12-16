@@ -69,7 +69,7 @@
 | **Token 预算切片** | Token 预算防溢出智能切片门面 | `TokenCharacterSplitter` | `ateng.boot.ai.rag.splitter.type: TOKEN`<br>`ateng.boot.ai.rag.splitter.token.max-tokens`<br>`ateng.boot.ai.rag.splitter.token.token-overlap`<br>`ateng.boot.ai.rag.splitter.token.safety-margin` | 基于 Tokenizer 或启发式算法计量 Token，支持安全余量防卫，彻底杜绝下游 Embedding 模型 400 Bad Request 溢出 | `TokenCharacterSplitterTest` |
 | **父子分级切片** | 宏微双层切片与无外部 KV 上下文还原 | `ParentChildSplitter`<br>`ParentChildResult`<br>`ParentContextAggregator` | `ateng.boot.ai.rag.splitter.type: PARENT_CHILD`<br>`ateng.boot.ai.rag.splitter.parent-child.parent-chunk-size`<br>`ateng.boot.ai.rag.splitter.parent-child.child-chunk-size` | 宏观父分块保证完整长上下文，微观子分块用于高精度向量索引；子分块自包含父文本，检索时自动去重重组宏观上下文 | `ParentChildSplitterTest` |
 | **表格感知切片** | 结构化表格行列感知切分器 | `TableSplitter` | `ateng.boot.ai.rag.splitter.type: TABLE` | `split(String)`，智能解析 Excel/CSV/Markdown 表格，分块时强制下沉表头与列架构描述，防止数据行语义脱节 | `TableSplitterTest` |
-| **检索交叉重排** | 两阶段 Cross-Encoder 语义交叉重排 | `Reranker`<br>`OpenAiCompatibleReranker`<br>`RerankingContentRetriever` | `ateng.boot.ai.rag.rerank.enabled`<br>`ateng.boot.ai.rag.rerank.model-name`<br>`ateng.boot.ai.rag.rerank.top-k`<br>`ateng.boot.ai.rag.rerank.min-score` | `rerank(query, segments, topK)`，对粗排召回结果实施二次精排打分与截断，透明提升 RAG 回答精准度 | `RerankerTest` / `RagControllerIntegrationTest` |
+| **检索交叉重排** | 两阶段 Cross-Encoder 语义交叉重排（含百炼原生支持） | `Reranker`<br>`RerankProtocol`<br>`OpenAiCompatibleReranker`<br>`RerankingContentRetriever` | `ateng.boot.ai.rag.rerank.enabled`<br>`ateng.boot.ai.rag.rerank.protocol`<br>`ateng.boot.ai.rag.rerank.base-url`<br>`ateng.boot.ai.rag.rerank.model-name`<br>`ateng.boot.ai.rag.rerank.top-k`<br>`ateng.boot.ai.rag.rerank.min-score` | `rerank(query, segments, topK)`，支持 `AUTO`/`OPENAI_COMPATIBLE`/`DASHSCOPE`（阿里百炼 `gte-rerank-v2`），密钥三级回落，透明提升 RAG 回答精准度 | `RerankerTest` / `AtengAiRagAutoConfigurationTest` / `RagControllerIntegrationTest` |
 | **查询意图改写** | 多轮会话意图消解与检索改写 | `QueryTransformer`<br>`LlmQueryTransformer`<br>`RewriteQueryRetriever` | `ateng.boot.ai.rag.query-transform.enabled`<br>`ateng.boot.ai.rag.query-transform.model-name`<br>`ateng.boot.ai.rag.query-transform.max-history-messages` | `transform(query, history)`，自动消解代词与指代歧义，将多轮上下文重写为独立自洽的高质量检索 Prompt | `QueryTransformerTest` |
 | **容灾故障转移** | 声明式多模型故障自动转移与全局时延预算 | `FailoverChatLanguageModel`<br>`FailoverStreamingChatLanguageModel`<br>`NamedModel`<br>`FailoverClassifier` | `ateng.boot.ai.models.<name>.fallbacks`<br>`ateng.boot.ai.models.<name>.total-timeout` | `generate(messages)` / `generate(messages, handler)`，主模型遭遇 429/5xx/超时自动平滑无缝降级备用序列，共享全局时延预算 | `FailoverChatLanguageModelTest` / `FailoverControllerIntegrationTest` |
 | **突发滑动限流** | 微观突发滑动窗口限流器 (RPS & TPM) | `AiRateLimiter`<br>`DefaultAiRateLimiter`<br>`RedisAiRateLimiter` | `ateng.boot.ai.rate-limit.enabled`<br>`ateng.boot.ai.rate-limit.default-rps`（默认 `0` 不限）<br>`ateng.boot.ai.rate-limit.default-tpm`（默认 `0` 不限）<br>`ateng.boot.ai.rate-limit.tenants.<id>.*` | `tryAcquire(tenantId, model, tokens)` / `acquire(...)`，基于滑动窗口与令牌桶微观流控，防御下游大模型 API 触发 429 封禁 | `AiRateLimiterTest` / `RateLimitControllerIntegrationTest` |
@@ -2973,12 +2973,14 @@ ateng:
         rerank:
           # 是否启用两阶段语义交叉重排 (默认 false)
           enabled: true
-          # 重排模型端点地址 (支持兼容 OpenAI / SiliconFlow / 本地 TEI 规范)
-          base-url: https://api.siliconflow.cn/v1
-          # 重排服务 API Key (可选，未配置时自动继承全局主模型凭据)
+          # 重排协议方言 (默认 AUTO：自动识别阿里百炼原生端点与 OpenAI/TEI 兼容协议)
+          protocol: AUTO
+          # 重排模型端点地址 (示例为阿里百炼 gte-rerank-v2；亦可配 SiliconFlow / 本地 TEI)
+          base-url: https://dashscope.aliyuncs.com/api/v1/services/rerank/text-rerank/text-rerank
+          # 重排服务 API Key (可选；未配置时依次回落 rag.model.api-key 与 ai.model.api-key)
           api-key: YOUR_RERANK_API_KEY
-          # 重排模型标识名称 (如 bge-reranker-large, bge-reranker-v2-m3)
-          model-name: BAAI/bge-reranker-large
+          # 重排模型标识名称 (如 gte-rerank-v2, BAAI/bge-reranker-large, BAAI/bge-reranker-v2-m3)
+          model-name: gte-rerank-v2
           # 精排保留的最终候选切片 Top-K (默认 3)
           top-k: 3
           # 重排最低语义相关度得分阈值 (低于此得分的候选直接淘汰)
@@ -3010,6 +3012,7 @@ public class HighPrecisionRagService {
 ```
 
 #### 核心机制与边界防御
+- **多协议方言与三级密钥回落 (`RerankProtocol`)**：`AUTO`（默认）自动识别阿里百炼原生文本重排端点（`dashscope.aliyuncs.com` 或 `/services/rerank/`）并切换 `input`/`parameters` 与 `output.results` 协议且不追加 `/rerank`，其余端点保持 OpenAI/TEI 协议兼容；`api-key` 未配置时依次回落 `rag.model.api-key` 与 `ai.model.api-key`；
 - **两阶段检索协同**：启用重排后，底层向量检索自动将初筛候选集放大 3 倍（至少 10 条），交由 Cross-Encoder 计算全局交叉注意力得分，大幅降低“向量相似但语义不符”的伪召回率；
 - **透明无缝装配 (`RerankingContentRetriever`)**：重排器作为装饰器透明包裹标准 `ContentRetriever`，无需修改任何 `@AiAgent` 或上层调用代码；若重排服务发生瞬态故障，框架优雅降级回退原始粗排顺序，防御服务雪崩。
 
@@ -3732,6 +3735,7 @@ ateng:
         # 两阶段交叉重排配置
         rerank:
           enabled: false
+          protocol: AUTO
           base-url: https://api.siliconflow.cn/v1
           model-name: BAAI/bge-reranker-large
           top-k: 3

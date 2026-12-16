@@ -390,6 +390,9 @@ class RagControllerIntegrationTest {
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.code").value(200))
                 .andExpect(jsonPath("$.data.topK").value(2))
+                .andExpect(jsonPath("$.data.remote").isBoolean())
+                .andExpect(jsonPath("$.data.mode").isNotEmpty())
+                .andExpect(jsonPath("$.data.modelName").isNotEmpty())
                 .andExpect(jsonPath("$.data.results").isArray())
                 .andExpect(jsonPath("$.data.results[0].text").value("Spring Boot Controller 统一显式声明返回强类型 Result 契约"))
                 .andExpect(jsonPath("$.data.results[0].rank").value(1));

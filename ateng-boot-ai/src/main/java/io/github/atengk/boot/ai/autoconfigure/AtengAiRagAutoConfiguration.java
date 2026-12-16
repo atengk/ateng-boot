@@ -372,19 +372,33 @@ public class AtengAiRagAutoConfiguration {
     @ConditionalOnMissingBean(Reranker.class)
     @Conditional(RerankCondition.class)
     public Reranker openAiCompatibleReranker(AtengAiProperties properties) {
-        AtengAiRagProperties.RerankProperties rerankProps = properties.getRag().getRerank();
-        String apiKey = StringUtils.hasText(rerankProps.getApiKey())
-                ? rerankProps.getApiKey()
-                : properties.getModel().getApiKey();
-        log.info("自动装配默认 OpenAiCompatibleReranker [baseUrl={}, modelName={}]",
-                rerankProps.getBaseUrl(), rerankProps.getModelName());
-        return new OpenAiCompatibleReranker(
+        AtengAiRagProperties rag = properties.getRag();
+        AtengAiRagProperties.RerankProperties rerankProps = rag.getRerank();
+        String apiKey = resolveRerankApiKey(rerankProps, rag, properties.getModel());
+        OpenAiCompatibleReranker reranker = new OpenAiCompatibleReranker(
                 rerankProps.getBaseUrl(),
                 apiKey,
                 rerankProps.getModelName(),
                 rerankProps.getTimeout(),
-                rerankProps.getMinScore()
+                rerankProps.getMinScore(),
+                rerankProps.getProtocol()
         );
+        log.info("自动装配默认 OpenAiCompatibleReranker [protocol={}, baseUrl={}, modelName={}]",
+                reranker.getProtocol(), reranker.getBaseUrl(), reranker.getModelName());
+        return reranker;
+    }
+
+    private static String resolveRerankApiKey(
+            AtengAiRagProperties.RerankProperties rerankProps,
+            AtengAiRagProperties rag,
+            AiModelConfig rootModel) {
+        if (rerankProps != null && StringUtils.hasText(rerankProps.getApiKey())) {
+            return rerankProps.getApiKey();
+        }
+        if (rag != null && rag.getModel() != null && StringUtils.hasText(rag.getModel().getApiKey())) {
+            return rag.getModel().getApiKey();
+        }
+        return rootModel != null ? rootModel.getApiKey() : null;
     }
 
     /**

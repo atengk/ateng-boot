@@ -34,6 +34,21 @@ public class AiRagRerankVo implements Serializable {
     private int topK;
 
     /**
+     * 是否命中真实远程 Reranker（false 表示本地词频兜底）
+     */
+    private boolean remote;
+
+    /**
+     * 重排执行模式标识（REMOTE / LOCAL_FALLBACK）
+     */
+    private String mode;
+
+    /**
+     * 实际生效的重排模型标识或降级实现名称
+     */
+    private String modelName;
+
+    /**
      * 重排后得分最高的候选列表
      */
     @Builder.Default

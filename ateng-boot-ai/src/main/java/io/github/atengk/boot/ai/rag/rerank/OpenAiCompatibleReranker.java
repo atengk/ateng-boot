@@ -35,19 +35,29 @@ public class OpenAiCompatibleReranker implements Reranker {
     private final String modelName;
     private final Duration timeout;
     private final Double minScore;
+    private final RerankProtocol protocol;
     private final HttpClient httpClient;
 
     public OpenAiCompatibleReranker(String baseUrl, String apiKey) {
-        this(baseUrl, apiKey, DEFAULT_MODEL, DEFAULT_TIMEOUT, null, null);
+        this(baseUrl, apiKey, DEFAULT_MODEL, DEFAULT_TIMEOUT, null, RerankProtocol.AUTO, null);
     }
 
     public OpenAiCompatibleReranker(String baseUrl, String apiKey, String modelName, Duration timeout, Double minScore) {
-        this(baseUrl, apiKey, modelName, timeout, minScore, null);
+        this(baseUrl, apiKey, modelName, timeout, minScore, RerankProtocol.AUTO, null);
     }
 
     public OpenAiCompatibleReranker(String baseUrl, String apiKey, String modelName, Duration timeout, Double minScore, HttpClient httpClient) {
+        this(baseUrl, apiKey, modelName, timeout, minScore, RerankProtocol.AUTO, httpClient);
+    }
+
+    public OpenAiCompatibleReranker(String baseUrl, String apiKey, String modelName, Duration timeout, Double minScore, RerankProtocol protocol) {
+        this(baseUrl, apiKey, modelName, timeout, minScore, protocol, null);
+    }
+
+    public OpenAiCompatibleReranker(String baseUrl, String apiKey, String modelName, Duration timeout, Double minScore, RerankProtocol protocol, HttpClient httpClient) {
         Assert.hasText(baseUrl, "Rerank baseUrl 不能为空");
-        this.baseUrl = normalizeEndpoint(baseUrl);
+        this.protocol = resolveProtocol(baseUrl, protocol);
+        this.baseUrl = normalizeEndpoint(baseUrl, this.protocol);
         this.apiKey = apiKey;
         this.modelName = StringUtils.hasText(modelName) ? modelName : DEFAULT_MODEL;
         this.timeout = timeout != null ? timeout : DEFAULT_TIMEOUT;
@@ -57,12 +67,23 @@ public class OpenAiCompatibleReranker implements Reranker {
                 .build();
     }
 
-    private static String normalizeEndpoint(String url) {
+    private static RerankProtocol resolveProtocol(String url, RerankProtocol configured) {
+        if (configured != null && configured != RerankProtocol.AUTO) {
+            return configured;
+        }
+        String lower = url.trim().toLowerCase(Locale.ROOT);
+        if (lower.contains("dashscope.aliyuncs.com") || lower.contains("/services/rerank/")) {
+            return RerankProtocol.DASHSCOPE;
+        }
+        return RerankProtocol.OPENAI_COMPATIBLE;
+    }
+
+    private static String normalizeEndpoint(String url, RerankProtocol effectiveProtocol) {
         String trimmed = url.trim();
         if (trimmed.endsWith("/")) {
             trimmed = trimmed.substring(0, trimmed.length() - 1);
         }
-        if (!trimmed.endsWith("/rerank")) {
+        if (effectiveProtocol == RerankProtocol.OPENAI_COMPATIBLE && !trimmed.endsWith("/rerank")) {
             trimmed = trimmed + "/rerank";
         }
         return trimmed;
@@ -78,12 +99,7 @@ public class OpenAiCompatibleReranker implements Reranker {
                 .map(TextSegment::text)
                 .toList();
 
-        Map<String, Object> requestBody = new LinkedHashMap<>();
-        requestBody.put("model", modelName);
-        requestBody.put("query", query);
-        requestBody.put("documents", documents);
-        requestBody.put("texts", documents);
-        requestBody.put("top_n", topK);
+        Map<String, Object> requestBody = buildRequestBody(query, documents, topK);
 
         String jsonPayload = JsonUtil.toJsonString(requestBody);
 
@@ -128,6 +144,27 @@ public class OpenAiCompatibleReranker implements Reranker {
         }
     }
 
+    private Map<String, Object> buildRequestBody(String query, List<String> documents, int topK) {
+        Map<String, Object> requestBody = new LinkedHashMap<>();
+        requestBody.put("model", modelName);
+        if (protocol == RerankProtocol.DASHSCOPE) {
+            Map<String, Object> input = new LinkedHashMap<>();
+            input.put("query", query);
+            input.put("documents", documents);
+            Map<String, Object> parameters = new LinkedHashMap<>();
+            parameters.put("top_n", topK);
+            parameters.put("return_documents", false);
+            requestBody.put("input", input);
+            requestBody.put("parameters", parameters);
+        } else {
+            requestBody.put("query", query);
+            requestBody.put("documents", documents);
+            requestBody.put("texts", documents);
+            requestBody.put("top_n", topK);
+        }
+        return requestBody;
+    }
+
     @SuppressWarnings("unchecked")
     private List<RerankResult> parseRerankResponse(String responseBody, List<TextSegment> originalSegments, int topK) {
         if (!StringUtils.hasText(responseBody)) {
@@ -140,11 +177,13 @@ public class OpenAiCompatibleReranker implements Reranker {
             // 兼容 HuggingFace TEI 根数组响应格式: [{"index": 0, "score": 0.85}, ...]
             rawResults = JsonUtil.parseList(trimmed, Map.class);
         } else {
-            // 兼容标准 OpenAI / SiliconFlow / DashScope / Cohere 格式: {"results": [...]}
+            // 兼容标准 OpenAI / SiliconFlow / Cohere ({"results": [...]}) 与 DashScope ({"output": {"results": [...]}})
             Map<String, Object> parsed = JsonUtil.parseObject(trimmed, Map.class);
-            if (parsed != null && parsed.containsKey("results")) {
-                Object resultsObj = parsed.get("results");
-                if (resultsObj instanceof List<?> list) {
+            if (parsed != null) {
+                Object outputObj = parsed.get("output");
+                if (outputObj instanceof Map<?, ?> outputMap && outputMap.get("results") instanceof List<?> list) {
+                    rawResults = list;
+                } else if (parsed.get("results") instanceof List<?> list) {
                     rawResults = list;
                 }
             }
@@ -206,5 +245,9 @@ public class OpenAiCompatibleReranker implements Reranker {
 
     public Double getMinScore() {
         return minScore;
+    }
+
+    public RerankProtocol getProtocol() {
+        return protocol;
     }
 }

@@ -327,3 +327,43 @@ _Avoid_: EvalRequest, RagJudgeParam, BenchmarkInput
 **RagEvaluationReport**:
 强类型 RAG 质量评测结果契约模型，封装忠实度（`faithfulness`）、答案相关性（`answerRelevance`）、上下文召回率（`contextRecall`）与综合分（`overallScore`）及诊断评语（`reasoning`）。
 _Avoid_: EvalResult, RagScoreVo, QualityReport
+
+**RerankProtocol**:
+文档重排服务通信协议方言枚举，区分自动识别（`AUTO`）、标准 OpenAI/TEI 兼容协议（`OPENAI_COMPATIBLE`）与阿里云百炼原生文本重排协议（`DASHSCOPE`）。
+_Avoid_: RerankType, RerankVendor, ProtocolMode
+
+**EmbeddingModelRegistry**:
+向量化模型多命名统一注册表具体类，统管默认与命名 `EmbeddingModel` 实例，支持线程级动态切源、懒加载供给、有界淘汰与对称注销回收。
+_Avoid_: EmbeddingManager, VectorModelPool, EmbeddingFactory
+
+**AiModelProvider**:
+大模型与流式模型实例懒加载扩展点 SPI 接口，在 `AiModelRegistry` 缓存未命中时按模型标识动态供给配置或模型实例。
+_Avoid_: ModelLoader, DynamicModelFactory, ModelSupplier
+
+**EmbeddingModelProvider**:
+向量化模型实例懒加载扩展点 SPI 接口，在 `EmbeddingModelRegistry` 缓存未命中时按名称动态供给配置或向量模型实例。
+_Avoid_: EmbeddingLoader, VectorModelSupplier
+
+**PromptInvalidationListener**:
+提示词缓存失效与热刷新同步监听扩展点 SPI 接口，用于接收跨节点提示词失效事件并联动 `PromptRegistry` 定向驱逐或刷新。
+_Avoid_: PromptSyncHook, PromptCacheObserver
+
+**QuotaWindow**:
+AI 配额风控统计时间窗口枚举，定义单日窗口（`DAILY`）与自然月窗口（`MONTHLY`）两级周期契约。
+_Avoid_: QuotaPeriod, BillingCycle, ResetInterval
+
+**AiQuotaPolicyResolver**:
+动态配额策略解析扩展点 SPI 接口，按租户、用户与模型维度解析生效的请求次数及 Token 配额上限，未定制时平滑回退静态配置。
+_Avoid_: QuotaConfigService, DynamicQuotaLoader, PolicyProvider
+
+**AiRateLimitRuleProvider**:
+动态微观限流规则解析扩展点 SPI 接口，按租户、用户与模型维度解析生效的 RPS 与 TPM 流控阈值，未定制时平滑回退静态规则。
+_Avoid_: RateLimitLoader, DynamicRuleService
+
+**AiUsageSettlementListener**:
+AI 用量消费结算回调扩展点 SPI 接口，在调用记账完成或流式连接取消后受管异步接收结算事件以支撑业务对账落库。
+_Avoid_: BillingCallback, UsageReporter, QuotaAuditHook
+
+**AiUsageSettlementEvent**:
+不可变 AI 用量消费结算领域事件契约模型，封装租户、用户、模型标识、输入/输出/总 Token 数、是否主动取消与结算时间戳。
+_Avoid_: BillingEvent, UsageDto, ConsumptionRecord

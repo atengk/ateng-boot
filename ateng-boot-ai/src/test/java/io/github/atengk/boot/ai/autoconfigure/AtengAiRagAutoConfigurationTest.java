@@ -247,6 +247,32 @@ class AtengAiRagAutoConfigurationTest {
         ).run(context -> {
             assertThat(context).hasNotFailed();
             assertThat(context).hasSingleBean(io.github.atengk.boot.ai.rag.rerank.Reranker.class);
+            io.github.atengk.boot.ai.rag.rerank.OpenAiCompatibleReranker reranker =
+                    context.getBean(io.github.atengk.boot.ai.rag.rerank.OpenAiCompatibleReranker.class);
+            assertThat(reranker.getProtocol())
+                    .isEqualTo(io.github.atengk.boot.ai.rag.rerank.RerankProtocol.OPENAI_COMPATIBLE);
+            assertThat(reranker.getBaseUrl()).isEqualTo("https://api.siliconflow.cn/v1/rerank");
+        });
+    }
+
+    @Test
+    @DisplayName("配置百炼 gte-rerank-v2 与 rag.model.api-key 时自动回落密钥并识别 DASHSCOPE 协议")
+    void testRerankAutoConfigurationDashScopeAndRagModelKeyFallback() {
+        String dashScopeUrl = "https://dashscope.aliyuncs.com/api/v1/services/rerank/text-rerank/text-rerank";
+        contextRunner.withPropertyValues(
+                "ateng.boot.ai.rag.model.api-key=test-rag-dashscope-key",
+                "ateng.boot.ai.rag.rerank.enabled=true",
+                "ateng.boot.ai.rag.rerank.base-url=" + dashScopeUrl,
+                "ateng.boot.ai.rag.rerank.model-name=gte-rerank-v2"
+        ).run(context -> {
+            assertThat(context).hasNotFailed();
+            assertThat(context).hasSingleBean(io.github.atengk.boot.ai.rag.rerank.Reranker.class);
+            io.github.atengk.boot.ai.rag.rerank.OpenAiCompatibleReranker reranker =
+                    context.getBean(io.github.atengk.boot.ai.rag.rerank.OpenAiCompatibleReranker.class);
+            assertThat(reranker.getProtocol())
+                    .isEqualTo(io.github.atengk.boot.ai.rag.rerank.RerankProtocol.DASHSCOPE);
+            assertThat(reranker.getBaseUrl()).isEqualTo(dashScopeUrl);
+            assertThat(reranker.getModelName()).isEqualTo("gte-rerank-v2");
         });
     }
 

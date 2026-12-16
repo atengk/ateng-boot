@@ -19,6 +19,7 @@ import io.github.atengk.boot.ai.rag.eval.RagEvaluationRequest;
 import io.github.atengk.boot.ai.rag.eval.RagEvaluator;
 import io.github.atengk.boot.ai.rag.parser.ParsedDocument;
 import io.github.atengk.boot.ai.rag.query.QueryTransformer;
+import io.github.atengk.boot.ai.rag.rerank.OpenAiCompatibleReranker;
 import io.github.atengk.boot.ai.rag.rerank.RerankResult;
 import io.github.atengk.boot.ai.rag.rerank.Reranker;
 import io.github.atengk.boot.ai.rag.splitter.DocumentSplitter;
@@ -152,8 +153,14 @@ public class AiRagController {
 
         Reranker reranker = rerankerProvider.getIfAvailable();
         List<AiRagRerankVo.RankedItem> rankedItems = new ArrayList<>();
+        boolean remote = reranker != null;
+        String mode = remote ? "REMOTE" : "LOCAL_FALLBACK";
+        String effectiveModelName;
 
         if (reranker != null) {
+            effectiveModelName = (reranker instanceof OpenAiCompatibleReranker compat)
+                    ? compat.getModelName()
+                    : reranker.getClass().getSimpleName();
             List<RerankResult> results = reranker.rerank(request.getQuery(), segments, topK);
             for (int rank = 0; rank < results.size(); rank++) {
                 RerankResult res = results.get(rank);
@@ -165,6 +172,7 @@ public class AiRagController {
                         .build());
             }
         } else {
+            effectiveModelName = "local-lexical-fallback";
             // 本地启发式重排兜底 (根据关键词出现频率与子串匹配度打分，确保离线环境 100% 自洽可用)
             String query = request.getQuery().toLowerCase();
             String[] tokens = query.split("\\s+");
@@ -198,6 +206,9 @@ public class AiRagController {
         AiRagRerankVo vo = AiRagRerankVo.builder()
                 .query(request.getQuery())
                 .topK(rankedItems.size())
+                .remote(remote)
+                .mode(mode)
+                .modelName(effectiveModelName)
                 .results(rankedItems)
                 .build();
         return Result.success(vo);
