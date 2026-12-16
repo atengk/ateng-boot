@@ -364,7 +364,7 @@ class PayCallbackHandlerTest {
     @DisplayName("支付宝回调: 并发防重锁争抢冲突回复 fail")
     void testAlipayCallbackLockContention() throws Exception {
         String outTradeNo = "ALI_ORDER_LOCKED";
-        String lockKey = "ALIPAY:" + outTradeNo;
+        String lockKey = "ALIPAY:default:" + outTradeNo;
 
         // 预先占有锁
         assertTrue(payLockManager.tryLock(lockKey, Duration.ofSeconds(10)));

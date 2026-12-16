@@ -263,6 +263,12 @@ public class NamedMerchantRegistry {
             return null;
         }
         WechatMerchantProperties removedStatic = wechatMerchantMap.remove(normalizedKey);
+        if (removedStatic != null) {
+            String aliasMchId = normalizeKey(removedStatic.getMchId());
+            if (aliasMchId != null && !aliasMchId.equals(normalizedKey)) {
+                wechatMerchantMap.remove(aliasMchId, removedStatic);
+            }
+        }
         CachedEntry<WechatMerchantProperties> removedDynamic = dynamicWechatCache.remove(normalizedKey);
         negativeWechatCache.remove(normalizedKey);
         if (removedStatic != null && removedStatic == this.defaultWechatMerchant) {
@@ -287,6 +293,12 @@ public class NamedMerchantRegistry {
             return null;
         }
         AlipayAppProperties removedStatic = alipayAppMap.remove(normalizedKey);
+        if (removedStatic != null) {
+            String aliasAppId = normalizeKey(removedStatic.getAppId());
+            if (aliasAppId != null && !aliasAppId.equals(normalizedKey)) {
+                alipayAppMap.remove(aliasAppId, removedStatic);
+            }
+        }
         CachedEntry<AlipayAppProperties> removedDynamic = dynamicAlipayCache.remove(normalizedKey);
         negativeAlipayCache.remove(normalizedKey);
         if (removedStatic != null && removedStatic == this.defaultAlipayApp) {

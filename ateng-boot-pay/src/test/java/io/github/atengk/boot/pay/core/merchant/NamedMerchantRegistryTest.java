@@ -207,11 +207,17 @@ class NamedMerchantRegistryTest {
         assertThrows(PayException.class, () -> strictRegistry.resolveWechatMerchant(null));
         assertThrows(PayException.class, () -> strictRegistry.resolveAlipayApp(null));
 
-        // 3. 动态注册非 default 商户不会自动升格为默认商户
+        // 3. 当未配置 default 时，动态注册非 default 商户不会自动升格为默认商户
+        PayProperties strictNoDefaultProps = new PayProperties();
+        strictNoDefaultProps.getRegistry().setFallbackToDefault(false);
+        strictNoDefaultProps.getWechat().getMerchants().put("tenant_only", tenantA);
+        NamedMerchantRegistry strictNoDefaultRegistry = new NamedMerchantRegistry(strictNoDefaultProps);
+        assertNull(strictNoDefaultRegistry.getDefaultWechatMerchant());
         WechatMerchantProperties nonDefault = new WechatMerchantProperties();
         nonDefault.setMchId("1900000099");
-        strictRegistry.registerWechatMerchant("tenant_b", nonDefault);
-        assertNull(strictRegistry.getDefaultWechatMerchant());
+        strictNoDefaultRegistry.registerWechatMerchant("tenant_b", nonDefault);
+        assertNull(strictNoDefaultRegistry.getDefaultWechatMerchant());
+        assertThrows(PayException.class, () -> strictNoDefaultRegistry.resolveWechatMerchant(null));
 
         // 4. 命中自身租户或显式指定 "default" 均可正常解析
         TenantContextHolder.setTenantId("tenant_a");
@@ -361,6 +367,9 @@ class NamedMerchantRegistryTest {
         PayMerchantConfigProvider provider = new PayMerchantConfigProvider() {
             @Override
             public Optional<WechatMerchantProperties> loadWechatMerchant(String merchantKey) {
+                if ("static_mch".equals(merchantKey) || "1900000010".equals(merchantKey)) {
+                    return Optional.empty();
+                }
                 WechatMerchantProperties mch = new WechatMerchantProperties();
                 mch.setMchId("dyn_" + merchantKey + "_v" + version.get());
                 return Optional.of(mch);
@@ -397,9 +406,10 @@ class NamedMerchantRegistryTest {
         assertEquals("1900000010", dynRegistry.resolveWechatMerchant("static_mch").getMchId());
         assertTrue(events.stream().anyMatch(MerchantEvictEvent::clearAll));
 
-        // 4. unregisterWechatMerchant 同时移除静态配置与动态缓存
+        // 4. unregisterWechatMerchant 同时移除静态配置与对应 mchId 别名及动态缓存
         assertNotNull(dynRegistry.unregisterWechatMerchant("static_mch"));
         assertFalse(dynRegistry.hasWechatMerchant("static_mch"));
+        assertFalse(dynRegistry.hasWechatMerchant("1900000010"));
     }
 
     private static final class MutableClock extends Clock {

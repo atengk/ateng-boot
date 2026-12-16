@@ -154,7 +154,7 @@ class DynamicMerchantHotEvictionTest {
     void testWechatAutoCertificateHotReloadAndGenerationGuard() throws Exception {
         WechatAutoCertificateManager certManager = new WechatAutoCertificateManager(Duration.ofMinutes(10));
         try {
-            X509Certificate cert = PayKeyLoader.loadCertificate("classpath:certs/test_cert.pem");
+            X509Certificate cert = PayKeyLoader.loadCertificate("classpath:certs/test_certificate.pem");
             String serial = PayKeyLoader.getCertificateSerialNumber(cert);
 
             PayProperties props = new PayProperties();
