@@ -114,4 +114,30 @@ class DefaultAiRateLimiterTest {
         assertThat(rejectedCount.get()).isEqualTo(40);
         assertThat(limiter.isDistributed()).isFalse();
     }
+
+    @Test
+    @DisplayName("用户级与租户级双层联动限流：单用户被限制不影响同租户其余用户，动态 Provider 覆盖静态配置")
+    void testDualLayerUserAndTenantRateLimitWithDynamicProvider() {
+        AtengAiRateLimitProperties props = new AtengAiRateLimitProperties();
+        props.setDefaultRps(3.0);
+        props.setDefaultUserRps(2.0);
+
+        DefaultAiRateLimiter limiter = new DefaultAiRateLimiter(props);
+
+        // user-1 连续 2 次放行，第 3 次触发用户维度拦截
+        assertThat(limiter.tryAcquire("tenant-dual", "user-1", "gpt-4o", 10)).isTrue();
+        assertThat(limiter.tryAcquire("tenant-dual", "user-1", "gpt-4o", 10)).isTrue();
+        assertThat(limiter.tryAcquire("tenant-dual", "user-1", "gpt-4o", 10)).isFalse();
+
+        // 同租户 user-2 第 1 次放行（累计租户 RPS=3/3），第 2 次触发租户维度总额拦截
+        assertThat(limiter.tryAcquire("tenant-dual", "user-2", "gpt-4o", 10)).isTrue();
+        assertThat(limiter.tryAcquire("tenant-dual", "user-2", "gpt-4o", 10)).isFalse();
+
+        // 自定义 AiRateLimitRuleProvider 动态规则优先覆盖静态配置
+        AiRateLimitRuleProvider customProvider = (config, tenantId, userId, modelName) ->
+                new RateLimitRuleResolver.ResolvedRule(1.0, 0);
+        DefaultAiRateLimiter dynamicLimiter = new DefaultAiRateLimiter(props, customProvider);
+        assertThat(dynamicLimiter.tryAcquire("tenant-provider", "user-p", "gpt-4o", 10)).isTrue();
+        assertThat(dynamicLimiter.tryAcquire("tenant-provider", "user-p", "gpt-4o", 10)).isFalse();
+    }
 }

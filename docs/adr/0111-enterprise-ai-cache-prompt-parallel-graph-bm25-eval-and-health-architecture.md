@@ -37,6 +37,11 @@
 - **`Bm25KeywordRetriever` & `RagIngestionTemplate` 联动**：在 100% 保留原有 4 个构造器基础上升级为 `ReentrantLock` 守护的增量倒排索引（`addSegments`/`removeByDocId`/`rebuild`/`clear`/`size`），由 `RagIngestionTemplate` 在 `ingest`/`OVERWRITE`/`deleteDocument` 成功后自动同步，并下推 `TenantContextHolder` 与 `DynamicFilterContextHolder` 过滤；同时修复 `ReciprocalRankFuser` 读取整型 `chunk_index` 元数据兼容性缺陷。
 - **显式按需 `RagEvaluator`**：仅在显式调用 `evaluate(RagEvaluationRequest)` 时通过 `AiTemplate.chatForObject` 产出 `faithfulness`、`answerRelevance`、`contextRecall`、`overallScore`（归一化 `[0.0, 1.0]`）与 `reasoning`，严禁挂载至日常 `AiTemplate.chat` 在线热路径。
 
+### 2.5 配额模型隔离、用户双层限流、动态策略与异步结算闭环（#1279 增量修订）
+- **模型隔离与三层配额守卫**：修复 `RedisAiQuotaChecker` 与 `DefaultAiQuotaChecker` 未将 `modelName` 纳入计费主键的缺陷；引入 `QuotaWindow`（`DAILY` 2 天 TTL / `MONTHLY` 35 天 TTL）与 `isolateByModel=true` 默认按模型隔离开关，并行防卫 `租户总量 + tenant:model + tenant:user` 三层维度。
+- **双层限流与四维用户上下文透传**：`AiTemplate`、`EmbeddingTemplate`、`DynamicRoutingChatLanguageModel` 与 `DynamicRoutingStreamingChatLanguageModel` 统一抽取并透传 `UserContextHolder.getUserId()`，触发用户级与租户级联合滑动窗口限流（Redis 单 Lua 原生双键判定）。
+- **动态策略与异步结算 SPI**：新增 `AiQuotaPolicyResolver` 与 `AiRateLimitRuleProvider` 支持运行时动态规则覆盖；新增 `AiUsageSettlementListener` / `AiUsageSettlementEvent`，依托 Core 受管线程池与 `AsyncContext.wrap` 异步广播消费结算事件，并在 `SseTokenStreamBridge` / 流式异常中断时通过 `FallbackTokenEstimator` 按已产出分片完成 `cancelled=true` 保底结算。
+
 ---
 
 ## 3. 后果与权衡 (Consequences & Trade-offs)

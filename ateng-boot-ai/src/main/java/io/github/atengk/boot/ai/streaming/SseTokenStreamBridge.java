@@ -54,11 +54,13 @@ public class SseTokenStreamBridge implements StreamingResponseHandler<AiMessage>
     private final AtomicBoolean completed = new AtomicBoolean(false);
     private final AtomicBoolean normalCompleted = new AtomicBoolean(false);
     private final AtomicBoolean guardrailTerminated = new AtomicBoolean(false);
+    private final AtomicBoolean cancelNotified = new AtomicBoolean(false);
     private final AsyncContext.ContextSnapshot contextSnapshot;
     private final StringBuilder textAccumulator = new StringBuilder();
     private final List<AgentStreamListener> listeners = new CopyOnWriteArrayList<>();
     private final ReentrantLock sendLock = new ReentrantLock();
     private volatile StreamingGuardrailSession guardrailSession;
+    private volatile Runnable onCancelCallback;
     private List<TextSegment> citationCandidates;
     private Function<String, List<Citation>> citationExtractor;
 
@@ -168,6 +170,26 @@ public class SseTokenStreamBridge implements StreamingResponseHandler<AiMessage>
     public SseTokenStreamBridge withGuardrail(AiGuardrail guardrail) {
         this.guardrailSession = guardrail != null ? new StreamingGuardrailSession(guardrail) : null;
         return this;
+    }
+
+    /**
+     * 挂载流式连接被取消、超时或异常断流时的回调钩子（仅在非正常完成时触发至多一次）
+     *
+     * @param onCancelCallback 中断回调逻辑
+     * @return 当前 SseTokenStreamBridge 实例
+     */
+    public SseTokenStreamBridge withOnCancel(Runnable onCancelCallback) {
+        this.onCancelCallback = onCancelCallback;
+        return this;
+    }
+
+    /**
+     * 获取当前已累积的正文文本快照（用于中断或兜底统计 Token 估算）
+     *
+     * @return 已输出的文本拼接结果
+     */
+    public String getAccumulatedText() {
+        return textAccumulator.toString();
     }
 
     /**
@@ -597,6 +619,14 @@ public class SseTokenStreamBridge implements StreamingResponseHandler<AiMessage>
     private void cancelStreamPhysically() {
         if (streamRegistry != null && streamId != null) {
             streamRegistry.cancel(streamId);
+        }
+        Runnable callback = this.onCancelCallback;
+        if (callback != null && !normalCompleted.get() && cancelNotified.compareAndSet(false, true)) {
+            try {
+                callback.run();
+            } catch (Throwable t) {
+                log.warn("流式中断回调执行异常: {}", t.getMessage());
+            }
         }
     }
 

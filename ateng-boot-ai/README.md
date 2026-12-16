@@ -50,8 +50,8 @@
 | **指标度量** | 流式 Token 统计保底启发式估算 | `FallbackTokenEstimator` | - | `estimateTokens(String)`，当流式大模型网关未返回 usage 元数据时，执行 `chinese * 1.5 + english words * 1.3` 保底估算，防御指标断崖 | `FallbackTokenEstimatorTest` / `MetricsControllerIntegrationTest` |
 | **链路可观测** | 客户端断开与系统异常精确解耦 | `AtengAiObservabilityListener` | - | 探测 `ClientAbortException` / `AsyncRequestTimeoutException` / `SocketException`，转译为 `status=CANCELLED`，区分业务中断与真实系统故障 | `AtengAiObservabilityListenerTest` |
 | **多租户治理** | 租户级动态模型路由解析 | `AiTenantModelResolver`<br>`DefaultAiTenantModelResolver` | `ateng.boot.ai.tenant-models.<tenantId>` | `resolveModelName(tenantId)`，从 `TenantContextHolder` 获取当前租户，命中映射自动重定向底层模型别名，未配置平滑回退默认模型 | `AiTenantModelResolverTest` / `AiTemplateTest` |
-| **多租户治理** | SaaS 租户日调用配额守卫与快速失败 | `AiQuotaChecker`<br>`DefaultAiQuotaChecker` | `ateng.boot.ai.quota.enabled`<br>`ateng.boot.ai.quota.daily-request-limit`<br>`ateng.boot.ai.quota.daily-token-limit`<br>`ateng.boot.ai.quota.tenant-request-limits.<tenantId>` | `checkQuota(tenantId, model, tokens)` / `recordUsage(tenantId, model, tokens)`，基于当日日期滑动计数，超额立即 Fail-Fast 抛出 `AI_QUOTA_EXCEEDED` 业务异常 | `DefaultAiQuotaCheckerTest` / `MetricsControllerIntegrationTest` |
-| **多租户治理** | 分布式 Redis 与并发内存双模配额自适应 | `DefaultAiQuotaChecker`<br>`RedisAiQuotaChecker` | `ateng.boot.ai.quota.key-prefix` | 检测到 Redis 时启用 `StringRedisTemplate` 原子计数并挂载 2 天 TTL 物理自毁；无 Redis 时无缝切换基于 `ConcurrentHashMap` 的单机滑动淘汰，防御内存无界膨胀 | `DefaultAiQuotaCheckerTest` |
+| **多租户治理** | 模型隔离、租户/用户/模型三层配额守卫、月度窗口与异步结算 SPI | `AiQuotaChecker`<br>`DefaultAiQuotaChecker`<br>`QuotaWindow`<br>`AiQuotaPolicyResolver`<br>`AiUsageSettlementListener` | `ateng.boot.ai.quota.enabled`<br>`ateng.boot.ai.quota.isolate-by-model`<br>`ateng.boot.ai.quota.daily-request-limit`<br>`ateng.boot.ai.quota.monthly-token-limit`<br>`ateng.boot.ai.quota.user-daily-request-limit`<br>`ateng.boot.ai.quota.model-request-limits.<model>` | `checkQuota(tenantId, userId, model, tokens)` / `recordUsage(tenantId, userId, model, in, out, total, cancelled)`，支持 `DAILY`/`MONTHLY` 双窗口、`isolateByModel=true` 默认按模型隔离、动态 `AiQuotaPolicyResolver` 覆盖与受管线程池异步结算（含流式中断 `cancelled=true`），超额 Fail-Fast 抛出 `AI_QUOTA_EXCEEDED` | `DefaultAiQuotaCheckerTest` / `AiTemplateTest` / `MetricsControllerIntegrationTest` |
+| **多租户治理** | 分布式 Redis 与并发内存双模配额自适应 | `DefaultAiQuotaChecker`<br>`RedisAiQuotaChecker` | `ateng.boot.ai.quota.key-prefix` | 检测到 Redis 时启用 `StringRedisTemplate` 原子计数并自动挂载 `DAILY(2d)` / `MONTHLY(35d)` TTL；无 Redis 时无缝切换 `ConcurrentHashMap` 单机滑动淘汰，异常自动平滑降级 | `DefaultAiQuotaCheckerTest` |
 | **结构化抽取** | 强类型结构化对象提取门面 | `AiTemplate` | - | `chatForObject(prompt, Class<T>)` / `chatForObject(template, vars, Class<T>)`，自动脱壳去噪与 JSR-303 格式校验防卫 | `AiTemplateTest` / `ChatControllerIntegrationTest` |
 | **外部提示词文件** | 提示词模板 Classpath/Resource 外部化 | `PromptTemplate` | - | `fromClasspath(String)` / `fromResource(Resource)`，原生加载 Markdown/文本提示词文件 | `PromptTemplateTest` / `ChatControllerIntegrationTest` |
 | **Token 滑动窗口** | 基于 Token 数量会话记忆窗口截断 | `ChatMemoryProperties`<br>`ChatMemoryManager` | `ateng.boot.ai.chat-memory.window-type`<br>`ateng.boot.ai.chat-memory.max-tokens` | 支持 `MESSAGE`/`TOKEN` 双模式滑动裁剪，结合 `TokenWindowChatMemory` 与 `HeuristicTokenizer` 保底，保留首条系统指令防止上下文击穿 | `ChatMemoryManagerTest` |
@@ -72,7 +72,7 @@
 | **检索交叉重排** | 两阶段 Cross-Encoder 语义交叉重排（含百炼原生支持） | `Reranker`<br>`RerankProtocol`<br>`OpenAiCompatibleReranker`<br>`RerankingContentRetriever` | `ateng.boot.ai.rag.rerank.enabled`<br>`ateng.boot.ai.rag.rerank.protocol`<br>`ateng.boot.ai.rag.rerank.base-url`<br>`ateng.boot.ai.rag.rerank.model-name`<br>`ateng.boot.ai.rag.rerank.top-k`<br>`ateng.boot.ai.rag.rerank.min-score` | `rerank(query, segments, topK)`，支持 `AUTO`/`OPENAI_COMPATIBLE`/`DASHSCOPE`（阿里百炼 `gte-rerank-v2`），密钥三级回落，透明提升 RAG 回答精准度 | `RerankerTest` / `AtengAiRagAutoConfigurationTest` / `RagControllerIntegrationTest` |
 | **查询意图改写** | 多轮会话意图消解与检索改写 | `QueryTransformer`<br>`LlmQueryTransformer`<br>`RewriteQueryRetriever` | `ateng.boot.ai.rag.query-transform.enabled`<br>`ateng.boot.ai.rag.query-transform.model-name`<br>`ateng.boot.ai.rag.query-transform.max-history-messages` | `transform(query, history)`，自动消解代词与指代歧义，将多轮上下文重写为独立自洽的高质量检索 Prompt | `QueryTransformerTest` |
 | **容灾故障转移** | 声明式多模型故障自动转移与全局时延预算 | `FailoverChatLanguageModel`<br>`FailoverStreamingChatLanguageModel`<br>`NamedModel`<br>`FailoverClassifier` | `ateng.boot.ai.models.<name>.fallbacks`<br>`ateng.boot.ai.models.<name>.total-timeout` | `generate(messages)` / `generate(messages, handler)`，主模型遭遇 429/5xx/超时自动平滑无缝降级备用序列，共享全局时延预算 | `FailoverChatLanguageModelTest` / `FailoverControllerIntegrationTest` |
-| **突发滑动限流** | 微观突发滑动窗口限流器 (RPS & TPM) | `AiRateLimiter`<br>`DefaultAiRateLimiter`<br>`RedisAiRateLimiter` | `ateng.boot.ai.rate-limit.enabled`<br>`ateng.boot.ai.rate-limit.default-rps`（默认 `0` 不限）<br>`ateng.boot.ai.rate-limit.default-tpm`（默认 `0` 不限）<br>`ateng.boot.ai.rate-limit.tenants.<id>.*` | `tryAcquire(tenantId, model, tokens)` / `acquire(...)`，基于滑动窗口与令牌桶微观流控，防御下游大模型 API 触发 429 封禁 | `AiRateLimiterTest` / `RateLimitControllerIntegrationTest` |
+| **突发滑动限流** | 微观突发双层滑动窗口限流器 (租户 + 用户 RPS & TPM + 动态规则 SPI) | `AiRateLimiter`<br>`DefaultAiRateLimiter`<br>`RedisAiRateLimiter`<br>`AiRateLimitRuleProvider` | `ateng.boot.ai.rate-limit.enabled`<br>`ateng.boot.ai.rate-limit.default-rps`（默认 `0` 不限）<br>`ateng.boot.ai.rate-limit.default-tpm`（默认 `0` 不限）<br>`ateng.boot.ai.rate-limit.default-user-rps`<br>`ateng.boot.ai.rate-limit.tenants.<id>.*`<br>`ateng.boot.ai.rate-limit.users.<id>.*` | `tryAcquire(tenantId, userId, model, tokens)` / `acquire(...)`，框架自动透传 `UserContextHolder.getUserId()`，联合校验用户级与租户级双层滑动窗口并支持 `AiRateLimitRuleProvider` 动态接管，防御下游大模型 API 触发 429 封禁 | `DefaultAiRateLimiterTest` / `RedisAiRateLimiterTest` / `RateLimitControllerIntegrationTest` |
 | **动态工具调用** | 编程式动态工具挂载与反射沙箱 | `AiTemplate#chatWithTools`<br>`AiTemplate#streamWithTools`<br>`DynamicToolChatService`<br>`DynamicToolStreamService` | - | `chatWithTools(prompt, tools...)` / `streamWithTools(prompt, tools...)`，无需注解硬编码，零侵入反射组装局部工具链 | `DynamicToolServiceTest` / `ToolsControllerIntegrationTest` |
 | **MCP 客户端** | 标准 Anthropic MCP 远程工具、资源与提示词桥接 | `McpClientAdapter`<br>`HttpMcpClientAdapter`<br>`McpClientRegistry`<br>`McpSchemaConverter`<br>`McpResource`<br>`McpPrompt` | `ateng.boot.ai.mcp.enabled`<br>`ateng.boot.ai.mcp.servers.<name>.url`<br>`ateng.boot.ai.mcp.servers.<name>.api-key` | `getTools()` / `callTool(name, args)` / `refreshTools()` / `listResources()` / `readResource(uri)` / `listPrompts()` / `getPrompt(name, args)`，基于原生 HTTP JSON-RPC 2.0 桥接远程 MCP 工具与只读资产 | `HttpMcpClientAdapterTest` / `ToolsControllerIntegrationTest` |
 | **OpenAPI 适配器** | 企业 OpenAPI 3.0 / Swagger 2.0 契约转沙箱工具（含 SSRF 守卫） | `OpenApiToolAdapter`<br>`OpenApiToolProperties`<br>`OpenApiOperationMeta`<br>`OpenApiSchemaConverter` | - | `fromClasspath(...)` / `fromUrl(...)` / `fromString(...)` / `getTools()` / `execute(...)`，纯原生 Jackson 与 `RestClient` 解析，支持 `blockPrivateNetwork`/`allowedHosts` SSRF 防护、4D 上下文透传与沙箱自愈 | `OpenApiToolAdapterTest` / `AiOpenApiToolControllerIntegrationTest` |
@@ -2546,7 +2546,7 @@ ateng:
 
 ---
 
-### 9.5 SaaS 多租户调用配额风控与双模自适应滑动窗口
+### 9.5 SaaS 多租户、用户、模型三层配额风控与异步结算闭环
 
 #### 核心 YAML 配置
 ```yaml
@@ -2556,10 +2556,18 @@ ateng:
       quota:
         # 是否启用多租户配额风控守卫 (默认 true)
         enabled: true
+        # 是否默认按模型维度隔离统计与配额拦截 (默认 true；false 则模型配额合并入租户总桶)
+        isolate-by-model: true
         # 默认租户单日调用次数上限 (0 表示无限制)
         daily-request-limit: 1000
         # 默认租户单日 Token 消耗上限 (0 表示无限制)
         daily-token-limit: 500000
+        # 默认租户月度调用次数上限与 Token 上限 (0 表示无限制)
+        monthly-request-limit: 20000
+        monthly-token-limit: 10000000
+        # 默认单用户日调用次数与 Token 上限 (基于 TenantContextHolder + UserContextHolder 隔离)
+        user-daily-request-limit: 200
+        user-daily-token-limit: 100000
         # 专有租户单日调用次数上限映射
         tenant-request-limits:
           tenant-free: 50
@@ -2568,22 +2576,27 @@ ateng:
         tenant-token-limits:
           tenant-free: 50000
           tenant-standard: 200000
+        # 专有模型日调用次数与 Token 上限映射
+        model-request-limits:
+          gpt-4o: 200
+        model-token-limits:
+          gpt-4o: 100000
         # Redis 存储键前缀 (默认 "ateng:ai:quota:")
         key-prefix: "ateng:ai:quota:"
 ```
 
 #### 架构与熔断机制
-- **前置 Fail-Fast 阻断**：在发起大模型远程网络交互前，配额守卫前置比对当前租户当日累计消耗量与本次预估输入 Token。凡超额即刻抛出强类型业务异常 `AiException(AiResultCode.AI_QUOTA_EXCEEDED)`，零网络 IO 开销；
-- **双模自适应存储**：
-  - **Redis 分布式集群模式**（引入 Redis 时）：依托 `StringRedisTemplate` 原子 `INCRBY` 计数，自动挂载 2 天滑动 TTL 物理自毁，支持高并发集群共享状态；
-  - **单机并发内存模式**（未引入 Redis 时）：基于 `ConcurrentHashMap` 与跨天原子滑动淘汰设计，保证本地单机开发与无外部中间件环境下 100% 离线自洽，防御无界内存泄漏；
-- **平台特权豁免**：在系统定时任务、超管后台等特殊操作中，可调用 `TenantContextHolder.setIgnoreTenant(true)` 声明式跳过配额风控防卫。
+- **三层隔离与双时间窗口 (`QuotaWindow`)**：默认开启 `isolate-by-model=true`，严格隔离 `租户总量 + 租户:模型 (tenant:model) + 租户:用户 (tenant:user)` 三层计数维度，支持 `DAILY`（Redis 2 天 TTL）与 `MONTHLY`（Redis 35 天 TTL）双周期账期；
+- **前置 Fail-Fast 阻断**：在发起大模型远程网络交互前，配额守卫前置比对三层累计消耗与本次预估输入 Token。凡任一维度超额即刻抛出 `AiException(AiResultCode.AI_QUOTA_EXCEEDED)`，零网络 IO 开销；
+- **动态策略 SPI (`AiQuotaPolicyResolver`)**：支持通过注册自定义 `AiQuotaPolicyResolver` Bean 从数据库、计费中心或配置中心实时覆盖默认静态阈值；
+- **异步结算监听器 (`AiUsageSettlementListener`)**：每次调用完成（含 `EmbeddingTemplate`、`AiTemplate`、`DynamicRouting*`）或流式连接因异常/客户端断开中止（`SseTokenStreamBridge` 触发 `cancelled=true` 并依托 `FallbackTokenEstimator` 按已生成分段文本保底估算 Token）时，通过 Core 受管线程池异步广播 `AiUsageSettlementEvent`（自动透传四维上下文且单监听器异常严格隔离）；
+- **平台特权豁免**：在系统定时任务、超管后台等特殊操作中，可调用 `TenantContextHolder.setIgnoreTenant(true)` 声明式跳过租户配额约束；此时仍可结合 `UserContextHolder.getUserId()` 守护个人配额防线。
 
 ---
 
-### 9.6 微观突发流量滑动窗口限流器 (AiRateLimiter - RPS & TPM)
+### 9.6 微观突发流量双层滑动窗口限流器 (AiRateLimiter - RPS & TPM)
 
-除了基于自然日的粗粒度配额风控外，面向高并发流量洪峰与上游大模型 API 提供商严苛的 QPS/TPM 阈值，`ateng-boot-ai` 提供了微观毫秒级与分钟级双维突发限流器：
+除了基于日/月周期的粗粒度配额风控外，面向高并发流量洪峰与上游大模型 API 提供商严苛的 QPS/TPM 阈值，`ateng-boot-ai` 提供了**租户级 + 用户级双层联动**的微观滑动窗口限流器：
 
 #### 本节专属 YAML 配置
 ```yaml
@@ -2593,10 +2606,13 @@ ateng:
       rate-limit:
         # 是否启用微观突发滑动限流器 (默认 true)
         enabled: true
-        # 全局默认每秒请求数上限 RPS (默认 0 表示不限制，显式配置正数开启全局兜底)
+        # 全局默认租户每秒请求数上限 RPS (默认 0 表示不限制，显式配置正数开启全局兜底)
         default-rps: 20
-        # 全局默认每分钟 Token 吞吐量上限 TPM (默认 0 表示不限制)
+        # 全局默认租户每分钟 Token 吞吐量上限 TPM (默认 0 表示不限制)
         default-tpm: 100000
+        # 全局默认单用户每秒请求数与每分钟 Token 上限 (0 表示不限制)
+        default-user-rps: 5
+        default-user-tpm: 20000
         # 分布式 Redis 限流键前缀 (默认 "ateng:ai:ratelimit:")
         key-prefix: "ateng:ai:ratelimit:"
         # 针对指定租户的专有细粒度限流规则
@@ -2607,6 +2623,11 @@ ateng:
           tenant-free:
             rps: 2
             tpm: 10000
+        # 针对指定用户的专有细粒度限流规则
+        users:
+          user-vip-alice:
+            rps: 20
+            tpm: 80000
         # 针对指定模型的专有细粒度限流规则
         models:
           gpt-4o:
@@ -2623,24 +2644,22 @@ public class HighThroughputChatService {
     private final AiRateLimiter aiRateLimiter;
     private final AiTemplate aiTemplate;
 
-    public String generateCopywriting(String tenantId, String modelName, String prompt) {
+    public String generateCopywriting(String tenantId, String userId, String modelName, String prompt) {
         int estimatedTokens = prompt.length() * 2;
 
-        // 1. 尝试获取并发许可 (Fail-Fast 模式，超限即抛出 AI_RATE_LIMIT_EXCEEDED 业务异常)
-        aiRateLimiter.acquire(tenantId, modelName, estimatedTokens);
+        // 1. 尝试同时获取“用户级 + 租户级”双层并发许可 (Fail-Fast 模式，超限即抛出 AI_RATE_LIMIT_EXCEEDED)
+        aiRateLimiter.acquire(tenantId, userId, modelName, estimatedTokens);
 
-        // 2. 许可核准后发起大模型安全调用
+        // 2. 许可核准后发起大模型安全调用（AiTemplate 内部亦自动透传 UserContextHolder.getUserId()）
         return aiTemplate.chat(prompt);
     }
 }
 ```
 
 #### 核心机制与边界防御
-- **RPS 与 TPM 联合双维流控**：不仅限制每秒请求总数（防止大模型服务连接数瞬时打满），同时追踪每分钟动态消耗的总 Token 数（防止大包并发导致触发供应商 TPM 429 封禁）；
-- **双模自适应底座**：
-  - **Redis 分布式集群模式**：基于 Redis 原生原子 Lua 脚本与微观时间戳分片滑动窗口，集群多实例共享限流状态；
-  - **单机内存自适应回退**：未引入 Redis 依赖时自动降级单机内存模式，基于高效无锁原子类与滑动区间淘汰，保障 100% 离线自洽；
-- **智能规则优先级解析 (`RateLimitRuleResolver`)**：解析优先级严格遵循 `租户专有规则 > 模型专有规则 > 全局默认规则`，支持生产精细化流量治理。
+- **租户 + 用户双层联合防卫**：同时评估用户微观突发（`user:*`）与租户全局配额窗口；在 Redis 模式下一次传入用户与租户双键组给原子 Lua 脚本统一判别与扣减，拒绝单用户打满整租户并发窗口；
+- **动态规则 SPI (`AiRateLimitRuleProvider`)**：支持业务自定义 `AiRateLimitRuleProvider` Bean 实时覆盖租户/用户动态规则，静态默认优先级遵循 `用户/租户专有规则 > 模型专有规则 > 全局默认规则`；
+- **双模自适应底座**：支持 Redis 分布式原生 Lua 原子滑动窗口与单机无锁 CAS 滑动窗口，异常故障自动平滑回退，保障 100% 高可用。
 
 ---
 
@@ -3573,7 +3592,7 @@ ateng:
             input-cost-per-million: 0.14
             output-cost-per-million: 0.28
 
-      # 微观突发滑动限流器治理配置 (RPS & TPM)
+      # 微观突发双层滑动限流器治理配置 (租户 + 用户 RPS & TPM)
       rate-limit:
         # 是否启用微观突发限流守卫 (默认 true)
         enabled: true
@@ -3581,6 +3600,9 @@ ateng:
         default-rps: 0
         # 全局默认每分钟 Token 吞吐量上限 (默认 0 表示不限制)
         default-tpm: 0
+        # 全局默认单用户每秒请求数与每分钟 Token 上限 (默认 0 表示不限制)
+        default-user-rps: 0
+        default-user-tpm: 0
         # 分布式 Redis 限流键前缀 (默认 "ateng:ai:ratelimit:")
         key-prefix: "ateng:ai:ratelimit:"
         # 细粒度专有租户限流规则映射
@@ -3588,6 +3610,11 @@ ateng:
           tenant-vip:
             rps: 100
             tpm: 500000
+        # 细粒度专有用户限流规则映射
+        users:
+          user-vip-alice:
+            rps: 20
+            tpm: 80000
         # 细粒度专有模型限流规则映射
         models:
           gpt-4o:
@@ -3660,14 +3687,22 @@ ateng:
         tenant-vip: reasoner
         tenant-finance: qwen
 
-      # SaaS 多租户配额风控治理配置
+      # SaaS 多租户、用户、模型三层配额风控治理配置
       quota:
         # 是否启用多租户配额风控守卫 (默认 true)
         enabled: true
+        # 是否按模型维度独立统计与拦截配额 (默认 true)
+        isolate-by-model: true
         # 默认租户单日调用次数上限 (0 表示无限制)
         daily-request-limit: 1000
         # 默认租户单日 Token 消耗上限 (0 表示无限制)
         daily-token-limit: 500000
+        # 默认租户月度调用次数与 Token 消耗上限 (0 表示无限制)
+        monthly-request-limit: 20000
+        monthly-token-limit: 10000000
+        # 默认单用户单日调用次数与 Token 上限 (0 表示无限制)
+        user-daily-request-limit: 200
+        user-daily-token-limit: 100000
         # 专有租户单日调用次数上限映射
         tenant-request-limits:
           tenant-free: 50
@@ -3676,6 +3711,11 @@ ateng:
         tenant-token-limits:
           tenant-free: 50000
           tenant-standard: 200000
+        # 专有模型单日调用次数与 Token 消耗上限映射
+        model-request-limits:
+          gpt-4o: 200
+        model-token-limits:
+          gpt-4o: 100000
         # Redis 存储键前缀 (默认 "ateng:ai:quota:")
         key-prefix: "ateng:ai:quota:"
 

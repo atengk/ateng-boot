@@ -6,18 +6,21 @@ import dev.langchain4j.data.message.ChatMessage;
 import dev.langchain4j.model.StreamingResponseHandler;
 import dev.langchain4j.model.chat.StreamingChatLanguageModel;
 import dev.langchain4j.model.output.Response;
+import dev.langchain4j.model.output.TokenUsage;
 import io.github.atengk.boot.ai.observability.FallbackTokenEstimator;
 import io.github.atengk.boot.ai.quota.AiQuotaChecker;
 import io.github.atengk.boot.ai.ratelimit.AiRateLimiter;
 import io.github.atengk.boot.ai.registry.AiModelRegistry;
 import io.github.atengk.boot.ai.tenant.AiTenantModelResolver;
 import io.github.atengk.boot.core.context.TenantContextHolder;
+import io.github.atengk.boot.core.context.UserContextHolder;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.util.StringUtils;
 
 import java.util.List;
 import java.util.Objects;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * 动态路由与多模型切源流式聊天模型代理
@@ -121,18 +124,21 @@ public class DynamicRoutingStreamingChatLanguageModel implements StreamingChatLa
         StreamingChatLanguageModel model = resolveModel(modelName);
 
         String tenantId = !TenantContextHolder.isIgnoreTenant() ? TenantContextHolder.getTenantId() : null;
-        int promptTokens = (rateLimiter != null || (quotaChecker != null && StringUtils.hasText(tenantId)))
+        String normalizedTenantId = StringUtils.hasText(tenantId) ? tenantId.trim() : null;
+        String userId = UserContextHolder.getUserId();
+        boolean quotaActive = quotaChecker != null && (normalizedTenantId != null || StringUtils.hasText(userId));
+        int promptTokens = (rateLimiter != null || quotaActive)
                 ? FallbackTokenEstimator.estimatePromptTokens(preprocessed)
                 : 0;
         if (rateLimiter != null) {
-            rateLimiter.acquire(tenantId, modelName, promptTokens);
+            rateLimiter.acquire(normalizedTenantId, userId, modelName, promptTokens);
         }
-        if (quotaChecker != null && StringUtils.hasText(tenantId)) {
-            quotaChecker.checkQuota(tenantId.trim(), modelName, promptTokens);
+        if (quotaActive) {
+            quotaChecker.checkQuota(normalizedTenantId, userId, modelName, promptTokens);
         }
 
-        StreamingResponseHandler<AiMessage> wrappedHandler = (quotaChecker != null && StringUtils.hasText(tenantId))
-                ? new RoutingStreamingQuotaTrackingHandler(handler, quotaChecker, tenantId.trim(), modelName, preprocessed)
+        StreamingResponseHandler<AiMessage> wrappedHandler = quotaActive
+                ? new RoutingStreamingQuotaTrackingHandler(handler, quotaChecker, normalizedTenantId, userId, modelName, preprocessed)
                 : handler;
 
         executor.execute(model, preprocessed, wrappedHandler);
@@ -147,47 +153,72 @@ public class DynamicRoutingStreamingChatLanguageModel implements StreamingChatLa
         private final StreamingResponseHandler<AiMessage> delegate;
         private final AiQuotaChecker quotaChecker;
         private final String tenantId;
+        private final String userId;
         private final String modelName;
         private final List<ChatMessage> messages;
+        private final StringBuilder outputBuffer = new StringBuilder();
+        private final AtomicBoolean settled = new AtomicBoolean(false);
 
         RoutingStreamingQuotaTrackingHandler(StreamingResponseHandler<AiMessage> delegate,
                                             AiQuotaChecker quotaChecker,
                                             String tenantId,
+                                            String userId,
                                             String modelName,
                                             List<ChatMessage> messages) {
             this.delegate = delegate;
             this.quotaChecker = quotaChecker;
             this.tenantId = tenantId;
+            this.userId = userId;
             this.modelName = modelName;
             this.messages = messages;
         }
 
         @Override
         public void onNext(String token) {
+            if (token != null) {
+                outputBuffer.append(token);
+            }
             delegate.onNext(token);
         }
 
         @Override
         public void onComplete(Response<AiMessage> response) {
-            try {
-                int totalTokens;
-                if (response != null && response.tokenUsage() != null && response.tokenUsage().totalTokenCount() != null) {
-                    totalTokens = response.tokenUsage().totalTokenCount();
-                } else {
+            if (settled.compareAndSet(false, true)) {
+                try {
                     String promptText = FallbackTokenEstimator.extractPromptText(messages);
                     String replyText = (response != null && response.content() != null && response.content().text() != null)
-                            ? response.content().text() : "";
-                    totalTokens = FallbackTokenEstimator.estimate(promptText, replyText).totalTokenCount();
+                            ? response.content().text()
+                            : outputBuffer.toString();
+                    TokenUsage fallback = FallbackTokenEstimator.estimate(promptText, replyText);
+                    TokenUsage usage = response != null ? response.tokenUsage() : null;
+                    int inTokens = (usage != null && usage.inputTokenCount() != null) ? usage.inputTokenCount()
+                            : (fallback.inputTokenCount() != null ? fallback.inputTokenCount() : 0);
+                    int outTokens = (usage != null && usage.outputTokenCount() != null) ? usage.outputTokenCount()
+                            : (fallback.outputTokenCount() != null ? fallback.outputTokenCount() : 0);
+                    int totalTokens = (usage != null && usage.totalTokenCount() != null && usage.totalTokenCount() > 0)
+                            ? usage.totalTokenCount()
+                            : (inTokens + outTokens);
+                    quotaChecker.recordUsage(tenantId, userId, modelName, inTokens, outTokens, totalTokens, false);
+                } catch (Throwable t) {
+                    log.warn("流式智能体调用完成后记录配额消耗失败: {}", t.getMessage());
                 }
-                quotaChecker.recordUsage(tenantId, modelName, totalTokens);
-            } catch (Throwable t) {
-                log.warn("流式智能体调用完成后记录配额消耗失败: {}", t.getMessage());
             }
             delegate.onComplete(response);
         }
 
         @Override
         public void onError(Throwable error) {
+            if (settled.compareAndSet(false, true)) {
+                try {
+                    String promptText = FallbackTokenEstimator.extractPromptText(messages);
+                    TokenUsage fallback = FallbackTokenEstimator.estimate(promptText, outputBuffer.toString());
+                    int inTokens = fallback.inputTokenCount() != null ? fallback.inputTokenCount() : 0;
+                    int outTokens = fallback.outputTokenCount() != null ? fallback.outputTokenCount() : 0;
+                    quotaChecker.recordUsage(tenantId, userId, modelName, inTokens, outTokens, inTokens + outTokens, true);
+                } catch (Throwable t) {
+                    log.warn("流式智能体中断后记录配额结算失败: {}", t.getMessage());
+                }
+            }
             delegate.onError(error);
         }
     }

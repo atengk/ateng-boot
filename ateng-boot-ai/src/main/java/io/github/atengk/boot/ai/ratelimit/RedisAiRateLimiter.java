@@ -14,13 +14,8 @@ import java.util.List;
 /**
  * Redis 分布式原子滑动窗口限流器 (Redis Lua Atomic Sliding Window Rate Limiter)
  * <p>
- * 基于 Redis Sorted Set (ZSET) 与原子 Lua 脚本执行双维微观突发限流：
- * <ul>
- *   <li><b>RPS 维度</b>：1 秒 (1000ms) 毫秒级 ZSET 滑动窗口；</li>
- *   <li><b>TPM 维度</b>：1 分钟 (60000ms) 变长 Token 权重 ZSET 滑动窗口；</li>
- *   <li><b>原子强一致</b>：检查与扣减在单次 Redis Lua 调用中原子完成，未达上限前不占用名额；</li>
- *   <li><b>弹性高可用</b>：当 Redis 发生不可用或网络异常时，遵循 SRE 生产规范自动降级平滑放行。</li>
- * </ul>
+ * 支持租户/模型维度与个人用户双层滑动窗口限流（分别由独立 Lua 原子校验），
+ * 并通过 {@link AiRateLimitRuleProvider} 支持动态规则解析；Redis 异常时遵循 SRE 弹性放行策略。
  * </p>
  *
  * @author Ateng
@@ -85,37 +80,82 @@ public class RedisAiRateLimiter implements AiRateLimiter {
 
     private final AtengAiRateLimitProperties properties;
     private final StringRedisTemplate redisTemplate;
+    private final AiRateLimitRuleProvider ruleProvider;
     private final DefaultRedisScript<Long> redisScript;
 
     public RedisAiRateLimiter(AtengAiRateLimitProperties properties, StringRedisTemplate redisTemplate) {
+        this(properties, redisTemplate, null);
+    }
+
+    public RedisAiRateLimiter(
+            AtengAiRateLimitProperties properties,
+            StringRedisTemplate redisTemplate,
+            AiRateLimitRuleProvider ruleProvider) {
         Assert.notNull(redisTemplate, "StringRedisTemplate 不能为空");
         this.properties = properties != null ? properties : new AtengAiRateLimitProperties();
         this.redisTemplate = redisTemplate;
+        this.ruleProvider = ruleProvider != null ? ruleProvider : new DefaultAiRateLimitRuleProvider();
         this.redisScript = new DefaultRedisScript<>(SLIDING_WINDOW_LUA, Long.class);
     }
 
     @Override
     public boolean tryAcquire(String tenantId, String modelName, int estimatedTokens) {
+        return tryAcquire(tenantId, null, modelName, estimatedTokens);
+    }
+
+    @Override
+    public boolean tryAcquire(String tenantId, String userId, String modelName, int estimatedTokens) {
         if (!properties.isEnabled()) {
             return true;
         }
 
-        RateLimitRuleResolver.ResolvedRule rule = RateLimitRuleResolver.resolve(properties, tenantId, modelName);
-        if (!rule.hasLimit()) {
+        String cleanUser = StringUtils.hasText(userId) ? userId.trim() : null;
+        RateLimitRuleResolver.ResolvedRule tenantRule = ruleProvider.resolveTenantRule(properties, tenantId, cleanUser, modelName);
+        RateLimitRuleResolver.ResolvedRule userRule = cleanUser != null
+                ? ruleProvider.resolveUserRule(properties, tenantId, cleanUser, modelName)
+                : new RateLimitRuleResolver.ResolvedRule(0, 0);
+
+        boolean hasTenantLimit = tenantRule != null && tenantRule.hasLimit();
+        boolean hasUserLimit = userRule != null && userRule.hasLimit();
+        if (!hasTenantLimit && !hasUserLimit) {
             return true;
         }
 
         String prefix = properties.getKeyPrefix() != null ? properties.getKeyPrefix() : "ateng:ai:ratelimit:";
         String cleanTenant = StringUtils.hasText(tenantId) ? tenantId.trim() : "global";
         String cleanModel = StringUtils.hasText(modelName) ? modelName.trim() : "default";
-
-        String rpsKey = prefix + "rps:" + cleanTenant + ":" + cleanModel;
-        String tpmKey = prefix + "tpm:" + cleanTenant + ":" + cleanModel;
-
         long now = System.currentTimeMillis();
         int tokenAcquire = Math.max(1, estimatedTokens);
-        String memberId = IdUtil.fastSimpleUUID();
 
+        if (hasUserLimit) {
+            String userRpsKey = prefix + "rps:" + cleanTenant + ":user:" + cleanUser + ":" + cleanModel;
+            String userTpmKey = prefix + "tpm:" + cleanTenant + ":user:" + cleanUser + ":" + cleanModel;
+            if (!executeRedisWindow(userRpsKey, userTpmKey, userRule, now, tokenAcquire,
+                    "user=" + cleanUser + ", tenant=" + cleanTenant + ", model=" + cleanModel)) {
+                return false;
+            }
+        }
+
+        if (hasTenantLimit) {
+            String rpsKey = prefix + "rps:" + cleanTenant + ":" + cleanModel;
+            String tpmKey = prefix + "tpm:" + cleanTenant + ":" + cleanModel;
+            if (!executeRedisWindow(rpsKey, tpmKey, tenantRule, now, tokenAcquire,
+                    "tenant=" + cleanTenant + ", model=" + cleanModel)) {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private boolean executeRedisWindow(
+            String rpsKey,
+            String tpmKey,
+            RateLimitRuleResolver.ResolvedRule rule,
+            long now,
+            int tokenAcquire,
+            String logTarget) {
+        String memberId = IdUtil.fastSimpleUUID();
         try {
             Long result = redisTemplate.execute(
                     redisScript,
@@ -131,8 +171,8 @@ public class RedisAiRateLimiter implements AiRateLimiter {
                 return true;
             }
 
-            log.warn("[AI-RATE-LIMIT-REDIS] 触发分布式微观突发流量限流 [tenant={}, model={}, reason={}]",
-                    cleanTenant, cleanModel, result == 0L ? "RPS 超限" : "TPM 超限");
+            log.warn("[AI-RATE-LIMIT-REDIS] 触发分布式微观突发流量限流 [{}, reason={}]",
+                    logTarget, result == 0L ? "RPS 超限" : "TPM 超限");
             return false;
         } catch (Throwable t) {
             log.warn("[AI-RATE-LIMIT-REDIS] Redis 限流执行遇到异常 ({})，自动弹性降级平滑放行", t.getMessage());

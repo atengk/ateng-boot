@@ -39,7 +39,9 @@ import io.github.atengk.boot.ai.properties.AtengAiProperties;
 import io.github.atengk.boot.ai.properties.ChatMemoryProperties;
 import io.github.atengk.boot.ai.properties.ChatMemoryStoreType;
 import io.github.atengk.boot.ai.properties.ChatMemoryWindowType;
+import io.github.atengk.boot.ai.ratelimit.AiRateLimitRuleProvider;
 import io.github.atengk.boot.ai.ratelimit.AiRateLimiter;
+import io.github.atengk.boot.ai.ratelimit.DefaultAiRateLimitRuleProvider;
 import io.github.atengk.boot.ai.ratelimit.DefaultAiRateLimiter;
 import io.github.atengk.boot.ai.ratelimit.RedisAiRateLimiter;
 import io.github.atengk.boot.ai.registry.AiModelProvider;
@@ -79,8 +81,12 @@ import io.github.atengk.boot.ai.prompt.PromptRegistry;
 import io.github.atengk.boot.ai.prompt.RedisPromptInvalidationBroadcaster;
 import io.github.atengk.boot.ai.properties.AiCacheProperties;
 import io.github.atengk.boot.ai.quota.AiQuotaChecker;
+import io.github.atengk.boot.ai.quota.AiQuotaPolicyResolver;
+import io.github.atengk.boot.ai.quota.AiUsageSettlementListener;
 import io.github.atengk.boot.ai.quota.DefaultAiQuotaChecker;
+import io.github.atengk.boot.ai.quota.DefaultAiQuotaPolicyResolver;
 import io.github.atengk.boot.ai.quota.RedisAiQuotaChecker;
+import java.time.Clock;
 import io.github.atengk.boot.ai.tenant.AiTenantModelResolver;
 import io.github.atengk.boot.ai.tenant.DefaultAiTenantModelResolver;
 import io.micrometer.core.instrument.MeterRegistry;
@@ -328,6 +334,30 @@ public class AtengAiAutoConfiguration {
     }
 
     /**
+     * 自动装配动态 AI 配额策略解析器默认实现
+     *
+     * @param properties AI 根配置属性
+     * @return AiQuotaPolicyResolver 实例
+     */
+    @Bean
+    @ConditionalOnMissingBean
+    public AiQuotaPolicyResolver aiQuotaPolicyResolver(AtengAiProperties properties) {
+        return new DefaultAiQuotaPolicyResolver(properties.getQuota());
+    }
+
+    /**
+     * 自动装配动态 AI 限流规则提供者默认实现
+     *
+     * @param properties AI 根配置属性
+     * @return AiRateLimitRuleProvider 实例
+     */
+    @Bean
+    @ConditionalOnMissingBean
+    public AiRateLimitRuleProvider aiRateLimitRuleProvider() {
+        return new DefaultAiRateLimitRuleProvider();
+    }
+
+    /**
      * Redis 分布式配额风控自动装配配置类（当 StringRedisTemplate 在类路径存在时生效）
      */
     @Configuration(proxyBeanMethods = false)
@@ -337,24 +367,45 @@ public class AtengAiAutoConfiguration {
         @Bean
         @ConditionalOnMissingBean(AiQuotaChecker.class)
         public AiQuotaChecker redisAiQuotaChecker(AtengAiProperties properties,
-                                                  ObjectProvider<StringRedisTemplate> redisTemplateProvider) {
+                                                  ObjectProvider<StringRedisTemplate> redisTemplateProvider,
+                                                  ObjectProvider<AiQuotaPolicyResolver> policyResolverProvider,
+                                                  ObjectProvider<AiUsageSettlementListener> settlementListenersProvider,
+                                                  ObjectProvider<TaskExecutor> taskExecutorProvider) {
+            AiQuotaPolicyResolver policyResolver = policyResolverProvider.getIfAvailable();
+            List<AiUsageSettlementListener> settlementListeners = settlementListenersProvider.orderedStream().toList();
+            TaskExecutor taskExecutor = taskExecutorProvider.orderedStream().findFirst().orElse(null);
             StringRedisTemplate redisTemplate = redisTemplateProvider.getIfAvailable();
             if (redisTemplate != null) {
-                return new RedisAiQuotaChecker(properties.getQuota(), redisTemplate);
+                return new RedisAiQuotaChecker(
+                        properties.getQuota(),
+                        redisTemplate,
+                        Clock.systemDefaultZone(),
+                        policyResolver,
+                        settlementListeners,
+                        taskExecutor
+                );
             }
-            return new DefaultAiQuotaChecker(properties.getQuota());
+            return new DefaultAiQuotaChecker(
+                    properties.getQuota(),
+                    Clock.systemDefaultZone(),
+                    policyResolver,
+                    settlementListeners,
+                    taskExecutor
+            );
         }
 
         @Bean
         @ConditionalOnMissingBean(AiRateLimiter.class)
         @ConditionalOnProperty(prefix = "ateng.boot.ai.rate-limit", name = "enabled", havingValue = "true", matchIfMissing = true)
         public AiRateLimiter redisAiRateLimiter(AtengAiProperties properties,
-                                                ObjectProvider<StringRedisTemplate> redisTemplateProvider) {
+                                                ObjectProvider<StringRedisTemplate> redisTemplateProvider,
+                                                ObjectProvider<AiRateLimitRuleProvider> ruleProvider) {
+            AiRateLimitRuleProvider provider = ruleProvider.getIfAvailable();
             StringRedisTemplate redisTemplate = redisTemplateProvider.getIfAvailable();
             if (redisTemplate != null) {
-                return new RedisAiRateLimiter(properties.getRateLimit(), redisTemplate);
+                return new RedisAiRateLimiter(properties.getRateLimit(), redisTemplate, provider);
             }
-            return new DefaultAiRateLimiter(properties.getRateLimit());
+            return new DefaultAiRateLimiter(properties.getRateLimit(), provider);
         }
     }
 
@@ -367,15 +418,28 @@ public class AtengAiAutoConfiguration {
 
         @Bean
         @ConditionalOnMissingBean(AiQuotaChecker.class)
-        public AiQuotaChecker inMemoryAiQuotaChecker(AtengAiProperties properties) {
-            return new DefaultAiQuotaChecker(properties.getQuota());
+        public AiQuotaChecker inMemoryAiQuotaChecker(AtengAiProperties properties,
+                                                     ObjectProvider<AiQuotaPolicyResolver> policyResolverProvider,
+                                                     ObjectProvider<AiUsageSettlementListener> settlementListenersProvider,
+                                                     ObjectProvider<TaskExecutor> taskExecutorProvider) {
+            AiQuotaPolicyResolver policyResolver = policyResolverProvider.getIfAvailable();
+            List<AiUsageSettlementListener> settlementListeners = settlementListenersProvider.orderedStream().toList();
+            TaskExecutor taskExecutor = taskExecutorProvider.orderedStream().findFirst().orElse(null);
+            return new DefaultAiQuotaChecker(
+                    properties.getQuota(),
+                    Clock.systemDefaultZone(),
+                    policyResolver,
+                    settlementListeners,
+                    taskExecutor
+            );
         }
 
         @Bean
         @ConditionalOnMissingBean(AiRateLimiter.class)
         @ConditionalOnProperty(prefix = "ateng.boot.ai.rate-limit", name = "enabled", havingValue = "true", matchIfMissing = true)
-        public AiRateLimiter inMemoryAiRateLimiter(AtengAiProperties properties) {
-            return new DefaultAiRateLimiter(properties.getRateLimit());
+        public AiRateLimiter inMemoryAiRateLimiter(AtengAiProperties properties,
+                                                   ObjectProvider<AiRateLimitRuleProvider> ruleProvider) {
+            return new DefaultAiRateLimiter(properties.getRateLimit(), ruleProvider.getIfAvailable());
         }
     }
 

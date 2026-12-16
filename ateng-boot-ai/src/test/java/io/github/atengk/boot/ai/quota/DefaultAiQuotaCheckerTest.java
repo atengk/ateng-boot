@@ -16,7 +16,12 @@ import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.ZoneId;
+import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatCode;
@@ -276,6 +281,127 @@ class DefaultAiQuotaCheckerTest {
 
         // 验证即使计数值非 1，也正确触发了 expire 补偿
         verify(redisTemplate, Mockito.atLeastOnce()).expire(anyString(), any(Duration.class));
+    }
+
+    @Test
+    @DisplayName("模型配额默认隔离 (isolateByModel=true) 与合并模式 (isolateByModel=false) 语义校验")
+    void testModelIsolationToggleAndModelLimits() {
+        properties.setDailyRequestLimit(100);
+        properties.setModelRequestLimits(Map.of("gpt-4o", 1L));
+        properties.setIsolateByModel(true);
+
+        DefaultAiQuotaChecker isolatedChecker = new DefaultAiQuotaChecker(properties);
+        isolatedChecker.recordUsage("tenant-m", "user-1", "gpt-4o", 10, 10, 20, false);
+
+        // gpt-4o 达到模型上限 1 后拦截，但 qwen-plus 依然正常放行
+        assertThatThrownBy(() -> isolatedChecker.checkQuota("tenant-m", "user-1", "gpt-4o", 5))
+                .isInstanceOf(AiException.class)
+                .hasFieldOrPropertyWithValue("code", AiResultCode.AI_QUOTA_EXCEEDED.getCode());
+        assertThatCode(() -> isolatedChecker.checkQuota("tenant-m", "user-1", "qwen-plus", 5))
+                .doesNotThrowAnyException();
+
+        // isolateByModel=false 时退回租户全局总桶共享计数（不再单独统计模型桶）
+        AtengAiQuotaProperties sharedProps = new AtengAiQuotaProperties();
+        sharedProps.setDailyRequestLimit(1);
+        sharedProps.setModelRequestLimits(Map.of("gpt-4o", 1L));
+        sharedProps.setIsolateByModel(false);
+        DefaultAiQuotaChecker sharedChecker = new DefaultAiQuotaChecker(sharedProps);
+        sharedChecker.recordUsage("tenant-shared", "user-1", "gpt-4o", 5, 5, 10, false);
+        assertThatThrownBy(() -> sharedChecker.checkQuota("tenant-shared", "user-1", "qwen-plus", 5))
+                .isInstanceOf(AiException.class)
+                .hasFieldOrPropertyWithValue("code", AiResultCode.AI_QUOTA_EXCEEDED.getCode());
+    }
+
+    @Test
+    @DisplayName("租户 + 用户 + 月度窗口三层配额拦截与 Redis 35 天 TTL 验证")
+    void testUserAndMonthlyWindowQuotaWithRedisTtl() {
+        AtengAiQuotaProperties quotaProps = new AtengAiQuotaProperties();
+        quotaProps.setDailyRequestLimit(100);
+        quotaProps.setUserDailyRequestLimit(1);
+        quotaProps.setMonthlyTokenLimit(500);
+
+        MutableClock fixedClock = new MutableClock(Instant.parse("2026-11-10T08:00:00Z"), ZoneId.of("UTC"));
+        DefaultAiQuotaChecker checker = new DefaultAiQuotaChecker(quotaProps, fixedClock);
+
+        // user-1 用完单日个人配额 (1 次) 被拦截，同租户 user-2 仍可放行
+        checker.recordUsage("tenant-u", "user-1", "qwen-plus", 100, 100, 200, false);
+        assertThatThrownBy(() -> checker.checkQuota("tenant-u", "user-1", "qwen-plus", 10))
+                .isInstanceOf(AiException.class)
+                .hasMessageContaining("用户")
+                .hasFieldOrPropertyWithValue("code", AiResultCode.AI_QUOTA_EXCEEDED.getCode());
+        assertThatCode(() -> checker.checkQuota("tenant-u", "user-2", "qwen-plus", 10))
+                .doesNotThrowAnyException();
+
+        // user-2 再次消耗 350 tokens 将超过租户月度上限 (200 + 350 > 500)
+        assertThatThrownBy(() -> checker.checkQuota("tenant-u", "user-2", "qwen-plus", 350))
+                .isInstanceOf(AiException.class)
+                .hasMessageContaining("本月")
+                .hasFieldOrPropertyWithValue("code", AiResultCode.AI_QUOTA_EXCEEDED.getCode());
+
+        // Redis 模式下校验模型键包含 modelName 且月度键挂载 35 天 TTL
+        StringRedisTemplate redisTemplate = Mockito.mock(StringRedisTemplate.class);
+        ValueOperations<String, String> ops = Mockito.mock(ValueOperations.class);
+        when(redisTemplate.opsForValue()).thenReturn(ops);
+        when(ops.increment(anyString(), anyLong())).thenReturn(1L);
+
+        RedisAiQuotaChecker redisChecker = new RedisAiQuotaChecker(quotaProps, redisTemplate, fixedClock, null, null, null);
+        redisChecker.recordUsage("tenant-r", "user-r", "gpt-4o", 10, 20, 30, false);
+
+        verify(ops).increment(Mockito.argThat((String k) -> k.contains(":model:gpt-4o:") && k.endsWith(":tokens")), eq(30L));
+        verify(redisTemplate, Mockito.atLeastOnce()).expire(
+                Mockito.argThat((String k) -> k.contains("2026-11")), eq(Duration.ofDays(35)));
+    }
+
+    @Test
+    @DisplayName("动态策略 SPI (AiQuotaPolicyResolver) 覆盖与异步结算监听器故障隔离验证")
+    void testDynamicPolicyResolverAndAsyncSettlementListeners() throws InterruptedException {
+        AtengAiQuotaProperties quotaProps = new AtengAiQuotaProperties();
+        quotaProps.setDailyRequestLimit(100);
+
+        AiQuotaPolicyResolver resolver = (tenantId, userId, modelName) -> AiQuotaPolicy.builder()
+                .tenantDailyRequests(1L)
+                .build();
+
+        CountDownLatch latch = new CountDownLatch(1);
+        List<AiUsageSettlementEvent> receivedEvents = new CopyOnWriteArrayList<>();
+        AtomicInteger failingCalls = new AtomicInteger(0);
+
+        AiUsageSettlementListener brokenListener = event -> {
+            failingCalls.incrementAndGet();
+            throw new IllegalStateException("下游计费库短暂不可用");
+        };
+        AiUsageSettlementListener healthyListener = event -> {
+            receivedEvents.add(event);
+            latch.countDown();
+        };
+
+        DefaultAiQuotaChecker checker = new DefaultAiQuotaChecker(
+                quotaProps,
+                Clock.systemDefaultZone(),
+                resolver,
+                List.of(brokenListener, healthyListener),
+                Runnable::run
+        );
+
+        checker.recordUsage("tenant-dyn", "user-dyn", "qwen-max", 12, 8, 20, true);
+
+        // 动态策略覆盖静态配置：仅 1 次即耗尽
+        assertThatThrownBy(() -> checker.checkQuota("tenant-dyn", "user-dyn", "qwen-max", 5))
+                .isInstanceOf(AiException.class)
+                .hasFieldOrPropertyWithValue("code", AiResultCode.AI_QUOTA_EXCEEDED.getCode());
+
+        // 验证异步结算监听器故障隔离与事件字段完整性
+        assertThat(latch.await(2, TimeUnit.SECONDS)).isTrue();
+        assertThat(failingCalls.get()).isEqualTo(1);
+        assertThat(receivedEvents).hasSize(1);
+        AiUsageSettlementEvent evt = receivedEvents.get(0);
+        assertThat(evt.tenantId()).isEqualTo("tenant-dyn");
+        assertThat(evt.userId()).isEqualTo("user-dyn");
+        assertThat(evt.modelName()).isEqualTo("qwen-max");
+        assertThat(evt.promptTokens()).isEqualTo(12);
+        assertThat(evt.completionTokens()).isEqualTo(8);
+        assertThat(evt.totalTokens()).isEqualTo(20);
+        assertThat(evt.cancelled()).isTrue();
     }
 
     static class MutableClock extends Clock {

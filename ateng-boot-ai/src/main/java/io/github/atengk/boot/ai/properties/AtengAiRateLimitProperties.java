@@ -31,6 +31,16 @@ public class AtengAiRateLimitProperties {
     private long defaultTpm = 0;
 
     /**
+     * 全局默认单用户每秒请求数上限 (User RPS)，<= 0 表示不限制
+     */
+    private double defaultUserRps = 0;
+
+    /**
+     * 全局默认单用户每分钟 Token 消耗数上限 (User TPM)，<= 0 表示不限制
+     */
+    private long defaultUserTpm = 0;
+
+    /**
      * 分布式 Redis 限流键前缀
      */
     private String keyPrefix = "ateng:ai:ratelimit:";
@@ -44,6 +54,32 @@ public class AtengAiRateLimitProperties {
      * 针对特定租户的限流配置拓扑 (key 为 tenantId)
      */
     private Map<String, TenantRateLimit> tenants = new LinkedHashMap<>();
+
+    /**
+     * 针对特定用户的个人限流配置拓扑 (key 为 userId)
+     */
+    private Map<String, UserRateLimit> users = new LinkedHashMap<>();
+
+    /**
+     * 单个用户的个人限流阈值定义
+     */
+    @Data
+    public static class UserRateLimit {
+        /**
+         * 用户专属每秒请求数上限 (RPS)，<= 0 表示不限制
+         */
+        private double rps = 0;
+
+        /**
+         * 用户专属每分钟 Token 上限 (TPM)，<= 0 表示不限制
+         */
+        private long tpm = 0;
+
+        /**
+         * 该用户针对特定模型的细粒度限流覆盖 (key 为 modelName)
+         */
+        private Map<String, ModelRateLimit> models = new LinkedHashMap<>();
+    }
 
     /**
      * 单个模型的限流阈值定义
