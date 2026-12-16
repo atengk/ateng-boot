@@ -398,7 +398,7 @@ public class AiTemplate {
      * @return SseEmitter 实例
      */
     public SseEmitter streamByPromptCode(String promptCode, String versionOrLabel, Map<String, ?> variables) {
-        SseEmitter emitter = new SseEmitter(DEFAULT_SSE_TIMEOUT.toMillis());
+        SseEmitter emitter = SseTokenStreamBridge.createEmitter(DEFAULT_SSE_TIMEOUT.toMillis(), properties != null ? properties.getStreaming() : null);
         streamByPromptCode(null, promptCode, versionOrLabel, variables, emitter);
         return emitter;
     }
@@ -733,7 +733,7 @@ public class AiTemplate {
      * @return SseEmitter 实例
      */
     public SseEmitter stream(String prompt) {
-        SseEmitter emitter = new SseEmitter(DEFAULT_SSE_TIMEOUT.toMillis());
+        SseEmitter emitter = SseTokenStreamBridge.createEmitter(DEFAULT_SSE_TIMEOUT.toMillis(), properties != null ? properties.getStreaming() : null);
         stream(prompt, emitter);
         return emitter;
     }
@@ -746,7 +746,7 @@ public class AiTemplate {
      * @return SseEmitter 实例
      */
     public SseEmitter streamWithModel(String modelName, String prompt) {
-        SseEmitter emitter = new SseEmitter(DEFAULT_SSE_TIMEOUT.toMillis());
+        SseEmitter emitter = SseTokenStreamBridge.createEmitter(DEFAULT_SSE_TIMEOUT.toMillis(), properties != null ? properties.getStreaming() : null);
         streamWithModel(modelName, prompt, emitter);
         return emitter;
     }
@@ -1071,7 +1071,7 @@ public class AiTemplate {
      * @return SseEmitter 实例
      */
     public SseEmitter streamWithTools(String prompt, List<Object> tools) {
-        SseEmitter emitter = new SseEmitter(DEFAULT_SSE_TIMEOUT.toMillis());
+        SseEmitter emitter = SseTokenStreamBridge.createEmitter(DEFAULT_SSE_TIMEOUT.toMillis(), properties != null ? properties.getStreaming() : null);
         streamWithTools(prompt, tools, emitter);
         return emitter;
     }
@@ -1085,7 +1085,7 @@ public class AiTemplate {
      * @return SseEmitter 实例
      */
     public SseEmitter streamWithTools(String modelName, String prompt, List<Object> tools) {
-        SseEmitter emitter = new SseEmitter(DEFAULT_SSE_TIMEOUT.toMillis());
+        SseEmitter emitter = SseTokenStreamBridge.createEmitter(DEFAULT_SSE_TIMEOUT.toMillis(), properties != null ? properties.getStreaming() : null);
         streamWithTools(modelName, prompt, tools, emitter);
         return emitter;
     }
@@ -1363,7 +1363,7 @@ public class AiTemplate {
      * @return SseEmitter 实例
      */
     public SseEmitter streamWithCitations(String prompt, List<TextSegment> candidates) {
-        SseEmitter emitter = new SseEmitter(DEFAULT_SSE_TIMEOUT.toMillis());
+        SseEmitter emitter = SseTokenStreamBridge.createEmitter(DEFAULT_SSE_TIMEOUT.toMillis(), properties != null ? properties.getStreaming() : null);
         streamWithCitations(null, prompt, candidates, emitter);
         return emitter;
     }
@@ -1377,7 +1377,7 @@ public class AiTemplate {
      * @return SseEmitter 实例
      */
     public SseEmitter streamWithCitations(String modelName, String prompt, List<TextSegment> candidates) {
-        SseEmitter emitter = new SseEmitter(DEFAULT_SSE_TIMEOUT.toMillis());
+        SseEmitter emitter = SseTokenStreamBridge.createEmitter(DEFAULT_SSE_TIMEOUT.toMillis(), properties != null ? properties.getStreaming() : null);
         streamWithCitations(modelName, prompt, candidates, emitter);
         return emitter;
     }
@@ -1468,7 +1468,7 @@ public class AiTemplate {
      * @return SseEmitter 实例
      */
     public SseEmitter streamWithCitations(String modelName, String prompt, ContentRetriever retriever) {
-        SseEmitter emitter = new SseEmitter(DEFAULT_SSE_TIMEOUT.toMillis());
+        SseEmitter emitter = SseTokenStreamBridge.createEmitter(DEFAULT_SSE_TIMEOUT.toMillis(), properties != null ? properties.getStreaming() : null);
         streamWithCitations(modelName, prompt, retriever, emitter);
         return emitter;
     }

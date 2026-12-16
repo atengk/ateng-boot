@@ -9,6 +9,7 @@ import io.github.atengk.boot.ai.exception.AiResultCode;
 import io.github.atengk.boot.ai.properties.AiModelConfig;
 import io.github.atengk.boot.ai.sanitizer.NativeJsonSchemaInterceptor;
 import io.github.atengk.boot.ai.streaming.ActiveStreamRegistry;
+import io.github.atengk.boot.ai.streaming.ReasoningContentSseInterceptor;
 import io.github.atengk.boot.ai.streaming.StreamCancellationInterceptor;
 import io.github.atengk.boot.ai.streaming.StreamEventListener;
 import io.github.atengk.boot.ai.streaming.StreamPropagatingExecutorService;
@@ -342,6 +343,7 @@ public final class OpenAiModelFactory {
         }
 
         OpenAiStreamingChatModel model = builder.build();
+        attachReasoningContentInterceptor(model, model.modelName());
         if (activeStreamRegistry != null) {
             attachStreamCancellation(model, activeStreamRegistry);
         }
@@ -350,6 +352,17 @@ public final class OpenAiModelFactory {
         }
 
         return model;
+    }
+
+    private static void attachReasoningContentInterceptor(Object model, String modelName) {
+        enhanceOkHttpClient(model, modelName, "SSE reasoning_content 思考链兼容适配器", okHttpClient -> {
+            if (okHttpClient.interceptors().stream().anyMatch(ReasoningContentSseInterceptor.class::isInstance)) {
+                return null;
+            }
+            return okHttpClient.newBuilder()
+                    .addInterceptor(new ReasoningContentSseInterceptor())
+                    .build();
+        });
     }
 
     private static void attachNativeJsonSchemaInterceptor(Object model, String modelName) {

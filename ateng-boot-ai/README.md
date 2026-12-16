@@ -17,15 +17,15 @@
 | **流式打字机** | SseEmitter 打字机极简推流 | `AiTemplate` | `ateng.boot.ai.model.*` | `stream(String)` (返回 `SseEmitter`) / `stream(String, SseEmitter)`，自动挂载 180s 生产安全超时 | `AiTemplateTest` / `ChatControllerIntegrationTest` |
 | **指定流式模型** | 指定命名模型流式推流 | `AiTemplate` | `ateng.boot.ai.models.<name>.*` | `streamWithModel(String, String, SseEmitter)`，指定模型并发打字机推流 | `AiTemplateTest` / `ChatControllerIntegrationTest` |
 | **多模态流式** | 图文多模态打字机流式推流 | `AiTemplate` | `ateng.boot.ai.model.*` | `stream(String, List<String>, SseEmitter)` / `streamWithModel(String, String, List<String>, SseEmitter)` | `AiTemplateTest` / `ChatControllerIntegrationTest` |
-| **思考链提炼** | DeepSeek-R1 `<think>` 状态机 | `ReasonerTokenExtractor` | - | `feed(String)` / `finish()` / `hasThinking()`，三状态机精准解耦思考链与正文，最长后缀匹配防断字残片泄露 | `ReasonerTokenExtractorTest` / `ChatControllerIntegrationTest` |
-| **SSE 桥接器** | 双通道流式响应桥接驱动 | `SseTokenStreamBridge` | - | `onNext(String)` / `onComplete(Response)` / `onError(Throwable)` / `withGuardrail(AiGuardrail)` / `onGuardrailReplaced(safeContent, reason)`，`reasoning` 与 `text` 双通道独立推流，`[DONE]` 安全闭合 | `SseTokenStreamBridgeTest` / `ChatControllerIntegrationTest` |
+| **思考链提炼** | `<think>` 与 `delta.reasoning_content` 双模推理分流 | `ReasonerTokenExtractor`<br>`ReasoningContentSseInterceptor` | - | `feed(String)` / `feed(reasoning, content)` / `finish()`，`OpenAiModelFactory` 自动挂载 SSE `reasoning_content` 适配器并与 `<think>` 状态机协同解耦，支持多轮文本重入与断字防泄漏 | `ReasonerTokenExtractorTest`<br>`ReasoningContentSseInterceptorTest` |
+| **SSE 桥接器** | 双通道流式响应桥接与防缓冲控制 | `SseTokenStreamBridge` | `ateng.boot.ai.streaming.anti-buffering-enabled`<br>`ateng.boot.ai.streaming.default-timeout` | `createEmitter(...)` / `toResponseEntity(...)` 默认注入 `X-Accel-Buffering: no` 防反代缓冲；`onNext` / `onReasoning` / `onComplete` / `onError` / `withGuardrail` / `withOnCancel`，`reasoning` 与 `text` 独立推流并安全闭合 `[DONE]` | `SseTokenStreamBridgeTest`<br>`ChatControllerIntegrationTest` |
 | **流式取消熔断** | OkHttp 物理连接级流式取消 | `ActiveStreamRegistry`<br>`StreamCancellationInterceptor` | - | `register(id, call)` / `cancel(id)` / `getActiveCount()`，客户端断连时触发底层 `call.cancel()` 物理切断连接终止云端计费 | `ActiveStreamRegistryTest` / `ChatControllerIntegrationTest` |
 | **模型注册表** | 多模型纳管、懒加载、有界淘汰与回收 | `AiModelRegistry`<br>`AiModelProvider`<br>`OpenAiModelFactory` | `ateng.boot.ai.models.*`<br>`ateng.boot.ai.registry.max-size`<br>`ateng.boot.ai.registry.ttl` | `register`/`registerStatic`/`getChatModel`/`unregister`/`evictExpired`/`closeModel`，支持并发防穿透懒加载、豁免静态模型淘汰与 `OkHttpClient` 优雅关闭 | `AiModelRegistryTest`<br>`OpenAiModelFactoryTest` |
 | **动态切源** | 线程级模型动态切源持有者 | `AiContextHolder` | - | `AiContextHolder.useModel(String)` (AutoCloseable 作用域) / `setModelName(String)` / `clear()`，ThreadLocal 无状态安全还原 | `AiContextHolderTest` / `AiTemplateTest` |
 | **退避重试** | 429 限流与超时指数退避重试 | `AiTemplate`<br>`AiExceptionTranslator` | `ateng.boot.ai.model.max-retries` | 接入 Core 模块 `RetryUtil`，遇 429 / 连接超时自动执行带 Jitter 的指数退避重试，401/403 快速失败 | `AiExceptionTranslatorTest` / `AiTemplateTest` |
 | **因果异常体系** | 业务异常转译与强类型错误码 | `AiException`<br>`AiResultCode` | - | 底层驱动网络与 HTTP 异常统一转译为 `AiException`，100% 保留原始 cause 因果链，严禁 Log-and-Throw 双重污染 | `AiExceptionTranslatorTest` |
 | **全链路透传** | 四维上下文快照异步透传 | `SseTokenStreamBridge`<br>`AsyncContext` | - | 流式推流回调在 OkHttp 工作线程中完整还原调用方的 MDC `traceId` 与 `UserContext`，执行完毕严格恢复 | `SseTokenStreamBridgeTest` |
-| **声明式智能体** | `@AiAgent` 接口动态代理装配 | `@AiAgent`<br>`AiAgentFactoryBean` | `ateng.boot.ai.model.*` | 声明式接口结合 `@SystemMessage`/`@UserMessage`/`@V`，自动装配底层多模型动态路由代理与 `DynamicRoutingStreamingChatLanguageModel` 流式响应 | `AiAgentFactoryBeanTest` / `AgentControllerIntegrationTest` |
+| **声明式智能体** | `@AiAgent` 接口与流式动态路由治理闭环 | `@AiAgent`<br>`AiAgentFactoryBean`<br>`DynamicRoutingStreamingChatLanguageModel` | `ateng.boot.ai.model.*` | 声明式接口结合 `@SystemMessage`/`@UserMessage`/`@V`，流式动态路由与同步链路对等接入前置/后置流式护栏、双级语义缓存短路、三层配额守卫及断流 `cancelled=true` 保底结算 | `AiAgentFactoryBeanTest`<br>`DynamicRoutingStreamingChatLanguageModelTest` |
 | **智能体流式推流** | `TokenStream` 打字机推流与工具协同 | `TokenStream`<br>`SseTokenStreamBridge` | `ateng.boot.ai.model.*` | `@AiAgent` 接口原生支持声明返回 `TokenStream`，配合 `SseTokenStreamBridge.pipe(...)` 一键无缝桥接至 Spring `SseEmitter` | `AiAgentFactoryBeanTest` / `AgentControllerIntegrationTest` |
 | **智能体包扫描** | 主程序自动探测与包扫描 | `@AiAgentScan`<br>`AiAgentRegistrar` | - | 依托 `AutoConfigurationPackages` 零配置自动扫描主程序包，或通过 `@AiAgentScan(basePackages = ...)` 显式指定路径 | `AiAgentRegistrarTest` / `AgentControllerIntegrationTest` |
 | **受管工具沙箱** | 局部受管工具执行与耗时自省 | `ToolExecutionSandbox`<br>`SandboxedToolExecutor` | - | `@AiAgent(tools = {OrderTools.class})`，解析 `@Tool`/`@P` 注解，DEBUG 入参/INFO 耗时统计，受管绑定 MDC `traceId` | `ToolExecutionSandboxTest` / `AgentControllerIntegrationTest` |
@@ -757,10 +757,12 @@ public class InvoiceAnalysisService {
 
 ## 5. DeepSeek-R1 思考链提炼与 SSE 双通道打字机流式推流
 
-### 5.1 ReasonerTokenExtractor 三状态机与断字缓冲防泄露
+### 5.1 ReasonerTokenExtractor 三状态机、`delta.reasoning_content` 兼容与断字缓冲防泄露
 
-#### 状态机工作原理
-深度推理模型（如 DeepSeek-R1）在输出时会将推理过程包装于 `<think> ... </think>` 标签内。在大模型流式逐字输出时，标签可能在网络分片中被截断：
+#### 状态机与协议适配工作原理
+深度推理模型在流式输出时常见两类思考协议：① 在正文中以 `<think> ... </think>` 包裹（如 DeepSeek-R1 本地/部分网关）；② 通过独立 JSON 字段 `choices[0].delta.reasoning_content` 输出（如 DeepSeek Reasoner、阿里百炼 Qwen-QwQ）。
+- **协议层透明适配 (`ReasoningContentSseInterceptor`)**：`OpenAiModelFactory` 构建流式模型时自动挂载 `ReasoningContentSseInterceptor`，将独立 `delta.reasoning_content` 增量实时包裹转换为 `<think>...</think>` 分片（不含该字段的常规流式请求零解析直通），防止上层 LangChain4j 协议栈静默丢弃推理文本；
+- **状态机分流 (`ReasonerTokenExtractor`)**：支持 `feed(chunk)` 与 `feed(reasoningContent, content)` 协同调度，同时具备文本态二次重入 `<think>` 能力，并在标签跨 Chunk 切割时自动缓冲不泄露：
 
 ```
 分片 1: "<th"          --> 疑似开始标签前缀，状态机暂存缓冲区，不向客户端发送
@@ -771,13 +773,13 @@ public class InvoiceAnalysisService {
 
 ```java
 ReasonerTokenExtractor extractor = new ReasonerTokenExtractor();
-List<StreamToken> tokens = extractor.feed(chunk);
+List<StreamToken> tokens = extractor.feed(reasoningDelta, contentDelta);
 // tokens 自动解耦为 StreamToken(REASONING, "...") 与 StreamToken(TEXT, "...")
 ```
 
 ---
 
-### 5.2 SseTokenStreamBridge 双通道推流与 Web 控制器集成
+### 5.2 SseTokenStreamBridge 双通道推流、防代理缓冲与 Web 控制器集成
 
 #### 实战业务 Java 示例
 ```java
@@ -789,13 +791,13 @@ public class AiChatController {
     private final AiTemplate aiTemplate;
 
     /**
-     * 双通道打字机流式推流接口
+     * 双通道打字机流式推流接口（默认自动注入 X-Accel-Buffering: no 防止 Nginx/Ingress 反向代理缓冲）
      * 客户端接收：event: reasoning（思考中）、event: text（最终答复）、event: done（结束标记）
      */
     @GetMapping(value = "/stream", produces = MediaType.TEXT_EVENT_STREAM_VALUE + ";charset=UTF-8")
     public SseEmitter streamChat(@RequestParam("prompt") String prompt,
                                  @RequestParam(value = "model", required = false) String model) {
-        SseEmitter emitter = new SseEmitter(180_000L); // 3 分钟超时守护
+        SseEmitter emitter = SseTokenStreamBridge.createEmitter(180_000L); // 3 分钟超时守护 + 防反代缓冲响应头
         if (StringUtils.hasText(model)) {
             aiTemplate.streamWithModel(model, prompt, emitter);
         } else {
@@ -805,6 +807,7 @@ public class AiChatController {
     }
 }
 ```
+> 若业务端使用自定义 `ResponseEntity<SseEmitter>`，可直接调用 `SseTokenStreamBridge.toResponseEntity(emitter)` 或 `SseTokenStreamBridge.applyAntiBufferingHeaders(headers, streamingProps)` 按 `ateng.boot.ai.streaming.anti-buffering-enabled` 开关按需注入 `X-Accel-Buffering: no` 与 `Cache-Control: no-cache, no-transform`。
 
 #### 前端消费示例
 ```javascript
@@ -3777,6 +3780,19 @@ ateng:
           lock-ttl: 30s
           # 检查点持久化保留时长与淘汰 TTL (默认 7d)
           checkpoint-ttl: 7d
+
+      # 流式 SSE 响应防缓冲与超时配置
+      streaming:
+        # 是否自动为 SSE 响应注入防反向代理缓冲头 (默认 true)
+        anti-buffering-enabled: true
+        # 防缓冲响应头名称 (默认 X-Accel-Buffering)
+        anti-buffering-header: "X-Accel-Buffering"
+        # 防缓冲响应头取值 (默认 no)
+        anti-buffering-value: "no"
+        # 是否同步注入 Cache-Control: no-cache, no-transform (默认 true)
+        disable-proxy-cache: true
+        # 默认 SseEmitter 连接超时时长 (默认 5m)
+        default-timeout: 5m
 
       # 内容安全双向护栏配置 (AiGuardrail)
       guardrail:

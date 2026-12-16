@@ -154,4 +154,27 @@ class ReasonerTokenExtractorTest {
         assertThat(tokens2).isEmpty();
         assertThat(extractor.finish()).isEmpty();
     }
+
+    @Test
+    @DisplayName("结构化 delta.reasoning_content 与 <think> 标签混排流式解析均路由至 REASONING 通道")
+    void testStructuredReasoningAndThinkTagsMixedStream() {
+        ReasonerTokenExtractor extractor = new ReasonerTokenExtractor();
+
+        List<StreamToken> step1 = extractor.feed("先执行协议层思考，", null);
+        List<StreamToken> step2 = extractor.feed(null, "<think>再补充标签思考</think>最终回答文本");
+        List<StreamToken> step3 = extractor.feed("后续补充思考", "<think>多轮再思考</think>补充答复");
+
+        assertThat(extractor.hasThinking()).isTrue();
+        assertThat(step1).containsExactly(StreamToken.reasoning("先执行协议层思考，"));
+        assertThat(step2).containsExactly(
+                StreamToken.reasoning("再补充标签思考"),
+                StreamToken.text("最终回答文本")
+        );
+        assertThat(step3).containsExactly(
+                StreamToken.reasoning("后续补充思考"),
+                StreamToken.reasoning("多轮再思考"),
+                StreamToken.text("补充答复")
+        );
+        assertThat(extractor.finish()).isEmpty();
+    }
 }

@@ -113,6 +113,12 @@ public class AtengAiProperties {
     private AiRegistryProperties registry = new AiRegistryProperties();
 
     /**
+     * 流式 SSE 响应防缓冲与超时治理配置
+     */
+    @NestedConfigurationProperty
+    private AtengAiStreamingProperties streaming = new AtengAiStreamingProperties();
+
+    /**
      * 获取不可变多租户模型绑定映射
      *
      * @return 只读多租户模型映射 Map

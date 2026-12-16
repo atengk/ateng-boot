@@ -42,6 +42,11 @@
 - **双层限流与四维用户上下文透传**：`AiTemplate`、`EmbeddingTemplate`、`DynamicRoutingChatLanguageModel` 与 `DynamicRoutingStreamingChatLanguageModel` 统一抽取并透传 `UserContextHolder.getUserId()`，触发用户级与租户级联合滑动窗口限流（Redis 单 Lua 原生双键判定）。
 - **动态策略与异步结算 SPI**：新增 `AiQuotaPolicyResolver` 与 `AiRateLimitRuleProvider` 支持运行时动态规则覆盖；新增 `AiUsageSettlementListener` / `AiUsageSettlementEvent`，依托 Core 受管线程池与 `AsyncContext.wrap` 异步广播消费结算事件，并在 `SseTokenStreamBridge` / 流式异常中断时通过 `FallbackTokenEstimator` 按已产出分片完成 `cancelled=true` 保底结算。
 
+### 2.6 流式动态路由对等治理、`delta.reasoning_content` 兼容与 SSE 防缓冲（#1268 增量修订）
+- **流式动态路由对等闭环 (`DynamicRoutingStreamingChatLanguageModel`)**：补齐 `preGuardrail`、`semanticCache`（命中模拟流式吐出、未命中正常完结后异步条件回写）与实时流式后置护栏（`StreamingGuardrailSession`，命中 `BLOCK`/`REPLACE` 触发 `ActiveStreamRegistry` 物理断流并禁止污染缓存，同时结算已输出半程 Token 为 `cancelled=true`）。
+- **`delta.reasoning_content` 透明适配**：新增 `ReasoningContentSseInterceptor` 挂载于 `OpenAiModelFactory` 流式客户端，自动将 `choices[*].delta.reasoning_content` 转换为标准 `<think>...</think>` 分片，配合 `ReasonerTokenExtractor#feed(reasoning, content)`（支持文本态二次重入 `<think>`）与 `SseTokenStreamBridge#onReasoning` 无损下发 `event: reasoning`。
+- **SSE 反向代理防缓冲控制**：新增 `AtengAiStreamingProperties`（`ateng.boot.ai.streaming.anti-buffering-enabled=true` 默认生效），通过 `SseTokenStreamBridge.createEmitter(...)`（覆写 `SseEmitter#extendResponse`）、`toResponseEntity(...)` 与 `applyAntiBufferingHeaders(...)` 默认注入 `X-Accel-Buffering: no` 与 `Cache-Control: no-cache, no-transform`。
+
 ---
 
 ## 3. 后果与权衡 (Consequences & Trade-offs)

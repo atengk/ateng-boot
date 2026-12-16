@@ -176,7 +176,9 @@ public class AiAgentFactoryBean<T> implements FactoryBean<T>, ApplicationContext
 
             if (hasStreaming || hasRegisteredStreamingModel) {
                 DynamicRoutingStreamingChatLanguageModel streamingRoutingModel =
-                        new DynamicRoutingStreamingChatLanguageModel(registry, model, tenantModelResolver, quotaChecker, rateLimiter);
+                        new DynamicRoutingStreamingChatLanguageModel(
+                                registry, model, tenantModelResolver, quotaChecker, rateLimiter,
+                                semanticCache, aiProperties, null, resolveGuardrail(), resolveActiveStreamRegistry());
                 builder.streamingChatLanguageModel(streamingRoutingModel);
             }
 
