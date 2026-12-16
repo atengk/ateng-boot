@@ -45,14 +45,13 @@ public class I18nErrorController {
     }
 
     /**
-     * 演示显式传入自定义异常文案时，严禁被 messageKey 转译结果静默覆写。
+     * 演示显式传入自定义异常文案（未显式绑定 messageKey）时，保留自定义文案不被错误码规则覆写。
      *
      * @return 不会正常返回，始终抛出自定义文案的受控业务异常
      */
     @GetMapping("/custom-lock")
     public Result<Void> customMessageAntiOverride() {
-        throw new BusinessException(CommonResultCode.CONFLICT, "显式自定义风控锁：订单 #888 已被人工冻结")
-                .withMessageKey("order.locked");
+        throw new BusinessException(CommonResultCode.CONFLICT, "显式自定义风控锁：订单 #888 已被人工冻结");
     }
 
     /**

@@ -152,6 +152,28 @@ class I18nRedisL2AndBroadcasterTest {
         });
 
         RedisConnectionFactory connectionFactory = mock(RedisConnectionFactory.class);
+        org.springframework.data.redis.connection.RedisConnection mockConnection =
+                mock(org.springframework.data.redis.connection.RedisConnection.class);
+        org.springframework.data.redis.connection.Subscription mockSubscription =
+                mock(org.springframework.data.redis.connection.Subscription.class);
+        when(connectionFactory.getConnection()).thenReturn(mockConnection);
+        when(mockConnection.getSubscription()).thenReturn(mockSubscription);
+        org.mockito.Mockito.doAnswer(inv -> {
+            Object listener = inv.getArgument(0);
+            if (listener instanceof org.springframework.data.redis.connection.SubscriptionListener subListener) {
+                for (int i = 1; i < inv.getArguments().length; i++) {
+                    Object arg = inv.getArgument(i);
+                    if (arg instanceof byte[] channel) {
+                        subListener.onChannelSubscribed(channel, 1L);
+                    } else if (arg instanceof byte[][] channels) {
+                        for (byte[] channel : channels) {
+                            subListener.onChannelSubscribed(channel, 1L);
+                        }
+                    }
+                }
+            }
+            return null;
+        }).when(mockConnection).subscribe(any(), any());
         AtomicInteger loaderCalls = new AtomicInteger(0);
         I18nMessageLoader loader = (scope, locale) -> {
             loaderCalls.incrementAndGet();

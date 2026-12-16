@@ -158,6 +158,7 @@ class I18nWebAndIntegrationTest {
 
                     MockMvc mockMvc = MockMvcBuilders.standaloneSetup(new SampleExceptionController())
                             .setControllerAdvice(handler)
+                            .setLocaleResolver(localeResolver)
                             .setMessageConverters(new MappingJackson2HttpMessageConverter())
                             .build();
 
@@ -167,31 +168,36 @@ class I18nWebAndIntegrationTest {
                     LocaleContextHolder.setLocale(localeResolver.resolveLocale(headerProbe));
 
                     // 1. 默认状态码 error.400 翻译
-                    mockMvc.perform(get("/i18n-test/default-code"))
+                    mockMvc.perform(get("/i18n-test/default-code")
+                                    .header(MessageHeaderConstants.ACCEPT_LANGUAGE, "en-US"))
                             .andExpect(status().isOk())
                             .andExpect(jsonPath("$.code").value(400))
                             .andExpect(jsonPath("$.msg").value("Bad Request"));
 
                     // 2. i18n:{key} 前缀带参翻译
-                    mockMvc.perform(get("/i18n-test/i18n-prefix"))
+                    mockMvc.perform(get("/i18n-test/i18n-prefix")
+                                    .header(MessageHeaderConstants.ACCEPT_LANGUAGE, "en-US"))
                             .andExpect(status().isOk())
                             .andExpect(jsonPath("$.code").value(403))
                             .andExpect(jsonPath("$.msg").value("Account Ateng is banned"));
 
                     // 3. {i18n:code:defaultMsg} 复合占位符（命中译文与缺失回退 inline default）
-                    mockMvc.perform(get("/i18n-test/placeholder"))
+                    mockMvc.perform(get("/i18n-test/placeholder")
+                                    .header(MessageHeaderConstants.ACCEPT_LANGUAGE, "en-US"))
                             .andExpect(status().isOk())
                             .andExpect(jsonPath("$.code").value(409))
                             .andExpect(jsonPath("$.msg").value("Failed: Order is locked / 默认补充"));
 
                     // 4. 显式自定义动态拼接文案严禁被覆盖
-                    mockMvc.perform(get("/i18n-test/custom-dynamic"))
+                    mockMvc.perform(get("/i18n-test/custom-dynamic")
+                                    .header(MessageHeaderConstants.ACCEPT_LANGUAGE, "en-US"))
                             .andExpect(status().isOk())
                             .andExpect(jsonPath("$.code").value(403))
                             .andExpect(jsonPath("$.msg").value("余额不足：当前剩余 5 元"));
 
                     // 5. Bean Validation {i18n:code:defaultMsg} 与 i18n: 校验提示翻译
                     mockMvc.perform(post("/i18n-test/validate")
+                                    .header(MessageHeaderConstants.ACCEPT_LANGUAGE, "en-US")
                                     .contentType(MediaType.APPLICATION_JSON)
                                     .content("{}"))
                             .andExpect(status().isOk())

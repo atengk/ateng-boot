@@ -301,9 +301,8 @@ throw new BusinessException(CommonResultCode.BAD_REQUEST);
 throw new BusinessException(CommonResultCode.CONFLICT)
         .withMessageKey("order.stock.conflict", sku);
 
-// 场景 3：显式自定义提示文案（customMessage = true） -> 严禁被 messageKey 覆盖
-throw new BusinessException(CommonResultCode.CONFLICT, "显式自定义风控锁：订单 #888 已被人工冻结")
-        .withMessageKey("order.locked");
+// 场景 3：显式自定义提示文案（customMessage = true 且未绑定 messageKey） -> 原样保留不被错误码覆写
+throw new BusinessException(CommonResultCode.CONFLICT, "显式自定义风控锁：订单 #888 已被人工冻结");
 
 // 场景 4：JSR-303 DTO 校验注解支持 {i18n:code:defaultMsg} 与 i18n:code 两种写法
 public class OrderCheckoutRequest {

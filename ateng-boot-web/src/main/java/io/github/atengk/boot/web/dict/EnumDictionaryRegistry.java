@@ -29,6 +29,7 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -56,6 +57,7 @@ public class EnumDictionaryRegistry implements InitializingBean, BeanClassLoader
 
     private volatile Map<String, List<OptionItem<Object>>> dictMap = Collections.emptyMap();
     private volatile Map<String, Class<?>> aliasToClassMap = Collections.emptyMap();
+    private final Set<Class<?>> manualEnumClasses = new LinkedHashSet<>();
 
     // 多语言选项模型本地化缓存，按 Locale 隔离
     private final Map<Locale, Map<String, List<OptionItem<Object>>>> localizedDictCache = new ConcurrentHashMap<>(8);
@@ -81,8 +83,10 @@ public class EnumDictionaryRegistry implements InitializingBean, BeanClassLoader
 
     @Override
     public void setMessageSource(MessageSource messageSource) {
-        this.messageSource = messageSource;
-        this.localizedDictCache.clear();
+        if (this.messageSource == null && messageSource != null) {
+            this.messageSource = messageSource;
+            this.localizedDictCache.clear();
+        }
     }
 
     @Override
@@ -162,7 +166,7 @@ public class EnumDictionaryRegistry implements InitializingBean, BeanClassLoader
         lock.lock();
         try {
             List<String> scanPackages = properties.getScanPackages();
-            if (scanPackages == null || scanPackages.isEmpty()) {
+            if ((scanPackages == null || scanPackages.isEmpty()) && manualEnumClasses.isEmpty()) {
                 log.info("ateng-boot: 未配置枚举扫描包路径 [ateng.boot.web.enum.scan-packages]，枚举字典注册表保持为空");
                 this.dictMap = Collections.emptyMap();
                 this.aliasToClassMap = Collections.emptyMap();
@@ -178,22 +182,27 @@ public class EnumDictionaryRegistry implements InitializingBean, BeanClassLoader
                     ? properties.getNamingStrategy()
                     : EnumNamingStrategy.LOWER_CAMEL_CASE;
 
-            for (String scanPackage : scanPackages) {
-                if (!StringUtil.hasText(scanPackage)) {
-                    continue;
-                }
-                String trimmedPackage = scanPackage.trim();
-                for (var candidate : scanner.findCandidateComponents(trimmedPackage)) {
-                    if (candidate instanceof AnnotatedBeanDefinition annotatedBeanDefinition) {
-                        AnnotationMetadata metadata = annotatedBeanDefinition.getMetadata();
-                        try {
-                            Class<?> clazz = ClassUtils.forName(metadata.getClassName(), targetClassLoader);
-                            registerEnum(clazz, strategy, tempAliasMap, tempDictMap);
-                        } catch (ClassNotFoundException | LinkageError e) {
-                            log.error("ateng-boot: 加载待注册枚举类失败: {}", metadata.getClassName(), e);
+            if (scanPackages != null) {
+                for (String scanPackage : scanPackages) {
+                    if (!StringUtil.hasText(scanPackage)) {
+                        continue;
+                    }
+                    String trimmedPackage = scanPackage.trim();
+                    for (var candidate : scanner.findCandidateComponents(trimmedPackage)) {
+                        if (candidate instanceof AnnotatedBeanDefinition annotatedBeanDefinition) {
+                            AnnotationMetadata metadata = annotatedBeanDefinition.getMetadata();
+                            try {
+                                Class<?> clazz = ClassUtils.forName(metadata.getClassName(), targetClassLoader);
+                                registerEnum(clazz, strategy, tempAliasMap, tempDictMap);
+                            } catch (ClassNotFoundException | LinkageError e) {
+                                log.error("ateng-boot: 加载待注册枚举类失败: {}", metadata.getClassName(), e);
+                            }
                         }
                     }
                 }
+            }
+            for (Class<?> manualClass : manualEnumClasses) {
+                registerEnum(manualClass, strategy, tempAliasMap, tempDictMap);
             }
 
             this.aliasToClassMap = Collections.unmodifiableMap(tempAliasMap);
@@ -220,6 +229,7 @@ public class EnumDictionaryRegistry implements InitializingBean, BeanClassLoader
                     : EnumNamingStrategy.LOWER_CAMEL_CASE;
             Map<String, Class<?>> tempAliasMap = new LinkedHashMap<>(this.aliasToClassMap);
             Map<String, List<OptionItem<Object>>> tempDictMap = new LinkedHashMap<>(this.dictMap);
+            manualEnumClasses.add(clazz);
             registerEnum(clazz, strategy, tempAliasMap, tempDictMap);
             this.aliasToClassMap = Collections.unmodifiableMap(tempAliasMap);
             this.dictMap = Collections.unmodifiableMap(tempDictMap);

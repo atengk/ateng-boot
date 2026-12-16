@@ -10,6 +10,7 @@ import io.github.atengk.boot.i18n.spi.I18nScopeResolver;
 import io.github.atengk.boot.i18n.spi.NoOpI18nMessageLoader;
 import io.github.atengk.boot.i18n.template.I18nTemplate;
 import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.beans.factory.config.ConfigurableListableBeanFactory;
 import org.springframework.boot.autoconfigure.AutoConfiguration;
 import org.springframework.boot.autoconfigure.AutoConfigureAfter;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnBean;
@@ -33,6 +34,8 @@ import org.springframework.core.env.Environment;
 import org.springframework.util.StringUtils;
 
 import java.time.Duration;
+import java.util.ArrayList;
+import java.util.List;
 
 /**
  * 动态国际化基础设施自动装配类
@@ -59,6 +62,7 @@ import java.time.Duration;
 @Import({
         AtengI18nAutoConfiguration.RedisL2CacheConfiguration.class,
         AtengI18nAutoConfiguration.RedisClusterBroadcasterConfiguration.class,
+        AtengI18nAutoConfiguration.RedisPubSubListenerConfiguration.class,
         AtengI18nAutoConfiguration.WebLocaleResolverConfiguration.class,
         AtengI18nAutoConfiguration.WebErrorMessageResolverConfiguration.class
 })
@@ -90,11 +94,12 @@ public class AtengI18nAutoConfiguration {
     /**
      * 注册主动态分级消息源 {@code messageSource}，并保留静态 {@link ResourceBundleMessageSource} 作为父级兜底
      *
-     * @param messageLoader         动态词条加载器
-     * @param scopeResolver         作用域解析器
-     * @param properties            国际化配置属性
-     * @param environment           Spring 环境对象（用于继承 {@code spring.messages.*} 原生配置）
-     * @param customParentProviders 可选自定义父级静态消息源（若存在非主名静态消息源时可覆盖默认 ResourceBundle）
+     * @param messageLoader        动态词条加载器
+     * @param scopeResolver        作用域解析器
+     * @param properties           国际化配置属性
+     * @param environment          Spring 环境对象（用于继承 {@code spring.messages.*} 原生配置）
+     * @param l2CacheStoreProvider 可选二级共享缓存存储提供者
+     * @param beanFactory          Spring Bean 工厂（用于安全发现除 {@code messageSource} 外的自定义父级静态消息源，避免自引用循环依赖）
      * @return 主 {@link DynamicMessageSource} 实例
      */
     @Bean(name = AbstractApplicationContext.MESSAGE_SOURCE_BEAN_NAME)
@@ -105,14 +110,14 @@ public class AtengI18nAutoConfiguration {
                                                      I18nProperties properties,
                                                      Environment environment,
                                                      ObjectProvider<I18nL2CacheStore> l2CacheStoreProvider,
-                                                     ObjectProvider<MessageSource> customParentProviders) {
+                                                     ConfigurableListableBeanFactory beanFactory) {
         DynamicMessageSource dynamicMessageSource = new DynamicMessageSource(
                 messageLoader,
                 scopeResolver,
                 properties,
                 l2CacheStoreProvider != null ? l2CacheStoreProvider.getIfAvailable() : null
         );
-        MessageSource staticParent = buildStaticParentMessageSource(environment, customParentProviders);
+        MessageSource staticParent = buildStaticParentMessageSource(environment, beanFactory);
         dynamicMessageSource.setParentMessageSource(staticParent);
         return dynamicMessageSource;
     }
@@ -174,7 +179,6 @@ public class AtengI18nAutoConfiguration {
     @ConditionalOnClass(name = "org.springframework.data.redis.core.StringRedisTemplate")
     @ConditionalOnBean(type = "org.springframework.data.redis.core.StringRedisTemplate")
     @ConditionalOnProperty(prefix = "ateng.boot.i18n.cluster", name = "enabled", havingValue = "true", matchIfMissing = true)
-    @Import(RedisPubSubListenerConfiguration.class)
     static class RedisClusterBroadcasterConfiguration {
 
         @Bean
@@ -199,12 +203,13 @@ public class AtengI18nAutoConfiguration {
      */
     @Configuration(proxyBeanMethods = false)
     @ConditionalOnClass(name = {
+            "org.springframework.data.redis.core.StringRedisTemplate",
             "org.springframework.data.redis.connection.RedisConnectionFactory",
             "org.springframework.data.redis.listener.RedisMessageListenerContainer"
     })
     @ConditionalOnBean(type = {
-            "org.springframework.data.redis.connection.RedisConnectionFactory",
-            "io.github.atengk.boot.i18n.broadcaster.RedisI18nInvalidationBroadcaster"
+            "org.springframework.data.redis.core.StringRedisTemplate",
+            "org.springframework.data.redis.connection.RedisConnectionFactory"
     })
     @ConditionalOnProperty(prefix = "ateng.boot.i18n.cluster", name = "enabled", havingValue = "true", matchIfMissing = true)
     static class RedisPubSubListenerConfiguration {
@@ -213,14 +218,18 @@ public class AtengI18nAutoConfiguration {
         @ConditionalOnMissingBean(name = "i18nInvalidationRedisMessageListenerContainer")
         public org.springframework.data.redis.listener.RedisMessageListenerContainer i18nInvalidationRedisMessageListenerContainer(
                 org.springframework.data.redis.connection.RedisConnectionFactory connectionFactory,
-                io.github.atengk.boot.i18n.broadcaster.RedisI18nInvalidationBroadcaster broadcaster) {
+                ObjectProvider<io.github.atengk.boot.i18n.broadcaster.RedisI18nInvalidationBroadcaster> broadcasterProvider) {
             org.springframework.data.redis.listener.RedisMessageListenerContainer container =
                     new org.springframework.data.redis.listener.RedisMessageListenerContainer();
             container.setConnectionFactory(connectionFactory);
-            container.addMessageListener(
-                    broadcaster,
-                    new org.springframework.data.redis.listener.ChannelTopic(broadcaster.getTopic())
-            );
+            io.github.atengk.boot.i18n.broadcaster.RedisI18nInvalidationBroadcaster broadcaster =
+                    broadcasterProvider != null ? broadcasterProvider.getIfAvailable() : null;
+            if (broadcaster != null) {
+                container.addMessageListener(
+                        broadcaster,
+                        new org.springframework.data.redis.listener.ChannelTopic(broadcaster.getTopic())
+                );
+            }
             return container;
         }
     }
@@ -262,10 +271,18 @@ public class AtengI18nAutoConfiguration {
     }
 
     private MessageSource buildStaticParentMessageSource(Environment environment,
-                                                           ObjectProvider<MessageSource> customParentProviders) {
-        MessageSource customParent = customParentProviders != null ? customParentProviders.getIfUnique() : null;
-        if (customParent != null) {
-            return customParent;
+                                                           ConfigurableListableBeanFactory beanFactory) {
+        if (beanFactory != null) {
+            String[] candidateNames = beanFactory.getBeanNamesForType(MessageSource.class, true, false);
+            List<String> externalCandidates = new ArrayList<>();
+            for (String candidateName : candidateNames) {
+                if (!AbstractApplicationContext.MESSAGE_SOURCE_BEAN_NAME.equals(candidateName)) {
+                    externalCandidates.add(candidateName);
+                }
+            }
+            if (externalCandidates.size() == 1) {
+                return beanFactory.getBean(externalCandidates.get(0), MessageSource.class);
+            }
         }
         MessageSourceProperties msgProps = Binder.get(environment)
                 .bind("spring.messages", MessageSourceProperties.class)

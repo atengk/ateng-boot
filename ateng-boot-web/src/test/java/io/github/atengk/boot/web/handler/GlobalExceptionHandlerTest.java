@@ -751,26 +751,26 @@ class GlobalExceptionHandlerTest {
         LocaleContextHolder.setLocale(Locale.US);
 
         // 1. 基于 IResultCode 默认文案的异常按 error.400 翻译
-        i18nMockMvc.perform(get("/test/business-default-code"))
+        i18nMockMvc.perform(get("/test/business-default-code").header("Accept-Language", "en-US"))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.code").value(400))
                 .andExpect(jsonPath("$.msg").value("Bad Request"));
 
         // 2. i18n:{key} 前缀带参翻译
-        i18nMockMvc.perform(get("/test/business-i18n-prefix"))
+        i18nMockMvc.perform(get("/test/business-i18n-prefix").header("Accept-Language", "en-US"))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.code").value(403))
                 .andExpect(jsonPath("$.msg").value("Account Ateng is banned"));
 
         // 3. 显式 withMessageKey(key, args) 翻译
-        i18nMockMvc.perform(get("/test/business-message-key"))
+        i18nMockMvc.perform(get("/test/business-message-key").header("Accept-Language", "en-US"))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.code").value(409))
                 .andExpect(jsonPath("$.msg").value("Insufficient stock for ORD-88"));
 
         // 4. 显式自定义动态文案（isCustomMessage == true 且非 i18n: 前缀）不得触发翻译覆盖
         resolverInvoked.set(false);
-        i18nMockMvc.perform(get("/test/business-exception"))
+        i18nMockMvc.perform(get("/test/business-exception").header("Accept-Language", "en-US"))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.code").value(403))
                 .andExpect(jsonPath("$.msg").value("账户已被封禁"));
@@ -778,6 +778,7 @@ class GlobalExceptionHandlerTest {
 
         // 5. Bean Validation i18n: 前缀与内置兜底错误键翻译
         i18nMockMvc.perform(post("/test/validation-i18n")
+                        .header("Accept-Language", "en-US")
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("{}"))
                 .andExpect(status().isOk())
@@ -785,6 +786,7 @@ class GlobalExceptionHandlerTest {
                 .andExpect(jsonPath("$.msg").value("Username is required"));
 
         i18nMockMvc.perform(post("/test/validation")
+                        .header("Accept-Language", "en-US")
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("invalid-json{"))
                 .andExpect(status().isOk())

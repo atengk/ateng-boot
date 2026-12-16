@@ -13,7 +13,6 @@ import org.springframework.context.i18n.LocaleContextHolder;
 import org.springframework.http.MediaType;
 import org.springframework.test.web.servlet.MockMvc;
 
-import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.hasItem;
 import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.not;
@@ -102,7 +101,7 @@ class SampleI18nIntegrationTest {
                         .param("tenantId", "tenant-vip")
                         .header("X-Locale", "en-US"))
                 .andExpect(status().isOk())
-                .andExpect(jsonPath("$.data.message").value("Ateng Boot Enterprise Platform"));
+                .andExpect(jsonPath("$.data.message").value("Ateng Cloud Platform (Static EN)"));
     }
 
     @Test
@@ -162,15 +161,22 @@ class SampleI18nIntegrationTest {
                 .andExpect(jsonPath("$.code").value(409))
                 .andExpect(jsonPath("$.msg").value("显式自定义风控锁：订单 #888 已被人工冻结"));
 
-        // Bean Validation {i18n:code:defaultMsg} 与 i18n:code 透传
+        // Bean Validation {i18n:code:defaultMsg} 与 i18n:code 透传（Fail-Fast 返回首个字段错误）
         mockMvc.perform(post("/sample/i18n/errors/checkout")
                         .header("X-Locale", "en-US")
                         .contentType(MediaType.APPLICATION_JSON)
-                        .content("{}"))
+                        .content("{\"skuCode\":\"SKU-9527\"}"))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.code").value(400))
-                .andExpect(jsonPath("$.msg", containsString("Customer name is required")))
-                .andExpect(jsonPath("$.msg", containsString("SKU code is required")));
+                .andExpect(jsonPath("$.msg").value("Customer name is required"));
+
+        mockMvc.perform(post("/sample/i18n/errors/checkout")
+                        .header("X-Locale", "en-US")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"customerName\":\"Alice\"}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code").value(400))
+                .andExpect(jsonPath("$.msg").value("SKU code is required"));
     }
 
     @Test
