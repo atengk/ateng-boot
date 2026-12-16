@@ -105,6 +105,13 @@
             <artifactId>spring-boot-starter-validation</artifactId>
             <scope>test</scope>
         </dependency>
+
+        <!-- Excel 流式引擎 (仅测试期用于验证 I18nHeadWriteHandler 消费 DynamicMessageSource 联动闭环) -->
+        <dependency>
+            <groupId>io.github.atengk</groupId>
+            <artifactId>ateng-boot-excel</artifactId>
+            <scope>test</scope>
+        </dependency>
     </dependencies>
 
 </project>

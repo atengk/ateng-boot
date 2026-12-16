@@ -578,6 +578,9 @@ public class GlobalExceptionHandler {
         }
         String inlineKey = extractI18nInlineKey(rawMsg);
         String explicitKey = StringUtils.hasText(e.getMessageKey()) ? e.getMessageKey() : null;
+        if (explicitKey == null && inlineKey == null && rawMsg != null && rawMsg.contains("{i18n:")) {
+            return resolveMessage(rawMsg, e.getArgs(), rawMsg);
+        }
         // 防覆盖约定：业务方显式传入自定义动态文案（非 i18n: 前缀且未绑定 messageKey）时，保留原文防止误覆写
         if (e.isCustomMessage() && explicitKey == null && inlineKey == null) {
             return rawMsg;
@@ -601,6 +604,9 @@ public class GlobalExceptionHandler {
         String inlineKey = extractI18nInlineKey(defaultMsg);
         if (inlineKey != null) {
             return resolveMessage(inlineKey, resolvable.getArguments(), defaultMsg, locale);
+        }
+        if (defaultMsg != null && defaultMsg.contains("{i18n:")) {
+            return resolveMessage(defaultMsg, resolvable.getArguments(), defaultMsg, locale);
         }
         String braceKey = extractCurlyBraceKey(defaultMsg);
         if (braceKey != null) {
@@ -632,6 +638,9 @@ public class GlobalExceptionHandler {
         String inlineKey = extractI18nInlineKey(rawMessage);
         if (inlineKey != null) {
             return resolveMessage(inlineKey, null, rawMessage, locale);
+        }
+        if (rawMessage != null && rawMessage.contains("{i18n:")) {
+            return resolveMessage(rawMessage, null, rawMessage, locale);
         }
         String template = violation.getMessageTemplate();
         String templateInlineKey = extractI18nInlineKey(template);

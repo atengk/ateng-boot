@@ -16,6 +16,7 @@ import org.springframework.boot.autoconfigure.condition.ConditionalOnBean;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnClass;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnWebApplication;
 import org.springframework.boot.autoconfigure.context.MessageSourceAutoConfiguration;
 import org.springframework.boot.autoconfigure.context.MessageSourceProperties;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
@@ -44,14 +45,22 @@ import java.time.Duration;
  * @author Ateng
  * @since 2026-12-16
  */
-@AutoConfiguration(before = MessageSourceAutoConfiguration.class)
-@AutoConfigureAfter(name = "org.springframework.boot.autoconfigure.data.redis.RedisAutoConfiguration")
+@AutoConfiguration(
+        before = MessageSourceAutoConfiguration.class,
+        beforeName = {
+                "org.springframework.boot.autoconfigure.web.servlet.WebMvcAutoConfiguration",
+                "io.github.atengk.boot.web.autoconfigure.AtengWebAutoConfiguration"
+        },
+        afterName = "org.springframework.boot.autoconfigure.data.redis.RedisAutoConfiguration"
+)
 @ConditionalOnClass(DynamicMessageSource.class)
 @ConditionalOnProperty(prefix = "ateng.boot.i18n", name = "enabled", havingValue = "true", matchIfMissing = true)
 @EnableConfigurationProperties(I18nProperties.class)
 @Import({
         AtengI18nAutoConfiguration.RedisL2CacheConfiguration.class,
-        AtengI18nAutoConfiguration.RedisClusterBroadcasterConfiguration.class
+        AtengI18nAutoConfiguration.RedisClusterBroadcasterConfiguration.class,
+        AtengI18nAutoConfiguration.WebLocaleResolverConfiguration.class,
+        AtengI18nAutoConfiguration.WebErrorMessageResolverConfiguration.class
 })
 public class AtengI18nAutoConfiguration {
 
@@ -213,6 +222,42 @@ public class AtengI18nAutoConfiguration {
                     new org.springframework.data.redis.listener.ChannelTopic(broadcaster.getTopic())
             );
             return container;
+        }
+    }
+
+    /**
+     * Servlet WebMvc 请求语种协商器自动装配（注册主 localeResolver Bean 接管默认 AcceptHeaderLocaleResolver）
+     */
+    @Configuration(proxyBeanMethods = false)
+    @ConditionalOnWebApplication(type = ConditionalOnWebApplication.Type.SERVLET)
+    @ConditionalOnClass(name = {
+            "org.springframework.web.servlet.LocaleResolver",
+            "jakarta.servlet.http.HttpServletRequest"
+    })
+    @ConditionalOnProperty(prefix = "ateng.boot.i18n.locale-resolver", name = "enabled", havingValue = "true", matchIfMissing = true)
+    static class WebLocaleResolverConfiguration {
+
+        @Bean(name = "localeResolver")
+        @ConditionalOnMissingBean(name = "localeResolver")
+        public io.github.atengk.boot.i18n.web.AtengLocaleResolver localeResolver(I18nProperties properties) {
+            return new io.github.atengk.boot.i18n.web.AtengLocaleResolver(properties);
+        }
+    }
+
+    /**
+     * 面向 ateng-boot-web GlobalExceptionHandler 的 ErrorMessageResolver SPI 条件装配
+     */
+    @Configuration(proxyBeanMethods = false)
+    @ConditionalOnClass(name = "io.github.atengk.boot.web.handler.ErrorMessageResolver")
+    @ConditionalOnProperty(prefix = "ateng.boot.i18n.error-resolver", name = "enabled", havingValue = "true", matchIfMissing = true)
+    static class WebErrorMessageResolverConfiguration {
+
+        @Bean
+        @ConditionalOnMissingBean(name = "dynamicErrorMessageResolver")
+        public io.github.atengk.boot.web.handler.ErrorMessageResolver dynamicErrorMessageResolver(
+                DynamicMessageSource dynamicMessageSource,
+                I18nProperties properties) {
+            return new io.github.atengk.boot.i18n.web.DynamicErrorMessageResolver(dynamicMessageSource, properties);
         }
     }
 
