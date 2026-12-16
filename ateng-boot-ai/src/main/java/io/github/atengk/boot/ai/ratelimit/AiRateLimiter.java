@@ -85,4 +85,18 @@ public interface AiRateLimiter {
      * @return 分布式集群模式返回 true，单机内存模式返回 false
      */
     boolean isDistributed();
+
+    /**
+     * 兼容调用微观限流：当 {@code userId} 为空时退化调用 3 参向后兼容签名
+     */
+    static void acquireCompat(AiRateLimiter rateLimiter, String tenantId, String userId, String modelName, int estimatedTokens) {
+        if (rateLimiter == null) {
+            return;
+        }
+        if (userId != null && !userId.isBlank()) {
+            rateLimiter.acquire(tenantId, userId, modelName, estimatedTokens);
+        } else {
+            rateLimiter.acquire(tenantId, modelName, estimatedTokens);
+        }
+    }
 }

@@ -337,12 +337,8 @@ public class EmbeddingTemplate {
         String userId = UserContextHolder.getUserId();
         int tokens = Math.max(1, estimatedTokens);
 
-        if (rateLimiter != null) {
-            rateLimiter.acquire(tenantId, userId, effectiveModelName, tokens);
-        }
-        if (quotaChecker != null) {
-            quotaChecker.checkQuota(tenantId, userId, effectiveModelName, tokens);
-        }
+        io.github.atengk.boot.ai.ratelimit.AiRateLimiter.acquireCompat(rateLimiter, tenantId, userId, effectiveModelName, tokens);
+        AiQuotaChecker.checkQuotaCompat(quotaChecker, tenantId, userId, effectiveModelName, tokens);
 
         try {
             Response<T> response = RetryUtil.execute(action::get, retryConfig);
@@ -353,7 +349,8 @@ public class EmbeddingTemplate {
                 int actualTokens = (usage != null && usage.totalTokenCount() != null)
                         ? usage.totalTokenCount()
                         : (promptTokens + completionTokens);
-                quotaChecker.recordUsage(tenantId, userId, effectiveModelName, promptTokens, completionTokens, actualTokens, false);
+                AiQuotaChecker.recordUsageCompat(quotaChecker, tenantId, userId, effectiveModelName,
+                        promptTokens, completionTokens, actualTokens, false);
             }
             return response;
         } catch (Throwable t) {

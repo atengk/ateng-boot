@@ -335,7 +335,7 @@ class DefaultAiQuotaCheckerTest {
         // user-2 再次消耗 350 tokens 将超过租户月度上限 (200 + 350 > 500)
         assertThatThrownBy(() -> checker.checkQuota("tenant-u", "user-2", "qwen-plus", 350))
                 .isInstanceOf(AiException.class)
-                .hasMessageContaining("本月")
+                .hasMessageContaining("当月")
                 .hasFieldOrPropertyWithValue("code", AiResultCode.AI_QUOTA_EXCEEDED.getCode());
 
         // Redis 模式下校验模型键包含 modelName 且月度键挂载 35 天 TTL
@@ -347,7 +347,8 @@ class DefaultAiQuotaCheckerTest {
         RedisAiQuotaChecker redisChecker = new RedisAiQuotaChecker(quotaProps, redisTemplate, fixedClock, null, null, null);
         redisChecker.recordUsage("tenant-r", "user-r", "gpt-4o", 10, 20, 30, false);
 
-        verify(ops).increment(Mockito.argThat((String k) -> k.contains(":model:gpt-4o:") && k.endsWith(":tokens")), eq(30L));
+        verify(ops).increment(Mockito.argThat((String k) -> k.contains(":model:gpt-4o:") && k.contains(":2026-11-10:") && k.endsWith(":tokens")), eq(30L));
+        verify(ops).increment(Mockito.argThat((String k) -> k.contains(":model:gpt-4o:") && k.contains(":2026-11:") && k.endsWith(":tokens")), eq(30L));
         verify(redisTemplate, Mockito.atLeastOnce()).expire(
                 Mockito.argThat((String k) -> k.contains("2026-11")), eq(Duration.ofDays(35)));
     }

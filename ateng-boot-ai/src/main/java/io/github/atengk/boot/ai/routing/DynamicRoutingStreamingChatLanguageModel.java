@@ -171,6 +171,9 @@ public class DynamicRoutingStreamingChatLanguageModel implements StreamingChatLa
                                     StreamingResponseHandler<AiMessage> handler,
                                     StreamingExecutor executor) {
         Objects.requireNonNull(handler, "StreamingResponseHandler 不能为空");
+        SseTokenStreamBridge activeBridge = (handler instanceof SseTokenStreamBridge bridge)
+                ? bridge
+                : StreamContextHolder.getBridge();
         List<ChatMessage> preprocessed = preprocessMessages(messages);
 
         // 1. 前置内容安全护栏检查（过滤 SystemMessage 防止误伤系统 Prompt 规则）
@@ -185,8 +188,8 @@ public class DynamicRoutingStreamingChatLanguageModel implements StreamingChatLa
                 }
                 if (preResult.getAction() == GuardrailAction.REPLACE) {
                     String safeText = preResult.getSafeContent() != null ? preResult.getSafeContent() : "";
-                    if (handler instanceof SseTokenStreamBridge bridge) {
-                        bridge.onGuardrailReplaced(safeText, preResult.getReason());
+                    if (activeBridge != null) {
+                        activeBridge.onGuardrailReplaced(safeText, preResult.getReason());
                     } else {
                         if (StringUtils.hasLength(safeText)) {
                             handler.onNext(safeText);
@@ -224,11 +227,9 @@ public class DynamicRoutingStreamingChatLanguageModel implements StreamingChatLa
         int promptTokens = (rateLimiter != null || quotaActive)
                 ? FallbackTokenEstimator.estimatePromptTokens(preprocessed)
                 : 0;
-        if (rateLimiter != null) {
-            rateLimiter.acquire(normalizedTenantId, userId, modelName, promptTokens);
-        }
+        AiRateLimiter.acquireCompat(rateLimiter, normalizedTenantId, userId, modelName, promptTokens);
         if (quotaActive) {
-            quotaChecker.checkQuota(normalizedTenantId, userId, modelName, promptTokens);
+            AiQuotaChecker.checkQuotaCompat(quotaChecker, normalizedTenantId, userId, modelName, promptTokens);
         }
 
         String streamId = StreamContextHolder.getStreamId();
@@ -241,6 +242,7 @@ public class DynamicRoutingStreamingChatLanguageModel implements StreamingChatLa
         if (needWrap) {
             RoutingStreamingGovernanceHandler governanceHandler = new RoutingStreamingGovernanceHandler(
                     handler,
+                    activeBridge,
                     quotaActive ? quotaChecker : null,
                     normalizedTenantId,
                     userId,
@@ -274,6 +276,7 @@ public class DynamicRoutingStreamingChatLanguageModel implements StreamingChatLa
     private static class RoutingStreamingGovernanceHandler implements StreamingResponseHandler<AiMessage> {
 
         private final StreamingResponseHandler<AiMessage> delegate;
+        private final SseTokenStreamBridge sseBridge;
         private final AiQuotaChecker quotaChecker;
         private final String tenantId;
         private final String userId;
@@ -289,6 +292,7 @@ public class DynamicRoutingStreamingChatLanguageModel implements StreamingChatLa
         private final AtomicBoolean settled = new AtomicBoolean(false);
 
         RoutingStreamingGovernanceHandler(StreamingResponseHandler<AiMessage> delegate,
+                                          SseTokenStreamBridge sseBridge,
                                           AiQuotaChecker quotaChecker,
                                           String tenantId,
                                           String userId,
@@ -301,6 +305,7 @@ public class DynamicRoutingStreamingChatLanguageModel implements StreamingChatLa
                                           String streamId,
                                           ActiveStreamRegistry activeStreamRegistry) {
             this.delegate = delegate;
+            this.sseBridge = sseBridge;
             this.quotaChecker = quotaChecker;
             this.tenantId = tenantId;
             this.userId = userId;
@@ -386,8 +391,8 @@ public class DynamicRoutingStreamingChatLanguageModel implements StreamingChatLa
             if (decision.status() == StreamingGuardrailSession.DecisionStatus.REPLACE) {
                 settleQuota(response, false);
                 String safeText = decision.safeContent() != null ? decision.safeContent() : "";
-                if (delegate instanceof SseTokenStreamBridge bridge) {
-                    bridge.onGuardrailReplaced(safeText, decision.reason());
+                if (sseBridge != null) {
+                    sseBridge.onGuardrailReplaced(safeText, decision.reason());
                 } else {
                     if (StringUtils.hasLength(safeText)) {
                         delegate.onNext(safeText);
@@ -423,7 +428,8 @@ public class DynamicRoutingStreamingChatLanguageModel implements StreamingChatLa
                 int totalTokens = (usage != null && usage.totalTokenCount() != null && usage.totalTokenCount() > 0)
                         ? usage.totalTokenCount()
                         : (inTokens + outTokens);
-                quotaChecker.recordUsage(tenantId, userId, modelName, inTokens, outTokens, totalTokens, cancelled);
+                AiQuotaChecker.recordUsageCompat(quotaChecker, tenantId, userId, modelName,
+                        inTokens, outTokens, totalTokens, cancelled);
             } catch (Throwable t) {
                 log.warn("流式动态路由记录配额消耗失败: {}", t.getMessage());
             }

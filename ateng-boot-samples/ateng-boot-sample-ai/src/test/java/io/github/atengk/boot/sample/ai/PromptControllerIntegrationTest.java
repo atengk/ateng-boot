@@ -214,7 +214,7 @@ class PromptControllerIntegrationTest {
 
         mockMvc.perform(post("/sample/ai/prompt/agent-chat")
                         .contentType(MediaType.APPLICATION_JSON)
-                        .content(objectMapper.writeValueAsString(new AiPromptAgentChatRequest("再讲讲高可用"))))
+                        .content(objectMapper.writeValueAsString(new AiPromptAgentChatRequest("请用不超过30字简述高可用的核心目标"))))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.code").value("200"));
         if (!isLocalProfile()) {

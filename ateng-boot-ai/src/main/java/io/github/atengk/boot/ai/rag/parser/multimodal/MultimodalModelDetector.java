@@ -22,7 +22,7 @@ public final class MultimodalModelDetector {
      * 主流多模态视觉大模型家族名称特征正则表达式
      */
     private static final Pattern MULTIMODAL_MODEL_PATTERN = Pattern.compile(
-            "(?i).*(?:-vl|-vision|vision-|gpt-4o|gemini|qwen.*-vl|deepseek-vl|glm-4v|claude-3|llava|internvl|pixtral|cogvlm|minicpm-v).*"
+            "(?i).*(?:-vl|-vision|vision-|gpt-4o|gpt-4\\.[15]|gpt-5|gemini|qwen.*-vl|qwen.*-omni|qwen3\\.[58]|deepseek-vl|glm-4v|claude-3|llava|internvl|pixtral|cogvlm|minicpm-v).*"
     );
 
     private MultimodalModelDetector() {

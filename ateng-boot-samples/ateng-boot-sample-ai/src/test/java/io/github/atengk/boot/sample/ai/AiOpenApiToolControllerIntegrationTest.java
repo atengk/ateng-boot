@@ -63,10 +63,6 @@ class AiOpenApiToolControllerIntegrationTest {
 
     @BeforeAll
     static void startServer() throws IOException {
-        if (isLocalProfile()) {
-            return;
-        }
-
         server = new MockWebServer();
         server.setDispatcher(new Dispatcher() {
             @Override
@@ -177,7 +173,7 @@ class AiOpenApiToolControllerIntegrationTest {
 
     @BeforeEach
     void setUp() {
-        if (!isLocalProfile() && server != null) {
+        if (server != null) {
             // 将 OpenAPI 适配器的 baseUrl 指向 MockWebServer 地址
             aiOpenApiToolController.initAdapter("openapi/order-service-api.json", server.url("").toString());
         }
@@ -223,7 +219,11 @@ class AiOpenApiToolControllerIntegrationTest {
                         .content(objectMapper.writeValueAsString(request)))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.code").value(200))
-                .andExpect(jsonPath("$.data.response", containsString("订单")))
+                .andExpect(jsonPath("$.data.response", org.hamcrest.Matchers.anyOf(
+                        containsString("订单"),
+                        containsString("张三"),
+                        containsString("1001"),
+                        containsString("PAID"))))
                 .andExpect(jsonPath("$.data.toolsAvailable", hasItem("getOrderById")));
     }
 

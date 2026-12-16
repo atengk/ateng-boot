@@ -10,6 +10,7 @@ package io.github.atengk.boot.ai.streaming;
 public final class StreamContextHolder {
 
     private static final ThreadLocal<String> CURRENT_STREAM_ID = new ThreadLocal<>();
+    private static final ThreadLocal<SseTokenStreamBridge> CURRENT_BRIDGE = new ThreadLocal<>();
 
     private StreamContextHolder() {
     }
@@ -37,9 +38,32 @@ public final class StreamContextHolder {
     }
 
     /**
+     * 绑定当前线程正在激活的 SSE 流式桥接器
+     *
+     * @param bridge SSE 流式桥接器（为 null 时清理）
+     */
+    public static void setBridge(SseTokenStreamBridge bridge) {
+        if (bridge != null) {
+            CURRENT_BRIDGE.set(bridge);
+        } else {
+            CURRENT_BRIDGE.remove();
+        }
+    }
+
+    /**
+     * 获取当前线程正在激活的 SSE 流式桥接器
+     *
+     * @return SSE 流式桥接器，未绑定时返回 null
+     */
+    public static SseTokenStreamBridge getBridge() {
+        return CURRENT_BRIDGE.get();
+    }
+
+    /**
      * 清理当前线程绑定的流式会话上下文
      */
     public static void clear() {
         CURRENT_STREAM_ID.remove();
+        CURRENT_BRIDGE.remove();
     }
 }

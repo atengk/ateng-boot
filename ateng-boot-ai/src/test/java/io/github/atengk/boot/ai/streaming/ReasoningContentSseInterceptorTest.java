@@ -68,6 +68,7 @@ class ReasoningContentSseInterceptorTest {
                     "data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"42\"},\"finish_reason\":\"stop\"}]}",
                     "",
                     "data: [DONE]",
+                    "",
                     ""
             );
             server.enqueue(new MockResponse()

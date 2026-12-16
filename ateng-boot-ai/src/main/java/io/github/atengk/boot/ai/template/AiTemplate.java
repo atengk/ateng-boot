@@ -1015,12 +1015,8 @@ public class AiTemplate {
 
         // 1. 前置配额与微观突发限流风控防卫 (Fail-Fast)
         int promptTokens = estimatePromptTokens(Collections.singletonList(UserMessage.from(prompt.trim())));
-        if (rateLimiter != null) {
-            rateLimiter.acquire(tenantId, userId, effectiveModelName, promptTokens);
-        }
-        if (quotaChecker != null) {
-            quotaChecker.checkQuota(tenantId, userId, effectiveModelName, promptTokens);
-        }
+        AiRateLimiter.acquireCompat(rateLimiter, tenantId, userId, effectiveModelName, promptTokens);
+        AiQuotaChecker.checkQuotaCompat(quotaChecker, tenantId, userId, effectiveModelName, promptTokens);
 
         try {
             ChatLanguageModel model = resolveChatModel(effectiveModelName);
@@ -1042,7 +1038,7 @@ public class AiTemplate {
                 int completionTokens = StringUtils.hasText(responseText)
                         ? estimatePromptTokens(Collections.singletonList(UserMessage.from(responseText)))
                         : 0;
-                quotaChecker.recordUsage(tenantId, userId, effectiveModelName,
+                AiQuotaChecker.recordUsageCompat(quotaChecker, tenantId, userId, effectiveModelName,
                         promptTokens, completionTokens, promptTokens + completionTokens, false);
             }
 
@@ -1206,12 +1202,8 @@ public class AiTemplate {
         // 1. 前置配额与微观突发限流防卫
         String trimmedPrompt = prompt.trim();
         int promptTokens = estimatePromptTokens(Collections.singletonList(UserMessage.from(trimmedPrompt)));
-        if (rateLimiter != null) {
-            rateLimiter.acquire(tenantId, userId, effectiveModelName, promptTokens);
-        }
-        if (quotaChecker != null) {
-            quotaChecker.checkQuota(tenantId, userId, effectiveModelName, promptTokens);
-        }
+        AiRateLimiter.acquireCompat(rateLimiter, tenantId, userId, effectiveModelName, promptTokens);
+        AiQuotaChecker.checkQuotaCompat(quotaChecker, tenantId, userId, effectiveModelName, promptTokens);
 
         try {
             StreamingChatLanguageModel streamingModel = resolveStreamingChatModel(effectiveModelName);
@@ -1573,12 +1565,8 @@ public class AiTemplate {
 
         // 1. 前置配额与微观突发限流风控防卫 (Fail-Fast)
         int promptTokens = estimatePromptTokens(messages);
-        if (rateLimiter != null) {
-            rateLimiter.acquire(tenantId, userId, effectiveModelName, promptTokens);
-        }
-        if (quotaChecker != null) {
-            quotaChecker.checkQuota(tenantId, userId, effectiveModelName, promptTokens);
-        }
+        AiRateLimiter.acquireCompat(rateLimiter, tenantId, userId, effectiveModelName, promptTokens);
+        AiQuotaChecker.checkQuotaCompat(quotaChecker, tenantId, userId, effectiveModelName, promptTokens);
 
         // 若当前未显式设置 streamId，但 handler 为带有 streamId 的 SseTokenStreamBridge，则自动填充与排空上下文
         boolean locallySetStreamId = false;
@@ -1666,12 +1654,8 @@ public class AiTemplate {
 
         // 1. 前置配额与微观突发限流风控防卫 (Fail-Fast)
         int promptTokens = estimatePromptTokens(messages);
-        if (rateLimiter != null) {
-            rateLimiter.acquire(tenantId, userId, effectiveModelName, promptTokens);
-        }
-        if (quotaChecker != null) {
-            quotaChecker.checkQuota(tenantId, userId, effectiveModelName, promptTokens);
-        }
+        AiRateLimiter.acquireCompat(rateLimiter, tenantId, userId, effectiveModelName, promptTokens);
+        AiQuotaChecker.checkQuotaCompat(quotaChecker, tenantId, userId, effectiveModelName, promptTokens);
 
         ChatLanguageModel model = resolveChatModel(effectiveModelName);
         int maxRetries = config.getMaxRetries() != null ? config.getMaxRetries() : 3;
@@ -1698,7 +1682,8 @@ public class AiTemplate {
                 int inTokens = usage.inputTokenCount() != null ? usage.inputTokenCount() : 0;
                 int outTokens = usage.outputTokenCount() != null ? usage.outputTokenCount() : 0;
                 int totalTokens = usage.totalTokenCount() != null ? usage.totalTokenCount() : (inTokens + outTokens);
-                quotaChecker.recordUsage(tenantId, userId, effectiveModelName, inTokens, outTokens, totalTokens, false);
+                AiQuotaChecker.recordUsageCompat(quotaChecker, tenantId, userId, effectiveModelName,
+                        inTokens, outTokens, totalTokens, false);
             }
 
             // 3. 后置内容安全护栏检查 (POST_RESPONSE 防涉黄涉暴/违禁敏感词)
@@ -1840,7 +1825,8 @@ public class AiTemplate {
             int inTokens = usage.inputTokenCount() != null ? usage.inputTokenCount() : 0;
             int outTokens = usage.outputTokenCount() != null ? usage.outputTokenCount() : 0;
             int totalTokens = usage.totalTokenCount() != null ? usage.totalTokenCount() : (inTokens + outTokens);
-            quotaChecker.recordUsage(tenantId, userId, modelName, inTokens, outTokens, totalTokens, cancelled);
+            AiQuotaChecker.recordUsageCompat(quotaChecker, tenantId, userId, modelName,
+                    inTokens, outTokens, totalTokens, cancelled);
         } catch (Throwable t) {
             log.warn("流式调用记录配额消耗失败: {}", t.getMessage());
         }

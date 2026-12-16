@@ -118,12 +118,14 @@ class RedisAiRateLimiterTest {
         @SuppressWarnings("unchecked")
         org.mockito.ArgumentCaptor<java.util.List<String>> keysCaptor =
                 org.mockito.ArgumentCaptor.forClass(java.util.List.class);
-        org.mockito.Mockito.verify(redisTemplate, org.mockito.Mockito.times(1)).execute(
+        org.mockito.Mockito.verify(redisTemplate, org.mockito.Mockito.times(2)).execute(
                 any(DefaultRedisScript.class),
                 keysCaptor.capture(),
                 any(), any(), any(), any(), any()
         );
-        java.util.List<String> keys = keysCaptor.getValue();
+        java.util.List<String> keys = keysCaptor.getAllValues().stream()
+                .flatMap(java.util.List::stream)
+                .toList();
         assertThat(keys).hasSize(4);
         assertThat(keys).anyMatch(k -> k.contains(":user:user-99:"));
         assertThat(keys).anyMatch(k -> k.contains("tenant-redis:qwen-max"));

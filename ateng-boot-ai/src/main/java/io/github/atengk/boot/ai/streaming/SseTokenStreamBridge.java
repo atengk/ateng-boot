@@ -426,11 +426,13 @@ public class SseTokenStreamBridge implements StreamingResponseHandler<AiMessage>
             }
         }
         String previousStreamId = StreamContextHolder.getStreamId();
+        SseTokenStreamBridge previousBridge = StreamContextHolder.getBridge();
         boolean boundStreamId = false;
         if (StringUtils.hasText(effectiveStreamId) && !effectiveStreamId.equals(previousStreamId)) {
             StreamContextHolder.setStreamId(effectiveStreamId);
             boundStreamId = true;
         }
+        StreamContextHolder.setBridge(bridge);
         try {
             effectiveStream
                     .onNext(bridge::onNext)
@@ -440,12 +442,9 @@ public class SseTokenStreamBridge implements StreamingResponseHandler<AiMessage>
                     .onError(bridge::onError)
                     .start();
         } finally {
+            StreamContextHolder.setBridge(previousBridge);
             if (boundStreamId) {
-                if (StringUtils.hasText(previousStreamId)) {
-                    StreamContextHolder.setStreamId(previousStreamId);
-                } else {
-                    StreamContextHolder.clear();
-                }
+                StreamContextHolder.setStreamId(StringUtils.hasText(previousStreamId) ? previousStreamId : null);
             }
         }
         return bridge;

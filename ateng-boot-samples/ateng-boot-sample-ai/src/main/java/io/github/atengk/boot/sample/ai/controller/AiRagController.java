@@ -205,7 +205,7 @@ public class AiRagController {
 
         AiRagRerankVo vo = AiRagRerankVo.builder()
                 .query(request.getQuery())
-                .topK(rankedItems.size())
+                .topK(topK)
                 .remote(remote)
                 .mode(mode)
                 .modelName(effectiveModelName)

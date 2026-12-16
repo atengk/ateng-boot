@@ -184,11 +184,9 @@ public class DynamicRoutingChatLanguageModel implements ChatLanguageModel {
         int promptTokens = (rateLimiter != null || quotaActive)
                 ? FallbackTokenEstimator.estimatePromptTokens(preprocessed)
                 : 0;
-        if (rateLimiter != null) {
-            rateLimiter.acquire(normalizedTenantId, userId, modelName, promptTokens);
-        }
+        io.github.atengk.boot.ai.ratelimit.AiRateLimiter.acquireCompat(rateLimiter, normalizedTenantId, userId, modelName, promptTokens);
         if (quotaActive) {
-            quotaChecker.checkQuota(normalizedTenantId, userId, modelName, promptTokens);
+            AiQuotaChecker.checkQuotaCompat(quotaChecker, normalizedTenantId, userId, modelName, promptTokens);
         }
 
         Response<AiMessage> response = executor.apply(model, preprocessed);
@@ -206,7 +204,8 @@ public class DynamicRoutingChatLanguageModel implements ChatLanguageModel {
             int totalTokens = (usage != null && usage.totalTokenCount() != null && usage.totalTokenCount() > 0)
                     ? usage.totalTokenCount()
                     : (inTokens + outTokens);
-            quotaChecker.recordUsage(normalizedTenantId, userId, modelName, inTokens, outTokens, totalTokens, false);
+            AiQuotaChecker.recordUsageCompat(quotaChecker, normalizedTenantId, userId, modelName,
+                    inTokens, outTokens, totalTokens, false);
         }
 
         Response<AiMessage> sanitizedResponse = postprocessResponse(response);

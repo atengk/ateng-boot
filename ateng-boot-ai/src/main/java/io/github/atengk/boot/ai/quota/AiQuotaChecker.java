@@ -167,4 +167,40 @@ public interface AiQuotaChecker {
      * @return true 为分布式模式，false 为单机内存模式
      */
     boolean isDistributed();
+
+    /**
+     * 兼容调用配额预检：当 {@code userId} 为空时退化调用 3 参向后兼容签名
+     */
+    static void checkQuotaCompat(AiQuotaChecker quotaChecker, String tenantId, String userId, String modelName, int promptTokens) {
+        if (quotaChecker == null) {
+            return;
+        }
+        if (userId != null && !userId.isBlank()) {
+            quotaChecker.checkQuota(tenantId, userId, modelName, promptTokens);
+        } else {
+            quotaChecker.checkQuota(tenantId, modelName, promptTokens);
+        }
+    }
+
+    /**
+     * 兼容调用配额记账：当 {@code userId} 为空且非流式取消记账时退化调用 3 参向后兼容签名
+     */
+    static void recordUsageCompat(
+            AiQuotaChecker quotaChecker,
+            String tenantId,
+            String userId,
+            String modelName,
+            int promptTokens,
+            int completionTokens,
+            int totalTokensUsed,
+            boolean cancelled) {
+        if (quotaChecker == null) {
+            return;
+        }
+        if ((userId != null && !userId.isBlank()) || cancelled) {
+            quotaChecker.recordUsage(tenantId, userId, modelName, promptTokens, completionTokens, totalTokensUsed, cancelled);
+        } else {
+            quotaChecker.recordUsage(tenantId, modelName, totalTokensUsed);
+        }
+    }
 }
