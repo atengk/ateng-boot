@@ -1,12 +1,16 @@
 package io.github.atengk.boot.milvus;
 
+import io.github.atengk.boot.core.code.ResultCodeUtil;
 import io.github.atengk.boot.milvus.exception.MilvusException;
 import io.github.atengk.boot.milvus.exception.MilvusExceptionTranslator;
 import io.github.atengk.boot.milvus.exception.MilvusResultCode;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
+import java.util.Arrays;
+
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatCode;
 
 /**
  * Milvus 异常与错误码单元测试
@@ -17,13 +21,25 @@ import static org.assertj.core.api.Assertions.assertThat;
 class MilvusResultCodeAndExceptionTest {
 
     @Test
+    @DisplayName("测试状态码枚举号段收敛 69001~69009 且唯一非空")
+    void testResultCodeSegmentAndUniqueness() {
+        MilvusResultCode[] codes = MilvusResultCode.values();
+        assertThat(codes).hasSize(9);
+        assertThatCode(() -> ResultCodeUtil.assertUnique(Arrays.asList(codes))).doesNotThrowAnyException();
+        for (MilvusResultCode item : codes) {
+            assertThat(item.getCode()).isBetween(69001, 69009);
+            assertThat(item.getMsg()).isNotBlank();
+        }
+    }
+
+    @Test
     @DisplayName("测试状态码枚举契约与异常因果链传递")
     void testExceptionCreationAndCauseChain() {
         RuntimeException originalCause = new RuntimeException("底层网络中断");
         MilvusException exception = new MilvusException(MilvusResultCode.CLIENT_INIT_FAILED, "初始化超时", originalCause);
 
         assertThat(exception.getResultCode()).isEqualTo(MilvusResultCode.CLIENT_INIT_FAILED);
-        assertThat(exception.getCode()).isEqualTo(50010);
+        assertThat(exception.getCode()).isEqualTo(69001);
         assertThat(exception.getMsg()).isEqualTo("初始化超时");
         assertThat(exception.getCause()).isSameAs(originalCause);
     }

@@ -20,6 +20,8 @@ import org.apache.fesod.sheet.context.AnalysisContext;
 import org.apache.fesod.sheet.event.AnalysisEventListener;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.context.ApplicationContext;
+import org.springframework.context.ConfigurableApplicationContext;
 import org.springframework.util.Assert;
 
 import java.util.*;
@@ -52,9 +54,9 @@ public class BatchValidationListener<T> extends AnalysisEventListener<T> {
     private static final ReentrantLock VALIDATOR_INIT_LOCK = new ReentrantLock();
 
     /**
-     * 默认校验器单例（惰性初始化）
+     * 纯 JSR-303 兜底校验器单例（仅缓存与 Spring 容器生命周期无关的默认实例，惰性初始化）
      */
-    private static volatile Validator defaultValidator;
+    private static volatile Validator fallbackValidator;
 
     private final Validator validator;
     private final Class<T> targetClass;
@@ -260,7 +262,7 @@ public class BatchValidationListener<T> extends AnalysisEventListener<T> {
         this.progressConsumer = progressConsumer;
         this.progressInterval = progressInterval > 0 ? progressInterval : this.batchSize;
         this.cancelledChecker = cancelledChecker;
-        this.validator = customValidator != null ? customValidator : getOrCreateDefaultValidator();
+        this.validator = customValidator != null ? customValidator : resolveDefaultValidator();
     }
 
     /**
@@ -632,12 +634,32 @@ public class BatchValidationListener<T> extends AnalysisEventListener<T> {
                 .build();
     }
 
-    private static Validator getOrCreateDefaultValidator() {
-        if (defaultValidator == null) {
+    private static Validator resolveDefaultValidator() {
+        // 1. 优先尝试从当前活跃 Spring 容器动态获取受管 Validator Bean（禁止静态缓存，防止上下文切换或销毁后持有失效 BeanFactory）
+        try {
+            if (SpringUtil.isInitialized()) {
+                ApplicationContext context = SpringUtil.getApplicationContext();
+                if (!(context instanceof ConfigurableApplicationContext configurable) || configurable.isActive()) {
+                    Validator springValidator = context.getBean(Validator.class);
+                    if (springValidator != null) {
+                        return springValidator;
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+            // Spring 上下文未就绪、已关闭或未注册 Validator，降级到纯 JSR-303 兜底校验器
+        }
+
+        // 2. 降级使用静态缓存的纯 JSR-303 兜底校验器
+        return getOrCreateFallbackValidator();
+    }
+
+    private static Validator getOrCreateFallbackValidator() {
+        if (fallbackValidator == null) {
             VALIDATOR_INIT_LOCK.lock();
             try {
-                if (defaultValidator == null) {
-                    defaultValidator = initDefaultValidator();
+                if (fallbackValidator == null) {
+                    fallbackValidator = initFallbackValidator();
                 }
             } finally {
                 if (VALIDATOR_INIT_LOCK.isHeldByCurrentThread()) {
@@ -645,21 +667,10 @@ public class BatchValidationListener<T> extends AnalysisEventListener<T> {
                 }
             }
         }
-        return defaultValidator;
+        return fallbackValidator;
     }
 
-    private static Validator initDefaultValidator() {
-        // 1. 优先尝试从 Spring 容器获取受管 Validator Bean（支持 Spring 依赖注入与自定义校验规则）
-        try {
-            Validator springValidator = SpringUtil.getBean(Validator.class);
-            if (springValidator != null) {
-                return springValidator;
-            }
-        } catch (Throwable ignored) {
-            // Spring 上下文未就绪或未注册 Validator，降级到默认 JSR-303 工厂
-        }
-
-        // 2. 降级使用标准 JSR-303 ValidatorFactory
+    private static Validator initFallbackValidator() {
         try {
             ValidatorFactory factory = Validation.buildDefaultValidatorFactory();
             return factory.getValidator();
