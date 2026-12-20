@@ -46,7 +46,7 @@
         <dependency>
             <groupId>io.github.atengk</groupId>
             <artifactId>ateng-boot-bom</artifactId>
-            <version>1.2.1</version>
+            <version>1.2.2</version>
             <type>pom</type>
             <scope>import</scope>
         </dependency>
@@ -67,7 +67,7 @@
 <dependency>
     <groupId>io.github.atengk</groupId>
     <artifactId>ateng-boot-openapi</artifactId>
-    <version>1.2.1</version>
+    <version>1.2.2</version>
 </dependency>
 ```
 

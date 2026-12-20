@@ -60,7 +60,7 @@
 <dependency>
     <groupId>io.github.atengk</groupId>
     <artifactId>ateng-boot-excel</artifactId>
-    <version>1.2.1</version>
+    <version>1.2.2</version>
 </dependency>
 ```
 
