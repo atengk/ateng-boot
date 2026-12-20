@@ -105,4 +105,30 @@ class RequestOptionsTest {
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("connectTimeout");
     }
+
+    @Test
+    @DisplayName("测试 externalSafe 预设、disableContextPropagation 与 RequestOptions.merge 覆盖语义")
+    void testExternalSafeAndMergeOptions() {
+        RequestOptions safe = RequestOptions.externalSafe();
+        assertThat(safe.getFollowRedirects()).isFalse();
+        assertThat(safe.getPropagateContext()).isFalse();
+        assertThat(safe.getPropagateTraceId()).isFalse();
+
+        RequestOptions override = RequestOptions.builder()
+                .header("X-Partner", "partner-a")
+                .propagateTraceId(true)
+                .readTimeout(Duration.ofSeconds(4))
+                .build();
+
+        RequestOptions merged = RequestOptions.merge(safe, override);
+        assertThat(merged.getFollowRedirects()).isFalse();
+        assertThat(merged.getPropagateContext()).isFalse();
+        assertThat(merged.getPropagateTraceId()).isTrue();
+        assertThat(merged.getReadTimeout()).isEqualTo(Duration.ofSeconds(4));
+        assertThat(merged.getHeaders().getFirst("X-Partner")).isEqualTo("partner-a");
+
+        RequestOptions disabled = RequestOptions.builder().disableContextPropagation().build();
+        assertThat(disabled.getPropagateContext()).isFalse();
+        assertThat(disabled.getPropagateTraceId()).isFalse();
+    }
 }

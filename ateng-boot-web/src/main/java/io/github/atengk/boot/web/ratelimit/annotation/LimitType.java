@@ -26,5 +26,10 @@ public enum LimitType {
     /**
      * 多租户维度限流（依托 TenantContextHolder 提取当前租户 ID，未设置时默认回退为 default）
      */
-    TENANT
+    TENANT,
+
+    /**
+     * 指定请求头维度限流（通过 {@link RateLimiter#headerName()} 指定请求头，缺失时回退为 anonymous_ip:{clientIp} 或 anonymous_header）
+     */
+    HEADER
 }

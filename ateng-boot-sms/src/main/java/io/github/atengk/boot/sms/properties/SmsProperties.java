@@ -31,6 +31,11 @@ public class SmsProperties implements Serializable {
     private String defaultChannel = "mock";
 
     /**
+     * 生产环境（prod/production/prod-* /prod_* Profile）下是否允许使用 Mock 通道或测试沙箱，默认 false（禁止静默走 Mock）
+     */
+    private boolean allowMockInProd = false;
+
+    /**
      * 多命名渠道配置映射（渠道名称 -> 渠道属性）
      */
     @NestedConfigurationProperty

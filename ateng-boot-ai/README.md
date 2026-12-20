@@ -17,15 +17,15 @@
 | **流式打字机** | SseEmitter 打字机极简推流 | `AiTemplate` | `ateng.boot.ai.model.*` | `stream(String)` (返回 `SseEmitter`) / `stream(String, SseEmitter)`，自动挂载 180s 生产安全超时 | `AiTemplateTest` / `ChatControllerIntegrationTest` |
 | **指定流式模型** | 指定命名模型流式推流 | `AiTemplate` | `ateng.boot.ai.models.<name>.*` | `streamWithModel(String, String, SseEmitter)`，指定模型并发打字机推流 | `AiTemplateTest` / `ChatControllerIntegrationTest` |
 | **多模态流式** | 图文多模态打字机流式推流 | `AiTemplate` | `ateng.boot.ai.model.*` | `stream(String, List<String>, SseEmitter)` / `streamWithModel(String, String, List<String>, SseEmitter)` | `AiTemplateTest` / `ChatControllerIntegrationTest` |
-| **思考链提炼** | DeepSeek-R1 `<think>` 状态机 | `ReasonerTokenExtractor` | - | `feed(String)` / `finish()` / `hasThinking()`，三状态机精准解耦思考链与正文，最长后缀匹配防断字残片泄露 | `ReasonerTokenExtractorTest` / `ChatControllerIntegrationTest` |
-| **SSE 桥接器** | 双通道流式响应桥接驱动 | `SseTokenStreamBridge` | - | `onNext(String)` / `onComplete(Response)` / `onError(Throwable)` / `withGuardrail(AiGuardrail)` / `onGuardrailReplaced(safeContent, reason)`，`reasoning` 与 `text` 双通道独立推流，`[DONE]` 安全闭合 | `SseTokenStreamBridgeTest` / `ChatControllerIntegrationTest` |
+| **思考链提炼** | `<think>` 与 `delta.reasoning_content` 双模推理分流 | `ReasonerTokenExtractor`<br>`ReasoningContentSseInterceptor` | - | `feed(String)` / `feed(reasoning, content)` / `finish()`，`OpenAiModelFactory` 自动挂载 SSE `reasoning_content` 适配器并与 `<think>` 状态机协同解耦，支持多轮文本重入与断字防泄漏 | `ReasonerTokenExtractorTest`<br>`ReasoningContentSseInterceptorTest` |
+| **SSE 桥接器** | 双通道流式响应桥接与防缓冲控制 | `SseTokenStreamBridge` | `ateng.boot.ai.streaming.anti-buffering-enabled`<br>`ateng.boot.ai.streaming.default-timeout` | `createEmitter(...)` / `toResponseEntity(...)` 默认注入 `X-Accel-Buffering: no` 防反代缓冲；`onNext` / `onReasoning` / `onComplete` / `onError` / `withGuardrail` / `withOnCancel`，`reasoning` 与 `text` 独立推流并安全闭合 `[DONE]` | `SseTokenStreamBridgeTest`<br>`ChatControllerIntegrationTest` |
 | **流式取消熔断** | OkHttp 物理连接级流式取消 | `ActiveStreamRegistry`<br>`StreamCancellationInterceptor` | - | `register(id, call)` / `cancel(id)` / `getActiveCount()`，客户端断连时触发底层 `call.cancel()` 物理切断连接终止云端计费 | `ActiveStreamRegistryTest` / `ChatControllerIntegrationTest` |
-| **模型注册表** | 多模型纳管与实例缓存 | `AiModelRegistry` | `ateng.boot.ai.models.*` | `register(name, chatModel, streamModel)` / `getChatModel(name)` / `getStreamingChatModel(name)` / `listModels()` | `AiModelRegistryTest` |
+| **模型注册表** | 多模型纳管、懒加载、有界淘汰与回收 | `AiModelRegistry`<br>`AiModelProvider`<br>`OpenAiModelFactory` | `ateng.boot.ai.models.*`<br>`ateng.boot.ai.registry.max-size`<br>`ateng.boot.ai.registry.ttl` | `register`/`registerStatic`/`getChatModel`/`unregister`/`evictExpired`/`closeModel`，支持并发防穿透懒加载、豁免静态模型淘汰与 `OkHttpClient` 优雅关闭 | `AiModelRegistryTest`<br>`OpenAiModelFactoryTest` |
 | **动态切源** | 线程级模型动态切源持有者 | `AiContextHolder` | - | `AiContextHolder.useModel(String)` (AutoCloseable 作用域) / `setModelName(String)` / `clear()`，ThreadLocal 无状态安全还原 | `AiContextHolderTest` / `AiTemplateTest` |
 | **退避重试** | 429 限流与超时指数退避重试 | `AiTemplate`<br>`AiExceptionTranslator` | `ateng.boot.ai.model.max-retries` | 接入 Core 模块 `RetryUtil`，遇 429 / 连接超时自动执行带 Jitter 的指数退避重试，401/403 快速失败 | `AiExceptionTranslatorTest` / `AiTemplateTest` |
 | **因果异常体系** | 业务异常转译与强类型错误码 | `AiException`<br>`AiResultCode` | - | 底层驱动网络与 HTTP 异常统一转译为 `AiException`，100% 保留原始 cause 因果链，严禁 Log-and-Throw 双重污染 | `AiExceptionTranslatorTest` |
 | **全链路透传** | 四维上下文快照异步透传 | `SseTokenStreamBridge`<br>`AsyncContext` | - | 流式推流回调在 OkHttp 工作线程中完整还原调用方的 MDC `traceId` 与 `UserContext`，执行完毕严格恢复 | `SseTokenStreamBridgeTest` |
-| **声明式智能体** | `@AiAgent` 接口动态代理装配 | `@AiAgent`<br>`AiAgentFactoryBean` | `ateng.boot.ai.model.*` | 声明式接口结合 `@SystemMessage`/`@UserMessage`/`@V`，自动装配底层多模型动态路由代理与 `DynamicRoutingStreamingChatLanguageModel` 流式响应 | `AiAgentFactoryBeanTest` / `AgentControllerIntegrationTest` |
+| **声明式智能体** | `@AiAgent` 接口与流式动态路由治理闭环 | `@AiAgent`<br>`AiAgentFactoryBean`<br>`DynamicRoutingStreamingChatLanguageModel` | `ateng.boot.ai.model.*` | 声明式接口结合 `@SystemMessage`/`@UserMessage`/`@V`，流式动态路由与同步链路对等接入前置/后置流式护栏、双级语义缓存短路、三层配额守卫及断流 `cancelled=true` 保底结算 | `AiAgentFactoryBeanTest`<br>`DynamicRoutingStreamingChatLanguageModelTest` |
 | **智能体流式推流** | `TokenStream` 打字机推流与工具协同 | `TokenStream`<br>`SseTokenStreamBridge` | `ateng.boot.ai.model.*` | `@AiAgent` 接口原生支持声明返回 `TokenStream`，配合 `SseTokenStreamBridge.pipe(...)` 一键无缝桥接至 Spring `SseEmitter` | `AiAgentFactoryBeanTest` / `AgentControllerIntegrationTest` |
 | **智能体包扫描** | 主程序自动探测与包扫描 | `@AiAgentScan`<br>`AiAgentRegistrar` | - | 依托 `AutoConfigurationPackages` 零配置自动扫描主程序包，或通过 `@AiAgentScan(basePackages = ...)` 显式指定路径 | `AiAgentRegistrarTest` / `AgentControllerIntegrationTest` |
 | **受管工具沙箱** | 局部受管工具执行与耗时自省 | `ToolExecutionSandbox`<br>`SandboxedToolExecutor` | - | `@AiAgent(tools = {OrderTools.class})`，解析 `@Tool`/`@P` 注解，DEBUG 入参/INFO 耗时统计，受管绑定 MDC `traceId` | `ToolExecutionSandboxTest` / `AgentControllerIntegrationTest` |
@@ -50,29 +50,29 @@
 | **指标度量** | 流式 Token 统计保底启发式估算 | `FallbackTokenEstimator` | - | `estimateTokens(String)`，当流式大模型网关未返回 usage 元数据时，执行 `chinese * 1.5 + english words * 1.3` 保底估算，防御指标断崖 | `FallbackTokenEstimatorTest` / `MetricsControllerIntegrationTest` |
 | **链路可观测** | 客户端断开与系统异常精确解耦 | `AtengAiObservabilityListener` | - | 探测 `ClientAbortException` / `AsyncRequestTimeoutException` / `SocketException`，转译为 `status=CANCELLED`，区分业务中断与真实系统故障 | `AtengAiObservabilityListenerTest` |
 | **多租户治理** | 租户级动态模型路由解析 | `AiTenantModelResolver`<br>`DefaultAiTenantModelResolver` | `ateng.boot.ai.tenant-models.<tenantId>` | `resolveModelName(tenantId)`，从 `TenantContextHolder` 获取当前租户，命中映射自动重定向底层模型别名，未配置平滑回退默认模型 | `AiTenantModelResolverTest` / `AiTemplateTest` |
-| **多租户治理** | SaaS 租户日调用配额守卫与快速失败 | `AiQuotaChecker`<br>`DefaultAiQuotaChecker` | `ateng.boot.ai.quota.enabled`<br>`ateng.boot.ai.quota.daily-request-limit`<br>`ateng.boot.ai.quota.daily-token-limit`<br>`ateng.boot.ai.quota.tenant-request-limits.<tenantId>` | `checkQuota(tenantId, model, tokens)` / `recordUsage(tenantId, model, tokens)`，基于当日日期滑动计数，超额立即 Fail-Fast 抛出 `AI_QUOTA_EXCEEDED` 业务异常 | `DefaultAiQuotaCheckerTest` / `MetricsControllerIntegrationTest` |
-| **多租户治理** | 分布式 Redis 与并发内存双模配额自适应 | `DefaultAiQuotaChecker`<br>`RedisAiQuotaChecker` | `ateng.boot.ai.quota.key-prefix` | 检测到 Redis 时启用 `StringRedisTemplate` 原子计数并挂载 2 天 TTL 物理自毁；无 Redis 时无缝切换基于 `ConcurrentHashMap` 的单机滑动淘汰，防御内存无界膨胀 | `DefaultAiQuotaCheckerTest` |
+| **多租户治理** | 模型隔离、租户/用户/模型三层配额守卫、月度窗口与异步结算 SPI | `AiQuotaChecker`<br>`DefaultAiQuotaChecker`<br>`QuotaWindow`<br>`AiQuotaPolicyResolver`<br>`AiUsageSettlementListener` | `ateng.boot.ai.quota.enabled`<br>`ateng.boot.ai.quota.isolate-by-model`<br>`ateng.boot.ai.quota.daily-request-limit`<br>`ateng.boot.ai.quota.monthly-token-limit`<br>`ateng.boot.ai.quota.user-daily-request-limit`<br>`ateng.boot.ai.quota.model-request-limits.<model>` | `checkQuota(tenantId, userId, model, tokens)` / `recordUsage(tenantId, userId, model, in, out, total, cancelled)`，支持 `DAILY`/`MONTHLY` 双窗口、`isolateByModel=true` 默认按模型隔离、动态 `AiQuotaPolicyResolver` 覆盖与受管线程池异步结算（含流式中断 `cancelled=true`），超额 Fail-Fast 抛出 `AI_QUOTA_EXCEEDED` | `DefaultAiQuotaCheckerTest` / `AiTemplateTest` / `MetricsControllerIntegrationTest` |
+| **多租户治理** | 分布式 Redis 与并发内存双模配额自适应 | `DefaultAiQuotaChecker`<br>`RedisAiQuotaChecker` | `ateng.boot.ai.quota.key-prefix` | 检测到 Redis 时启用 `StringRedisTemplate` 原子计数并自动挂载 `DAILY(2d)` / `MONTHLY(35d)` TTL；无 Redis 时无缝切换 `ConcurrentHashMap` 单机滑动淘汰，异常自动平滑降级 | `DefaultAiQuotaCheckerTest` |
 | **结构化抽取** | 强类型结构化对象提取门面 | `AiTemplate` | - | `chatForObject(prompt, Class<T>)` / `chatForObject(template, vars, Class<T>)`，自动脱壳去噪与 JSR-303 格式校验防卫 | `AiTemplateTest` / `ChatControllerIntegrationTest` |
 | **外部提示词文件** | 提示词模板 Classpath/Resource 外部化 | `PromptTemplate` | - | `fromClasspath(String)` / `fromResource(Resource)`，原生加载 Markdown/文本提示词文件 | `PromptTemplateTest` / `ChatControllerIntegrationTest` |
 | **Token 滑动窗口** | 基于 Token 数量会话记忆窗口截断 | `ChatMemoryProperties`<br>`ChatMemoryManager` | `ateng.boot.ai.chat-memory.window-type`<br>`ateng.boot.ai.chat-memory.max-tokens` | 支持 `MESSAGE`/`TOKEN` 双模式滑动裁剪，结合 `TokenWindowChatMemory` 与 `HeuristicTokenizer` 保底，保留首条系统指令防止上下文击穿 | `ChatMemoryManagerTest` |
 | **双向内容安全护栏** | 企业级 AI 双向内容安全护栏体系（含流式实时截断） | `AiGuardrail`<br>`DefaultAiGuardrail`<br>`GuardrailResult`<br>`StreamingGuardrailSession`<br>`GuardrailedTokenStream` | `ateng.boot.ai.guardrail.enabled`<br>`ateng.boot.ai.guardrail.mode`<br>`ateng.boot.ai.guardrail.max-prompt-length`<br>`ateng.boot.ai.guardrail.banned-keywords`<br>`ateng.boot.ai.guardrail.whitelist` | `inspectPrompt(prompt, context)` / `inspectResponse(text, context)`；前置防越狱注入（含 POJO 入参）与后置 Trie 树极速匹配；流式 `onNext` 实时增量校验并触发 `ActiveStreamRegistry.cancel()` 物理断流，`REPLACE` 下发 `event: guardrail_replaced` | `DefaultAiGuardrailTest` / `AiGuardrailIntegrationTest` / `GuardrailControllerIntegrationTest` / `GuardrailStreamingReplaceIntegrationTest` |
 | **向量化门面** | 统一命令式向量化计算与对称入库门面 | `EmbeddingTemplate` | `ateng.boot.ai.rag.model-name`<br>`ateng.boot.ai.rag.dimensions` | `embed(String)` / `embed(List<String>)` / `embed(TextSegment)` / `embedVector(String)` / `ingest(...)` / `remove(...)` / `removeAll(...)`，具备完备对称操作与指数退避重试 | `EmbeddingTemplateTest` / `RagControllerIntegrationTest` |
-| **多向量模型** | 多模型命名 Embedding 统一注册表与维度自省 | `EmbeddingModelRegistry` | `ateng.boot.ai.rag.embeddings.<name>.*` | `register(name, model)` / `getModel(name)` / `getDefaultModel()` / `listModels()` / `hasModel(name)`，支持多嵌入模型动态并发计算与自省 | `EmbeddingModelRegistryTest` / `RagControllerIntegrationTest` |
+| **多向量模型** | 多模型命名 Embedding 注册中心、懒加载与回收 | `EmbeddingModelRegistry`<br>`EmbeddingModelProvider` | `ateng.boot.ai.rag.embeddings.<name>.*`<br>`ateng.boot.ai.rag.registry.max-size`<br>`ateng.boot.ai.rag.registry.ttl` | `register`/`registerStatic`/`getModel`/`unregister`/`evictExpired`，支持动态懒加载、有界 LRU/TTL 淘汰与客户端资源释放 | `EmbeddingModelRegistryTest` / `RagControllerIntegrationTest` |
 | **异构文档解析** | 多源异构文档解析与结构化抽取门面 | `DocumentParserManager`<br>`DocumentParser`<br>`ParseOptions`<br>`ParsedDocument` | - | `parse(InputStream, ParseOptions)` / `parse(Resource)` / `findParser(DocumentFormat, String)`，开箱支持 TXT/MD/HTML/Word/PDF/Excel 统一调度与解析 | `DocumentParserManagerTest` / `RagControllerIntegrationTest` |
-| **ETL 摄取管道** | 端到端 ETL Ingestion 摄取管道与生命周期治理 | `RagIngestionTemplate`<br>`IngestOptions`<br>`IngestResult`<br>`DeduplicationPolicy` | `ateng.boot.ai.rag.*` | `ingest(Resource, IngestOptions)` / `ingest(InputStream, ...)` / `ingest(String, ...)` / `ingestAsync(...)` / `deleteDocument(docId)`，自动化“格式嗅探 -> 结构化解析 -> 元数据治理 -> 智能分块 -> 向量化计算 -> 幂等入库”，支持 `OVERWRITE`/`SKIP` 去重与四维上下文透传 | `RagIngestionTemplateTest` |
-| **多向量库适配** | 多向量数据库统一适配与平滑回退 | `VectorStoreProperties`<br>`VectorStoreType`<br>`VectorStoreFactory` | `ateng.boot.ai.rag.store.type`<br>`ateng.boot.ai.rag.store.redis.*`<br>`ateng.boot.ai.rag.store.pgvector.*`<br>`ateng.boot.ai.rag.store.elasticsearch.*` | 支持 `auto`, `in-memory`, `milvus`, `redis`, `pgvector`, `elasticsearch`, `custom` 七大模式，与 `ateng-boot-milvus` 零冲突共存，无外部库时 100% 离线自洽回退 | `AtengAiRagAutoConfigurationTest` |
+| **ETL 摄取管道** | 端到端 ETL Ingestion 摄取管道与多租户防 OOM 治理 | `RagIngestionTemplate`<br>`IngestOptions`<br>`IngestResult`<br>`DeduplicationPolicy` | `ateng.boot.ai.rag.ingestion.max-document-size` | `ingest(...)` / `ingestAsync(...)` / `deleteDocument(docId, scopeMetadata)`，支持 `SKIP`/`OVERWRITE` 强制叠拼 `tenant_id` 与自定义 Scope（如 `kb_id`）防串扰、`DataSize` 有界流读取防 OOM 与 BM25 隔离同步 | `RagIngestionTemplateTest` |
+| **多向量库适配** | 多向量数据库统一适配与可插拔加载 SPI | `VectorStoreProperties`<br>`VectorStoreType`<br>`VectorStoreFactory`<br>`VectorStoreProvider` | `ateng.boot.ai.rag.store.type`<br>`ateng.boot.ai.rag.store.redis.*`<br>`ateng.boot.ai.rag.store.pgvector.*`<br>`ateng.boot.ai.rag.store.elasticsearch.*` | 支持 `auto`, `in-memory`, `milvus`, `redis`, `pgvector`, `elasticsearch`, `custom` 七大模式；无外部库时优先回调 `VectorStoreProvider` SPI 加载宿主持久化索引分片后再回落内存 | `AtengAiRagAutoConfigurationTest` |
 | **动态权限过滤** | 动态元数据权限过滤与多租户安全下推 | `DynamicFilterContextHolder`<br>`DynamicFilterContentRetriever`<br>`EmbeddingTemplate#search` | `ateng.boot.ai.rag.*` | `useFilter(Filter)` / `resolveFilter(...)` / `search(..., Filter)`，自动感知 `TenantContextHolder` 并复合下推 `tenant_id`，杜绝跨租户与越权脏读 | `DynamicFilterTest` |
-| **混合检索融合** | 稠密与稀疏混合检索及 RRF 倒数排名融合 | `HybridContentRetriever`<br>`ReciprocalRankFuser`<br>`Bm25KeywordRetriever` | `ateng.boot.ai.rag.hybrid.enabled`<br>`ateng.boot.ai.rag.hybrid.dense-weight`<br>`ateng.boot.ai.rag.hybrid.sparse-weight`<br>`ateng.boot.ai.rag.hybrid.rrf-k` | `fuse(...)` / `retrieve(Query)`；`Bm25KeywordRetriever` 基于 `ReentrantLock` 倒排索引支持 `addSegments` / `removeByDocId` / `rebuild` / `clear` / `size` 并与 `RagIngestionTemplate` 自动联动，强制下推 `TenantContextHolder` 与 `DynamicFilterContextHolder` 过滤，RRF 无监督加权融合并支持单路降级 | `ReciprocalRankFuserTest` / `HybridContentRetrieverTest` / `Bm25KeywordRetrieverTest` / `HybridBm25AutoSyncIntegrationTest` |
+| **混合检索融合** | 稠密与稀疏混合检索及 RRF 倒数排名融合 | `HybridContentRetriever`<br>`ReciprocalRankFuser`<br>`Bm25KeywordRetriever` | `ateng.boot.ai.rag.hybrid.enabled`<br>`ateng.boot.ai.rag.hybrid.dense-weight`<br>`ateng.boot.ai.rag.hybrid.sparse-weight`<br>`ateng.boot.ai.rag.hybrid.rrf-k` | `fuse(...)` / `retrieve(Query)`；`Bm25KeywordRetriever` 基于 `ReentrantLock` 支持 `addSegments`/`loadAll`/`removeByDocId`/`clearByFilter`/`rebuild`/`clear`/`size` 分片装卸与 `RagIngestionTemplate` 隔离联动，强制下推 `TenantContextHolder` 与动态过滤 | `ReciprocalRankFuserTest`<br>`HybridContentRetrieverTest`<br>`Bm25KeywordRetrieverTest`<br>`HybridBm25AutoSyncIntegrationTest` |
 | **RAG 自动装配** | 向量知识库自适应装配与单机回退 | `AtengAiRagAutoConfiguration` | `ateng.boot.ai.rag.enabled` | 自动探测并注入外部 `EmbeddingStore`（如 `ateng-boot-milvus`），缺省自动平滑降级单机内存向量库 `InMemoryEmbeddingStore` | `AtengAiRagAutoConfigurationTest` |
 | **知识库检索器** | 统一知识库向量检索器受管 Bean | `ContentRetriever`<br>`EmbeddingStoreContentRetriever` | `ateng.boot.ai.rag.max-results`<br>`ateng.boot.ai.rag.min-score` | 自动根据配置组装 `ContentRetriever` Bean，支持 `@AiAgent(contentRetriever = "...")` 与编程式检索 | `AtengAiRagAutoConfigurationTest` / `RagControllerIntegrationTest` |
 | **文档分块切片** | 原生轻量长文档分块切片门面 | `DocumentSplitter`<br>`RecursiveCharacterSplitter`<br>`MarkdownHeaderSplitter` | `ateng.boot.ai.rag.chunk-size`<br>`ateng.boot.ai.rag.chunk-overlap` | `split(String)` / `split(Resource)` / `split(InputStream)`，支持递归字符分块与 Markdown 语义标题两级分块 | `DocumentSplitterTest` / `RagControllerIntegrationTest` |
 | **Token 预算切片** | Token 预算防溢出智能切片门面 | `TokenCharacterSplitter` | `ateng.boot.ai.rag.splitter.type: TOKEN`<br>`ateng.boot.ai.rag.splitter.token.max-tokens`<br>`ateng.boot.ai.rag.splitter.token.token-overlap`<br>`ateng.boot.ai.rag.splitter.token.safety-margin` | 基于 Tokenizer 或启发式算法计量 Token，支持安全余量防卫，彻底杜绝下游 Embedding 模型 400 Bad Request 溢出 | `TokenCharacterSplitterTest` |
 | **父子分级切片** | 宏微双层切片与无外部 KV 上下文还原 | `ParentChildSplitter`<br>`ParentChildResult`<br>`ParentContextAggregator` | `ateng.boot.ai.rag.splitter.type: PARENT_CHILD`<br>`ateng.boot.ai.rag.splitter.parent-child.parent-chunk-size`<br>`ateng.boot.ai.rag.splitter.parent-child.child-chunk-size` | 宏观父分块保证完整长上下文，微观子分块用于高精度向量索引；子分块自包含父文本，检索时自动去重重组宏观上下文 | `ParentChildSplitterTest` |
 | **表格感知切片** | 结构化表格行列感知切分器 | `TableSplitter` | `ateng.boot.ai.rag.splitter.type: TABLE` | `split(String)`，智能解析 Excel/CSV/Markdown 表格，分块时强制下沉表头与列架构描述，防止数据行语义脱节 | `TableSplitterTest` |
-| **检索交叉重排** | 两阶段 Cross-Encoder 语义交叉重排 | `Reranker`<br>`OpenAiCompatibleReranker`<br>`RerankingContentRetriever` | `ateng.boot.ai.rag.rerank.enabled`<br>`ateng.boot.ai.rag.rerank.model-name`<br>`ateng.boot.ai.rag.rerank.top-k`<br>`ateng.boot.ai.rag.rerank.min-score` | `rerank(query, segments, topK)`，对粗排召回结果实施二次精排打分与截断，透明提升 RAG 回答精准度 | `RerankerTest` / `RagControllerIntegrationTest` |
+| **检索交叉重排** | 两阶段 Cross-Encoder 语义交叉重排（含百炼原生支持） | `Reranker`<br>`RerankProtocol`<br>`OpenAiCompatibleReranker`<br>`RerankingContentRetriever` | `ateng.boot.ai.rag.rerank.enabled`<br>`ateng.boot.ai.rag.rerank.protocol`<br>`ateng.boot.ai.rag.rerank.base-url`<br>`ateng.boot.ai.rag.rerank.model-name`<br>`ateng.boot.ai.rag.rerank.top-k`<br>`ateng.boot.ai.rag.rerank.min-score` | `rerank(query, segments, topK)`，支持 `AUTO`/`OPENAI_COMPATIBLE`/`DASHSCOPE`（阿里百炼 `gte-rerank-v2`），密钥三级回落，透明提升 RAG 回答精准度 | `RerankerTest` / `AtengAiRagAutoConfigurationTest` / `RagControllerIntegrationTest` |
 | **查询意图改写** | 多轮会话意图消解与检索改写 | `QueryTransformer`<br>`LlmQueryTransformer`<br>`RewriteQueryRetriever` | `ateng.boot.ai.rag.query-transform.enabled`<br>`ateng.boot.ai.rag.query-transform.model-name`<br>`ateng.boot.ai.rag.query-transform.max-history-messages` | `transform(query, history)`，自动消解代词与指代歧义，将多轮上下文重写为独立自洽的高质量检索 Prompt | `QueryTransformerTest` |
 | **容灾故障转移** | 声明式多模型故障自动转移与全局时延预算 | `FailoverChatLanguageModel`<br>`FailoverStreamingChatLanguageModel`<br>`NamedModel`<br>`FailoverClassifier` | `ateng.boot.ai.models.<name>.fallbacks`<br>`ateng.boot.ai.models.<name>.total-timeout` | `generate(messages)` / `generate(messages, handler)`，主模型遭遇 429/5xx/超时自动平滑无缝降级备用序列，共享全局时延预算 | `FailoverChatLanguageModelTest` / `FailoverControllerIntegrationTest` |
-| **突发滑动限流** | 微观突发滑动窗口限流器 (RPS & TPM) | `AiRateLimiter`<br>`DefaultAiRateLimiter`<br>`RedisAiRateLimiter` | `ateng.boot.ai.rate-limit.enabled`<br>`ateng.boot.ai.rate-limit.default-rps`（默认 `0` 不限）<br>`ateng.boot.ai.rate-limit.default-tpm`（默认 `0` 不限）<br>`ateng.boot.ai.rate-limit.tenants.<id>.*` | `tryAcquire(tenantId, model, tokens)` / `acquire(...)`，基于滑动窗口与令牌桶微观流控，防御下游大模型 API 触发 429 封禁 | `AiRateLimiterTest` / `RateLimitControllerIntegrationTest` |
+| **突发滑动限流** | 微观突发双层滑动窗口限流器 (租户 + 用户 RPS & TPM + 动态规则 SPI) | `AiRateLimiter`<br>`DefaultAiRateLimiter`<br>`RedisAiRateLimiter`<br>`AiRateLimitRuleProvider` | `ateng.boot.ai.rate-limit.enabled`<br>`ateng.boot.ai.rate-limit.default-rps`（默认 `0` 不限）<br>`ateng.boot.ai.rate-limit.default-tpm`（默认 `0` 不限）<br>`ateng.boot.ai.rate-limit.default-user-rps`<br>`ateng.boot.ai.rate-limit.tenants.<id>.*`<br>`ateng.boot.ai.rate-limit.users.<id>.*` | `tryAcquire(tenantId, userId, model, tokens)` / `acquire(...)`，框架自动透传 `UserContextHolder.getUserId()`，联合校验用户级与租户级双层滑动窗口并支持 `AiRateLimitRuleProvider` 动态接管，防御下游大模型 API 触发 429 封禁 | `DefaultAiRateLimiterTest` / `RedisAiRateLimiterTest` / `RateLimitControllerIntegrationTest` |
 | **动态工具调用** | 编程式动态工具挂载与反射沙箱 | `AiTemplate#chatWithTools`<br>`AiTemplate#streamWithTools`<br>`DynamicToolChatService`<br>`DynamicToolStreamService` | - | `chatWithTools(prompt, tools...)` / `streamWithTools(prompt, tools...)`，无需注解硬编码，零侵入反射组装局部工具链 | `DynamicToolServiceTest` / `ToolsControllerIntegrationTest` |
 | **MCP 客户端** | 标准 Anthropic MCP 远程工具、资源与提示词桥接 | `McpClientAdapter`<br>`HttpMcpClientAdapter`<br>`McpClientRegistry`<br>`McpSchemaConverter`<br>`McpResource`<br>`McpPrompt` | `ateng.boot.ai.mcp.enabled`<br>`ateng.boot.ai.mcp.servers.<name>.url`<br>`ateng.boot.ai.mcp.servers.<name>.api-key` | `getTools()` / `callTool(name, args)` / `refreshTools()` / `listResources()` / `readResource(uri)` / `listPrompts()` / `getPrompt(name, args)`，基于原生 HTTP JSON-RPC 2.0 桥接远程 MCP 工具与只读资产 | `HttpMcpClientAdapterTest` / `ToolsControllerIntegrationTest` |
 | **OpenAPI 适配器** | 企业 OpenAPI 3.0 / Swagger 2.0 契约转沙箱工具（含 SSRF 守卫） | `OpenApiToolAdapter`<br>`OpenApiToolProperties`<br>`OpenApiOperationMeta`<br>`OpenApiSchemaConverter` | - | `fromClasspath(...)` / `fromUrl(...)` / `fromString(...)` / `getTools()` / `execute(...)`，纯原生 Jackson 与 `RestClient` 解析，支持 `blockPrivateNetwork`/`allowedHosts` SSRF 防护、4D 上下文透传与沙箱自愈 | `OpenApiToolAdapterTest` / `AiOpenApiToolControllerIntegrationTest` |
@@ -87,7 +87,7 @@
 | **确定性顺序流水线** | 基于 LangGraph4j 的确定性多阶段流水线认知工作流 | `SequentialPipelineWorkflow<S>`<br>`PipelineStage<S>`<br>`PipelineState`<br>`StageHandler<S>` | `ateng.boot.ai.graph.enabled` | `PipelineStage.of(...)` / `start(S)` / `resume(threadId, approvalData)`，确定性多阶段流水线、条件式前瞻跳过（Lookahead skip）、前置静态挂起中断（HITL）与断点恢复 | `SequentialPipelineWorkflowTest` / `AiSequentialWorkflowControllerIntegrationTest` |
 | **对抗式辩论共识** | 基于 LangGraph4j 的对抗式多智能体评审与共识裁决工作流 | `DebateConsensusWorkflow<S>`<br>`DebateParticipant<S>`<br>`DebateSpeech`<br>`DebateState`<br>`DebateHandler<S>` | `ateng.boot.ai.graph.enabled` | `DebateParticipant.of(...)` / `checkConsensus(state)` / `adjudicate(state)` / `onWatchdogFallback(state)`，红蓝多方轮转辩论、收敛判定与仲裁员终局裁决，强置 `maxDebateTurns` 硬看门狗安全熔断 | `DebateConsensusWorkflowTest` / `AiDebateWorkflowControllerIntegrationTest` |
 | **双级语义缓存** | 精确 Hash 与向量语义双级响应缓存（防串话/PII豁免） | `AiSemanticCache`<br>`AiCacheStore`<br>`InMemoryAiCacheStore`<br>`RedisAiCacheStore`<br>`AiContextHolder#bypassCache` | `ateng.boot.ai.cache.enabled`<br>`ateng.boot.ai.cache.type`<br>`ateng.boot.ai.cache.exact-enabled`<br>`ateng.boot.ai.cache.semantic-enabled`<br>`ateng.boot.ai.cache.similarity-threshold`<br>`ateng.boot.ai.cache.ttl`<br>`ateng.boot.ai.cache.max-entries`<br>`ateng.boot.ai.cache.max-cacheable-temperature`<br>`ateng.boot.ai.cache.cache-pii` | `get(model, messages)` / `put(model, messages, reply)` / `evictByTenant(tenantId)` / `clearAll()` / `size()` / `openHitTracker()`，强绑定租户+模型+采样+系统提示词防串话，上报 `ateng.ai.cache.requests.total` | `AiSemanticCacheTest` / `CacheControllerIntegrationTest` |
-| **动态提示词托管** | 集中提示词注册中心、版本/标签路由与严格变量校验 | `PromptRegistry`<br>`PromptProvider`<br>`PromptDefinition`<br>`PromptTemplate#renderStrict`<br>`AiTemplate#chatByPromptCode`<br>`AiTemplate#streamByPromptCode` | `ateng.boot.ai.prompt.enabled`<br>`ateng.boot.ai.prompt.locations`<br>`ateng.boot.ai.prompt.strict-validation`<br>`ateng.boot.ai.prompt.cache-ttl` | `register(def)` / `get(code, versionOrLabel)` / `find(...)` / `render(...)` / `renderStrict(...)` / `refresh([code])` / `refreshAll()` / `listDefinitions()`，支持 `@AiAgent(promptCode=...)` 与运行期热更新 | `PromptRegistryTest` / `PromptControllerIntegrationTest` |
+| **动态提示词托管** | 集中提示词注册中心、多作用域隔离与集群刷新同步 | `PromptRegistry`<br>`PromptProvider`<br>`PromptDefinition`<br>`PromptInvalidationListener`<br>`PromptRefreshedEvent`<br>`PromptTemplate#renderStrict`<br>`AiTemplate#chatByPromptCode`<br>`AiTemplate#streamByPromptCode` | `ateng.boot.ai.prompt.enabled`<br>`ateng.boot.ai.prompt.locations`<br>`ateng.boot.ai.prompt.strict-validation`<br>`ateng.boot.ai.prompt.cache-ttl`<br>`ateng.boot.ai.prompt.cluster-sync-enabled`<br>`ateng.boot.ai.prompt.cluster-sync-topic` | `register`/`getScoped`/`findForCurrentTenant`/`renderScoped`/`renderStrictScoped`/`refresh(scope, code)`/`invalidate(scope, code)`/`invalidateAll()`，支持作用域优先回退全局与可选 Redis Pub/Sub 集群同步 | `PromptRegistryTest` / `PromptControllerIntegrationTest` |
 | **并行扇出工作流** | 基于 LangGraph4j 与 Core 受管线程池的并行认知状态图 | `ParallelFanOutWorkflow<S>`<br>`ParallelBranch<S>`<br>`BranchHandler<S>`<br>`ParallelState`<br>`BranchFailureStrategy` | `ateng.boot.ai.graph.enabled` | `registerBranches()` / `aggregate(state, branchResults)`，多路并发隔离快照执行并依托 `AsyncContext` 透传 4D 上下文，支持单分支 `Duration` 超时及 `FAIL_FAST` / `BEST_EFFORT` 策略 | `ParallelFanOutWorkflowTest` / `ParallelWorkflowControllerIntegrationTest` |
 | **按需 RAG 评测** | 显式按需 LLM-as-a-Judge 多维 RAG 质量评测器 | `RagEvaluator`<br>`RagEvaluationRequest`<br>`RagEvaluationReport` | `ateng.boot.ai.rag.enabled` | `evaluate(RagEvaluationRequest)` / `isAvailable()`，基于 `AiTemplate.chatForObject` 产出 `faithfulness`、`answerRelevance`、`contextRecall`、`overallScore`（`[0.0, 1.0]`）与 `reasoning`，热路径零介入 | `RagEvaluatorTest` / `RagControllerIntegrationTest` |
 
@@ -281,6 +281,52 @@ public class CustomerSupportService {
 #### 核心机制与边界防御
 - **平滑探测待命**：若未配置 `api-key`，自动装配组件在启动时打印诊断日志并保持待命，避免无外部凭据时导致宿主应用启动崩溃；
 - **强类型超时**：`timeout` 统配强类型 `Duration`，彻底取缔无量纲裸数值，消除时间单位歧义。
+
+---
+
+### 3.5 动态模型懒加载、有界淘汰与客户端回收 (`AiModelProvider` / `EmbeddingModelProvider`)
+
+#### 本节专属 YAML 配置
+```yaml
+ateng:
+  boot:
+    ai:
+      registry:
+        # 动态模型最大缓存数量上限 (<= 0 表示无限制，默认 0；default 与 YAML 静态模型豁免淘汰)
+        max-size: 128
+        # 动态模型空闲过期时间 (默认不启用过期)
+        ttl: 30m
+      rag:
+        registry:
+          max-size: 64
+          ttl: 30m
+```
+
+#### 实战业务 Java 示例
+```java
+@Component
+public class TenantDynamicAiModelProvider implements AiModelProvider {
+
+    @Override
+    public AiModelConfig loadConfig(String name) {
+        // 按租户/业务模型标识从配置中心或凭证仓库动态组装配置；
+        // 返回有效 AiModelConfig 后，注册表自动通过 OpenAiModelFactory 绑定监听器与流式取消能力
+        if (!"tenant-custom-qwen".equals(name)) {
+            return null;
+        }
+        AiModelConfig config = new AiModelConfig();
+        config.setBaseUrl("https://dashscope.aliyuncs.com/compatible-mode/v1");
+        config.setApiKey("YOUR_DASHSCOPE_API_KEY");
+        config.setModelName("qwen-plus");
+        return config;
+    }
+}
+```
+
+#### 核心机制与边界防御
+- **细粒度防穿透加载**：缓存未命中时仅对目标 `name` 加锁构建一次，高并发穿透零重复建连，且不阻塞其他模型的读取与加载；
+- **静态基线免淘汰**：`default` 主模型及其别名、YAML 静态装配的模型通过 `registerStatic` 固定，绝对豁免 LRU/TTL 逐出；
+- **连接池确定性回收**：动态模型被覆盖、显式 `unregister`/`remove`、LRU/TTL 逐出或容器销毁时，自动经由 `OpenAiModelFactory.closeModel` 执行 `Dispatcher` 优雅停机（放行在途流）并清理空闲连接池，且仅在同引用不再被其他别名持有时触发关闭。
 
 ---
 
@@ -566,6 +612,10 @@ ateng:
         strict-validation: true
         # 提示词缓存自动刷新周期 (0s 表示仅启动加载与显式调用 refresh/refreshAll 时刷新)
         cache-ttl: 0s
+        # 是否启用基于 Redis Pub/Sub 的多实例失效同步广播 (默认 true)
+        cluster-sync-enabled: true
+        # 多实例提示词失效广播频道主题
+        cluster-sync-topic: "ateng:ai:prompt:invalidate"
 ```
 
 #### 实战业务 Java 示例（1:1 提取自 Sample `AiPromptController`）
@@ -603,6 +653,8 @@ public class AiPromptController {
 ```
 
 #### 核心机制与边界防御
+- **多作用域与多租户隔离 (`scope`)**：`PromptDefinition` 支持可选 `scope` 维度，`getScoped` / `findScoped` / `renderScoped` 与 `findForCurrentTenant` 按“指定作用域优先 -> 全局基线兜底”解析，同时保持单参 `find(code)`/`get(code)` 纯全局基线语义不受隐式上下文干扰；
+- **跨节点热失效与防回环同步 (`PromptInvalidationListener`)**：支持 `invalidate(scope, code)` / `invalidateAll()` 触发本地监听与 `PromptRefreshedEvent` 领域事件；存在 Redis 时自动通过 `RedisPromptInvalidationBroadcaster` 附带 `nodeId` 防回环广播同步各节点；
 - **多源加载与运行期热刷新**：内置本地 YAML/Markdown Classpath 提供者，支持注册自定义 `PromptProvider` Bean 无侵入对接 Nacos、数据库等外部配置中心；声明式 `@AiAgent(promptCode = "customer-support")` 同样原生接入动态提示词解析；
 - **严格变量卫语句 (`renderStrict`)**：开启 `strict-validation: true` 后，任何必填变量缺失或为 `null` 时立即抛出 `AiException(AiResultCode.AI_INVALID_PAYLOAD)`，彻底杜绝未渲染占位符透传给大模型。
 
@@ -705,10 +757,12 @@ public class InvoiceAnalysisService {
 
 ## 5. DeepSeek-R1 思考链提炼与 SSE 双通道打字机流式推流
 
-### 5.1 ReasonerTokenExtractor 三状态机与断字缓冲防泄露
+### 5.1 ReasonerTokenExtractor 三状态机、`delta.reasoning_content` 兼容与断字缓冲防泄露
 
-#### 状态机工作原理
-深度推理模型（如 DeepSeek-R1）在输出时会将推理过程包装于 `<think> ... </think>` 标签内。在大模型流式逐字输出时，标签可能在网络分片中被截断：
+#### 状态机与协议适配工作原理
+深度推理模型在流式输出时常见两类思考协议：① 在正文中以 `<think> ... </think>` 包裹（如 DeepSeek-R1 本地/部分网关）；② 通过独立 JSON 字段 `choices[0].delta.reasoning_content` 输出（如 DeepSeek Reasoner、阿里百炼 Qwen-QwQ）。
+- **协议层透明适配 (`ReasoningContentSseInterceptor`)**：`OpenAiModelFactory` 构建流式模型时自动挂载 `ReasoningContentSseInterceptor`，将独立 `delta.reasoning_content` 增量实时包裹转换为 `<think>...</think>` 分片（不含该字段的常规流式请求零解析直通），防止上层 LangChain4j 协议栈静默丢弃推理文本；
+- **状态机分流 (`ReasonerTokenExtractor`)**：支持 `feed(chunk)` 与 `feed(reasoningContent, content)` 协同调度，同时具备文本态二次重入 `<think>` 能力，并在标签跨 Chunk 切割时自动缓冲不泄露：
 
 ```
 分片 1: "<th"          --> 疑似开始标签前缀，状态机暂存缓冲区，不向客户端发送
@@ -719,13 +773,13 @@ public class InvoiceAnalysisService {
 
 ```java
 ReasonerTokenExtractor extractor = new ReasonerTokenExtractor();
-List<StreamToken> tokens = extractor.feed(chunk);
+List<StreamToken> tokens = extractor.feed(reasoningDelta, contentDelta);
 // tokens 自动解耦为 StreamToken(REASONING, "...") 与 StreamToken(TEXT, "...")
 ```
 
 ---
 
-### 5.2 SseTokenStreamBridge 双通道推流与 Web 控制器集成
+### 5.2 SseTokenStreamBridge 双通道推流、防代理缓冲与 Web 控制器集成
 
 #### 实战业务 Java 示例
 ```java
@@ -737,13 +791,13 @@ public class AiChatController {
     private final AiTemplate aiTemplate;
 
     /**
-     * 双通道打字机流式推流接口
+     * 双通道打字机流式推流接口（默认自动注入 X-Accel-Buffering: no 防止 Nginx/Ingress 反向代理缓冲）
      * 客户端接收：event: reasoning（思考中）、event: text（最终答复）、event: done（结束标记）
      */
     @GetMapping(value = "/stream", produces = MediaType.TEXT_EVENT_STREAM_VALUE + ";charset=UTF-8")
     public SseEmitter streamChat(@RequestParam("prompt") String prompt,
                                  @RequestParam(value = "model", required = false) String model) {
-        SseEmitter emitter = new SseEmitter(180_000L); // 3 分钟超时守护
+        SseEmitter emitter = SseTokenStreamBridge.createEmitter(180_000L); // 3 分钟超时守护 + 防反代缓冲响应头
         if (StringUtils.hasText(model)) {
             aiTemplate.streamWithModel(model, prompt, emitter);
         } else {
@@ -753,6 +807,7 @@ public class AiChatController {
     }
 }
 ```
+> 若业务端使用自定义 `ResponseEntity<SseEmitter>`，可直接调用 `SseTokenStreamBridge.toResponseEntity(emitter)` 或 `SseTokenStreamBridge.applyAntiBufferingHeaders(headers, streamingProps)` 按 `ateng.boot.ai.streaming.anti-buffering-enabled` 开关按需注入 `X-Accel-Buffering: no` 与 `Cache-Control: no-cache, no-transform`。
 
 #### 前端消费示例
 ```javascript
@@ -2494,7 +2549,7 @@ ateng:
 
 ---
 
-### 9.5 SaaS 多租户调用配额风控与双模自适应滑动窗口
+### 9.5 SaaS 多租户、用户、模型三层配额风控与异步结算闭环
 
 #### 核心 YAML 配置
 ```yaml
@@ -2504,10 +2559,18 @@ ateng:
       quota:
         # 是否启用多租户配额风控守卫 (默认 true)
         enabled: true
+        # 是否默认按模型维度隔离统计与配额拦截 (默认 true；false 则模型配额合并入租户总桶)
+        isolate-by-model: true
         # 默认租户单日调用次数上限 (0 表示无限制)
         daily-request-limit: 1000
         # 默认租户单日 Token 消耗上限 (0 表示无限制)
         daily-token-limit: 500000
+        # 默认租户月度调用次数上限与 Token 上限 (0 表示无限制)
+        monthly-request-limit: 20000
+        monthly-token-limit: 10000000
+        # 默认单用户日调用次数与 Token 上限 (基于 TenantContextHolder + UserContextHolder 隔离)
+        user-daily-request-limit: 200
+        user-daily-token-limit: 100000
         # 专有租户单日调用次数上限映射
         tenant-request-limits:
           tenant-free: 50
@@ -2516,22 +2579,27 @@ ateng:
         tenant-token-limits:
           tenant-free: 50000
           tenant-standard: 200000
+        # 专有模型日调用次数与 Token 上限映射
+        model-request-limits:
+          gpt-4o: 200
+        model-token-limits:
+          gpt-4o: 100000
         # Redis 存储键前缀 (默认 "ateng:ai:quota:")
         key-prefix: "ateng:ai:quota:"
 ```
 
 #### 架构与熔断机制
-- **前置 Fail-Fast 阻断**：在发起大模型远程网络交互前，配额守卫前置比对当前租户当日累计消耗量与本次预估输入 Token。凡超额即刻抛出强类型业务异常 `AiException(AiResultCode.AI_QUOTA_EXCEEDED)`，零网络 IO 开销；
-- **双模自适应存储**：
-  - **Redis 分布式集群模式**（引入 Redis 时）：依托 `StringRedisTemplate` 原子 `INCRBY` 计数，自动挂载 2 天滑动 TTL 物理自毁，支持高并发集群共享状态；
-  - **单机并发内存模式**（未引入 Redis 时）：基于 `ConcurrentHashMap` 与跨天原子滑动淘汰设计，保证本地单机开发与无外部中间件环境下 100% 离线自洽，防御无界内存泄漏；
-- **平台特权豁免**：在系统定时任务、超管后台等特殊操作中，可调用 `TenantContextHolder.setIgnoreTenant(true)` 声明式跳过配额风控防卫。
+- **三层隔离与双时间窗口 (`QuotaWindow`)**：默认开启 `isolate-by-model=true`，严格隔离 `租户总量 + 租户:模型 (tenant:model) + 租户:用户 (tenant:user)` 三层计数维度，支持 `DAILY`（Redis 2 天 TTL）与 `MONTHLY`（Redis 35 天 TTL）双周期账期；
+- **前置 Fail-Fast 阻断**：在发起大模型远程网络交互前，配额守卫前置比对三层累计消耗与本次预估输入 Token。凡任一维度超额即刻抛出 `AiException(AiResultCode.AI_QUOTA_EXCEEDED)`，零网络 IO 开销；
+- **动态策略 SPI (`AiQuotaPolicyResolver`)**：支持通过注册自定义 `AiQuotaPolicyResolver` Bean 从数据库、计费中心或配置中心实时覆盖默认静态阈值；
+- **异步结算监听器 (`AiUsageSettlementListener`)**：每次调用完成（含 `EmbeddingTemplate`、`AiTemplate`、`DynamicRouting*`）或流式连接因异常/客户端断开中止（`SseTokenStreamBridge` 触发 `cancelled=true` 并依托 `FallbackTokenEstimator` 按已生成分段文本保底估算 Token）时，通过 Core 受管线程池异步广播 `AiUsageSettlementEvent`（自动透传四维上下文且单监听器异常严格隔离）；
+- **平台特权豁免**：在系统定时任务、超管后台等特殊操作中，可调用 `TenantContextHolder.setIgnoreTenant(true)` 声明式跳过租户配额约束；此时仍可结合 `UserContextHolder.getUserId()` 守护个人配额防线。
 
 ---
 
-### 9.6 微观突发流量滑动窗口限流器 (AiRateLimiter - RPS & TPM)
+### 9.6 微观突发流量双层滑动窗口限流器 (AiRateLimiter - RPS & TPM)
 
-除了基于自然日的粗粒度配额风控外，面向高并发流量洪峰与上游大模型 API 提供商严苛的 QPS/TPM 阈值，`ateng-boot-ai` 提供了微观毫秒级与分钟级双维突发限流器：
+除了基于日/月周期的粗粒度配额风控外，面向高并发流量洪峰与上游大模型 API 提供商严苛的 QPS/TPM 阈值，`ateng-boot-ai` 提供了**租户级 + 用户级双层联动**的微观滑动窗口限流器：
 
 #### 本节专属 YAML 配置
 ```yaml
@@ -2541,10 +2609,13 @@ ateng:
       rate-limit:
         # 是否启用微观突发滑动限流器 (默认 true)
         enabled: true
-        # 全局默认每秒请求数上限 RPS (默认 0 表示不限制，显式配置正数开启全局兜底)
+        # 全局默认租户每秒请求数上限 RPS (默认 0 表示不限制，显式配置正数开启全局兜底)
         default-rps: 20
-        # 全局默认每分钟 Token 吞吐量上限 TPM (默认 0 表示不限制)
+        # 全局默认租户每分钟 Token 吞吐量上限 TPM (默认 0 表示不限制)
         default-tpm: 100000
+        # 全局默认单用户每秒请求数与每分钟 Token 上限 (0 表示不限制)
+        default-user-rps: 5
+        default-user-tpm: 20000
         # 分布式 Redis 限流键前缀 (默认 "ateng:ai:ratelimit:")
         key-prefix: "ateng:ai:ratelimit:"
         # 针对指定租户的专有细粒度限流规则
@@ -2555,6 +2626,11 @@ ateng:
           tenant-free:
             rps: 2
             tpm: 10000
+        # 针对指定用户的专有细粒度限流规则
+        users:
+          user-vip-alice:
+            rps: 20
+            tpm: 80000
         # 针对指定模型的专有细粒度限流规则
         models:
           gpt-4o:
@@ -2571,24 +2647,22 @@ public class HighThroughputChatService {
     private final AiRateLimiter aiRateLimiter;
     private final AiTemplate aiTemplate;
 
-    public String generateCopywriting(String tenantId, String modelName, String prompt) {
+    public String generateCopywriting(String tenantId, String userId, String modelName, String prompt) {
         int estimatedTokens = prompt.length() * 2;
 
-        // 1. 尝试获取并发许可 (Fail-Fast 模式，超限即抛出 AI_RATE_LIMIT_EXCEEDED 业务异常)
-        aiRateLimiter.acquire(tenantId, modelName, estimatedTokens);
+        // 1. 尝试同时获取“用户级 + 租户级”双层并发许可 (Fail-Fast 模式，超限即抛出 AI_RATE_LIMIT_EXCEEDED)
+        aiRateLimiter.acquire(tenantId, userId, modelName, estimatedTokens);
 
-        // 2. 许可核准后发起大模型安全调用
+        // 2. 许可核准后发起大模型安全调用（AiTemplate 内部亦自动透传 UserContextHolder.getUserId()）
         return aiTemplate.chat(prompt);
     }
 }
 ```
 
 #### 核心机制与边界防御
-- **RPS 与 TPM 联合双维流控**：不仅限制每秒请求总数（防止大模型服务连接数瞬时打满），同时追踪每分钟动态消耗的总 Token 数（防止大包并发导致触发供应商 TPM 429 封禁）；
-- **双模自适应底座**：
-  - **Redis 分布式集群模式**：基于 Redis 原生原子 Lua 脚本与微观时间戳分片滑动窗口，集群多实例共享限流状态；
-  - **单机内存自适应回退**：未引入 Redis 依赖时自动降级单机内存模式，基于高效无锁原子类与滑动区间淘汰，保障 100% 离线自洽；
-- **智能规则优先级解析 (`RateLimitRuleResolver`)**：解析优先级严格遵循 `租户专有规则 > 模型专有规则 > 全局默认规则`，支持生产精细化流量治理。
+- **租户 + 用户双层联合防卫**：同时评估用户微观突发（`user:*`）与租户全局配额窗口；在 Redis 模式下一次传入用户与租户双键组给原子 Lua 脚本统一判别与扣减，拒绝单用户打满整租户并发窗口；
+- **动态规则 SPI (`AiRateLimitRuleProvider`)**：支持业务自定义 `AiRateLimitRuleProvider` Bean 实时覆盖租户/用户动态规则，静态默认优先级遵循 `用户/租户专有规则 > 模型专有规则 > 全局默认规则`；
+- **双模自适应底座**：支持 Redis 分布式原生 Lua 原子滑动窗口与单机无锁 CAS 滑动窗口，异常故障自动平滑回退，保障 100% 高可用。
 
 ---
 
@@ -2973,12 +3047,14 @@ ateng:
         rerank:
           # 是否启用两阶段语义交叉重排 (默认 false)
           enabled: true
-          # 重排模型端点地址 (支持兼容 OpenAI / SiliconFlow / 本地 TEI 规范)
-          base-url: https://api.siliconflow.cn/v1
-          # 重排服务 API Key (可选，未配置时自动继承全局主模型凭据)
+          # 重排协议方言 (默认 AUTO：自动识别阿里百炼原生端点与 OpenAI/TEI 兼容协议)
+          protocol: AUTO
+          # 重排模型端点地址 (示例为阿里百炼 gte-rerank-v2；亦可配 SiliconFlow / 本地 TEI)
+          base-url: https://dashscope.aliyuncs.com/api/v1/services/rerank/text-rerank/text-rerank
+          # 重排服务 API Key (可选；未配置时依次回落 rag.model.api-key 与 ai.model.api-key)
           api-key: YOUR_RERANK_API_KEY
-          # 重排模型标识名称 (如 bge-reranker-large, bge-reranker-v2-m3)
-          model-name: BAAI/bge-reranker-large
+          # 重排模型标识名称 (如 gte-rerank-v2, BAAI/bge-reranker-large, BAAI/bge-reranker-v2-m3)
+          model-name: gte-rerank-v2
           # 精排保留的最终候选切片 Top-K (默认 3)
           top-k: 3
           # 重排最低语义相关度得分阈值 (低于此得分的候选直接淘汰)
@@ -3010,6 +3086,7 @@ public class HighPrecisionRagService {
 ```
 
 #### 核心机制与边界防御
+- **多协议方言与三级密钥回落 (`RerankProtocol`)**：`AUTO`（默认）自动识别阿里百炼原生文本重排端点（`dashscope.aliyuncs.com` 或 `/services/rerank/`）并切换 `input`/`parameters` 与 `output.results` 协议且不追加 `/rerank`，其余端点保持 OpenAI/TEI 协议兼容；`api-key` 未配置时依次回落 `rag.model.api-key` 与 `ai.model.api-key`；
 - **两阶段检索协同**：启用重排后，底层向量检索自动将初筛候选集放大 3 倍（至少 10 条），交由 Cross-Encoder 计算全局交叉注意力得分，大幅降低“向量相似但语义不符”的伪召回率；
 - **透明无缝装配 (`RerankingContentRetriever`)**：重排器作为装饰器透明包裹标准 `ContentRetriever`，无需修改任何 `@AiAgent` 或上层调用代码；若重排服务发生瞬态故障，框架优雅降级回退原始粗排顺序，防御服务雪崩。
 
@@ -3044,11 +3121,12 @@ ateng:
 
 `RagIngestionTemplate` 提供了全自动化的一站式 ETL Ingestion 摄取管道：
 - **端到端流程编排**：依据文件扩展名/MIME 自动嗅探，委派 `DocumentParserManager` 执行纯文本、HTML 或多模态 Office/PDF 结构化解析，规范化注入六维治理元数据 (`doc_id`, `doc_name`, `doc_hash`, `tenant_id`, `created_at`, `chunk_index`)，智能切片并批量向量化入库；
-- **全生命周期幂等去重策略 (`DeduplicationPolicy`)**：
-  - `OVERWRITE`（默认）：入库前基于 `doc_id` 自动级联清空向量库中旧版本的全部已有分块，再原子追加新切片，杜绝文档更新引发的脏分块碎片堆积；
-  - `SKIP`：入库前精确比对文档内容 SHA-256 哈希，若一致则秒级幂等跳过，免除无意义的大模型 Embedding API 调用与计算开销；
+- **全生命周期幂等去重与多租户/作用域严苛隔离 (`DeduplicationPolicy`)**：
+  - `OVERWRITE`（默认）：入库前基于 `doc_id` 并强制组合活跃 `tenant_id` 与显式 `scopeMetadata`（如 `kb_id`）级联清空旧分块，彻底阻断同 `doc_id` 跨租户越权删除；
+  - `SKIP`：入库前基于 `doc_hash + tenant_id + scopeMetadata` 组合过滤精确比对 SHA-256 哈希，同内容在不同租户或知识库下互不误判跳过；
   - `APPEND`：纯追加模式，不触发历史分块探测与删除；
-- **完备对称物理级联清理**：提供 `deleteDocument(docId)` 与 `deleteDocument(store, docId)` 对称管理接口；
+- **单文档有界流防 OOM 守卫 (`ingestion.max-document-size`)**：通过 `ateng.boot.ai.rag.ingestion.max-document-size`（默认 `50MB`）或 `IngestOptions.maxDocumentBytes`，在解析与堆内存分配前流式拦截超大文档流并抛出 `AI_DOCUMENT_TOO_LARGE`（`61028`）；
+- **完备对称物理级联清理与可插拔向量 SPI**：提供 `deleteDocument(docId)`、`deleteDocument(docId, scopeMetadata)` 及按租户/知识库精准清除 BM25 分片（`loadAll` / `clearByFilter`）能力，并支持通过 `VectorStoreProvider` SPI 在无外部向量引擎时恢复托管持久化向量存储；
 - **全链路四维上下文透传异步摄取**：`ingestAsync(...)` 接入 Core 模块受管线程池设施，自动捕获 $\langle\text{MDC } traceId, \text{UserContext}, \text{TenantContext}, \text{IgnoreTenant}\rangle$ 快照并在任务完成后可靠清理。
 
 #### 本节专属 YAML 配置
@@ -3064,6 +3142,9 @@ ateng:
         chunk-overlap: 50
         # 默认 Embedding 向量化模型
         model-name: text-embedding-3-small
+        # 文档摄取体积上限守卫 (默认 50MB)
+        ingestion:
+          max-document-size: 50MB
 ```
 
 #### 实战业务场景示例：企业知识文档自动化摄取与生命周期管理
@@ -3518,7 +3599,7 @@ ateng:
             input-cost-per-million: 0.14
             output-cost-per-million: 0.28
 
-      # 微观突发滑动限流器治理配置 (RPS & TPM)
+      # 微观突发双层滑动限流器治理配置 (租户 + 用户 RPS & TPM)
       rate-limit:
         # 是否启用微观突发限流守卫 (默认 true)
         enabled: true
@@ -3526,6 +3607,9 @@ ateng:
         default-rps: 0
         # 全局默认每分钟 Token 吞吐量上限 (默认 0 表示不限制)
         default-tpm: 0
+        # 全局默认单用户每秒请求数与每分钟 Token 上限 (默认 0 表示不限制)
+        default-user-rps: 0
+        default-user-tpm: 0
         # 分布式 Redis 限流键前缀 (默认 "ateng:ai:ratelimit:")
         key-prefix: "ateng:ai:ratelimit:"
         # 细粒度专有租户限流规则映射
@@ -3533,6 +3617,11 @@ ateng:
           tenant-vip:
             rps: 100
             tpm: 500000
+        # 细粒度专有用户限流规则映射
+        users:
+          user-vip-alice:
+            rps: 20
+            tpm: 80000
         # 细粒度专有模型限流规则映射
         models:
           gpt-4o:
@@ -3573,6 +3662,10 @@ ateng:
         strict-validation: true
         # 提示词定义缓存刷新周期 (默认 0s，仅启动加载及显式刷新)
         cache-ttl: 0s
+        # 是否启用基于 Redis Pub/Sub 的跨节点提示词失效同步 (默认 true)
+        cluster-sync-enabled: true
+        # 多实例提示词失效广播频道主题
+        cluster-sync-topic: "ateng:ai:prompt:invalidate"
 
       # 远程 MCP (Model Context Protocol) 客户端配置
       mcp:
@@ -3601,14 +3694,22 @@ ateng:
         tenant-vip: reasoner
         tenant-finance: qwen
 
-      # SaaS 多租户配额风控治理配置
+      # SaaS 多租户、用户、模型三层配额风控治理配置
       quota:
         # 是否启用多租户配额风控守卫 (默认 true)
         enabled: true
+        # 是否按模型维度独立统计与拦截配额 (默认 true)
+        isolate-by-model: true
         # 默认租户单日调用次数上限 (0 表示无限制)
         daily-request-limit: 1000
         # 默认租户单日 Token 消耗上限 (0 表示无限制)
         daily-token-limit: 500000
+        # 默认租户月度调用次数与 Token 消耗上限 (0 表示无限制)
+        monthly-request-limit: 20000
+        monthly-token-limit: 10000000
+        # 默认单用户单日调用次数与 Token 上限 (0 表示无限制)
+        user-daily-request-limit: 200
+        user-daily-token-limit: 100000
         # 专有租户单日调用次数上限映射
         tenant-request-limits:
           tenant-free: 50
@@ -3617,6 +3718,11 @@ ateng:
         tenant-token-limits:
           tenant-free: 50000
           tenant-standard: 200000
+        # 专有模型单日调用次数与 Token 消耗上限映射
+        model-request-limits:
+          gpt-4o: 200
+        model-token-limits:
+          gpt-4o: 100000
         # Redis 存储键前缀 (默认 "ateng:ai:quota:")
         key-prefix: "ateng:ai:quota:"
 
@@ -3679,6 +3785,19 @@ ateng:
           # 检查点持久化保留时长与淘汰 TTL (默认 7d)
           checkpoint-ttl: 7d
 
+      # 流式 SSE 响应防缓冲与超时配置
+      streaming:
+        # 是否自动为 SSE 响应注入防反向代理缓冲头 (默认 true)
+        anti-buffering-enabled: true
+        # 防缓冲响应头名称 (默认 X-Accel-Buffering)
+        anti-buffering-header: "X-Accel-Buffering"
+        # 防缓冲响应头取值 (默认 no)
+        anti-buffering-value: "no"
+        # 是否同步注入 Cache-Control: no-cache, no-transform (默认 true)
+        disable-proxy-cache: true
+        # 默认 SseEmitter 连接超时时长 (默认 5m)
+        default-timeout: 5m
+
       # 内容安全双向护栏配置 (AiGuardrail)
       guardrail:
         # 是否启用双向内容安全护栏 (默认 true)
@@ -3732,6 +3851,7 @@ ateng:
         # 两阶段交叉重排配置
         rerank:
           enabled: false
+          protocol: AUTO
           base-url: https://api.siliconflow.cn/v1
           model-name: BAAI/bge-reranker-large
           top-k: 3
@@ -3751,6 +3871,10 @@ ateng:
           sparse-weight: 1.0
           # RRF 倒数排名融合常数 K (默认 60)
           rrf-k: 60
+        # 文档摄取防 OOM 守卫配置
+        ingestion:
+          # 单文档最大允许读取体积 (默认 50MB，超限抛出 61028 异常)
+          max-document-size: 50MB
         # 统一向量存储库专属配置
         store:
           # 存储模式: auto (默认), in-memory, milvus, redis, pgvector, elasticsearch, custom
@@ -3792,6 +3916,13 @@ ateng:
         #   openai-large:
         #     model-name: text-embedding-3-large
         #     dimensions: 3072
+
+      # 动态模型注册表容量与过期淘汰配置
+      registry:
+        # 动态模型最大缓存数量 (<= 0 表示无限制，默认 0)
+        max-size: 0
+        # 动态模型过期时间 (默认不启用过期)
+        # ttl: 30m
 
       # 命名多模型拓扑配置 (Map<String, AiModelConfig>)
       models:

@@ -11,6 +11,7 @@ import io.github.atengk.boot.excel.builder.ExcelBuilder;
 import io.github.atengk.boot.excel.converter.EnumMappingCache;
 import io.github.atengk.boot.excel.converter.ExcelEnumConverter;
 import io.github.atengk.boot.excel.converter.SmartImageConverter;
+import io.github.atengk.boot.excel.exception.ExcelCancelledException;
 import io.github.atengk.boot.excel.exception.ExcelHeaderValidationException;
 import io.github.atengk.boot.excel.exception.ExcelValidationException;
 import io.github.atengk.boot.excel.converter.FormulaProtectionStringConverter;
@@ -29,13 +30,16 @@ import io.github.atengk.boot.excel.handler.WatermarkSheetWriteHandler;
 import io.github.atengk.boot.excel.listener.BatchValidationListener;
 import io.github.atengk.boot.excel.listener.ExcelHeaderValidator;
 import io.github.atengk.boot.excel.model.ExcelErrorRow;
+import io.github.atengk.boot.excel.model.ExcelReadProgress;
 import io.github.atengk.boot.excel.model.ExcelReadResult;
+import io.github.atengk.boot.excel.model.ExcelRowData;
 import io.github.atengk.boot.excel.properties.ExcelI18nProperties;
 import io.github.atengk.boot.excel.properties.ExcelProperties;
 import io.github.atengk.boot.excel.properties.ExcelSecurityProperties;
 import io.github.atengk.boot.excel.properties.ExcelStreamingExportProperties;
 import io.github.atengk.boot.excel.properties.ExcelStyleProperties;
 import io.github.atengk.boot.excel.properties.ExcelValidationProperties;
+import io.github.atengk.boot.excel.streaming.StreamingFailSplitWriter;
 import io.github.atengk.boot.excel.streaming.StreamingPageExportTemplate;
 import jakarta.servlet.http.HttpServletResponse;
 import org.apache.fesod.sheet.ExcelWriter;
@@ -69,8 +73,10 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.BiFunction;
+import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.Function;
+import java.util.function.Supplier;
 
 /**
  * Excel 核心门面操作工具类
@@ -974,6 +980,11 @@ public final class ExcelUtil {
             registerEnumConverters(readerBuilder, clazz);
             readerBuilder.sheet()
                     .doRead();
+            if (listener instanceof BatchValidationListener<?> validationListener
+                    && validationListener.isCircuitBroken()
+                    && !validationListener.isCancelled()) {
+                validationListener.flushIfCircuitBroken();
+            }
         });
     }
 
@@ -1535,15 +1546,101 @@ public final class ExcelUtil {
                 null
         );
 
-        withDecryptedStream(inputStream, password, effectiveStream -> {
-            var readerBuilder = FesodSheet.read(effectiveStream, clazz, listener);
-            registerEnumConverters(readerBuilder, clazz);
-            readerBuilder.sheet().doRead();
-        });
+        read(inputStream, clazz, password, listener);
     }
 
     /**
-     * 生成带错误标红与悬浮批注的反馈 Excel 文件
+     * 流式分批读取 Excel 并逐行执行 JSR-303 数据校验，回调携带精确 1-based 物理行号的 {@link ExcelRowData}（采用全局配置表头策略且不限制流式错误行数）
+     *
+     * @param inputStream     输入流（不可为空）
+     * @param clazz           读取映射的目标实体 Class（不可为空）
+     * @param batchSize       合法数据与流式错误的分批消费大小（大于 0）
+     * @param rowDataConsumer 携带 1-based 物理行号的合法数据分批回调消费者（可为 null）
+     * @param errorConsumer   O(batchSize) 流式错误分批回调消费者（可为 null）
+     * @param <T>             实体数据泛型
+     */
+    public static <T> void readBatchRowsWithValidation(InputStream inputStream,
+                                                       Class<T> clazz,
+                                                       int batchSize,
+                                                       Consumer<List<ExcelRowData<T>>> rowDataConsumer,
+                                                       Consumer<List<ExcelErrorRow>> errorConsumer) {
+        readBatchRowsWithValidation(inputStream, clazz, batchSize, defaultValidationProperties.getHeaderStrategy(),
+                0, null, rowDataConsumer, errorConsumer, null, null);
+    }
+
+    /**
+     * 流式分批读取 Excel 并逐行执行 JSR-303 数据校验，回调携带精确 1-based 物理行号的 {@link ExcelRowData}（指定表头策略、熔断阈值与解密密码）
+     *
+     * @param inputStream     输入流（不可为空）
+     * @param clazz           读取映射的目标实体 Class（不可为空）
+     * @param batchSize       合法数据与流式错误的分批消费大小（大于 0）
+     * @param headerStrategy  表头契约校验策略
+     * @param maxErrorRows    最大错误熔断行数（{@code <= 0} 且配置了流式 {@code errorConsumer} 时不限错误行数；否则回退全局默认上限）
+     * @param password        工作簿解密密码（加密时必填，未加密时忽略）
+     * @param rowDataConsumer 携带 1-based 物理行号的合法数据分批回调消费者（可为 null）
+     * @param errorConsumer   O(batchSize) 流式错误分批回调消费者（可为 null）
+     * @param <T>             实体数据泛型
+     */
+    public static <T> void readBatchRowsWithValidation(InputStream inputStream,
+                                                       Class<T> clazz,
+                                                       int batchSize,
+                                                       HeaderValidationStrategy headerStrategy,
+                                                       int maxErrorRows,
+                                                       String password,
+                                                       Consumer<List<ExcelRowData<T>>> rowDataConsumer,
+                                                       Consumer<List<ExcelErrorRow>> errorConsumer) {
+        readBatchRowsWithValidation(inputStream, clazz, batchSize, headerStrategy, maxErrorRows, password,
+                rowDataConsumer, errorConsumer, null, null);
+    }
+
+    /**
+     * 流式分批读取 Excel 并逐行执行 JSR-303 数据校验（全参数控制：1-based 物理行号回调、O(batchSize) 流式错误消费、读取进度与取消探针）
+     *
+     * @param inputStream      输入流（不可为空）
+     * @param clazz            读取映射的目标实体 Class（不可为空）
+     * @param batchSize        合法数据、流式错误与进度回调的默认分批大小（大于 0）
+     * @param headerStrategy   表头契约校验策略
+     * @param maxErrorRows     最大错误熔断行数（{@code <= 0} 且配置了流式 {@code errorConsumer} 时不限错误行数；否则回退全局默认上限）
+     * @param password         工作簿解密密码（加密时必填，未加密时忽略）
+     * @param rowDataConsumer  携带 1-based 物理行号的合法数据分批回调消费者（可为 null）
+     * @param errorConsumer    O(batchSize) 流式错误分批回调消费者（可为 null）
+     * @param progressConsumer 按批次节流的读取进度快照回调（可为 null）
+     * @param cancelledChecker 外部取消探针（同步联动 {@link Thread#isInterrupted()}；命中时抛出 {@link ExcelCancelledException}，可为 null）
+     * @param <T>              实体数据泛型
+     */
+    public static <T> void readBatchRowsWithValidation(InputStream inputStream,
+                                                       Class<T> clazz,
+                                                       int batchSize,
+                                                       HeaderValidationStrategy headerStrategy,
+                                                       int maxErrorRows,
+                                                       String password,
+                                                       Consumer<List<ExcelRowData<T>>> rowDataConsumer,
+                                                       Consumer<List<ExcelErrorRow>> errorConsumer,
+                                                       Consumer<ExcelReadProgress> progressConsumer,
+                                                       BooleanSupplier cancelledChecker) {
+        Assert.notNull(inputStream, "InputStream 输入流不可为空");
+        Assert.notNull(clazz, "读取的目标实体 Class 类型不可为空");
+
+        HeaderValidationStrategy strategy = headerStrategy != null ? headerStrategy : defaultValidationProperties.getHeaderStrategy();
+        var listenerBuilder = BatchValidationListener.builder(clazz)
+                .batchSize(batchSize)
+                .headerStrategy(strategy)
+                .rowDataConsumer(rowDataConsumer)
+                .streamingErrorConsumer(errorConsumer != null ? errorConsumer : ignored -> {})
+                .progressConsumer(progressConsumer)
+                .cancelledChecker(cancelledChecker);
+
+        if (maxErrorRows > 0) {
+            listenerBuilder.maxErrorRows(maxErrorRows);
+        } else {
+            listenerBuilder.unlimitedErrorRows();
+        }
+
+        read(inputStream, clazz, password, listenerBuilder.build());
+    }
+
+    /**
+     * 生成带错误标红与悬浮批注的反馈 Excel 文件（默认处理第 0 个工作表，适用于中小文件）
      *
      * @param originalExcelStream  原始上传的 Excel 输入流（不可为空）
      * @param feedbackOutputStream 标红输出流（不可为空）
@@ -1552,12 +1649,57 @@ public final class ExcelUtil {
     public static void exportErrorFeedback(InputStream originalExcelStream,
                                           OutputStream feedbackOutputStream,
                                           List<ExcelErrorRow> errorRows) {
+        exportErrorFeedback(originalExcelStream, feedbackOutputStream, 0, errorRows);
+    }
+
+    /**
+     * 生成带错误标红与悬浮批注的反馈 Excel 文件（支持指定工作表索引，适用于中小文件；大数据集请改用 {@link #streamingFailedRows}）
+     *
+     * @param originalExcelStream  原始上传的 Excel 输入流（不可为空）
+     * @param feedbackOutputStream 标红输出流（不可为空）
+     * @param sheetIndex           目标工作表索引（从 0 开始）
+     * @param errorRows            校验失败错误行集合
+     */
+    public static void exportErrorFeedback(InputStream originalExcelStream,
+                                          OutputStream feedbackOutputStream,
+                                          int sheetIndex,
+                                          List<ExcelErrorRow> errorRows) {
         try {
-            ExcelFeedbackUtil.renderErrorFeedback(originalExcelStream, feedbackOutputStream, errorRows);
+            ExcelFeedbackUtil.renderErrorFeedback(originalExcelStream, feedbackOutputStream, sheetIndex, errorRows);
         } catch (IOException ex) {
             throw new BusinessException(CommonResultCode.INTERNAL_SERVER_ERROR.getCode(),
                     "生成 Excel 错误反馈文件失败: " + ex.getMessage(), ex);
         }
+    }
+
+    /**
+     * 创建面向大数据集的抗 OOM 流式差错隔离写入器（默认关闭批注，支持分批写入、懒初始化与预览/写盘双上限保护）
+     *
+     * @param outputStream 目标输出流（不可为空）
+     * @param clazz        实体类型 Class（不可为空）
+     * @param <T>          实体数据泛型
+     * @return 流式差错隔离写入器实例
+     */
+    public static <T> StreamingFailSplitWriter<T> streamingFailedRows(OutputStream outputStream, Class<T> clazz) {
+        StreamingFailSplitWriter<T> writer = new StreamingFailSplitWriter<>(outputStream, clazz);
+        writer.maxRowsPerSheet(defaultStreamingExportProperties.getMaxRowsPerSheet());
+        writer.sheetConfigurator(ExcelUtil::configureSheet);
+        return writer;
+    }
+
+    /**
+     * 创建基于延迟输出流供给器的抗 OOM 流式差错隔离写入器（全程 0 错误默认不创建流与空文件）
+     *
+     * @param outputStreamSupplier 延迟输出流供给器（不可为空）
+     * @param clazz                实体类型 Class（不可为空）
+     * @param <T>                  实体数据泛型
+     * @return 流式差错隔离写入器实例
+     */
+    public static <T> StreamingFailSplitWriter<T> streamingFailedRows(Supplier<OutputStream> outputStreamSupplier, Class<T> clazz) {
+        StreamingFailSplitWriter<T> writer = new StreamingFailSplitWriter<>(outputStreamSupplier, clazz);
+        writer.maxRowsPerSheet(defaultStreamingExportProperties.getMaxRowsPerSheet());
+        writer.sheetConfigurator(ExcelUtil::configureSheet);
+        return writer;
     }
 
     /**
@@ -2538,6 +2680,12 @@ public final class ExcelUtil {
         try {
             InputStream effectiveStream = ExcelSecurityUtil.decryptIfEncrypted(inputStream, password, cleanups::add);
             return readerAction.apply(effectiveStream);
+        } catch (RuntimeException ex) {
+            BusinessException unwrapped = unwrapBusinessException(ex);
+            if (unwrapped != null) {
+                throw unwrapped;
+            }
+            throw ex;
         } finally {
             for (AutoCloseable res : cleanups) {
                 try {
@@ -2546,6 +2694,17 @@ public final class ExcelUtil {
                 }
             }
         }
+    }
+
+    private static BusinessException unwrapBusinessException(Throwable throwable) {
+        Throwable cursor = throwable;
+        for (int depth = 0; cursor != null && depth < 16; depth++) {
+            if (cursor instanceof BusinessException be) {
+                return be;
+            }
+            cursor = cursor.getCause();
+        }
+        return null;
     }
 
     private static void withDecryptedStream(InputStream inputStream, String password, Consumer<InputStream> readerAction) {

@@ -43,4 +43,18 @@ public class AiPromptRenderRequest {
      * 是否启用严格变量校验（默认 true）
      */
     private boolean strict = true;
+
+    /**
+     * 可选作用域或租户标识（优先命中作用域，缺失时自动回落全局基线）
+     */
+    private String scope;
+
+    public AiPromptRenderRequest(
+            String code,
+            String versionOrLabel,
+            String model,
+            Map<String, Object> variables,
+            boolean strict) {
+        this(code, versionOrLabel, model, variables, strict, null);
+    }
 }

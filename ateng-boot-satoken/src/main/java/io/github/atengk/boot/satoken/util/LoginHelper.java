@@ -2501,6 +2501,28 @@ public final class LoginHelper {
     }
 
     /**
+     * 单次原子消费临时业务令牌并还原为原始字符串载荷（委托 {@link TempTokenHelper#consumeTempToken(String)}）
+     *
+     * @param token 临时令牌凭据
+     * @return 原始字符串载荷；过期、不存在或已被其他请求消费返回 {@code null}
+     */
+    public static String consumeTempToken(String token) {
+        return TempTokenHelper.consumeTempToken(token);
+    }
+
+    /**
+     * 单次原子消费临时业务令牌并反序列化为目标强类型对象（委托 {@link TempTokenHelper#consumeTempToken(String, Class)}）
+     *
+     * @param token 临时令牌凭据
+     * @param clazz 目标类型 Class
+     * @param <T>   目标返回类型泛型
+     * @return 强类型对象；过期、不存在或已被其他请求消费返回 {@code null}
+     */
+    public static <T> T consumeTempToken(String token, Class<T> clazz) {
+        return TempTokenHelper.consumeTempToken(token, clazz);
+    }
+
+    /**
      * 构建多租户复合 LoginId
      */
     public static String buildCompositeLoginId(String tenantId, String userId) {

@@ -39,9 +39,12 @@ import io.github.atengk.boot.ai.properties.AtengAiProperties;
 import io.github.atengk.boot.ai.properties.ChatMemoryProperties;
 import io.github.atengk.boot.ai.properties.ChatMemoryStoreType;
 import io.github.atengk.boot.ai.properties.ChatMemoryWindowType;
+import io.github.atengk.boot.ai.ratelimit.AiRateLimitRuleProvider;
 import io.github.atengk.boot.ai.ratelimit.AiRateLimiter;
+import io.github.atengk.boot.ai.ratelimit.DefaultAiRateLimitRuleProvider;
 import io.github.atengk.boot.ai.ratelimit.DefaultAiRateLimiter;
 import io.github.atengk.boot.ai.ratelimit.RedisAiRateLimiter;
+import io.github.atengk.boot.ai.registry.AiModelProvider;
 import io.github.atengk.boot.ai.registry.AiModelRegistry;
 import io.github.atengk.boot.ai.streaming.ActiveStreamRegistry;
 import io.github.atengk.boot.ai.template.AiTemplate;
@@ -71,12 +74,19 @@ import org.springframework.context.annotation.Import;
 import io.github.atengk.boot.ai.observability.AiAuditLogHandler;
 import io.github.atengk.boot.ai.observability.AtengAiObservabilityListener;
 import io.github.atengk.boot.ai.prompt.DefaultPromptProvider;
+import io.github.atengk.boot.ai.prompt.PromptInvalidationBroadcaster;
+import io.github.atengk.boot.ai.prompt.PromptInvalidationListener;
 import io.github.atengk.boot.ai.prompt.PromptProvider;
 import io.github.atengk.boot.ai.prompt.PromptRegistry;
+import io.github.atengk.boot.ai.prompt.RedisPromptInvalidationBroadcaster;
 import io.github.atengk.boot.ai.properties.AiCacheProperties;
 import io.github.atengk.boot.ai.quota.AiQuotaChecker;
+import io.github.atengk.boot.ai.quota.AiQuotaPolicyResolver;
+import io.github.atengk.boot.ai.quota.AiUsageSettlementListener;
 import io.github.atengk.boot.ai.quota.DefaultAiQuotaChecker;
+import io.github.atengk.boot.ai.quota.DefaultAiQuotaPolicyResolver;
 import io.github.atengk.boot.ai.quota.RedisAiQuotaChecker;
+import java.time.Clock;
 import io.github.atengk.boot.ai.tenant.AiTenantModelResolver;
 import io.github.atengk.boot.ai.tenant.DefaultAiTenantModelResolver;
 import io.micrometer.core.instrument.MeterRegistry;
@@ -184,10 +194,18 @@ public class AtengAiAutoConfiguration {
             ObjectProvider<ChatLanguageModel> defaultChatModelProvider,
             ObjectProvider<StreamingChatLanguageModel> defaultStreamingChatModelProvider,
             ObjectProvider<ChatModelListener> listenersProvider,
-            ObjectProvider<ActiveStreamRegistry> activeStreamRegistryProvider) {
-        AiModelRegistry registry = new AiModelRegistry();
+            ObjectProvider<ActiveStreamRegistry> activeStreamRegistryProvider,
+            ObjectProvider<AiModelProvider> modelProvidersProvider) {
         List<ChatModelListener> listeners = listenersProvider.orderedStream().toList();
         ActiveStreamRegistry activeStreamRegistry = activeStreamRegistryProvider.getIfAvailable();
+        List<AiModelProvider> providers = modelProvidersProvider.orderedStream().toList();
+        AiModelRegistry registry = new AiModelRegistry(
+                properties.getRegistry() != null ? properties.getRegistry().getMaxSize() : 0,
+                properties.getRegistry() != null ? properties.getRegistry().getTtl() : null,
+                providers,
+                listeners,
+                activeStreamRegistry
+        );
 
         // 1. 注册默认模型 (若已由 Spring 容器装配或独立配置，优先使用唯一/Primary Bean，多 Bean 时平滑退避首个)
         ChatLanguageModel defaultChatModel = defaultChatModelProvider.getIfUnique();
@@ -208,13 +226,13 @@ public class AtengAiAutoConfiguration {
             registry.registerDefault(chatModel, streamingChatModel, properties.getModel().getModelName());
         }
 
-        // 2. 注册命名多模型拓扑
+        // 2. 注册命名多模型拓扑（标记为静态基础模型，豁免动态 LRU/TTL 淘汰）
         if (properties.getModels() != null && !properties.getModels().isEmpty()) {
             properties.getModels().forEach((name, config) -> {
                 if (config != null && config.isConfigured()) {
                     OpenAiChatModel chatModel = OpenAiModelFactory.createChatModel(config, listeners);
                     OpenAiStreamingChatModel streamingChatModel = OpenAiModelFactory.createStreamingChatModel(config, listeners, activeStreamRegistry);
-                    registry.register(name, chatModel, streamingChatModel);
+                    registry.registerStatic(name, chatModel, streamingChatModel);
                 } else {
                     log.warn("跳过未配置有效 apiKey 的命名大模型: {}", name);
                 }
@@ -224,7 +242,7 @@ public class AtengAiAutoConfiguration {
         // 3. 构建多模型故障自动转移 (Failover) 包装代理
         applyFailoverWrappers(registry, properties);
 
-        if (!registry.hasModels()) {
+        if (!registry.hasModels() && providers.isEmpty()) {
             log.info("ateng-boot-ai 未检测到任何有效的大模型 API Key 配置，模型注册表处于待命状态。");
         }
         return registry;
@@ -274,7 +292,7 @@ public class AtengAiAutoConfiguration {
 
             if (chatCandidates.size() > 1) {
                 FailoverChatLanguageModel failoverChatModel = new FailoverChatLanguageModel(chatCandidates, totalTimeout);
-                registry.registerChatModel(primaryName, failoverChatModel);
+                registry.registerChatModel(primaryName, failoverChatModel, false);
                 log.info("已为大模型 [{}] 启用 FailoverChatLanguageModel 故障自动转移 [候选序列={}, totalTimeout={}]",
                         primaryName, chatCandidates.stream().map(NamedModel::name).toList(), totalTimeout);
             }
@@ -296,7 +314,7 @@ public class AtengAiAutoConfiguration {
 
             if (streamingCandidates.size() > 1) {
                 FailoverStreamingChatLanguageModel failoverStreamingModel = new FailoverStreamingChatLanguageModel(streamingCandidates, totalTimeout);
-                registry.registerStreamingChatModel(primaryName, failoverStreamingModel);
+                registry.registerStreamingChatModel(primaryName, failoverStreamingModel, false);
                 log.info("已为大模型 [{}] 启用 FailoverStreamingChatLanguageModel 故障自动转移 [候选序列={}, totalTimeout={}]",
                         primaryName, streamingCandidates.stream().map(NamedModel::name).toList(), totalTimeout);
             }
@@ -316,6 +334,30 @@ public class AtengAiAutoConfiguration {
     }
 
     /**
+     * 自动装配动态 AI 配额策略解析器默认实现
+     *
+     * @param properties AI 根配置属性
+     * @return AiQuotaPolicyResolver 实例
+     */
+    @Bean
+    @ConditionalOnMissingBean
+    public AiQuotaPolicyResolver aiQuotaPolicyResolver(AtengAiProperties properties) {
+        return new DefaultAiQuotaPolicyResolver(properties.getQuota());
+    }
+
+    /**
+     * 自动装配动态 AI 限流规则提供者默认实现
+     *
+     * @param properties AI 根配置属性
+     * @return AiRateLimitRuleProvider 实例
+     */
+    @Bean
+    @ConditionalOnMissingBean
+    public AiRateLimitRuleProvider aiRateLimitRuleProvider() {
+        return new DefaultAiRateLimitRuleProvider();
+    }
+
+    /**
      * Redis 分布式配额风控自动装配配置类（当 StringRedisTemplate 在类路径存在时生效）
      */
     @Configuration(proxyBeanMethods = false)
@@ -325,24 +367,45 @@ public class AtengAiAutoConfiguration {
         @Bean
         @ConditionalOnMissingBean(AiQuotaChecker.class)
         public AiQuotaChecker redisAiQuotaChecker(AtengAiProperties properties,
-                                                  ObjectProvider<StringRedisTemplate> redisTemplateProvider) {
+                                                  ObjectProvider<StringRedisTemplate> redisTemplateProvider,
+                                                  ObjectProvider<AiQuotaPolicyResolver> policyResolverProvider,
+                                                  ObjectProvider<AiUsageSettlementListener> settlementListenersProvider,
+                                                  ObjectProvider<TaskExecutor> taskExecutorProvider) {
+            AiQuotaPolicyResolver policyResolver = policyResolverProvider.getIfAvailable();
+            List<AiUsageSettlementListener> settlementListeners = settlementListenersProvider.orderedStream().toList();
+            TaskExecutor taskExecutor = taskExecutorProvider.orderedStream().findFirst().orElse(null);
             StringRedisTemplate redisTemplate = redisTemplateProvider.getIfAvailable();
             if (redisTemplate != null) {
-                return new RedisAiQuotaChecker(properties.getQuota(), redisTemplate);
+                return new RedisAiQuotaChecker(
+                        properties.getQuota(),
+                        redisTemplate,
+                        Clock.systemDefaultZone(),
+                        policyResolver,
+                        settlementListeners,
+                        taskExecutor
+                );
             }
-            return new DefaultAiQuotaChecker(properties.getQuota());
+            return new DefaultAiQuotaChecker(
+                    properties.getQuota(),
+                    Clock.systemDefaultZone(),
+                    policyResolver,
+                    settlementListeners,
+                    taskExecutor
+            );
         }
 
         @Bean
         @ConditionalOnMissingBean(AiRateLimiter.class)
         @ConditionalOnProperty(prefix = "ateng.boot.ai.rate-limit", name = "enabled", havingValue = "true", matchIfMissing = true)
         public AiRateLimiter redisAiRateLimiter(AtengAiProperties properties,
-                                                ObjectProvider<StringRedisTemplate> redisTemplateProvider) {
+                                                ObjectProvider<StringRedisTemplate> redisTemplateProvider,
+                                                ObjectProvider<AiRateLimitRuleProvider> ruleProvider) {
+            AiRateLimitRuleProvider provider = ruleProvider.getIfAvailable();
             StringRedisTemplate redisTemplate = redisTemplateProvider.getIfAvailable();
             if (redisTemplate != null) {
-                return new RedisAiRateLimiter(properties.getRateLimit(), redisTemplate);
+                return new RedisAiRateLimiter(properties.getRateLimit(), redisTemplate, provider);
             }
-            return new DefaultAiRateLimiter(properties.getRateLimit());
+            return new DefaultAiRateLimiter(properties.getRateLimit(), provider);
         }
     }
 
@@ -355,15 +418,28 @@ public class AtengAiAutoConfiguration {
 
         @Bean
         @ConditionalOnMissingBean(AiQuotaChecker.class)
-        public AiQuotaChecker inMemoryAiQuotaChecker(AtengAiProperties properties) {
-            return new DefaultAiQuotaChecker(properties.getQuota());
+        public AiQuotaChecker inMemoryAiQuotaChecker(AtengAiProperties properties,
+                                                     ObjectProvider<AiQuotaPolicyResolver> policyResolverProvider,
+                                                     ObjectProvider<AiUsageSettlementListener> settlementListenersProvider,
+                                                     ObjectProvider<TaskExecutor> taskExecutorProvider) {
+            AiQuotaPolicyResolver policyResolver = policyResolverProvider.getIfAvailable();
+            List<AiUsageSettlementListener> settlementListeners = settlementListenersProvider.orderedStream().toList();
+            TaskExecutor taskExecutor = taskExecutorProvider.orderedStream().findFirst().orElse(null);
+            return new DefaultAiQuotaChecker(
+                    properties.getQuota(),
+                    Clock.systemDefaultZone(),
+                    policyResolver,
+                    settlementListeners,
+                    taskExecutor
+            );
         }
 
         @Bean
         @ConditionalOnMissingBean(AiRateLimiter.class)
         @ConditionalOnProperty(prefix = "ateng.boot.ai.rate-limit", name = "enabled", havingValue = "true", matchIfMissing = true)
-        public AiRateLimiter inMemoryAiRateLimiter(AtengAiProperties properties) {
-            return new DefaultAiRateLimiter(properties.getRateLimit());
+        public AiRateLimiter inMemoryAiRateLimiter(AtengAiProperties properties,
+                                                   ObjectProvider<AiRateLimitRuleProvider> ruleProvider) {
+            return new DefaultAiRateLimiter(properties.getRateLimit(), ruleProvider.getIfAvailable());
         }
     }
 
@@ -677,9 +753,72 @@ public class AtengAiAutoConfiguration {
     @ConditionalOnMissingBean(PromptRegistry.class)
     @ConditionalOnProperty(prefix = "ateng.boot.ai.prompt", name = "enabled", havingValue = "true", matchIfMissing = true)
     public PromptRegistry promptRegistry(AtengAiProperties properties,
-                                         ObjectProvider<PromptProvider> promptProviders) {
+                                         ObjectProvider<PromptProvider> promptProviders,
+                                         ObjectProvider<PromptInvalidationListener> invalidationListeners,
+                                         ApplicationContext applicationContext) {
         List<PromptProvider> providerList = promptProviders.orderedStream().toList();
-        return new PromptRegistry(properties.getPrompt(), providerList, true);
+        PromptRegistry registry = new PromptRegistry(properties.getPrompt(), providerList, true);
+        registry.addInvalidationListeners(invalidationListeners.orderedStream().toList());
+        registry.setApplicationEventPublisher(applicationContext);
+        return registry;
+    }
+
+    /**
+     * 挂载自定义 PromptInvalidationBroadcaster 到 PromptRegistry（避免构造期循环依赖）
+     */
+    @Bean
+    @ConditionalOnProperty(prefix = "ateng.boot.ai.prompt", name = "enabled", havingValue = "true", matchIfMissing = true)
+    public SmartInitializingSingleton promptBroadcasterBinder(
+            ObjectProvider<PromptRegistry> promptRegistryProvider,
+            ObjectProvider<PromptInvalidationBroadcaster> broadcasterProvider) {
+        return () -> {
+            PromptRegistry registry = promptRegistryProvider.getIfAvailable();
+            PromptInvalidationBroadcaster broadcaster = broadcasterProvider.getIfAvailable();
+            if (registry != null && broadcaster != null) {
+                registry.setBroadcaster(broadcaster);
+            }
+        };
+    }
+
+    /**
+     * 基于 Redis Pub/Sub 的跨节点提示词缓存失效同步配置（仅当类路径存在 Redis 监听容器且开启集群同步时生效）
+     */
+    @Configuration(proxyBeanMethods = false)
+    @ConditionalOnClass(name = {
+            "org.springframework.data.redis.core.StringRedisTemplate",
+            "org.springframework.data.redis.listener.RedisMessageListenerContainer"
+    })
+    @ConditionalOnProperty(prefix = "ateng.boot.ai.prompt", name = "cluster-sync-enabled", havingValue = "true", matchIfMissing = true)
+    static class RedisPromptSyncConfiguration {
+
+        @Bean
+        @ConditionalOnMissingBean(PromptInvalidationBroadcaster.class)
+        @org.springframework.boot.autoconfigure.condition.ConditionalOnBean({StringRedisTemplate.class, PromptRegistry.class})
+        public RedisPromptInvalidationBroadcaster redisPromptInvalidationBroadcaster(
+                StringRedisTemplate redisTemplate,
+                PromptRegistry promptRegistry,
+                AtengAiProperties properties) {
+            String topic = properties.getPrompt() != null
+                    ? properties.getPrompt().getClusterSyncTopic()
+                    : RedisPromptInvalidationBroadcaster.DEFAULT_TOPIC;
+            return new RedisPromptInvalidationBroadcaster(redisTemplate, promptRegistry, topic);
+        }
+
+        @Bean
+        @ConditionalOnMissingBean(name = "promptInvalidationRedisMessageListenerContainer")
+        @org.springframework.boot.autoconfigure.condition.ConditionalOnBean({
+                org.springframework.data.redis.connection.RedisConnectionFactory.class,
+                RedisPromptInvalidationBroadcaster.class
+        })
+        public org.springframework.data.redis.listener.RedisMessageListenerContainer promptInvalidationRedisMessageListenerContainer(
+                org.springframework.data.redis.connection.RedisConnectionFactory connectionFactory,
+                RedisPromptInvalidationBroadcaster broadcaster) {
+            org.springframework.data.redis.listener.RedisMessageListenerContainer container =
+                    new org.springframework.data.redis.listener.RedisMessageListenerContainer();
+            container.setConnectionFactory(connectionFactory);
+            container.addMessageListener(broadcaster, new org.springframework.data.redis.listener.ChannelTopic(broadcaster.getTopic()));
+            return container;
+        }
     }
 
     /**

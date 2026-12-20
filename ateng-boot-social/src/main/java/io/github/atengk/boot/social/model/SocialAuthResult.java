@@ -8,10 +8,7 @@ import lombok.NoArgsConstructor;
 import java.io.Serializable;
 
 /**
- * 社交登录统一认证结果领域模型
- * <p>
- * 聚合第三方授权用户画像、已绑定的本地用户标识与会话凭据，或未绑定时签发的两阶段绑定票据与深链上下文。
- * </p>
+ * 社交登录编排流程统一认证结果领域模型
  *
  * @author Ateng
  * @since 2026-11-03
@@ -25,22 +22,22 @@ public class SocialAuthResult implements Serializable {
     private static final long serialVersionUID = 1L;
 
     /**
-     * 认证流转结果状态（LOGGED_IN: 已签发登录会话；REQUIRE_BIND: 需引导两阶段绑定）
+     * 认证流转结果状态（LOGGED_IN / AUTHENTICATED / REQUIRE_BIND）
      */
     private SocialAuthState state;
 
     /**
-     * 绑定的本地用户唯一标识（已登录状态下非空）
+     * 绑定的本地用户唯一标识（LOGGED_IN 或 AUTHENTICATED 状态下非空）
      */
     private String userId;
 
     /**
-     * 签发的登录会话凭据（如 SaTokenInfo、JWT 或 Token 字符串，已登录状态下存在）
+     * 签发的登录会话凭据（仅 LOGGED_IN 状态下非空；AUTHENTICATED 与 REQUIRE_BIND 下为 null）
      */
     private Object tokenInfo;
 
     /**
-     * 两阶段安全绑定票据（待绑定状态下非空，具备高熵与阅后即焚防重放特性）
+     * 两阶段安全绑定票据（REQUIRE_BIND 状态下非空）
      */
     private String bindTicket;
 
@@ -55,7 +52,7 @@ public class SocialAuthResult implements Serializable {
     private StateContext stateContext;
 
     /**
-     * 构建已成功登录的认证结果
+     * 构建已匹配本地用户并签发登录会话的结果
      *
      * @param userId       本地用户唯一标识
      * @param tokenInfo    会话凭据对象
@@ -68,6 +65,23 @@ public class SocialAuthResult implements Serializable {
                 .state(SocialAuthState.LOGGED_IN)
                 .userId(userId)
                 .tokenInfo(tokenInfo)
+                .socialUser(socialUser)
+                .stateContext(stateContext)
+                .build();
+    }
+
+    /**
+     * 构建已匹配本地用户但未自动签发会话（非直签模式）的结果
+     *
+     * @param userId       本地用户唯一标识
+     * @param socialUser   第三方用户画像
+     * @param stateContext 深链与业务上下文
+     * @return 认证结果对象
+     */
+    public static SocialAuthResult authenticated(String userId, SocialUser socialUser, StateContext stateContext) {
+        return SocialAuthResult.builder()
+                .state(SocialAuthState.AUTHENTICATED)
+                .userId(userId)
                 .socialUser(socialUser)
                 .stateContext(stateContext)
                 .build();
@@ -91,12 +105,31 @@ public class SocialAuthResult implements Serializable {
     }
 
     /**
-     * 是否已成功匹配本地用户并签发会话
+     * 是否已成功签发系统会话
      *
-     * @return true 表示已登录
+     * @return true 表示处于 LOGGED_IN 状态
      */
     public boolean isLoggedIn() {
         return SocialAuthState.LOGGED_IN.equals(this.state);
+    }
+
+    /**
+     * 是否已完成本地用户身份匹配（含 LOGGED_IN 与 AUTHENTICATED 两种已匹配状态）
+     *
+     * @return true 表示已匹配到本地用户
+     */
+    public boolean isAuthenticated() {
+        return SocialAuthState.LOGGED_IN.equals(this.state)
+                || SocialAuthState.AUTHENTICATED.equals(this.state);
+    }
+
+    /**
+     * 本次认证流程是否实际签发了会话凭据
+     *
+     * @return true 表示已签发会话凭据
+     */
+    public boolean isSessionIssued() {
+        return isLoggedIn() && this.tokenInfo != null;
     }
 
     /**

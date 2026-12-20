@@ -15,11 +15,11 @@ _Avoid_: 定时器, 后台线程, CronTask, 定时作业, 离线任务
 _Avoid_: 增强注解, 自定义Job, JobAnnotation
 
 **AtengXxlJobSpringExecutor (生产加固型受管执行器)**:
-接管任务扫描注册（同时识别 `@XxlJob` 与独立 `@AtengXxlJob`）、容器网卡 IP 智能嗅探、端口冲突顺延自愈、受管调度线程接管与 K8s 三阶平滑停机排空状态机的核心执行器组件。
+接管任务扫描注册（同时识别 `@XxlJob` 与独立 `@AtengXxlJob`）、容器网卡 IP 智能嗅探、端口冲突顺延自愈、受管调度线程接管、默认禁用 GLUE 远程脚本执行（`glue-enabled=false`）、启动期/静态反射契约自检（`getMissingReflectionBindings()`）与 K8s 三阶平滑停机排空状态机的核心执行器组件。
 _Avoid_: 执行器包装类, CustomExecutor, JobRunner, SpringExecutorWrapper
 
 **AtengEmbedServer (内嵌安全通信服务端)**:
-基于 Netty 构建的执行器入站 HTTP 通信服务端，在 Pipeline 前端集成停机排空拒收守卫、CIDR 白名单防火墙与 AccessToken 快速失败鉴权。
+基于 Netty 构建的执行器入站 HTTP 通信服务端，在 Pipeline 前端集成停机排空拒收守卫、CIDR 白名单防火墙与 AccessToken 快速失败鉴权，并支持可配置有界业务线程池（`biz-thread-*`，默认 `core=16`、`max=200`、`queue=2000` 并开启核心线程空闲回收）。
 _Avoid_: 内置服务器, NettyServer, HttpReceiver, RpcServer
 
 **XxlJobFirewallInboundHandler (入站安全防火墙处理器)**:
@@ -27,7 +27,7 @@ _Avoid_: 内置服务器, NettyServer, HttpReceiver, RpcServer
 _Avoid_: IP过滤器, 鉴权拦截器, NettyFilter, TokenHandler, job.xxl.security.CidrMatcher
 
 **XxlJobContextAspect (四维上下文与韧性调度切面)**:
-环绕拦截所有受管分布式任务的核心调度切面，统一编排节点静默判定、32 位无锁 MDC `traceId` 注入、操作人与多租户上下文挂载、强类型参数绑定与 JSR-303 校验、切面拦截器责任链、本地硬看门狗、方法级退避重试、两级超时降级与三阶告警度量。
+环绕拦截所有受管分布式任务的核心调度切面，统一编排节点静默判定、32 位无锁 MDC `traceId` 注入、策略开关守卫下的操作人与多租户上下文挂载（默认 Fail-Closed 关闭 `allow-user-id-from-params` 与 `allow-bare-tenant-param` 并拦截 CRLF 及 `"null"`/`"undefined"` 字面量）、强类型参数绑定与 JSR-303 校验、切面拦截器责任链、本地硬看门狗、方法级退避重试、两级超时降级与三阶告警度量。
 _Avoid_: 任务AOP, 拦截切面, JobAspect, ProxyHandler
 
 ### 上下文、拦截器与运行时治理
@@ -59,7 +59,7 @@ _Avoid_: 线程上下文复制器, ThreadLocalHelper, ContextCopier
 ### 看门狗、告警自愈与可观测性
 
 **LocalWatchdog (本地硬超时看门狗引擎)**:
-基于独立时间轮监控受管任务执行耗时的硬超时守护组件，超限时主动向工作线程发起 `Thread.interrupt()` 强中断、记录控制台红字日志并广播 `JobTimeoutEvent`，防御僵尸线程耗尽执行器资源。
+基于独立时间轮监控受管任务执行耗时的硬超时守护组件，在回调线程透传绑定捕获的 `XxlJobContext` 并在 `finally` 安全清理，超限时主动向工作线程发起 `Thread.interrupt()` 强中断、写入调度日志红字报错并广播 `JobTimeoutEvent`，防御僵尸线程耗尽执行器资源。
 _Avoid_: 超时定时器, TimeoutTimer, ThreadKiller, KillSwitch
 
 **JobExecutionMetadata (任务超时执行元数据)**:
@@ -91,15 +91,15 @@ _Avoid_: 日志拦截器, 日志打印器, LogFilter, LogForwarder
 _Avoid_: 日志删除线程, FileCleaner, LogDeleter
 
 **XxlJobEndpoint (Actuator 运维管控端点)**:
-暴露于 `/actuator/xxljobs` 的 Spring Boot Actuator 专职运维端点，支持受管任务全景清单巡检、单 Handler 反射元数据诊断、单节点动态静默/恢复以及在线手动触发。
+暴露于 `/actuator/xxljobs` 的 Spring Boot Actuator 专职运维端点（受 `admin-addresses` 与 `endpoint-enabled` 条件守卫），支持受管任务全景清单巡检（附带 `writeEnabled` 状态）、单 Handler 反射元数据诊断；写操作（`pause`/`resume`/手动触发）默认 Fail-Closed 关闭（`endpoint-write-enabled=false` 返回 `FORBIDDEN`），开启后方可执行。
 _Avoid_: 运维控制器, OpsApi, ActuatorController
 
 **XxlJobHealthIndicator (执行器健康探针)**:
-挂载于 `/actuator/health` 的存活与就绪探针，动态感知执行器启停、静默旁路模式以及自愈后实际 Netty 端口的物理监听连通性。
+挂载于 `/actuator/health` 的存活与就绪探针（仅当配置 `admin-addresses` 时装配，运行时若地址为空返回 `UP` / `BYPASSED` 防虚假宕机），动态感知执行器启停、静默旁路模式以及自愈后实际 Netty 端口的物理监听连通性。
 _Avoid_: 心跳检查器, PingChecker, PortProbe
 
 **XxlJobMetricsBinder (Micrometer 调度度量绑定器)**:
-采集并导出 `ateng.job.xxl.execution` Timer 指标（按 `handler`、`status`、`tenant` 低基数标签统计吞吐量、失败数与 P50/P95/P99 分位耗时）的云原生监控组件。
+采集并导出 `ateng.job.xxl.execution` Timer 指标（按 `handler`、`status` 低基数标签统计吞吐量、失败数与 P50/P95/P99 分位耗时；默认关闭高基数 `tenant` 标签并基于 `ReentrantLock` 有界缓存与 `_overflow_` 聚合桶防时间序列爆炸）的云原生监控组件。
 _Avoid_: 性能计数器, MetricsCollector, StatReporter
 
 ### 分片流式批处理与多租户并发

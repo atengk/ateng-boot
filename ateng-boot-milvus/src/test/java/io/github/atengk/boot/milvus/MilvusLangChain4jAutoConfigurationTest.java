@@ -37,10 +37,30 @@ class MilvusLangChain4jAutoConfigurationTest {
     }
 
     @Test
-    @DisplayName("测试当 enabled=false 时 LangChain4j 自动装配不生效")
+    @DisplayName("测试当 enabled=false 或根目录 milvus.enabled=false 时均不抢占装配 EmbeddingStore")
     void testDisabledAutoConfiguration() {
         contextRunner.withPropertyValues("ateng.boot.milvus.langchain4j.enabled=false")
-                .run(context -> assertThat(context).doesNotHaveBean(MilvusEmbeddingStore.class));
+                .run(context -> {
+                    assertThat(context).doesNotHaveBean(MilvusEmbeddingStore.class);
+                    assertThat(context).doesNotHaveBean(io.github.atengk.boot.milvus.langchain4j.MilvusEmbeddingStoreFactory.class);
+                });
+
+        contextRunner.withPropertyValues("ateng.boot.milvus.enabled=false")
+                .run(context -> {
+                    assertThat(context).doesNotHaveBean(MilvusEmbeddingStore.class);
+                    assertThat(context).doesNotHaveBean(io.github.atengk.boot.milvus.langchain4j.MilvusEmbeddingStoreFactory.class);
+                });
+    }
+
+    @Test
+    @DisplayName("测试默认装配 MilvusEmbeddingStoreFactory 并透传 enableTenantPartitionKey 配置")
+    void testEmbeddingStoreFactoryAutoConfiguration() {
+        contextRunner.withPropertyValues("ateng.boot.milvus.langchain4j.enable-tenant-partition-key=true")
+                .run(context -> {
+                    assertThat(context).hasSingleBean(MilvusEmbeddingStore.class);
+                    assertThat(context).hasSingleBean(io.github.atengk.boot.milvus.langchain4j.MilvusEmbeddingStoreFactory.class);
+                    assertThat(context.getBean(MilvusEmbeddingStore.class).isEnableTenantPartitionKey()).isTrue();
+                });
     }
 
     @Test

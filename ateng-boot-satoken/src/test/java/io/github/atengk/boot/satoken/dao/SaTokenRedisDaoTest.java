@@ -11,9 +11,12 @@ import org.springframework.data.redis.core.Cursor;
 import org.springframework.data.redis.core.RedisCallback;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.ValueOperations;
+import org.springframework.data.redis.core.script.RedisScript;
 import org.springframework.data.redis.serializer.RedisSerializer;
 
 import java.util.List;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -137,5 +140,28 @@ class SaTokenRedisDaoTest {
         List<String> result = redisDao.searchData("satoken:login:", "token", 0, 10, true);
         assertThat(result).hasSize(2);
         assertThat(result).contains("satoken:login:token:1", "satoken:login:token:2");
+    }
+
+    @Test
+    @DisplayName("getAndDelete: 通过 Lua 脚本原子读取并删除键，二次消费返回 null")
+    void testGetAndDeleteLua() {
+        Map<String, String> store = new ConcurrentHashMap<>();
+        store.put("satoken:temp-token:abc", "ticket-payload");
+
+        StringRedisTemplate luaStubTemplate = new StringRedisTemplate() {
+            @Override
+            public <T> T execute(RedisScript<T> script, List<String> keys, Object... args) {
+                assertThat(script.getScriptAsString()).contains("GET").contains("DEL");
+                assertThat(keys).containsExactly("satoken:temp-token:abc");
+                return script.getResultType().cast(store.remove(keys.get(0)));
+            }
+        };
+
+        SaTokenRedisDao luaDao = new SaTokenRedisDao(luaStubTemplate);
+        assertThat(luaDao.getStringRedisTemplate()).isSameAs(luaStubTemplate);
+        assertThat(luaDao.getAndDelete("satoken:temp-token:abc")).isEqualTo("ticket-payload");
+        assertThat(luaDao.getAndDelete("satoken:temp-token:abc")).isNull();
+        assertThat(luaDao.getAndDelete("   ")).isNull();
+        assertThat(luaDao.getAndDelete(null)).isNull();
     }
 }

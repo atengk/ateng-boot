@@ -29,7 +29,7 @@ _Avoid_: FileInfo, FileDto, BlobData
 _Avoid_: TempUrl, DownloadUrl, SignedLink
 
 **PresignedUploadRequest**:
-构建预签名直传写入外链的强类型请求模型，定义目标路径、有效时长、严格限制的 MIME 类型、最大允许字节数及必带报头。
+构建单文件预签名直传写入外链的强类型请求模型，定义目标路径、有效时长、严格限制的 MIME 类型、最大允许字节数（上限约束 `maxSizeBytes`）、精确锁定字节长度（等值约束 `contentLength`）及必带自定义报头。
 _Avoid_: UploadParam, DirectUploadDto, SignRequest
 
 **PresignedDownloadRequest**:
@@ -53,7 +53,7 @@ Local 存储内置的预签名防盗链只读安全下载端点，支持多存�
 _Avoid_: FileDownloadServlet, StaticFileServer
 
 **LocalStorageUploadController**:
-Local 存储内置的预签名直传写入安全端点，支持多存储源 `source` 动态路由，接收客户端 HTTP PUT 直传或分片直传数据并执行签名、配额与魔数校验；支持通过 `upload-endpoint-enabled` 独立关闭以便上层自建带自定义权限控制的上传 API，以及通过 `whitelist-presigned-upload`（默认 `false`）按需控制是否加入 Sa-Token 免登录白名单。
+Local 存储内置的预签名直传写入安全端点，支持多存储源 `source` 动态路由，接收客户端 HTTP PUT 直传或分片直传数据并执行签名、上限配额/精确字节长度与魔数校验；支持通过 `upload-endpoint-enabled` 独立关闭以便上层自建带自定义权限控制的上传 API，以及通过 `whitelist-presigned-upload`（默认 `false`）按需控制是否加入 Sa-Token 免登录白名单。
 _Avoid_: FileUploadServlet, LocalUploadReceiver
 
 **StorageGuard**:
@@ -67,6 +67,18 @@ _Avoid_: FileFormatEnum, MimeTypeEnum, MagicNumber
 **StorageChunkCleaner**:
 孤儿分片碎片生命周期守护组件，基于受管 `TaskScheduler` 定期扫描并物理回收超时未完成合并的临时分片会话。
 _Avoid_: OrphanCleaner, MultipartGarbageCollector, ChunkSweeper
+
+**StorageLifecycleCleaner**:
+通用可配置前缀对象 TTL 过期清理守护组件，依据配置的 `{ prefix, maxAge }` 规则定期扫描超期临时对象并执行分批幂等清理，内置防误删根目录硬护栏、单机并发防重入锁与可选分布式锁 SPI 协同。
+_Avoid_: TempFileCleaner, PrefixSweeper, TtlExpirationJob
+
+**StorageLifecycleLockProvider**:
+存储前缀生命周期清理分布式锁扩展 SPI，用于集群部署时保障同一调度周期内仅单节点持锁执行过期对象清理扫描。
+_Avoid_: CleanerDistributedLock, LifecycleMutex
+
+**PrefixCleanupResult**:
+单条前缀规则 TTL 过期对象清理统计模型，封装扫描总数、过期数、成功删除数、失败数、回收空目录数及单轮上限截断标记。
+_Avoid_: CleanupStats, TtlDeleteReport
 
 **StorageHashUtil**:
 流式零拷贝散列计算工具，提供 MD5、SHA-1、SHA-256、CRC32 摘要计算与秒传指纹抗时序比对。

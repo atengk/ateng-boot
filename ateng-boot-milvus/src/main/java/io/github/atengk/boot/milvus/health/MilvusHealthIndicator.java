@@ -26,8 +26,15 @@ public class MilvusHealthIndicator implements HealthIndicator {
     @Override
     public Health health() {
         AtengMilvusProperties properties = milvusTemplate.getProperties();
-        String targetUri = properties.resolveEffectiveUri();
-        String database = properties.getDatabase();
+        if (properties != null && (!properties.isEnabled()
+                || (properties.isOnlyWhenConfigured() && !properties.hasExplicitEndpoint()))) {
+            return Health.unknown()
+                    .withDetail("status", "IGNORED_OR_DISABLED")
+                    .withDetail("reason", "Milvus 已停用或处于按需未配置状态，跳过连通性探针避免误报 DOWN")
+                    .build();
+        }
+        String targetUri = properties != null ? properties.resolveEffectiveUri() : "unknown";
+        String database = properties != null ? properties.getDatabase() : "default";
 
         try {
             boolean ready = milvusTemplate.testConnection();

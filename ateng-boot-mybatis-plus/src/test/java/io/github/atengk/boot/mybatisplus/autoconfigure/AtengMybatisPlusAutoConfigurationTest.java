@@ -8,6 +8,12 @@ import com.baomidou.mybatisplus.extension.plugins.inner.BlockAttackInnerIntercep
 import com.baomidou.mybatisplus.extension.plugins.inner.InnerInterceptor;
 import com.baomidou.mybatisplus.extension.plugins.inner.OptimisticLockerInnerInterceptor;
 import com.baomidou.mybatisplus.extension.plugins.inner.PaginationInnerInterceptor;
+import io.github.atengk.boot.core.autoconfigure.AtengAsyncAutoConfiguration;
+import io.github.atengk.boot.core.context.AsyncContextSnapshotProvider;
+import io.github.atengk.boot.core.context.TenantContextHolder;
+import io.github.atengk.boot.core.context.UserContextHolder;
+import io.github.atengk.boot.mybatisplus.context.DataPermissionAsyncContextSnapshotProvider;
+import io.github.atengk.boot.mybatisplus.context.DataPermissionContextHolder;
 import io.github.atengk.boot.mybatisplus.handler.DefaultMetaObjectHandler;
 import io.github.atengk.boot.mybatisplus.tenant.AtengTenantLineInnerInterceptor;
 import io.github.atengk.boot.mybatisplus.tenant.DefaultTenantLineHandler;
@@ -17,11 +23,16 @@ import io.github.atengk.boot.mybatisplus.util.PageUtil;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.slf4j.MDC;
 import org.springframework.boot.autoconfigure.AutoConfigurations;
+import org.springframework.boot.autoconfigure.AutoConfigureBefore;
 import org.springframework.boot.test.context.runner.ApplicationContextRunner;
 
 
 import java.util.List;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.Executor;
+import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -41,6 +52,10 @@ class AtengMybatisPlusAutoConfigurationTest {
 
     @AfterEach
     void resetStaticGlobalState() {
+        MDC.clear();
+        UserContextHolder.clear();
+        TenantContextHolder.clear();
+        DataPermissionContextHolder.clear();
         BatchUtil.setCurrentUserProvider(null);
         BatchUtil.setAuditEnabled(true);
         BatchUtil.setDefaultOperator(null);
@@ -302,6 +317,7 @@ class AtengMybatisPlusAutoConfigurationTest {
                     assertThat(context).doesNotHaveBean(DefaultMetaObjectHandler.class);
                     assertThat(context).doesNotHaveBean(IdentifierGenerator.class);
                     assertThat(context).doesNotHaveBean(com.baomidou.mybatisplus.core.injector.ISqlInjector.class);
+                    assertThat(context).doesNotHaveBean(DataPermissionAsyncContextSnapshotProvider.class);
                 });
     }
 
@@ -661,6 +677,178 @@ class AtengMybatisPlusAutoConfigurationTest {
             io.github.atengk.boot.mybatisplus.util.BatchUtil.setDefaultOperator(originalOperator);
             io.github.atengk.boot.mybatisplus.util.BatchUtil.setDefaultBatchSize(originalBatchSize);
         }
+    }
+
+    @Test
+    @DisplayName("MyBatis-Plus 启动 Banner 版本号解析非空且不输出 null")
+    void shouldPrintNonNullMybatisPlusVersionInStartupBanner() throws Exception {
+        String version = com.baomidou.mybatisplus.core.MybatisPlusVersion.getVersion();
+        assertThat(version)
+                .isNotNull()
+                .isNotBlank()
+                .isNotEqualTo("null");
+
+        javax.sql.DataSource mockDataSource = org.mockito.Mockito.mock(javax.sql.DataSource.class);
+        com.baomidou.mybatisplus.spring.MybatisSqlSessionFactoryBean factoryBean =
+                new com.baomidou.mybatisplus.spring.MybatisSqlSessionFactoryBean();
+        factoryBean.setDataSource(mockDataSource);
+        factoryBean.setGlobalConfig(com.baomidou.mybatisplus.core.toolkit.GlobalConfigUtils.defaults());
+
+        java.io.PrintStream originalOut = System.out;
+        org.apache.ibatis.session.SqlSessionFactory originalFactory =
+                com.baomidou.mybatisplus.extension.toolkit.SqlHelper.FACTORY;
+        java.io.ByteArrayOutputStream buffer = new java.io.ByteArrayOutputStream();
+        try (java.io.PrintStream capture = new java.io.PrintStream(buffer, true, java.nio.charset.StandardCharsets.UTF_8)) {
+            System.setOut(capture);
+            org.apache.ibatis.session.SqlSessionFactory factory = factoryBean.getObject();
+            assertThat(factory).isNotNull();
+        } finally {
+            System.setOut(originalOut);
+            com.baomidou.mybatisplus.extension.toolkit.SqlHelper.FACTORY = originalFactory;
+        }
+
+        String bannerOutput = buffer.toString(java.nio.charset.StandardCharsets.UTF_8);
+        assertThat(bannerOutput)
+                .contains(" _ _   |_")
+                .contains(version)
+                .doesNotContain("null");
+    }
+
+    @Test
+    @DisplayName("AtengMybatisPlusAutoConfiguration 显式标注 @AutoConfigureBefore(AtengAsyncAutoConfiguration.class)")
+    void shouldDeclareAutoConfigureBeforeAtengAsyncAutoConfiguration() {
+        AutoConfigureBefore annotation = AtengMybatisPlusAutoConfiguration.class.getAnnotation(AutoConfigureBefore.class);
+        assertThat(annotation).isNotNull();
+        assertThat(annotation.value()).contains(AtengAsyncAutoConfiguration.class);
+    }
+
+    @Test
+    @DisplayName("默认装配 dataPermissionAsyncContextSnapshotProvider Bean 且自定义同类 Bean 优先生效")
+    void shouldAutoConfigureDataPermissionAsyncContextSnapshotProviderAndRespectCustomBean() {
+        contextRunner.run(context -> {
+            assertThat(context).hasBean("dataPermissionAsyncContextSnapshotProvider");
+            assertThat(context).hasSingleBean(DataPermissionAsyncContextSnapshotProvider.class);
+            assertThat(context.getBean(AsyncContextSnapshotProvider.class))
+                    .isInstanceOf(DataPermissionAsyncContextSnapshotProvider.class);
+        });
+
+        DataPermissionAsyncContextSnapshotProvider customProvider = new DataPermissionAsyncContextSnapshotProvider() {
+        };
+        contextRunner
+                .withBean("customDataPermissionProvider", DataPermissionAsyncContextSnapshotProvider.class, () -> customProvider)
+                .run(context -> {
+                    assertThat(context).hasSingleBean(DataPermissionAsyncContextSnapshotProvider.class);
+                    assertThat(context.getBean(DataPermissionAsyncContextSnapshotProvider.class)).isSameAs(customProvider);
+                });
+    }
+
+    @Test
+    @DisplayName("联动 AtengAsyncAutoConfiguration 经受管 taskExecutor 实现四维与数据权限深度快照透传及零残留")
+    void shouldPropagateDataPermissionSnapshotWithManagedTaskExecutor() {
+        new ApplicationContextRunner()
+                .withConfiguration(AutoConfigurations.of(
+                        AtengAsyncAutoConfiguration.class,
+                        AtengMybatisPlusAutoConfiguration.class
+                ))
+                .withPropertyValues(
+                        "ateng.boot.async.core-pool-size=1",
+                        "ateng.boot.async.max-pool-size=1"
+                )
+                .run(context -> {
+                    assertThat(context).hasBean("dataPermissionAsyncContextSnapshotProvider");
+                    Executor taskExecutor = context.getBean("taskExecutor", Executor.class);
+
+                    record PropagatedSnapshot(
+                            String traceId,
+                            String userId,
+                            String tenantId,
+                            boolean ignorePermission,
+                            boolean superAdmin,
+                            int ignoreDepth,
+                            int superAdminDepth
+                    ) {}
+
+                    try {
+                        MDC.put("traceId", "trace-mp-auto-001");
+                        UserContextHolder.setUserId("super-user-1");
+
+                        PropagatedSnapshot superAdminSnap = TenantContextHolder.runWithTenant("tenant-101", () ->
+                                DataPermissionContextHolder.runAsSuperAdmin(() -> {
+                                    try {
+                                        return CompletableFuture.supplyAsync(() -> {
+                                            DataPermissionContextHolder.DataPermissionSnapshot snap =
+                                                    DataPermissionContextHolder.capture();
+                                            return new PropagatedSnapshot(
+                                                    MDC.get("traceId"),
+                                                    UserContextHolder.getUserId(),
+                                                    TenantContextHolder.getTenantId(),
+                                                    DataPermissionContextHolder.isIgnore(),
+                                                    DataPermissionContextHolder.isSuperAdmin(),
+                                                    snap.getIgnoreDepth(),
+                                                    snap.getSuperAdminDepth()
+                                            );
+                                        }, taskExecutor).get(5, TimeUnit.SECONDS);
+                                    } catch (Exception e) {
+                                        throw new RuntimeException(e);
+                                    }
+                                })
+                        );
+
+                        assertThat(superAdminSnap).isEqualTo(new PropagatedSnapshot(
+                                "trace-mp-auto-001", "super-user-1", "tenant-101", false, true, 0, 1));
+
+                        PropagatedSnapshot ignoreSnap = DataPermissionContextHolder.runWithoutPermission(() -> {
+                            try {
+                                return CompletableFuture.supplyAsync(() -> {
+                                    DataPermissionContextHolder.DataPermissionSnapshot snap =
+                                            DataPermissionContextHolder.capture();
+                                    return new PropagatedSnapshot(
+                                            MDC.get("traceId"),
+                                            UserContextHolder.getUserId(),
+                                            TenantContextHolder.getTenantId(),
+                                            DataPermissionContextHolder.isIgnore(),
+                                            DataPermissionContextHolder.isSuperAdmin(),
+                                            snap.getIgnoreDepth(),
+                                            snap.getSuperAdminDepth()
+                                    );
+                                }, taskExecutor).get(5, TimeUnit.SECONDS);
+                            } catch (Exception e) {
+                                throw new RuntimeException(e);
+                            }
+                        });
+
+                        assertThat(ignoreSnap).isEqualTo(new PropagatedSnapshot(
+                                "trace-mp-auto-001", "super-user-1", null, true, false, 1, 0));
+
+                        // 清理父线程后复用同一单线程，验证任务完成后工作线程零残留
+                        MDC.clear();
+                        UserContextHolder.clear();
+                        TenantContextHolder.clear();
+                        DataPermissionContextHolder.clear();
+
+                        PropagatedSnapshot afterCleanup = CompletableFuture.supplyAsync(() -> {
+                            DataPermissionContextHolder.DataPermissionSnapshot snap =
+                                    DataPermissionContextHolder.capture();
+                            return new PropagatedSnapshot(
+                                    MDC.get("traceId"),
+                                    UserContextHolder.getExplicit(),
+                                    TenantContextHolder.getExplicit(),
+                                    DataPermissionContextHolder.isIgnore(),
+                                    DataPermissionContextHolder.isSuperAdmin(),
+                                    snap.getIgnoreDepth(),
+                                    snap.getSuperAdminDepth()
+                            );
+                        }, taskExecutor).get(5, TimeUnit.SECONDS);
+
+                        assertThat(afterCleanup).isEqualTo(new PropagatedSnapshot(
+                                null, null, null, false, false, 0, 0));
+                    } finally {
+                        MDC.clear();
+                        UserContextHolder.clear();
+                        TenantContextHolder.clear();
+                        DataPermissionContextHolder.clear();
+                    }
+                });
     }
 }
 

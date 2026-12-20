@@ -28,10 +28,10 @@
 - **五模生产安全守卫切换体验**（通过修改 `ateng.boot.openapi.guard.mode` 或单元测试 `@TestPropertySource` 切换）：
   - **默认开放模式 (`NONE`)**：样例工程默认配置 `guard.mode: NONE`，可直接免密浏览文档、体验 `OperationGovernanceCustomizer` 契约渲染与离线导出；
   - **HTTP Basic 认证守卫 (`BASIC`)**：设置 `guard.mode: BASIC`、`guard.basic.username` 与 `guard.basic.password`，访问 `/docs` 将触发标准 HTTP `401` `WWW-Authenticate: Basic` 弹窗；
-  - **Sa-Token 会话与角色/权限分级守卫 (`SATOKEN`)**：设置 `guard.mode: SATOKEN`，未登录访问返回 HTTP `401`；进一步配置 `guard.satoken.roles`（如 `doc-admin`）或 `guard.satoken.permissions`（如 `openapi:view`）时，已登录但均不命中返回 HTTP `403`（OR 语义放行）；
+  - **Sa-Token 多账号体系会话与角色/权限分级守卫 (`SATOKEN`)**：设置 `guard.mode: SATOKEN`，支持通过 `ateng.boot.openapi.satoken.login-type` / `token-name` 锁定自定义体系（如 `admin` + `X-Admin-Token`）或通过 `guard.satoken.login-type` 与文档展示锁头（如 `member` + `X-Member-Token`）正交隔离；未注册或未登录返回 HTTP `401`，配置 `guard.satoken.roles`（如 `doc-admin`）或 `guard.satoken.permissions`（如 `openapi:view`）均不命中返回 HTTP `403`（OR 语义放行）；当工程协同引入 `ateng-boot-satoken` 且 `satoken.auto-whitelist=true` 时还会自动激活 `OpenApiSaTokenWhitelistProvider` 最小权限文档白名单（完整共存验证见 `SampleSmokeIntegrationTest`）；
   - **静态令牌标头守卫 (`TOKEN`)**：设置 `guard.mode: TOKEN` 与 `guard.token.secret`，访问需携带请求头 `X-Doc-Token` 或 URL Query 参数 `?doc-token=...`；
   - **CIDR 网络白名单与授信反代校验 (`IP_WHITELIST`)**：配置 `guard.ip-whitelist.cidrs`、`trusted-header: X-Forwarded-For` 与 `trusted-proxies`（如 `127.0.0.1,172.16.0.0/12`）；非授信物理来源伪造转发头直接忽略并拦截 HTTP `403`，支持 IPv4/IPv6；
-  - **生产物理切断 (`enabled: false`)**：设置 `ateng.boot.openapi.enabled: false`，底层装配物理卸载，`/swagger-ui/**`、`/v3/api-docs/**`、`/docs` 与 `/docs/export/**` 统一返回 HTTP `404`，`OpenApiGovernanceController` 依托延迟装配保持容器正常启动。
+  - **生产物理切断与双关防呆 (`enabled: false`)**：设置 `ateng.boot.openapi.enabled: false`，`OpenApiEnvironmentPostProcessor` 通过 `addFirst` 覆盖显式 `springdoc.*=true` 强制双关，底层装配物理卸载，`/swagger-ui/**`、`/v3/api-docs/**`、`/docs` 与 `/docs/export/**` 统一返回 HTTP `404`，`OpenApiGovernanceController` 依托延迟装配保持容器正常启动。
 
 ---
 

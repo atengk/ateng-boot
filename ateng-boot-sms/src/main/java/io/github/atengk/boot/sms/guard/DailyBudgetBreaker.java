@@ -47,4 +47,98 @@ public interface DailyBudgetBreaker {
      * 重置发信计数（通常用于跨日重置或单元测试清理）
      */
     void reset();
+
+    /**
+     * 按作用域累加今日发信量并校验是否触发单日预算上限（默认退化为全局配额）
+     *
+     * @param scope 预算作用域（如租户 ID 或渠道名；null 或空白表示全局默认作用域）
+     * @param count 本次拟发送条数
+     * @throws SmsBudgetExceededException 当超过单日配额上限时抛出
+     */
+    default void checkAndIncrement(String scope, int count) throws SmsBudgetExceededException {
+        checkAndIncrement(count);
+    }
+
+    /**
+     * 按作用域与指定配额上限累加今日发信量（默认退化为全局配额）
+     *
+     * @param scope 预算作用域（如租户 ID 或渠道名；null 或空白表示全局默认作用域）
+     * @param count 本次拟发送条数
+     * @param quota 覆盖该作用域的日预算上限（<= 0 时回落至默认 {@link #getDailyMaxQuota()}）
+     * @throws SmsBudgetExceededException 当超过单日配额上限时抛出
+     */
+    default void checkAndIncrement(String scope, long count, long quota) throws SmsBudgetExceededException {
+        if (count <= 0) {
+            return;
+        }
+        checkAndIncrement(scope, (int) Math.min(Integer.MAX_VALUE, count));
+    }
+
+    /**
+     * 非抛异常方式尝试扣减全局今日发信预算
+     *
+     * @param count 本次拟申请发信条数
+     * @return 是否成功获取预算放行（超过上限返回 false）
+     */
+    default boolean tryAcquire(long count) {
+        return tryAcquire(null, count);
+    }
+
+    /**
+     * 非抛异常方式按作用域尝试扣减今日发信预算（使用默认 {@link #getDailyMaxQuota()} 上限）
+     *
+     * @param scope 预算作用域（null 或空白表示全局默认作用域）
+     * @param count 本次拟申请发信条数
+     * @return 是否成功获取预算放行（超过上限返回 false）
+     */
+    default boolean tryAcquire(String scope, long count) {
+        if (count <= 0) {
+            return true;
+        }
+        try {
+            checkAndIncrement(scope, (int) Math.min(Integer.MAX_VALUE, count));
+            return true;
+        } catch (SmsBudgetExceededException ex) {
+            return false;
+        }
+    }
+
+    /**
+     * 非抛异常方式按作用域与显式配额上限尝试扣减今日发信预算
+     *
+     * @param scope 预算作用域（null 或空白表示全局默认作用域）
+     * @param count 本次拟申请发信条数
+     * @param quota 覆盖该作用域的日预算上限（<= 0 时回落至默认 {@link #getDailyMaxQuota()}）
+     * @return 是否成功获取预算放行（超过上限返回 false）
+     */
+    default boolean tryAcquire(String scope, long count, long quota) {
+        if (count <= 0) {
+            return true;
+        }
+        try {
+            checkAndIncrement(scope, count, quota);
+            return true;
+        } catch (SmsBudgetExceededException ex) {
+            return false;
+        }
+    }
+
+    /**
+     * 查询指定作用域今日累计已发信数量（默认退化为全局统计）
+     *
+     * @param scope 预算作用域（null 或空白表示全局默认作用域）
+     * @return 今日累计计数
+     */
+    default long getCurrentDailyCount(String scope) {
+        return getCurrentDailyCount();
+    }
+
+    /**
+     * 重置指定作用域的今日计数状态（用于跨日人工干预或单元测试清理；默认退化为重置全局）
+     *
+     * @param scope 预算作用域（null 或空白表示全局默认作用域）
+     */
+    default void reset(String scope) {
+        reset();
+    }
 }

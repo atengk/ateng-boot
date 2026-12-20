@@ -361,4 +361,35 @@ public class MockServerProviderController {
                 .contentType(MediaType.APPLICATION_JSON)
                 .body(payload);
     }
+
+    /**
+     * 18. 外部 301/302/307/308 重定向仿真端点（供 Opt-in followRedirects=false 防 SSRF 跳转穿透验证）
+     */
+    @GetMapping("/mock/provider/external/redirect")
+    public ResponseEntity<String> externalRedirect(
+            @RequestParam(value = "statusCode", defaultValue = "302") int statusCode) {
+        int safeCode = (statusCode == 301 || statusCode == 302 || statusCode == 307 || statusCode == 308)
+                ? statusCode
+                : HttpStatus.FOUND.value();
+        log.info("[MockProvider] Simulating external redirect HTTP {}", safeCode);
+        return ResponseEntity.status(safeCode)
+                .header(HttpHeaders.LOCATION, "/mock/provider/external/redirect-target")
+                .body("REDIRECT_" + safeCode);
+    }
+
+    /**
+     * 19. 外部重定向落地点仿真端点（仅当跟随重定向时才会命中）
+     */
+    @GetMapping("/mock/provider/external/redirect-target")
+    public ResponseEntity<String> externalRedirectTarget() {
+        return ResponseEntity.ok("REDIRECT_TARGET_REACHED");
+    }
+
+    /**
+     * 20. 外部公网请求头反射检验端点（供 RequestOptions#externalSafe 零上下文泄露验证）
+     */
+    @GetMapping("/mock/provider/external/headers")
+    public Map<String, String> echoExternalHeaders(HttpServletRequest request) {
+        return echoHeaders(request);
+    }
 }

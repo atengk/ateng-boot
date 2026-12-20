@@ -1,10 +1,14 @@
 package io.github.atengk.boot.sample.job.xxl;
 
 import com.xxl.job.core.context.XxlJobContext;
+import com.xxl.job.core.executor.impl.XxlJobSpringExecutor;
+import io.github.atengk.boot.core.context.TenantContextHolder;
+import io.github.atengk.boot.core.context.UserContextHolder;
 import io.github.atengk.boot.job.xxl.actuator.XxlJobEndpoint;
 import io.github.atengk.boot.job.xxl.event.XxlJobAlertEvent;
 import io.github.atengk.boot.job.xxl.helper.XxlJobTestHelper;
 import io.github.atengk.boot.job.xxl.helper.XxlJobTestHelper.XxlJobTestResult;
+import io.github.atengk.boot.job.xxl.metrics.XxlJobMetricsBinder;
 import io.github.atengk.boot.job.xxl.properties.XxlJobProperties;
 import io.github.atengk.boot.job.xxl.template.FailedBatch;
 import io.github.atengk.boot.job.xxl.template.XxlJobAdminTemplate;
@@ -19,8 +23,12 @@ import io.github.atengk.boot.sample.job.xxl.handler.SystemWarmupJobHandler;
 import io.github.atengk.boot.sample.job.xxl.handler.TenantJobHandler;
 import io.github.atengk.boot.sample.job.xxl.interceptor.CanaryAuditJobInterceptor;
 import io.github.atengk.boot.sample.job.xxl.mock.EmbeddedMockXxlJobAdmin;
+import io.micrometer.core.instrument.MeterRegistry;
+import io.micrometer.core.instrument.Timer;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.slf4j.MDC;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.context.runner.ApplicationContextRunner;
@@ -92,6 +100,20 @@ class SampleJobXxlIntegrationTest {
 
     @Autowired
     private TestAlertEventListener eventListener;
+
+    @Autowired
+    private XxlJobSpringExecutor xxlJobSpringExecutor;
+
+    @Autowired
+    private MeterRegistry meterRegistry;
+
+    @AfterEach
+    void tearDownContext() {
+        XxlJobContext.setXxlJobContext(null);
+        TenantContextHolder.clear();
+        UserContextHolder.clear();
+        MDC.clear();
+    }
 
     @Test
     @DisplayName("测试 @Profile(\"!local\") 内嵌 Mock Admin 自动绑定随机端口、local 退避屏蔽与心跳注册闭环")
@@ -378,6 +400,39 @@ class SampleJobXxlIntegrationTest {
         assertTrue(reached);
         assertTrue(archiveJobHandler.isFallbackInvoked());
         assertTrue(result.handleMsg().contains("historyDataArchiveJob"));
+    }
+
+    @Test
+    @DisplayName("测试 GLUE 默认关闭、裸业务入参不污染租户、userId 防伪造与指标低基数标签契约")
+    void testSecurityHardeningAndLowCardinalityMetrics() {
+        // 1. 默认关闭 GLUE 在线脚本执行器，消除默认 RCE 隐患
+        assertFalse(xxlJobSpringExecutor.getGlueEnabled());
+
+        // 2. 普通业务单串入参 "warmup-cache" 不被误吞写入 TenantContextHolder
+        canaryInterceptor.clear();
+        XxlJobTestResult bareResult = XxlJobTestHelper.trigger("systemWarmupJob", "warmup-cache");
+        assertTrue(bareResult.isSuccess());
+        assertNull(canaryInterceptor.getLastObservedTenant());
+
+        // 3. 结构化 JSON 中 tenantId 正常注入，userId 默认不允许入参伪造覆盖
+        canaryInterceptor.clear();
+        XxlJobTestResult jsonResult = XxlJobTestHelper.trigger(
+                "systemWarmupJob",
+                "{\"userId\":\"attacker\",\"tenantId\":\"tenant-sample-ok\"}",
+                0,
+                1,
+                null
+        );
+        assertTrue(jsonResult.isSuccess());
+        assertEquals("tenant-sample-ok", canaryInterceptor.getLastObservedTenant());
+        assertFalse("attacker".equals(canaryInterceptor.getLastObservedUser()));
+
+        // 4. 默认指标维度省略高基数 tenant 标签
+        Timer warmupTimer = meterRegistry.find(XxlJobMetricsBinder.METRIC_NAME)
+                .tag(XxlJobMetricsBinder.TAG_HANDLER, "systemWarmupJob")
+                .timer();
+        assertNotNull(warmupTimer);
+        assertNull(warmupTimer.getId().getTag(XxlJobMetricsBinder.TAG_TENANT));
     }
 
     /**

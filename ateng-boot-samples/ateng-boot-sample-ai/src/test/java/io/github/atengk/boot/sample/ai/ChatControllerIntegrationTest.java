@@ -235,7 +235,7 @@ class ChatControllerIntegrationTest {
                 .prompt("识别发票或图片内容")
                 .images(Collections.singletonList(
                         isLocalProfile()
-                                ? "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
+                                ? buildValidPngDataUri()
                                 : "https://example.com/invoice.png"))
                 .build();
 
@@ -412,5 +412,21 @@ class ChatControllerIntegrationTest {
                 .andExpect(jsonPath("$.data.allowed").value(false))
                 .andExpect(jsonPath("$.data.action").value("BLOCK"))
                 .andExpect(jsonPath("$.data.matchedRule").value(org.hamcrest.Matchers.startsWith("PROMPT_INJECTION:")));
+    }
+
+    private static String buildValidPngDataUri() throws IOException {
+        java.awt.image.BufferedImage img = new java.awt.image.BufferedImage(16, 16, java.awt.image.BufferedImage.TYPE_INT_RGB);
+        java.awt.Graphics2D g = img.createGraphics();
+        try {
+            g.setColor(java.awt.Color.WHITE);
+            g.fillRect(0, 0, 16, 16);
+            g.setColor(java.awt.Color.BLUE);
+            g.drawRect(2, 2, 11, 11);
+        } finally {
+            g.dispose();
+        }
+        java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
+        javax.imageio.ImageIO.write(img, "png", out);
+        return "data:image/png;base64," + java.util.Base64.getEncoder().encodeToString(out.toByteArray());
     }
 }

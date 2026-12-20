@@ -14,6 +14,7 @@ import java.util.*;
  * <p>
  * 基于 Apache POI 原生能力在上传的原始 Excel 工作表中对校验失败的单元格填充警示背景色，
  * 并嵌入浮动批注（Comment）详细提示错误原因，供终端用户导出并直观排查修复。
+ * 本工具适用于中小规模文件原表样式保留场景；万级以上大数据集请改用抗 OOM 的 {@link io.github.atengk.boot.excel.streaming.StreamingFailSplitWriter}。
  * </p>
  *
  * @author Ateng
@@ -26,7 +27,7 @@ public final class ExcelFeedbackUtil {
     }
 
     /**
-     * 将错误信息标红并生成带批注的反馈 Excel 文件
+     * 将错误信息标红并生成带批注的反馈 Excel 文件（默认处理第 0 个工作表，适用于中小文件）
      *
      * @param originalExcelStream 原始上传的 Excel 输入流（不可为空）
      * @param outputStream        标注后的反馈 Excel 输出流（不可为空）
@@ -36,17 +37,39 @@ public final class ExcelFeedbackUtil {
     public static void renderErrorFeedback(InputStream originalExcelStream,
                                           OutputStream outputStream,
                                           List<ExcelErrorRow> errorRows) throws IOException {
+        renderErrorFeedback(originalExcelStream, outputStream, 0, errorRows);
+    }
+
+    /**
+     * 将错误信息标红并生成带批注的反馈 Excel 文件（支持指定目标工作表索引，适用于中小文件）
+     *
+     * @param originalExcelStream 原始上传的 Excel 输入流（不可为空）
+     * @param outputStream        标注后的反馈 Excel 输出流（不可为空）
+     * @param sheetIndex          目标工作表索引（从 0 开始）
+     * @param errorRows           校验错误行列表（为空时原样复制输出）
+     * @throws IOException              IO 读写异常
+     * @throws IllegalArgumentException 当 {@code sheetIndex} 小于 0 或超出工作簿总表数时抛出
+     */
+    public static void renderErrorFeedback(InputStream originalExcelStream,
+                                          OutputStream outputStream,
+                                          int sheetIndex,
+                                          List<ExcelErrorRow> errorRows) throws IOException {
         Assert.notNull(originalExcelStream, "原始 Excel 输入流不可为空");
         Assert.notNull(outputStream, "输出流不可为空");
+        Assert.isTrue(sheetIndex >= 0, "sheetIndex 不能为负数: " + sheetIndex);
 
         try (Workbook workbook = WorkbookFactory.create(originalExcelStream)) {
+            int totalSheets = workbook.getNumberOfSheets();
+            if (sheetIndex >= totalSheets) {
+                throw new IllegalArgumentException("sheetIndex 超出工作簿范围: sheetIndex=" + sheetIndex + ", totalSheets=" + totalSheets);
+            }
             if (errorRows == null || errorRows.isEmpty()) {
                 workbook.write(outputStream);
                 return;
             }
 
-            // 1. 获取首个工作表并安全获取或创建批注绘制器（防止覆盖已有图元）
-            Sheet sheet = workbook.getSheetAt(0);
+            // 1. 获取目标工作表并安全获取或创建批注绘制器（防止覆盖已有图元）
+            Sheet sheet = workbook.getSheetAt(sheetIndex);
             Drawing<?> drawing = sheet.getDrawingPatriarch() != null
                     ? sheet.getDrawingPatriarch()
                     : sheet.createDrawingPatriarch();

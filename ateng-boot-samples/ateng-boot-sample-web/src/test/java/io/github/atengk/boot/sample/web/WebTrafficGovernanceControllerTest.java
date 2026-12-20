@@ -444,4 +444,68 @@ class WebTrafficGovernanceControllerTest {
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.code").value(400));
     }
+
+    @Test
+    @DisplayName("HEADER 请求头维度限流实现跨合作伙伴隔离、缺失按 IP 兜底与 SpEL #header 组合限流")
+    void shouldLimitByHeaderAndSupportHeaderSpel() throws Exception {
+        // 1. X-Partner-Key=partner-a 连续 2 次成功，第 3 次触发 429，partner-b 仍放行
+        for (int i = 0; i < 2; i++) {
+            mockMvc.perform(get("/sample/web/traffic/ratelimit/header")
+                            .header("X-Partner-Key", "partner-a"))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.code").value(200));
+        }
+        mockMvc.perform(get("/sample/web/traffic/ratelimit/header")
+                        .header("X-Partner-Key", "partner-a"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code").value(429));
+
+        mockMvc.perform(get("/sample/web/traffic/ratelimit/header")
+                        .header("X-Partner-Key", "partner-b"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code").value(200))
+                .andExpect(jsonPath("$.data").value("HEADER_RATE_OK:partner-b"));
+
+        // 2. 缺失 X-Partner-Key 回退至 anonymous_ip:<clientIp> 且按 IP 隔离
+        for (int i = 0; i < 2; i++) {
+            mockMvc.perform(get("/sample/web/traffic/ratelimit/header")
+                            .with(req -> {
+                                req.setRemoteAddr("198.51.100.21");
+                                return req;
+                            }))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.code").value(200));
+        }
+        mockMvc.perform(get("/sample/web/traffic/ratelimit/header")
+                        .with(req -> {
+                            req.setRemoteAddr("198.51.100.21");
+                            return req;
+                        }))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code").value(429));
+        mockMvc.perform(get("/sample/web/traffic/ratelimit/header")
+                        .with(req -> {
+                            req.setRemoteAddr("198.51.100.22");
+                            return req;
+                        }))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code").value(200));
+
+        // 3. SpEL #header('X-Channel') + #orderNo 组合限流
+        mockMvc.perform(get("/sample/web/traffic/ratelimit/header-spel")
+                        .header("X-Channel", "app")
+                        .param("orderNo", "ORD-H-01"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code").value(200));
+        mockMvc.perform(get("/sample/web/traffic/ratelimit/header-spel")
+                        .header("X-Channel", "app")
+                        .param("orderNo", "ORD-H-01"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code").value(429));
+        mockMvc.perform(get("/sample/web/traffic/ratelimit/header-spel")
+                        .header("X-Channel", "miniapp")
+                        .param("orderNo", "ORD-H-01"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code").value(200));
+    }
 }

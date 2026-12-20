@@ -23,6 +23,7 @@ import io.github.atengk.boot.ai.rag.filter.DynamicFilterContextHolder;
 import io.github.atengk.boot.ai.ratelimit.AiRateLimiter;
 import io.github.atengk.boot.ai.registry.EmbeddingModelRegistry;
 import io.github.atengk.boot.core.context.TenantContextHolder;
+import io.github.atengk.boot.core.context.UserContextHolder;
 import io.github.atengk.boot.core.util.RetryUtil;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.util.StringUtils;
@@ -333,23 +334,23 @@ public class EmbeddingTemplate {
     private <T> Response<T> executeGovernedEmbedding(String errorMessage, int estimatedTokens, Supplier<Response<T>> action) {
         String effectiveModelName = resolveEffectiveEmbeddingModelName();
         String tenantId = !TenantContextHolder.isIgnoreTenant() ? TenantContextHolder.getTenantId() : null;
+        String userId = UserContextHolder.getUserId();
         int tokens = Math.max(1, estimatedTokens);
 
-        if (rateLimiter != null) {
-            rateLimiter.acquire(tenantId, effectiveModelName, tokens);
-        }
-        if (quotaChecker != null) {
-            quotaChecker.checkQuota(tenantId, effectiveModelName, tokens);
-        }
+        io.github.atengk.boot.ai.ratelimit.AiRateLimiter.acquireCompat(rateLimiter, tenantId, userId, effectiveModelName, tokens);
+        AiQuotaChecker.checkQuotaCompat(quotaChecker, tenantId, userId, effectiveModelName, tokens);
 
         try {
             Response<T> response = RetryUtil.execute(action::get, retryConfig);
             if (quotaChecker != null) {
                 TokenUsage usage = response != null ? response.tokenUsage() : null;
+                int promptTokens = (usage != null && usage.inputTokenCount() != null) ? usage.inputTokenCount() : tokens;
+                int completionTokens = (usage != null && usage.outputTokenCount() != null) ? usage.outputTokenCount() : 0;
                 int actualTokens = (usage != null && usage.totalTokenCount() != null)
                         ? usage.totalTokenCount()
-                        : tokens;
-                quotaChecker.recordUsage(tenantId, effectiveModelName, actualTokens);
+                        : (promptTokens + completionTokens);
+                AiQuotaChecker.recordUsageCompat(quotaChecker, tenantId, userId, effectiveModelName,
+                        promptTokens, completionTokens, actualTokens, false);
             }
             return response;
         } catch (Throwable t) {

@@ -213,7 +213,7 @@ mvn help:effective-pom -B
 | **Java 编译与运行时** | **JDK 17 LTS**（兼容 **JDK 21+**） | 字节码目标 17；JDK 21+ 开启 `spring.threads.virtual.enabled=true` 即可启用虚拟线程 |
 | **Spring Boot / Framework** | `3.3.13` / `6.1.x` | 全面采用 Jakarta EE 10（`jakarta.*`），不兼容 Spring Boot 2.x / `javax.*` 老旧依赖 |
 | **Spring Cloud 生态兼容** | `2023.0.x` | 锁定 Spring Boot 3.3 LTS 基线，与 Spring Cloud 2023.0.x 及 Spring Cloud Alibaba 兼容 |
-| **持久化与 SQL 解析** | MyBatis-Plus `3.5.17` | 对齐 `mybatis-plus-jsqlparser:3.5.17`，切勿手动引入低版本 `com.github.jsqlparser` |
+| **持久化与 SQL 解析** | MyBatis-Plus `3.5.19` | 对齐 `mybatis-plus-jsqlparser:3.5.19`，切勿手动引入低版本 `com.github.jsqlparser` |
 | **鉴权与接口文档** | Sa-Token `1.46.0` / SpringDoc `2.6.0` | 原生适配 Spring Boot 3 与 Swagger UI 5.x |
 
 ### 4.2 基准导入 BOM 清单 (2 项)
@@ -224,9 +224,9 @@ mvn help:effective-pom -B
 | `software.amazon.awssdk:bom` | `2.25.70` | `pom` / `import` | 统一对齐 AWS SDK v2 S3 客户端与底层 HTTP / Auth / Regions 子构件版本 |
 
 <details>
-<summary><strong>展开查看全部 72 项显式纳管坐标（37 项 ateng-boot 模块 + 35 项第三方核心依赖）</strong></summary>
+<summary><strong>展开查看全部 73 项显式纳管坐标（41 项 ateng-boot 模块 + 32 项第三方核心依赖）</strong></summary>
 
-#### `ateng-boot` 全部分发构件 (37 项 = 1 聚合 + 36 Starter，版本随 BOM 同步)
+#### `ateng-boot` 全部分发构件 (41 项 = 1 聚合 + 40 Starter，版本随 BOM 同步)
 
 | 领域分组 | 构件坐标 (`io.github.atengk:*`) | 职责定位 | 文档 |
 | :--- | :--- | :--- | :--- |
@@ -244,6 +244,7 @@ mvn help:effective-pom -B
 | **存储文档** | `io.github.atengk:ateng-boot-ssh` | SSH/SFTP 会话池、批量巡检、超时防孤儿进程、端口转发与 WebSSH | [README](../ateng-boot-ssh/README.md) |
 | **存储文档** | `io.github.atengk:ateng-boot-document` | Word 模板引擎 (`poi-tl`) 与 PDF 水印/骑缝章/表单治理 (`PDFBox`) | [README](../ateng-boot-document/README.md) |
 | **网络通信** | `io.github.atengk:ateng-boot-http` | Spring 6 `@HttpClient`、多命名客户端、`HttpTemplate`、SSE 与 mTLS | [README](../ateng-boot-http/README.md) |
+| **网络通信** | `io.github.atengk:ateng-boot-webhook` | 物理隔离 HttpClient 5 安全出站 Webhook、双密钥对称签验与 SSRF IP Pinning | [README](../ateng-boot-webhook/README.md) |
 | **网络通信** | `io.github.atengk:ateng-boot-realtime` | WebSocket 与 SSE 双规融合、分布式群组、离线重放与平滑停机 | [README](../ateng-boot-realtime/README.md) |
 | **网络通信** | `io.github.atengk:ateng-boot-tcp` | Netty 4.1 双模长连接服务端/客户端、粘包拆包、mTLS 与跨节点桥接 | [README](../ateng-boot-tcp/README.md) |
 | **网络通信** | `io.github.atengk:ateng-boot-mqtt` | MQTT v5 物联网双向通信、共享订阅、RPC 聚合应答与死信重放 | [README](../ateng-boot-mqtt/README.md) |
@@ -253,14 +254,17 @@ mvn help:effective-pom -B
 | **可观测运维** | `io.github.atengk:ateng-boot-observability` | K8s 探针硬分级隔离、`AbstractSafeHealthIndicator`、业务度量与端点守卫 | [README](../ateng-boot-observability/README.md) |
 | **可观测运维** | `io.github.atengk:ateng-boot-openapi` | SpringDoc OpenAPI 3.0 契约治理、五模安全守卫、枚举转换与离线导出 | [README](../ateng-boot-openapi/README.md) |
 | **可观测运维** | `io.github.atengk:ateng-boot-admin` | Spring Boot Admin 监控看板、Sa-Token 守卫、SSRF 注册防火墙 | [README](../ateng-boot-admin/README.md) |
+| **可观测运维** | `io.github.atengk:ateng-boot-audit-diff` | 轻量显式对象级字段变更 Diff、三道 Fail-Safe 脱敏防线与事务后异步留痕 | [README](../ateng-boot-audit-diff/README.md) |
 | **通知触达** | `io.github.atengk:ateng-boot-mail` | 出站 SMTP 多账号、国际化模板、批量合并、测试沙箱与延迟补偿 | [README](../ateng-boot-mail/README.md) |
 | **通知触达** | `io.github.atengk:ateng-boot-notification` | 企微/钉钉/飞书 Webhook 机器人推送、`@NotifyAlert` 防风暴与故障转移 | [README](../ateng-boot-notification/README.md) |
 | **通知触达** | `io.github.atengk:ateng-boot-sms` | 零 SDK 第三方多渠道短信、负载均衡熔断与单日预算硬切断 | [README](../ateng-boot-sms/README.md) |
 | **安全交易** | `io.github.atengk:ateng-boot-pay` | 微信支付 v3 与支付宝官方 SDK 统一/专有收单门面、异步通知防重网关 | [README](../ateng-boot-pay/README.md) |
 | **安全交易** | `io.github.atengk:ateng-boot-social` | OAuth2 社会化登录、两阶段绑定票据与 Sa-Token 多端会话签发 | [README](../ateng-boot-social/README.md) |
+| **安全交易** | `io.github.atengk:ateng-boot-mfa` | 纯 JDK RFC 6238 TOTP 动态口令、安全 `otpauth://` 编解码、高熵恢复码与防重放 | [README](../ateng-boot-mfa/README.md) |
 | **安全交易** | `io.github.atengk:ateng-boot-encrypt` | 配置透明加解密、AES/RSA/SM2/SM4、原地回写 CLI 与 `/env` 掩码 | [README](../ateng-boot-encrypt/README.md) |
 | **调度流程** | `io.github.atengk:ateng-boot-statemachine` | 高性能无状态业务状态机 DSL、CAS 跃迁、事务同步与拓扑图导出 | [README](../ateng-boot-statemachine/README.md) |
 | **调度流程** | `io.github.atengk:ateng-boot-liteflow` | LiteFlow 规则与 DAG 编排、受管并行线程池、静态预检与快照回滚 | [README](../ateng-boot-liteflow/README.md) |
+| **调度流程** | `io.github.atengk:ateng-boot-workflow` | 轻量持久化 JSON 审批工作流引擎、Fork-Join、会签短路与动态表前缀双库迁移 | [README](../ateng-boot-workflow/README.md) |
 | **调度流程** | `io.github.atengk:ateng-boot-job-local` | 单机定时任务、四阶重叠防卫、硬超时中断与轻量集群互斥锁 | [README](../ateng-boot-job-local/README.md) |
 | **调度流程** | `io.github.atengk:ateng-boot-job-xxl` | XXL-Job 执行器加固、受管线程池与四维透传、大数据分片与排空治理 | [README](../ateng-boot-job-xxl/README.md) |
 | **调度流程** | `io.github.atengk:ateng-boot-job-snail` | SnailJob 调度与分布式重试加固、本地看门狗熔断与脱网测试辅助 | [README](../ateng-boot-job-snail/README.md) |
@@ -268,12 +272,12 @@ mvn help:effective-pom -B
 | **搜索智能** | `io.github.atengk:ateng-boot-ai` | LangChain4j & LangGraph4j 智能体编排、RAG 溯源、HITL 审批与配额风控 | [README](../ateng-boot-ai/README.md) |
 | **搜索智能** | `io.github.atengk:ateng-boot-milvus` | Milvus 向量库运维、多向量混合检索与多租户 PartitionKey 隔离 | [README](../ateng-boot-milvus/README.md) |
 
-#### 纳管核心第三方中间件坐标清单 (35 项)
+#### 纳管核心第三方中间件坐标清单 (32 项)
 
 | 归属 Starter | 第三方坐标 (`groupId:artifactId`) | 锁定版本 | 特殊处理 / 说明 |
 | :--- | :--- | :---: | :--- |
-| `mybatis-plus` | `com.baomidou:mybatis-plus-spring-boot3-starter` | `3.5.17` | 与 Core / Web / Datasource 基线强对齐 |
-| `mybatis-plus` | `com.baomidou:mybatis-plus-jsqlparser` | `3.5.17` | 支撑行级多租户、数据权限与逻辑删除 AST 改写 |
+| `mybatis-plus` | `com.baomidou:mybatis-plus-spring-boot3-starter` | `3.5.19` | 与 Core / Web / Datasource 基线强对齐 |
+| `mybatis-plus` | `com.baomidou:mybatis-plus-jsqlparser` | `3.5.19` | 支撑行级多租户、数据权限与逻辑删除 AST 改写 |
 | `redis` | `org.redisson:redisson` | `3.44.0` | 支撑分布式锁、布隆过滤器、延时队列与 Stream |
 | `excel` | `org.apache.fesod:fesod-sheet` | `2.1.0-incubating` | Apache Fesod 流式表格内核 |
 | `satoken` | `cn.dev33:sa-token-spring-boot3-starter` | `1.46.0` | Jakarta EE / Spring Boot 3 核心鉴权底座 |
@@ -293,9 +297,6 @@ mvn help:effective-pom -B
 | `pay` | `com.alipay.sdk:alipay-sdk-java` | `4.40.1044.ALL` | 支付宝开放平台官方 Java SDK |
 | `admin` | `de.codecentric:spring-boot-admin-starter-server` | `3.3.4` | Spring Boot Admin 管控端 |
 | `admin` | `de.codecentric:spring-boot-admin-starter-client` | `3.3.4` | Spring Boot Admin 被监控客户端 |
-| `social` | `org.dromara.anduin:dromara-anduin` | `2.3.0` | OAuth2 多平台授权统一底层 |
-| `social` / `bom` | `org.apache.commons:commons-lang3` | `3.18.0` | 覆写 Spring Boot 默认基线 3.14.0，满足 `dromara-anduin` 运行期要求（向下全兼容） |
-| `social` / `bom` | `com.fasterxml.jackson.core:jackson-annotations` | `2.22` | 覆写 Spring Boot 默认基线 2.17.3，兼容注解解析（向下全兼容） |
 | `liteflow` | `com.yomahub:liteflow-spring-boot-starter` | `2.16.3.1` | 规则编排引擎核心 |
 | `job-xxl` | `com.xuxueli:xxl-job-core` | `3.5.0` | XXL-Job 执行器官方核心 |
 | `job-snail` | `com.aizuda:snail-job-client-starter` | `1.10.0` | SnailJob 客户端 Starter |

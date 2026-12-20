@@ -15,6 +15,7 @@ import io.github.atengk.boot.web.xss.XssCleaner;
 import io.github.atengk.boot.web.xss.XssFilter;
 import io.github.atengk.boot.web.xss.XssStringDeserializer;
 import org.springframework.web.filter.ShallowEtagHeaderFilter;
+import io.github.atengk.boot.web.handler.ErrorMessageResolver;
 import io.github.atengk.boot.web.handler.GlobalExceptionCustomizer;
 import io.github.atengk.boot.web.handler.GlobalExceptionHandler;
 import io.github.atengk.boot.web.ip.properties.IpAccessControlProperties;
@@ -22,6 +23,7 @@ import io.github.atengk.boot.web.jackson.JacksonCustomizer;
 import io.github.atengk.boot.web.properties.WebProperties;
 import io.github.atengk.boot.web.ready.ApplicationReadyCardListener;
 import io.github.atengk.boot.web.ready.ProductionSanityChecker;
+import io.github.atengk.boot.web.sign.aspect.ApiSignAspect;
 import io.github.atengk.boot.web.trace.TraceFilter;
 import io.github.atengk.boot.web.util.IpUtil;
 import org.aspectj.lang.ProceedingJoinPoint;
@@ -38,7 +40,10 @@ import org.springframework.boot.context.properties.EnableConfigurationProperties
 import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Conditional;
+import org.springframework.util.StringUtils;
 import org.springframework.util.unit.DataSize;
+import java.util.Collections;
+import java.util.List;
 import java.util.concurrent.Executor;
 import io.github.atengk.boot.web.cors.CorsOriginProvider;
 import io.github.atengk.boot.web.cors.DefaultCorsOriginProvider;
@@ -217,11 +222,24 @@ public class AtengWebAutoConfiguration {
             WebProperties webProperties,
             XssCleaner xssCleaner,
             ObjectProvider<XssFilter> xssFilterProvider) {
+        List<String> extraSignHeaders = resolveEffectiveSignHeaders(webProperties.getSign());
         XssFilter filter = xssFilterProvider.getIfAvailable(() ->
-                new XssFilter(webProperties.getXss(), xssCleaner));
+                new XssFilter(webProperties.getXss(), xssCleaner, extraSignHeaders));
         FilterRegistrationBean<XssFilter> registration = new FilterRegistrationBean<>(filter);
         registration.setOrder(XssFilter.ORDER);
         return registration;
+    }
+
+    private List<String> resolveEffectiveSignHeaders(WebProperties.SignProperties signProps) {
+        if (signProps == null || !signProps.isEnabled()) {
+            return Collections.emptyList();
+        }
+        return List.of(
+                StringUtils.hasText(signProps.getHeaderAppId()) ? signProps.getHeaderAppId().trim() : ApiSignAspect.HEADER_APP_ID,
+                StringUtils.hasText(signProps.getHeaderTimestamp()) ? signProps.getHeaderTimestamp().trim() : ApiSignAspect.HEADER_TIMESTAMP,
+                StringUtils.hasText(signProps.getHeaderNonce()) ? signProps.getHeaderNonce().trim() : ApiSignAspect.HEADER_NONCE,
+                StringUtils.hasText(signProps.getHeaderSignature()) ? signProps.getHeaderSignature().trim() : ApiSignAspect.HEADER_SIGNATURE
+        );
     }
 
     /**
@@ -240,15 +258,21 @@ public class AtengWebAutoConfiguration {
 
     /**
      * 注册全局统一异常安全拦截处理器
-     * 自动感知并链式装配容器中的 GlobalExceptionCustomizer 扩展点
+     * 自动感知并链式装配容器中的 GlobalExceptionCustomizer 扩展点与可选 ErrorMessageResolver 多语言翻译 SPI
      *
-     * @param customizerProvider 全局异常定制器提供者
+     * @param customizerProvider           全局异常定制器提供者
+     * @param errorMessageResolverProvider 可选错误消息国际化解析器提供者
      * @return GlobalExceptionHandler 实例
      */
     @Bean
     @ConditionalOnMissingBean(GlobalExceptionHandler.class)
-    public GlobalExceptionHandler globalExceptionHandler(ObjectProvider<GlobalExceptionCustomizer> customizerProvider) {
-        return new GlobalExceptionHandler(customizerProvider.orderedStream().toList());
+    public GlobalExceptionHandler globalExceptionHandler(
+            ObjectProvider<GlobalExceptionCustomizer> customizerProvider,
+            ObjectProvider<ErrorMessageResolver> errorMessageResolverProvider) {
+        return new GlobalExceptionHandler(
+                customizerProvider.orderedStream().toList(),
+                errorMessageResolverProvider.getIfAvailable()
+        );
     }
 
     /**

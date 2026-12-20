@@ -2,6 +2,7 @@ package io.github.atengk.boot.web.ready;
 
 import io.github.atengk.boot.core.diagnostic.SlowBeanDiagnosticPostProcessor;
 import io.github.atengk.boot.core.util.NetUtil;
+import io.github.atengk.boot.core.util.VersionUtil;
 import io.github.atengk.boot.web.autoconfigure.AtengWebAutoConfiguration;
 import io.github.atengk.boot.web.properties.WebProperties;
 import org.slf4j.Logger;
@@ -29,6 +30,9 @@ public class ApplicationReadyCardListener implements ApplicationListener<Applica
     private static final Logger log = LoggerFactory.getLogger(ApplicationReadyCardListener.class);
 
     private static final int BORDER_CONTENT_WIDTH = 74;
+    private static final String GROUP_ID = "io.github.atengk";
+    private static final String WEB_ARTIFACT_ID = "ateng-boot-web";
+    private static final String CORE_ARTIFACT_ID = "ateng-boot-core";
 
     private final WebProperties webProperties;
 
@@ -110,8 +114,12 @@ public class ApplicationReadyCardListener implements ApplicationListener<Applica
         appendBorder(sb, '╔', '═', '╗');
 
         // ASCII 艺术标头与版本
+        String versionBadge = (version != null && !version.isBlank()
+                && !VersionUtil.UNKNOWN_VERSION.equalsIgnoreCase(version))
+                ? "   :: Ateng Boot :: (v" + version + ")"
+                : "   :: Ateng Boot ::";
         appendContentLine(sb, "    ___  _____ _____ _   _  ____");
-        appendContentLine(sb, "   / _ \\_   _| ____| \\ | |/ ___|   :: Ateng Boot :: (v" + version + ")");
+        appendContentLine(sb, "   / _ \\_   _| ____| \\ | |/ ___|" + versionBadge);
         appendContentLine(sb, "  / /_\\ \\| | |  _| |  \\| | |  _");
         appendContentLine(sb, " / /   \\ \\ | | |___| |\\  | |_| |");
         appendContentLine(sb, "/_/     \\_\\_| |_____|_| \\_|\\____|");
@@ -207,16 +215,16 @@ public class ApplicationReadyCardListener implements ApplicationListener<Applica
     }
 
     /**
-     * 解析框架 ImplementationVersion
+     * 解析框架版本号
      *
-     * @return 版本号字符串
+     * @return 版本号字符串（无法识别时返回 {@link VersionUtil#UNKNOWN_VERSION}）
      */
     public static String resolveFrameworkVersion() {
-        String version = AtengWebAutoConfiguration.class.getPackage().getImplementationVersion();
-        if (version != null && !version.isBlank()) {
+        String version = VersionUtil.getVersion(AtengWebAutoConfiguration.class, GROUP_ID, WEB_ARTIFACT_ID);
+        if (version != null) {
             return version;
         }
-        return "1.2.0";
+        return VersionUtil.getVersionOrDefault(VersionUtil.class, GROUP_ID, CORE_ARTIFACT_ID, VersionUtil.UNKNOWN_VERSION);
     }
 
     private void appendBorder(StringBuilder sb, char left, char mid, char right) {

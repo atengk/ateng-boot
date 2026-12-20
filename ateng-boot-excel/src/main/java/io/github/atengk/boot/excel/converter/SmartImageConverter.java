@@ -1,6 +1,7 @@
 package io.github.atengk.boot.excel.converter;
 
 import io.github.atengk.boot.core.util.FileUtil;
+import io.github.atengk.boot.core.util.VersionUtil;
 import io.github.atengk.boot.excel.annotation.ExcelImage;
 import io.github.atengk.boot.excel.properties.ExcelSecurityProperties;
 import io.github.atengk.boot.excel.util.ExcelSecurityUtil;
@@ -59,8 +60,8 @@ public class SmartImageConverter implements Converter<String> {
     private static final String DEFAULT_USER_AGENT;
 
     static {
-        String version = SmartImageConverter.class.getPackage().getImplementationVersion();
-        if (version != null && !version.isBlank()) {
+        String version = VersionUtil.getVersion(SmartImageConverter.class, "io.github.atengk", "ateng-boot-excel");
+        if (version != null) {
             DEFAULT_USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) ateng-boot-excel/" + version;
         } else {
             DEFAULT_USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) ateng-boot-excel";

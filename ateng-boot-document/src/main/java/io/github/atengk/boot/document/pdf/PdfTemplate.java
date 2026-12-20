@@ -220,6 +220,8 @@ public class PdfTemplate {
         try (LoadedPdfDocument loadedPdf = loadDocument(source, opts.getPassword())) {
             PDDocument doc = loadedPdf.getDocument();
             ensureEditableUnlocked(doc, opts.getPassword(), "施加水印");
+            int maxPages = opts.getMaxPages() != null ? opts.getMaxPages() : resolveMaxOperationPages();
+            validateMaxPages(doc.getNumberOfPages(), maxPages, "PDF 添加水印");
 
             if (imageMode) {
                 byte[] imageBytes = resolveImageBytes(opts.getImage());
@@ -230,7 +232,7 @@ public class PdfTemplate {
                     }
                 }
             } else {
-                PDFont font = resolveFontForText(doc, null, parsedText, true);
+                PDFont font = resolveFontForText(doc, opts.getCustomFontPath(), parsedText, true);
                 Color parsedColor = parseColor(opts.getColor());
                 for (int i = 0; i < doc.getNumberOfPages(); i++) {
                     if (shouldApplyWatermark(i, opts)) {
@@ -594,6 +596,8 @@ public class PdfTemplate {
             if (totalPages <= 0) {
                 throw new PdfOperationException(DocumentResultCode.PDF_OPERATION_FAILED, "PDF 文档页数为空");
             }
+            int maxPages = options.getMaxPages() != null ? options.getMaxPages() : resolveMaxOperationPages();
+            validateMaxPages(totalPages, maxPages, "PDF 跨页骑缝章");
 
             List<Integer> targetPageIndices = resolveTargetPages(options, totalPages);
             int pageCount = targetPageIndices.size();
@@ -604,15 +608,18 @@ public class PdfTemplate {
             int originalWidth = originalSealImage.getWidth();
             int originalHeight = originalSealImage.getHeight();
             CrossPageSealEdge edge = options.getEdge() != null ? options.getEdge() : CrossPageSealEdge.RIGHT;
+            PDPageContentStream.AppendMode mode = options.getLayer() == WatermarkLayer.UNDERLAY
+                    ? PDPageContentStream.AppendMode.PREPEND
+                    : PDPageContentStream.AppendMode.APPEND;
 
             for (int sliceIndex = 0; sliceIndex < pageCount; sliceIndex++) {
                 int pageIndex = targetPageIndices.get(sliceIndex);
                 PDPage page = doc.getPage(pageIndex);
-                PDRectangle box = page.getCropBox() != null ? page.getCropBox() : page.getMediaBox();
-                float pageWidth = box.getWidth();
-                float pageHeight = box.getHeight();
-                float originX = box.getLowerLeftX();
-                float originY = box.getLowerLeftY();
+                PDRectangle visibleBox = PdfRedactionSupport.resolveVisibleBox(page);
+                int rotation = PdfRedactionSupport.normalizeRotation(page);
+                PdfRedactionSupport.VisualSize visSize = PdfRedactionSupport.resolveVisualSize(visibleBox, rotation);
+                float pageWidth = visSize.width();
+                float pageHeight = visSize.height();
 
                 BufferedImage slice;
                 float slicePdfWidth;
@@ -629,11 +636,11 @@ public class PdfTemplate {
                     slicePdfWidth = options.getWidth();
                     slicePdfHeight = options.getHeight() * ((float) stripHeight / originalHeight);
 
-                    x = originX + (pageWidth - slicePdfWidth) / 2.0f + options.getOffset();
+                    x = (pageWidth - slicePdfWidth) / 2.0f + options.getOffset();
                     if (edge == CrossPageSealEdge.BOTTOM) {
-                        y = originY + options.getMargin();
+                        y = options.getMargin();
                     } else {
-                        y = originY + pageHeight - slicePdfHeight - options.getMargin();
+                        y = pageHeight - slicePdfHeight - options.getMargin();
                     }
                 } else {
                     int startX = (int) Math.round((double) sliceIndex * originalWidth / pageCount);
@@ -644,11 +651,11 @@ public class PdfTemplate {
                     slicePdfWidth = options.getWidth() * ((float) stripWidth / originalWidth);
                     slicePdfHeight = options.getHeight();
 
-                    y = originY + (pageHeight - slicePdfHeight) / 2.0f + options.getOffset();
+                    y = (pageHeight - slicePdfHeight) / 2.0f + options.getOffset();
                     if (edge == CrossPageSealEdge.LEFT) {
-                        x = originX + options.getMargin();
+                        x = options.getMargin();
                     } else {
-                        x = originX + pageWidth - slicePdfWidth - options.getMargin();
+                        x = pageWidth - slicePdfWidth - options.getMargin();
                     }
                 }
 
@@ -661,20 +668,7 @@ public class PdfTemplate {
                 }
 
                 PDImageXObject pdImage = PDImageXObject.createFromByteArray(doc, sliceBytes, "seal-slice-" + sliceIndex);
-
-                PDPageContentStream.AppendMode mode = options.getLayer() == WatermarkLayer.UNDERLAY
-                        ? PDPageContentStream.AppendMode.PREPEND
-                        : PDPageContentStream.AppendMode.APPEND;
-
-                try (PDPageContentStream cs = new PDPageContentStream(doc, page, mode, true, true)) {
-                    if (options.getOpacity() < 1.0f) {
-                        PDExtendedGraphicsState gs = new PDExtendedGraphicsState();
-                        float alpha = Math.max(0.0f, Math.min(1.0f, options.getOpacity()));
-                        gs.setNonStrokingAlphaConstant(alpha);
-                        cs.setGraphicsStateParameters(gs);
-                    }
-                    cs.drawImage(pdImage, x, y, slicePdfWidth, slicePdfHeight);
-                }
+                drawStampImageOnPage(doc, page, pdImage, x, y, slicePdfWidth, slicePdfHeight, options.getOpacity(), mode);
             }
 
             saveDocument(doc, target);
@@ -874,7 +868,7 @@ public class PdfTemplate {
             }
 
             List<TextPositionMatch> matches = PdfRedactionSupport.findTextPositionsInDocument(
-                    doc, options.getKeyword(), options.getTargetPages());
+                    doc, options.getKeyword(), options.getTargetPages(), options.isIgnoreCase());
             if (matches.isEmpty()) {
                 if (options.isFailIfNotFound()) {
                     throw new PdfOperationException(DocumentResultCode.KEYWORD_NOT_FOUND,
@@ -894,9 +888,11 @@ public class PdfTemplate {
 
             for (TextPositionMatch match : selected) {
                 PDPage page = doc.getPage(match.getPageIndex());
+                PDRectangle visibleBox = PdfRedactionSupport.resolveVisibleBox(page);
+                float visualX = match.getX() - visibleBox.getLowerLeftX() + options.getOffsetX();
+                float visualY = match.getY() - visibleBox.getLowerLeftY() + options.getOffsetY();
                 drawStampImageOnPage(doc, page, pdImage,
-                        match.getX() + options.getOffsetX(),
-                        match.getY() + options.getOffsetY(),
+                        visualX, visualY,
                         width, height, options.getOpacity(), mode);
             }
             saveDocument(doc, target);
@@ -953,11 +949,12 @@ public class PdfTemplate {
             if (hasKeywords) {
                 ensureExtractAllowed(doc, options.getPassword());
             }
-
             int totalPages = doc.getNumberOfPages();
             if (totalPages <= 0) {
                 throw new PdfOperationException(DocumentResultCode.PDF_OPERATION_FAILED, "PDF 文档页数为空");
             }
+            int maxPages = options.getMaxPages() != null ? options.getMaxPages() : resolveDefaultMaxRenderPages();
+            validateMaxPages(totalPages, maxPages, "PDF 物理涂黑脱敏");
 
             PdfRedactionSupport.RedactionPlan plan = PdfRedactionSupport.collectRedactionPlan(
                     doc, options, padding, totalPages);
@@ -968,6 +965,9 @@ public class PdfTemplate {
             }
             if (!plan.masksByPage().isEmpty()) {
                 PdfRedactionSupport.applyRasterRedactionToPages(doc, plan.masksByPage(), dpi, maskColor);
+            }
+            if (options.isStripMetadata()) {
+                stripDocumentMetadata(doc);
             }
             saveDocument(doc, target);
         } catch (PdfOperationException | IllegalArgumentException e) {
@@ -1089,13 +1089,18 @@ public class PdfTemplate {
     private void drawStampImageOnPage(PDDocument doc, PDPage page, PDImageXObject pdImage,
                                       float x, float y, float width, float height, float opacity,
                                       PDPageContentStream.AppendMode mode) throws IOException {
+        PDRectangle visibleBox = PdfRedactionSupport.resolveVisibleBox(page);
+        int rotation = PdfRedactionSupport.normalizeRotation(page);
         try (PDPageContentStream cs = new PDPageContentStream(doc, page, mode, true, true)) {
+            cs.saveGraphicsState();
+            PdfRedactionSupport.applyVisualCoordinateTransform(cs, visibleBox, rotation);
             if (opacity < 1.0f) {
                 PDExtendedGraphicsState gs = new PDExtendedGraphicsState();
                 gs.setNonStrokingAlphaConstant(Math.max(0.0f, Math.min(1.0f, opacity)));
                 cs.setGraphicsStateParameters(gs);
             }
             cs.drawImage(pdImage, x, y, width, height);
+            cs.restoreGraphicsState();
         }
     }
 
@@ -1431,8 +1436,7 @@ public class PdfTemplate {
             PDDocument doc = loadedPdf.getDocument();
             ensureEditableUnlocked(doc, password, "剥离 PDF 元数据");
 
-            doc.setDocumentInformation(new PDDocumentInformation());
-            doc.getDocumentCatalog().setMetadata(null);
+            stripDocumentMetadata(doc);
             saveDocument(doc, target);
         } catch (PdfOperationException | IllegalArgumentException e) {
             throw e;
@@ -1494,57 +1498,27 @@ public class PdfTemplate {
         }
 
         try {
+            int maxPages = resolveMaxOperationPages();
             PDFMergerUtility merger = new PDFMergerUtility();
-            if (password != null) {
-                List<LoadedPdfDocument> loadedDocs = new ArrayList<>(pdfSources.size());
-                try (PDDocument mergedDoc = new PDDocument()) {
-                    for (int i = 0; i < pdfSources.size(); i++) {
-                        Object src = pdfSources.get(i);
-                        if (src == null) {
-                            throw new IllegalArgumentException("待合并的 PDF 文档项不能为空 (索引: " + i + ")");
-                        }
-                        LoadedPdfDocument loaded = loadDocument(src, password);
-                        loadedDocs.add(loaded);
-                        merger.appendDocument(mergedDoc, loaded.getDocument());
-                    }
-                    saveDocument(mergedDoc, target);
-                } finally {
-                    for (LoadedPdfDocument loaded : loadedDocs) {
-                        try {
-                            loaded.close();
-                        } catch (Exception ignored) {
-                        }
-                    }
-                }
-                return;
-            }
-
-            List<InputStream> openedStreams = new ArrayList<>();
-            try {
+            List<LoadedPdfDocument> loadedDocs = new ArrayList<>(pdfSources.size());
+            try (PDDocument mergedDoc = new PDDocument()) {
+                int totalPages = 0;
                 for (int i = 0; i < pdfSources.size(); i++) {
                     Object src = pdfSources.get(i);
                     if (src == null) {
                         throw new IllegalArgumentException("待合并的 PDF 文档项不能为空 (索引: " + i + ")");
                     }
-                    InputStream is = resolveRawInputStream(src);
-                    openedStreams.add(is);
-                    merger.addSource(new RandomAccessReadBuffer(is));
+                    LoadedPdfDocument loaded = loadDocument(src, password);
+                    loadedDocs.add(loaded);
+                    totalPages += loaded.getDocument().getNumberOfPages();
+                    validateMaxPages(totalPages, maxPages, "PDF 合并");
+                    merger.appendDocument(mergedDoc, loaded.getDocument());
                 }
-
-                OutputStream os = resolveOutputStream(target);
-                try {
-                    merger.setDestinationStream(os);
-                    merger.mergeDocuments(null);
-                    os.flush();
-                } finally {
-                    if (!(target instanceof OutputStream)) {
-                        os.close();
-                    }
-                }
+                saveDocument(mergedDoc, target);
             } finally {
-                for (InputStream is : openedStreams) {
+                for (LoadedPdfDocument loaded : loadedDocs) {
                     try {
-                        is.close();
+                        loaded.close();
                     } catch (Exception ignored) {
                     }
                 }
@@ -1658,6 +1632,7 @@ public class PdfTemplate {
         try (LoadedPdfDocument loadedPdf = loadDocument(source, password)) {
             PDDocument srcDoc = loadedPdf.getDocument();
             ensureEditableUnlocked(srcDoc, password, "拆分 PDF 文档");
+            validateMaxPages(srcDoc.getNumberOfPages(), resolveMaxOperationPages(), "PDF 拆分");
             Splitter splitter = new Splitter();
             splitter.setSplitAtPage(1); // 逐页拆分
             List<PDDocument> pages = splitter.split(srcDoc);
@@ -1737,6 +1712,7 @@ public class PdfTemplate {
         try (LoadedPdfDocument loadedPdf = loadDocument(source, password)) {
             PDDocument srcDoc = loadedPdf.getDocument();
             ensureEditableUnlocked(srcDoc, password, "拆分 PDF 文档");
+            validateMaxPages(srcDoc.getNumberOfPages(), resolveMaxOperationPages(), "PDF 拆分");
             Splitter splitter = new Splitter();
             splitter.setSplitAtPage(splitAtPage);
             List<PDDocument> pages = splitter.split(srcDoc);
@@ -2497,8 +2473,9 @@ public class PdfTemplate {
         Objects.requireNonNull(target, "目标输出 target 不能为空");
         Objects.requireNonNull(options, "安全配置选项 options 不能为空");
 
-        try (LoadedPdfDocument loadedPdf = loadDocument(source)) {
+        try (LoadedPdfDocument loadedPdf = loadDocument(source, options.getPassword())) {
             PDDocument doc = loadedPdf.getDocument();
+            ensureEditableUnlocked(doc, options.getPassword(), "施加安全权限锁");
 
             AccessPermission permissions = new AccessPermission();
             permissions.setCanPrint(options.isCanPrint());
@@ -2932,7 +2909,9 @@ public class PdfTemplate {
                 resources = new PDResources();
                 acroForm.setDefaultResources(resources);
             }
-            PDFont font = resolveFontForText(doc, opts.getCustomFontPath(), sampleText, false);
+            // AcroForm AppearanceGeneratorHelper 会通过 PDResources.getFont 重建字体实例，需立即写入 FontFile2（embedSubset=false），
+            // 否则在无中文字体的 Linux/容器环境中因未落盘字形流触发 FontMapper 兜底失败
+            PDFont font = resolveFontForText(doc, opts.getCustomFontPath(), sampleText, false, false);
             fontHolder.font = font;
             fontHolder.fontName = resources.add(font);
         }
@@ -3453,6 +3432,23 @@ public class PdfTemplate {
                 : 50;
     }
 
+    private int resolveMaxOperationPages() {
+        DocumentPdfProperties pdfProps = documentProperties.getPdf();
+        return pdfProps != null ? pdfProps.getMaxOperationPages() : 500;
+    }
+
+    private void validateMaxPages(int pageCount, int maxPages, String operationName) {
+        if (maxPages > 0 && pageCount > maxPages) {
+            throw new PdfOperationException(DocumentResultCode.PDF_RENDER_EXCEEDED_MAX_PAGES,
+                    String.format("%s页数 (%d) 超出单次安全上限 (%d)", operationName, pageCount, maxPages));
+        }
+    }
+
+    private static void stripDocumentMetadata(PDDocument doc) {
+        doc.setDocumentInformation(new PDDocumentInformation());
+        doc.getDocumentCatalog().setMetadata(null);
+    }
+
     private float resolveMaxRenderDpi() {
         DocumentPdfProperties pdfProps = documentProperties.getPdf();
         return pdfProps != null && pdfProps.getMaxRenderDpi() >= 72.0f
@@ -3675,11 +3671,21 @@ public class PdfTemplate {
     }
 
     private PDFont resolveFontForText(PDDocument doc, String customFontPath, String sampleText, boolean boldFallback) {
+        return resolveFontForText(doc, customFontPath, sampleText, boldFallback, null);
+    }
+
+    private PDFont resolveFontForText(PDDocument doc, String customFontPath, String sampleText,
+                                      boolean boldFallback, Boolean embedSubsetOverride) {
         if (customFontPath != null && !customFontPath.trim().isEmpty()) {
-            return fontResolver.loadFont(doc, customFontPath.trim());
+            String trimmed = customFontPath.trim();
+            return embedSubsetOverride != null
+                    ? fontResolver.loadFont(doc, trimmed, embedSubsetOverride)
+                    : fontResolver.loadFont(doc, trimmed);
         }
         try {
-            return fontResolver.loadFont(doc);
+            return embedSubsetOverride != null
+                    ? fontResolver.loadFont(doc, embedSubsetOverride)
+                    : fontResolver.loadFont(doc);
         } catch (DocumentFontException e) {
             if (isWinAnsiCompatible(sampleText)) {
                 log.warn("未检测到可用 CJK 字体，但输出内容均为 ASCII/WinAnsi 字符，安全回退标准西文字体: {}", e.getMessage());

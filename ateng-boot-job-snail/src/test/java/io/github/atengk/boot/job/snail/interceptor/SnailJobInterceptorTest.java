@@ -32,10 +32,13 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
  * @author Ateng
  * @since 2026-11-02
  */
-@SpringBootTest(classes = {
-        AtengSnailJobAutoConfiguration.class,
-        SnailJobInterceptorTest.TestConfig.class
-})
+@SpringBootTest(
+        classes = {
+                AtengSnailJobAutoConfiguration.class,
+                SnailJobInterceptorTest.TestConfig.class
+        },
+        properties = "ateng.boot.job.snail.enabled=true"
+)
 class SnailJobInterceptorTest {
 
     @Autowired

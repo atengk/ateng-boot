@@ -2,6 +2,9 @@ package io.github.atengk.boot.http.factory;
 
 import io.github.atengk.boot.http.context.HttpRequestContextHolder;
 import io.github.atengk.boot.http.customizer.HttpClient5Customizer;
+import io.github.atengk.boot.http.dns.HttpDnsResolver;
+import io.github.atengk.boot.http.dns.SafeApacheDnsResolver;
+import io.github.atengk.boot.http.dns.SafeDnsResolver;
 import io.github.atengk.boot.http.options.RequestOptionsApplier;
 import io.github.atengk.boot.http.properties.HttpPoolProperties;
 import io.github.atengk.boot.http.properties.HttpProperties;
@@ -9,6 +12,7 @@ import io.github.atengk.boot.http.properties.HttpProxyProperties;
 import io.github.atengk.boot.http.properties.HttpSslProperties;
 import io.github.atengk.boot.http.util.HttpSslUtil;
 import lombok.extern.slf4j.Slf4j;
+import org.apache.hc.client5.http.DnsResolver;
 import org.apache.hc.client5.http.auth.AuthScope;
 import org.apache.hc.client5.http.auth.UsernamePasswordCredentials;
 import org.apache.hc.client5.http.config.ConnectionConfig;
@@ -65,11 +69,40 @@ public final class ApacheHttpClient5Factory {
     /**
      * 根据配置与扩展定制器构建 HttpComponentsClientHttpRequestFactory
      *
-     * @param properties 配置属性
+     * @param properties  配置属性
      * @param customizers 定制器列表
      * @return ClientHttpRequestFactory 物理请求工厂
      */
     public static ClientHttpRequestFactory createFactory(HttpProperties properties, List<HttpClient5Customizer> customizers) {
+        return createFactory(properties, customizers, (HttpDnsResolver) null);
+    }
+
+    /**
+     * 根据配置、扩展定制器与 Apache HttpClient 5 原生 DNS 解析器构建 HttpComponentsClientHttpRequestFactory
+     *
+     * @param properties  配置属性
+     * @param customizers 定制器列表
+     * @param dnsResolver Apache HttpClient 5 自定义 DNS 解析器（可为 null）
+     * @return ClientHttpRequestFactory 物理请求工厂
+     */
+    public static ClientHttpRequestFactory createFactory(HttpProperties properties,
+                                                         List<HttpClient5Customizer> customizers,
+                                                         DnsResolver dnsResolver) {
+        HttpDnsResolver adaptedResolver = dnsResolver != null ? dnsResolver::resolve : null;
+        return createFactory(properties, customizers, adaptedResolver);
+    }
+
+    /**
+     * 根据配置、扩展定制器与引擎无关安全 DNS 解析器构建 HttpComponentsClientHttpRequestFactory
+     *
+     * @param properties  配置属性
+     * @param customizers 定制器列表
+     * @param dnsResolver 引擎无关 DNS 解析器（可为 null；与 {@code blockInternalAddress} 协同保障解析与建连复用同一受检 IP）
+     * @return ClientHttpRequestFactory 物理请求工厂
+     */
+    public static ClientHttpRequestFactory createFactory(HttpProperties properties,
+                                                         List<HttpClient5Customizer> customizers,
+                                                         HttpDnsResolver dnsResolver) {
         HttpPoolProperties pool = properties.getPool();
         HttpSslProperties ssl = properties.getSsl();
         HttpProxyProperties proxy = properties.getProxy();
@@ -79,6 +112,12 @@ public final class ApacheHttpClient5Factory {
                 .setMaxConnTotal(pool.getMaxConnections())
                 .setMaxConnPerRoute(pool.getMaxPerRoute())
                 .setValidateAfterInactivity(TimeValue.of(pool.getValidateAfterInactivity()));
+
+        // 1.1 安全 DnsResolver 钩子挂载（确保域名解析与底层 TCP 建连使用同一受检 IP，消除 DNS Rebinding 窗口）
+        HttpDnsResolver effectiveDnsResolver = SafeDnsResolver.resolveEffective(dnsResolver, properties.getBlockInternalAddress());
+        if (effectiveDnsResolver != null) {
+            connectionManagerBuilder.setDnsResolver(SafeApacheDnsResolver.from(effectiveDnsResolver));
+        }
 
         // 2. TCP 建联超时配置
         ConnectionConfig connectionConfig = ConnectionConfig.custom()
@@ -118,11 +157,18 @@ public final class ApacheHttpClient5Factory {
                 .evictIdleConnections(TimeValue.of(pool.getIdleTimeout()))
                 .evictExpiredConnections();
 
-        // 5. 租借连接与读取超时控制 (RequestConfig)
-        RequestConfig requestConfig = RequestConfig.custom()
+        // 5. 租借连接、读取超时与 3xx 自动重定向控制 (RequestConfig + HttpClientBuilder)
+        RequestConfig.Builder requestConfigBuilder = RequestConfig.custom()
                 .setConnectionRequestTimeout(Timeout.of(pool.getConnectionRequestTimeout()))
-                .setResponseTimeout(Timeout.of(pool.getReadTimeout()))
-                .build();
+                .setResponseTimeout(Timeout.of(pool.getReadTimeout()));
+        if (Boolean.FALSE.equals(properties.getFollowRedirects())) {
+            clientBuilder.disableRedirectHandling();
+            requestConfigBuilder.setRedirectsEnabled(false);
+            log.info("Apache HttpClient 5 已显式禁用 3xx 自动重定向 (followRedirects=false)");
+        } else if (Boolean.TRUE.equals(properties.getFollowRedirects())) {
+            requestConfigBuilder.setRedirectsEnabled(true);
+        }
+        RequestConfig requestConfig = requestConfigBuilder.build();
         clientBuilder.setDefaultRequestConfig(requestConfig);
 
         // 6. 出口正向代理与白名单直连支持
@@ -164,14 +210,16 @@ public final class ApacheHttpClient5Factory {
         clientBuilder.setConnectionManager(connectionManager);
 
         CloseableHttpClient httpClient = clientBuilder.build();
-        log.info("Apache HttpClient 5 生产级池化连接工厂初始化成功 [maxTotal={}, maxPerRoute={}, connectTimeout={}, readTimeout={}]",
-                pool.getMaxConnections(), pool.getMaxPerRoute(), pool.getConnectTimeout(), pool.getReadTimeout());
+        log.info("Apache HttpClient 5 生产级池化连接工厂初始化成功 [maxTotal={}, maxPerRoute={}, connectTimeout={}, readTimeout={}, followRedirects={}, safeDns={}]",
+                pool.getMaxConnections(), pool.getMaxPerRoute(), pool.getConnectTimeout(), pool.getReadTimeout(),
+                properties.getFollowRedirects(), effectiveDnsResolver != null);
         return new HttpComponentsClientHttpRequestFactory(httpClient) {
             @Override
             protected HttpContext createHttpContext(HttpMethod httpMethod, URI uri) {
                 HttpContext context = super.createHttpContext(httpMethod, uri);
                 if (HttpRequestContextHolder.getReadTimeout() != null
-                        || HttpRequestContextHolder.getConnectTimeout() != null) {
+                        || HttpRequestContextHolder.getConnectTimeout() != null
+                        || HttpRequestContextHolder.getFollowRedirects() != null) {
                     HttpClientContext clientContext = context != null
                             ? HttpClientContext.adapt(context)
                             : HttpClientContext.create();
@@ -188,8 +236,16 @@ public final class ApacheHttpClient5Factory {
                 ClientHttpRequest request = super.createRequest(uri, httpMethod);
                 Duration perRequestReadTimeout = HttpRequestContextHolder.getReadTimeout();
                 Duration perRequestConnectTimeout = HttpRequestContextHolder.getConnectTimeout();
-                if (perRequestReadTimeout != null || perRequestConnectTimeout != null) {
-                    RequestOptionsApplier.applyTimeout(request, perRequestReadTimeout, perRequestConnectTimeout);
+                Boolean perRequestFollowRedirects = HttpRequestContextHolder.getFollowRedirects();
+                if (perRequestReadTimeout != null
+                        || perRequestConnectTimeout != null
+                        || perRequestFollowRedirects != null) {
+                    RequestOptionsApplier.applyRequestConfig(
+                            request,
+                            perRequestReadTimeout,
+                            perRequestConnectTimeout,
+                            perRequestFollowRedirects
+                    );
                 }
                 return request;
             }

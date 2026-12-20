@@ -289,6 +289,64 @@ class PayBillParserTest {
         assertEquals(resSummaryFirst, resDetailFirst);
     }
 
+    @Test
+    @DisplayName("默认编码自适应 UTF-8 / GBK: UTF-8 CSV 封装 ZIP 与 GBK 纯 CSV/GZIP 无需显式传字符集即可无损解析")
+    void testParse_autoDetectsUtf8AndGbkAcrossZipGzipAndPlainCsv() throws Exception {
+        String wechatUtf8Csv = String.join("\n",
+                "交易时间,公众账号ID,商户号,特约商户号,设备号,微信订单号,商户订单号,用户标识,交易类型,交易状态,付款银行,货币种类,应结订单金额,代金券金额,微信退款单号,商户退款单号,退款金额,充值券退款金额,退款类型,退款状态,商品名称,商户数据包,手续费,费率,订单金额,申请退款金额,费率备注",
+                "`2026-12-18 12:00:00,`wx_app,`mch_01,`0,`0,`TX_UTF8_001,`ORD_UTF8_001,`open1,`MOCK,`SUCCESS,`OTHERS,`CNY,`88.00,`0.00,`0,`0,`0.00,`0.00,`,`,`UTF8测试商品,`0,`0.00,`0.00%,`88.00,`0.00,``");
+
+        // 1. ASCII 条目名 + UTF-8 CSV 封装 ZIP（模拟手工对账上传场景）
+        byte[] utf8ZipBytes = buildSingleEntryZip(
+                StandardCharsets.UTF_8,
+                "bill_2026-12-18.csv",
+                wechatUtf8Csv.getBytes(StandardCharsets.UTF_8));
+        PayBillResult zipResult = parser.parse(new ByteArrayInputStream(utf8ZipBytes));
+        assertEquals(1, zipResult.size());
+        assertEquals("ORD_UTF8_001", zipResult.getEntries().get(0).getOutTradeNo());
+        assertEquals("UTF8测试商品", zipResult.getEntries().get(0).getSubject());
+        assertEquals(new BigDecimal("88.00"), zipResult.getEntries().get(0).getTotalAmount());
+
+        // 2. ZIP 内同时包含 UTF-8 与 GBK 两种编码的 CSV 条目
+        java.nio.charset.Charset gbk = java.nio.charset.Charset.forName("GBK");
+        String gbkDetailCsv = String.join("\n",
+                "支付宝交易号,商户订单号,业务类型,商品名称,创建时间,完成时间,门店编号,门店名称,操作员,终端号,对方账户,订单金额（元）,商家实收（元）,服务费（元）",
+                "202612180002,ORD_GBK_002,交易,GBK商品,2026-12-18 12:05:00,2026-12-18 12:05:00,S1,店1,O1,T1,138****1,12.00,11.90,0.10");
+        byte[] mixedZip = buildDualEntryZip(
+                StandardCharsets.UTF_8,
+                "wechat_utf8.csv", wechatUtf8Csv.getBytes(StandardCharsets.UTF_8),
+                "alipay_gbk_业务明细.csv", gbkDetailCsv.getBytes(gbk));
+        PayBillResult mixedResult = parser.parse(new ByteArrayInputStream(mixedZip));
+        assertEquals(2, mixedResult.size());
+        assertEquals("ORD_UTF8_001", mixedResult.getEntries().get(0).getOutTradeNo());
+        assertEquals("ORD_GBK_002", mixedResult.getEntries().get(1).getOutTradeNo());
+
+        // 3. GBK 编码纯 CSV 与 GZIP 流在 defaultCharset=null 时自适应回退 GBK
+        PayBillResult plainGbkResult = parser.parse(new ByteArrayInputStream(gbkDetailCsv.getBytes(gbk)));
+        assertEquals(1, plainGbkResult.size());
+        assertEquals("ORD_GBK_002", plainGbkResult.getEntries().get(0).getOutTradeNo());
+        assertEquals("GBK商品", plainGbkResult.getEntries().get(0).getSubject());
+
+        java.io.ByteArrayOutputStream gzBaos = new java.io.ByteArrayOutputStream();
+        try (GZIPOutputStream gzos = new GZIPOutputStream(gzBaos)) {
+            gzos.write(gbkDetailCsv.getBytes(gbk));
+        }
+        PayBillResult gzGbkResult = parser.parse(new ByteArrayInputStream(gzBaos.toByteArray()));
+        assertEquals(1, gzGbkResult.size());
+        assertEquals("ORD_GBK_002", gzGbkResult.getEntries().get(0).getOutTradeNo());
+    }
+
+    private static byte[] buildSingleEntryZip(java.nio.charset.Charset charset,
+                                              String name, byte[] data) throws Exception {
+        java.io.ByteArrayOutputStream baos = new java.io.ByteArrayOutputStream();
+        try (ZipOutputStream zos = new ZipOutputStream(baos, charset)) {
+            zos.putNextEntry(new ZipEntry(name));
+            zos.write(data);
+            zos.closeEntry();
+        }
+        return baos.toByteArray();
+    }
+
     private static byte[] buildDualEntryZip(java.nio.charset.Charset charset,
                                             String name1, byte[] data1,
                                             String name2, byte[] data2) throws Exception {

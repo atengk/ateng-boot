@@ -141,17 +141,19 @@ class LocalJobTenantConcurrencyTest {
         assertThat(result.getMessage()).contains("完成 6/6 租户调度", "成功 6", "失败 0");
         assertThat(TenantContextHolder.getTenantId()).isEqualTo("OUTER_CALLER_TENANT");
 
+        JobInfo info = registry.getJobInfo("concurrentIterateJob");
+        assertThat(info.getLastTraceId()).isNotBlank().isNotEqualTo("trace-concurrent-001");
+
         // 证明确实发生了多租户并发（>=2），且严格受信号量背压控制（<=3）
         assertThat(maxObservedConcurrency.get()).isBetween(2, 3);
         assertThat(observedThreadTenants).hasSize(6);
         for (String tenant : tenants) {
             assertThat(observedThreadTenants.get(tenant)).isEqualTo(tenant);
             assertThat(observedThreadNames.get(tenant)).startsWith("ateng-job-worker-");
-            assertThat(observedTraceIds.get(tenant)).isEqualTo("trace-concurrent-001");
+            assertThat(observedTraceIds.get(tenant)).isEqualTo(info.getLastTraceId());
             assertThat(observedUsers.get(tenant)).isEqualTo("admin-user");
         }
 
-        JobInfo info = registry.getJobInfo("concurrentIterateJob");
         assertThat(info.getLastStatus()).isEqualTo("SUCCESS");
         assertThat(info.getTenantConcurrency()).isEqualTo(3);
 

@@ -86,6 +86,8 @@
 | **登录用户配额限流 (2次/10秒)** | `WebTrafficGovernanceController` | `GET /sample/web/traffic/ratelimit/user` | `curl "http://localhost:8080/sample/web/traffic/ratelimit/user"` |
 | **IP 与租户复合维度限流** | `WebTrafficGovernanceController` | `GET /sample/web/traffic/ratelimit/composite` | `curl "http://localhost:8080/sample/web/traffic/ratelimit/composite?tenantId=tenant-A"` |
 | **SaaS 多租户原生隔离限流** | `WebTrafficGovernanceController` | `GET /sample/web/traffic/ratelimit/tenant` | `curl "http://localhost:8080/sample/web/traffic/ratelimit/tenant"` |
+| **指定请求头维度隔离限流 (`LimitType.HEADER`)** | `WebTrafficGovernanceController` | `GET /sample/web/traffic/ratelimit/header` | `curl -H "X-Partner-Key: partner-a" "http://localhost:8080/sample/web/traffic/ratelimit/header"` (按请求头值隔离限流并折叠超长头值为 SHA-256；缺失时自动回退按 `anonymous_ip:<ip>` 隔离) |
+| **SpEL `#header(...)` 动态请求头限流** | `WebTrafficGovernanceController` | `GET /sample/web/traffic/ratelimit/header-spel` | `curl -H "X-Channel: app" "http://localhost:8080/sample/web/traffic/ratelimit/header-spel?orderNo=ORD-H-01"` (支持 `#header('...')` 函数与不覆写同名参数的只读 `#headers` 映射) |
 | **电商订单支付 SpEL 防重** | `WebTrafficGovernanceController` | `POST /sample/web/traffic/idempotent/order` | `curl -X POST "http://localhost:8080/sample/web/traffic/idempotent/order" -H "Content-Type: application/json" -d "{\"orderNo\":\"ORD_1001\",\"amount\":99.9}"` |
 | **表单特征指纹自动哈希防抖** | `WebTrafficGovernanceController` | `POST /sample/web/traffic/idempotent/button` | `curl -X POST "http://localhost:8080/sample/web/traffic/idempotent/button?formToken=TOKEN_A1B2"` |
 | **营销优惠券领取精准防重** | `WebTrafficGovernanceController` | `POST /sample/web/traffic/idempotent/coupon` | `curl -X POST "http://localhost:8080/sample/web/traffic/idempotent/coupon?couponCode=CPN_8888"` |
@@ -105,6 +107,9 @@
 | **GET 查询参数签名验证** | `WebSecurityAndSignController` | `GET /sample/web/security/sign/query` | `curl "http://localhost:8080/sample/web/security/sign/query?code=MCH_001"` (需配合 `/prepare-headers` 携带请求签名头) |
 | **仅入站验签 (关闭响应回签)** | `WebSecurityAndSignController` | `POST /sample/web/security/sign/inbound` | `curl -X POST "http://localhost:8080/sample/web/security/sign/inbound" -H "Content-Type: application/json" -d "{\"orderNo\":\"ORD_IN_001\",\"amount\":50.0}"` (需配合签名头触发入站验签) |
 | **敏感报表出站强制加签** | `WebSecurityAndSignController` | `GET /sample/web/security/sign/outbound` | `curl "http://localhost:8080/sample/web/security/sign/outbound"` |
+| **开放平台多应用 `ScopeMode.ALL` 查单与上下文透传** | `WebOpenPlatformSignController` | `GET /sample/web/open-platform/orders` | `curl "http://localhost:8080/sample/web/open-platform/orders" -H "X-Open-App: partner-alpha" -H "X-Open-Ts: <ts>" -H "X-Open-Nonce: <nonce>" -H "X-Open-Sig: <sig>"` (`SampleOpenPlatformSignKeyProvider` 展示主备双密钥轮换、IP 白名单、`order:*` Scope 匹配、自定义头与 `TenantContextHolder`/`UserContextHolder` 透传，详见 `WebOpenPlatformSignControllerTest`) |
+| **开放平台宽松权限 `ScopeMode.ANY` 摘要查询** | `WebOpenPlatformSignController` | `GET /sample/web/open-platform/orders/summary` | `curl "http://localhost:8080/sample/web/open-platform/orders/summary" -H "X-Open-App: partner-limited" ...` (`order:read` 任一命中即放行) |
+| **开放平台下单写接口防篡改 (`order:write`)** | `WebOpenPlatformSignController` | `POST /sample/web/open-platform/orders` | `curl -X POST "http://localhost:8080/sample/web/open-platform/orders" -H "Content-Type: application/json" -H "X-Open-App: partner-alpha" -H "X-Open-Ts: <ts>" -H "X-Open-Nonce: <nonce>" -H "X-Open-Sig: <sig>" -d "{\"orderNo\":\"ORD-OPEN-99\",\"amount\":199.00}"` |
 | **资讯发布与富文本豁免 (XSS)** | `WebSecurityAndSignController` | `POST /sample/web/security/xss/article` | `curl -X POST "http://localhost:8080/sample/web/security/xss/article" -H "Content-Type: application/json" -d "{\"title\":\"<script>alert(1)</script>安全资讯\",\"content\":\"<p>富文本HTML内容</p>\",\"author\":\"admin\"}"` |
 | **类级 XSS 豁免公告发布** | `WebSecurityAndSignController` | `POST /sample/web/security/xss/announcement` | `curl -X POST "http://localhost:8080/sample/web/security/xss/announcement" -H "Content-Type: application/json" -d "{\"title\":\"<h1>全站系统公告</h1>\",\"content\":\"<div>全站公告富文本</div>\"}"` |
 | **Query 搜索参数 XSS 清洗** | `WebSecurityAndSignController` | `GET /sample/web/security/xss/query` | `curl "http://localhost:8080/sample/web/security/xss/query?keyword=%3Cscript%3Ealert(1)%3C/script%3E关键词"` |
@@ -152,7 +157,7 @@
 | :--- | :--- | :--- | :--- |
 | **就绪探针与防呆自检聚合视图** | `WebCloudLifecycleController` | `GET /sample/web/lifecycle/ready-and-sanity` | `curl "http://localhost:8080/sample/web/lifecycle/ready-and-sanity"` |
 | **就绪状态卡片格式化视图** | `WebCloudLifecycleController` | `GET /sample/web/lifecycle/ready-card` | `curl "http://localhost:8080/sample/web/lifecycle/ready-card"` |
-| **高危配置主动防呆安全自检** | `WebCloudLifecycleController` | `GET /sample/web/lifecycle/sanity-check` | `curl "http://localhost:8080/sample/web/lifecycle/sanity-check"` |
+| **高危配置主动防呆安全自检** | `WebCloudLifecycleController` | `GET /sample/web/lifecycle/sanity-check` | `curl "http://localhost:8080/sample/web/lifecycle/sanity-check"` (`WebProductionSanitySampleTest` 额外验证纯 DB `SmsChannelProvider` 豁免、SMS `log-only`/`allow-mock-in-prod` 及邮件沙箱/仅日志告警) |
 | **K8s 优雅停机就绪探针翻转探测 (GET)** | `PreStopController` (内置) | `GET /pre-stop` | `curl -i "http://localhost:8080/pre-stop"` (返回 `inFlightRequestsAtStart` 与 `inFlightRequestsRemaining` 在途排空计数) |
 | **K8s preStop 钩子触发流量排空 (POST)** | `PreStopController` (内置) | `POST /pre-stop` | `curl -i -X POST "http://localhost:8080/pre-stop"` (触发幂等排空并返回在途请求快照) |
 

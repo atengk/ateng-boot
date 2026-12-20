@@ -7,6 +7,7 @@ import io.github.atengk.boot.job.local.model.JobDefinition;
 import io.github.atengk.boot.job.local.model.JobExecutionRecord;
 import io.github.atengk.boot.job.local.model.JobInfo;
 import io.github.atengk.boot.job.local.model.JobResult;
+import io.github.atengk.boot.job.local.model.LocalJobRuntimeInfo;
 import io.github.atengk.boot.job.local.registry.LocalJobRegistry;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -21,6 +22,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
 
 /**
  * {@link LocalJobTemplate} 默认开箱即用实现
@@ -60,6 +62,17 @@ public class DefaultLocalJobTemplate implements LocalJobTemplate {
     public JobResult trigger(String jobName, Map<String, Object> params) {
         Assert.hasText(jobName, "jobName must not be empty");
         return registry.trigger(jobName, params);
+    }
+
+    @Override
+    public CompletableFuture<JobResult> triggerAsync(String jobName, Map<String, Object> params) {
+        Assert.hasText(jobName, "jobName must not be empty");
+        return registry.triggerAsync(jobName, params);
+    }
+
+    @Override
+    public LocalJobRuntimeInfo getRuntimeInfo() {
+        return registry.getRuntimeInfo();
     }
 
     @Override
@@ -152,6 +165,12 @@ public class DefaultLocalJobTemplate implements LocalJobTemplate {
     }
 
     @Override
+    public boolean reload(String jobName) {
+        Assert.hasText(jobName, "jobName must not be empty");
+        return registry.reload(jobName);
+    }
+
+    @Override
     public JobInfo getJob(String jobName) {
         Assert.hasText(jobName, "jobName must not be empty");
         return registry.getJobInfo(jobName);
@@ -196,6 +215,11 @@ public class DefaultLocalJobTemplate implements LocalJobTemplate {
 
     @Override
     public List<Instant> getNextExecutionTimes(String cronExpression, int count, Instant fromTime) {
+        return getNextExecutionTimes(cronExpression, count, fromTime, registry.getDefaultZoneId());
+    }
+
+    @Override
+    public List<Instant> getNextExecutionTimes(String cronExpression, int count, Instant fromTime, ZoneId zoneId) {
         if (!isValidCron(cronExpression) || count <= 0) {
             return Collections.emptyList();
         }
@@ -203,8 +227,8 @@ public class DefaultLocalJobTemplate implements LocalJobTemplate {
         try {
             CronExpression cron = CronExpression.parse(cronExpression.trim());
             List<Instant> result = new ArrayList<>(targetCount);
-            ZoneId zoneId = ZoneId.systemDefault();
-            ZonedDateTime current = ZonedDateTime.ofInstant(fromTime != null ? fromTime : Instant.now(), zoneId);
+            ZoneId effectiveZone = zoneId != null ? zoneId : registry.getDefaultZoneId();
+            ZonedDateTime current = ZonedDateTime.ofInstant(fromTime != null ? fromTime : Instant.now(), effectiveZone);
             for (int i = 0; i < targetCount; i++) {
                 ZonedDateTime next = cron.next(current);
                 if (next == null) {

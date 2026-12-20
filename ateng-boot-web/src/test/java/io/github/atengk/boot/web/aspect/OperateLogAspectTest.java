@@ -1,8 +1,11 @@
 package io.github.atengk.boot.web.aspect;
 
 import io.github.atengk.boot.core.annotation.FieldSensitive;
+import io.github.atengk.boot.core.audit.OperateLogEvent;
 import io.github.atengk.boot.core.audit.OperateLogModel;
 import io.github.atengk.boot.core.audit.OperateTypeEnum;
+import io.github.atengk.boot.core.context.AsyncContext;
+import io.github.atengk.boot.core.context.ContextCopyingTaskDecorator;
 import io.github.atengk.boot.core.context.TenantContextHolder;
 import io.github.atengk.boot.core.context.UserContextHolder;
 import io.github.atengk.boot.core.enums.SensitiveType;
@@ -23,10 +26,14 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.slf4j.MDC;
 import org.springframework.aop.aspectj.annotation.AspectJProxyFactory;
 import org.springframework.beans.factory.support.StaticListableBeanFactory;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.core.annotation.Order;
+import org.springframework.core.task.TaskDecorator;
 import org.springframework.mock.web.MockHttpServletRequest;
+import org.springframework.scheduling.concurrent.ThreadPoolTaskExecutor;
 import org.springframework.web.context.request.RequestContextHolder;
 import org.springframework.web.context.request.ServletRequestAttributes;
 import org.springframework.web.servlet.HandlerMapping;
@@ -37,7 +44,10 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executor;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -170,10 +180,8 @@ class OperateLogAspectTest {
     @AfterEach
     void tearDown() {
         RequestContextHolder.resetRequestAttributes();
-        UserContextHolder.clear();
         UserContextHolder.setUserProvider(null);
-        TenantContextHolder.clear();
-        TraceUtil.clear();
+        clearCurrentThreadContext();
     }
 
     @Test
@@ -709,5 +717,229 @@ class OperateLogAspectTest {
         RequestContextHolder.setRequestAttributes(new ServletRequestAttributes(orderedReq));
         orderedService.loginWithoutExclude("alice", Map.of("k", "v"));
         assertThat(capturedModel.get().getRequestUrl()).isEqualTo("/api/orders/100|order10|order20");
+    }
+
+    @Test
+    @DisplayName("异步分发注入未挂载 TaskDecorator 的原生 Executor 时完整透传 MDC/User/Tenant 上下文且复用线程零残留")
+    void shouldPropagateContextAndLeaveNoResidueWithRawExecutorWithoutTaskDecorator() throws Exception {
+        ExecutorService rawExecutor = Executors.newSingleThreadExecutor();
+        try {
+            // 预热原生单线程执行器并确认初始状态纯净
+            rawExecutor.submit(() -> {}).get(3, TimeUnit.SECONDS);
+
+            AtomicReference<AsyncContextCapture> storeCapture = new AtomicReference<>();
+            AtomicReference<AsyncContextCapture> eventCapture = new AtomicReference<>();
+            AtomicReference<OperateLogModel> eventModel = new AtomicReference<>();
+            CountDownLatch normalLatch = new CountDownLatch(2);
+
+            OperateLogService service = createAsyncProxy(
+                    model -> {
+                        storeCapture.set(captureCurrentContext());
+                        normalLatch.countDown();
+                    },
+                    rawExecutor,
+                    event -> {
+                        if (event instanceof OperateLogEvent operateLogEvent) {
+                            eventCapture.set(captureCurrentContext());
+                            eventModel.set(operateLogEvent.getLogModel());
+                        }
+                        normalLatch.countDown();
+                    }
+            );
+
+            String mainThreadName = Thread.currentThread().getName();
+            TraceUtil.setTraceId("trace-raw-async-001");
+            UserContextHolder.setUserId("user-raw-1001");
+            TenantContextHolder.setTenantId("tenant-raw-2002");
+            TenantContextHolder.setIgnoreTenant(true);
+
+            service.createUser("async-user", "secret");
+            clearCurrentThreadContext();
+
+            assertThat(normalLatch.await(3, TimeUnit.SECONDS)).isTrue();
+            assertThat(storeCapture.get()).isNotNull();
+            assertThat(storeCapture.get().threadName()).isNotEqualTo(mainThreadName);
+            assertThat(storeCapture.get().traceId()).isEqualTo("trace-raw-async-001");
+            assertThat(storeCapture.get().userId()).isEqualTo("user-raw-1001");
+            assertThat(storeCapture.get().tenantId()).isEqualTo("tenant-raw-2002");
+            assertThat(storeCapture.get().ignoreTenant()).isTrue();
+
+            assertThat(eventCapture.get()).isEqualTo(storeCapture.get());
+            assertThat(eventModel.get()).isNotNull();
+            assertThat(eventModel.get().getTraceId()).isEqualTo("trace-raw-async-001");
+
+            // 验证复用同一工作线程时四维上下文已被 finally 彻底清理
+            AsyncContextCapture normalResidue = rawExecutor.submit(() -> captureExplicitResidue())
+                    .get(3, TimeUnit.SECONDS);
+            assertThat(normalResidue.threadName()).isEqualTo(storeCapture.get().threadName());
+            assertThat(normalResidue.traceId()).isNull();
+            assertThat(normalResidue.userId()).isNull();
+            assertThat(normalResidue.tenantId()).isNull();
+            assertThat(normalResidue.ignoreTenant()).isFalse();
+
+            // 异常分支验证：持久化抛出异常时同样透传上下文且 finally 后无脏数据残留
+            AtomicReference<AsyncContextCapture> errorStoreCapture = new AtomicReference<>();
+            CountDownLatch errorLatch = new CountDownLatch(1);
+            OperateLogService errorService = createAsyncProxy(
+                    model -> {
+                        errorStoreCapture.set(captureCurrentContext());
+                        errorLatch.countDown();
+                        throw new IllegalStateException("模拟持久化异常");
+                    },
+                    rawExecutor,
+                    null
+            );
+
+            TraceUtil.setTraceId("trace-raw-err-002");
+            UserContextHolder.setUserId("user-err-1002");
+            TenantContextHolder.setTenantId("tenant-err-2003");
+            TenantContextHolder.setIgnoreTenant(true);
+
+            errorService.createUser("err-user", "secret");
+            clearCurrentThreadContext();
+
+            assertThat(errorLatch.await(3, TimeUnit.SECONDS)).isTrue();
+            assertThat(errorStoreCapture.get()).isNotNull();
+            assertThat(errorStoreCapture.get().traceId()).isEqualTo("trace-raw-err-002");
+            assertThat(errorStoreCapture.get().userId()).isEqualTo("user-err-1002");
+            assertThat(errorStoreCapture.get().tenantId()).isEqualTo("tenant-err-2003");
+            assertThat(errorStoreCapture.get().ignoreTenant()).isTrue();
+
+            AsyncContextCapture errorResidue = rawExecutor.submit(() -> captureExplicitResidue())
+                    .get(3, TimeUnit.SECONDS);
+            assertThat(errorResidue.threadName()).isEqualTo(storeCapture.get().threadName());
+            assertThat(errorResidue.traceId()).isNull();
+            assertThat(errorResidue.userId()).isNull();
+            assertThat(errorResidue.tenantId()).isNull();
+            assertThat(errorResidue.ignoreTenant()).isFalse();
+        } finally {
+            rawExecutor.shutdownNow();
+        }
+    }
+
+    @Test
+    @DisplayName("异步 Executor 同时挂载 ContextCopyingTaskDecorator 时双重包装保持幂等无副作用且线程零残留")
+    void shouldBeIdempotentWhenCoexistingWithContextCopyingTaskDecorator() throws Exception {
+        ContextCopyingTaskDecorator delegateDecorator = new ContextCopyingTaskDecorator();
+        AtomicBoolean sawWrappedRunnable = new AtomicBoolean(false);
+        AtomicBoolean sameReferenceAfterDecorate = new AtomicBoolean(false);
+
+        TaskDecorator inspectingDecorator = runnable -> {
+            sawWrappedRunnable.set(runnable instanceof AsyncContext.WrappedRunnable);
+            Runnable decorated = delegateDecorator.decorate(runnable);
+            sameReferenceAfterDecorate.set(decorated == runnable);
+            return decorated;
+        };
+
+        ThreadPoolTaskExecutor taskExecutor = new ThreadPoolTaskExecutor();
+        taskExecutor.setCorePoolSize(1);
+        taskExecutor.setMaxPoolSize(1);
+        taskExecutor.setThreadNamePrefix("audit-decorated-");
+        taskExecutor.setTaskDecorator(inspectingDecorator);
+        taskExecutor.initialize();
+
+        try {
+            AtomicReference<AsyncContextCapture> storeCapture = new AtomicReference<>();
+            AtomicReference<AsyncContextCapture> eventCapture = new AtomicReference<>();
+            CountDownLatch latch = new CountDownLatch(2);
+
+            OperateLogService service = createAsyncProxy(
+                    model -> {
+                        storeCapture.set(captureCurrentContext());
+                        latch.countDown();
+                    },
+                    taskExecutor,
+                    event -> {
+                        if (event instanceof OperateLogEvent) {
+                            eventCapture.set(captureCurrentContext());
+                        }
+                        latch.countDown();
+                    }
+            );
+
+            TraceUtil.setTraceId("trace-decorated-003");
+            UserContextHolder.setUserId("user-dec-3001");
+            TenantContextHolder.setTenantId("tenant-dec-4002");
+            TenantContextHolder.setIgnoreTenant(true);
+
+            service.createUser("dec-user", "secret");
+            clearCurrentThreadContext();
+
+            assertThat(latch.await(3, TimeUnit.SECONDS)).isTrue();
+            assertThat(sawWrappedRunnable.get()).isTrue();
+            assertThat(sameReferenceAfterDecorate.get()).isTrue();
+
+            assertThat(storeCapture.get()).isNotNull();
+            assertThat(storeCapture.get().threadName()).startsWith("audit-decorated-");
+            assertThat(storeCapture.get().traceId()).isEqualTo("trace-decorated-003");
+            assertThat(storeCapture.get().userId()).isEqualTo("user-dec-3001");
+            assertThat(storeCapture.get().tenantId()).isEqualTo("tenant-dec-4002");
+            assertThat(storeCapture.get().ignoreTenant()).isTrue();
+            assertThat(eventCapture.get()).isEqualTo(storeCapture.get());
+
+            // 绕过 TaskDecorator 直接向底层线程池提交探测任务，验证工作线程零脏上下文残留
+            AsyncContextCapture residue = taskExecutor.getThreadPoolExecutor()
+                    .submit(() -> captureExplicitResidue())
+                    .get(3, TimeUnit.SECONDS);
+            assertThat(residue.threadName()).isEqualTo(storeCapture.get().threadName());
+            assertThat(residue.traceId()).isNull();
+            assertThat(residue.userId()).isNull();
+            assertThat(residue.tenantId()).isNull();
+            assertThat(residue.ignoreTenant()).isFalse();
+        } finally {
+            taskExecutor.shutdown();
+        }
+    }
+
+    private OperateLogService createAsyncProxy(OperateLogStorageProvider storageProvider,
+                                               Executor executor,
+                                               ApplicationEventPublisher eventPublisher) {
+        StaticListableBeanFactory beanFactory = new StaticListableBeanFactory();
+        beanFactory.addBean("asyncExecutor", executor);
+        OperateLogAspect aspect = new OperateLogAspect(
+                storageProvider,
+                beanFactory.getBeanProvider(Executor.class),
+                JsonUtil.getObjectMapper(),
+                eventPublisher,
+                new WebProperties()
+        );
+        AspectJProxyFactory proxyFactory = new AspectJProxyFactory(new OperateLogServiceImpl());
+        proxyFactory.setProxyTargetClass(true);
+        proxyFactory.addAspect(aspect);
+        return proxyFactory.getProxy();
+    }
+
+    private static AsyncContextCapture captureCurrentContext() {
+        return new AsyncContextCapture(
+                Thread.currentThread().getName(),
+                MDC.get("traceId"),
+                UserContextHolder.getUserId(),
+                TenantContextHolder.getTenantId(),
+                TenantContextHolder.isIgnoreTenant()
+        );
+    }
+
+    private static AsyncContextCapture captureExplicitResidue() {
+        return new AsyncContextCapture(
+                Thread.currentThread().getName(),
+                MDC.get("traceId"),
+                UserContextHolder.getExplicit(),
+                TenantContextHolder.getExplicit(),
+                TenantContextHolder.isIgnoreTenant()
+        );
+    }
+
+    private static void clearCurrentThreadContext() {
+        TraceUtil.clear();
+        MDC.clear();
+        UserContextHolder.clear();
+        TenantContextHolder.clear();
+    }
+
+    private record AsyncContextCapture(String threadName,
+                                       String traceId,
+                                       String userId,
+                                       String tenantId,
+                                       boolean ignoreTenant) {
     }
 }

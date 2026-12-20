@@ -7,26 +7,43 @@ import io.github.atengk.boot.core.util.SpringUtil;
 import io.github.atengk.boot.job.snail.annotation.AtengSnailJob;
 import io.github.atengk.boot.job.snail.context.SnailJobContext;
 import io.github.atengk.boot.job.snail.context.SnailJobContextHolder;
+import io.github.atengk.boot.job.snail.env.SnailJobEnvironmentPostProcessor;
+import io.github.atengk.boot.job.snail.properties.SnailJobProperties;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.slf4j.MDC;
 import org.springframework.beans.BeansException;
+import org.springframework.boot.context.properties.bind.BindResult;
+import org.springframework.boot.context.properties.bind.Binder;
+import org.springframework.boot.context.properties.source.ConfigurationPropertySources;
+import org.springframework.core.env.ConfigurableEnvironment;
+import org.springframework.core.env.Environment;
+import org.springframework.core.env.MutablePropertySources;
+import org.springframework.core.env.PropertySource;
 import org.springframework.util.StringUtils;
 
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.Executor;
 import java.util.function.Supplier;
 
 /**
  * {@code ateng-boot-job-snail} 内部共享辅助工具
  *
- * <p>集中收口受管线程池解析、四维与调度上下文异步透传包装、注解名称解析及基本类型默认值查表，
- * 避免模板类、切面、扫描器与测试助手之间出现重复逻辑或异常静默吞咽。</p>
+ * <p>集中收口受管线程池解析、服务端多节点解析、原生属性存在性探测、四维与调度上下文异步透传包装、
+ * 注解名称解析及基本类型默认值查表，避免模板类、切面、扫描器与测试助手之间出现重复逻辑或异常静默吞咽。</p>
  *
  * @author Ateng
  * @since 2026-11-19
  */
 public final class SnailJobInternalSupport {
+
+    public static final int DEFAULT_SERVER_PORT = 17888;
+    private static final String ATTACHED_CONFIG_PROPERTIES_NAME = "configurationProperties";
 
     private static final Logger log = LoggerFactory.getLogger(SnailJobInternalSupport.class);
 
@@ -145,5 +162,168 @@ public final class SnailJobInternalSupport {
         } else {
             UserContextHolder.clear();
         }
+    }
+
+    /**
+     * 规范解析逗号分隔的服务端节点地址列表（自动去重、裁剪空白，支持 IPv4/域名与 IPv6 {@code [host]:port}，非法端口回退默认端口 17888）
+     *
+     * @param serverConfig 逗号分隔的服务端地址字符串
+     * @return 去重后的只读服务端节点列表
+     */
+    public static List<ServerNode> parseServerNodes(String serverConfig) {
+        if (!StringUtils.hasText(serverConfig)) {
+            return Collections.emptyList();
+        }
+        String[] rawNodes = serverConfig.split(",");
+        Set<ServerNode> nodes = new LinkedHashSet<>();
+        for (String rawNode : rawNodes) {
+            String clean = rawNode != null ? rawNode.trim() : "";
+            if (clean.isEmpty()) {
+                continue;
+            }
+            ServerNode parsed = parseSingleNode(clean);
+            if (parsed != null) {
+                nodes.add(parsed);
+            }
+        }
+        return nodes.isEmpty() ? Collections.emptyList() : Collections.unmodifiableList(new ArrayList<>(nodes));
+    }
+
+    private static ServerNode parseSingleNode(String clean) {
+        String host = clean;
+        int port = DEFAULT_SERVER_PORT;
+        if (clean.startsWith("[")) {
+            int closeBracket = clean.indexOf(']');
+            if (closeBracket <= 1) {
+                log.warn("[SnailJob] 服务端地址 [{}] 格式不合法，已跳过该节点", clean);
+                return null;
+            }
+            host = clean.substring(1, closeBracket).trim();
+            if (closeBracket + 1 < clean.length()) {
+                if (clean.charAt(closeBracket + 1) != ':') {
+                    log.warn("[SnailJob] 服务端地址 [{}] 括号后包含非法字符，已跳过该节点", clean);
+                    return null;
+                }
+                port = parsePortSafely(clean.substring(closeBracket + 2).trim(), clean);
+            }
+        } else {
+            int firstColon = clean.indexOf(':');
+            int lastColon = clean.lastIndexOf(':');
+            if (firstColon > 0 && firstColon == lastColon) {
+                host = clean.substring(0, lastColon).trim();
+                port = parsePortSafely(clean.substring(lastColon + 1).trim(), clean);
+            } else if (firstColon == 0) {
+                log.warn("[SnailJob] 服务端地址 [{}] 缺少有效主机名，已跳过该节点", clean);
+                return null;
+            }
+        }
+        if (!StringUtils.hasText(host)) {
+            return null;
+        }
+        String label = (host.contains(":") && !host.startsWith("["))
+                ? "[" + host + "]:" + port
+                : host + ":" + port;
+        return new ServerNode(host, port, label);
+    }
+
+    private static int parsePortSafely(String portText, String rawNode) {
+        if (!StringUtils.hasText(portText)) {
+            return DEFAULT_SERVER_PORT;
+        }
+        try {
+            int parsed = Integer.parseInt(portText);
+            if (parsed < 1 || parsed > 65535) {
+                log.warn("[SnailJob] 服务端节点 [{}] 端口超出有效范围 [1..65535]，已回退默认端口 {}", rawNode, DEFAULT_SERVER_PORT);
+                return DEFAULT_SERVER_PORT;
+            }
+            return parsed;
+        } catch (NumberFormatException ex) {
+            log.warn("[SnailJob] 服务端节点 [{}] 端口解析失败，已回退默认端口 {}", rawNode, DEFAULT_SERVER_PORT);
+            return DEFAULT_SERVER_PORT;
+        }
+    }
+
+    /**
+     * 判断业务工程是否显式配置了原生 {@code snail-job.*} 属性（排除 {@link SnailJobEnvironmentPostProcessor} 自动注入源，支持宽松绑定）
+     *
+     * @param environment Spring 运行期环境变量
+     * @param propertyKey 原生属性键（kebab-case 规范形式）
+     * @return true 表示存在外部显式原生配置，桥接逻辑不得覆写
+     */
+    public static boolean hasExplicitNativeProperty(Environment environment, String propertyKey) {
+        if (environment == null || !StringUtils.hasText(propertyKey)) {
+            return false;
+        }
+        if (environment instanceof ConfigurableEnvironment configurable) {
+            MutablePropertySources filtered = new MutablePropertySources();
+            for (PropertySource<?> ps : configurable.getPropertySources()) {
+                String name = ps.getName();
+                if (!SnailJobEnvironmentPostProcessor.PROPERTY_SOURCE_NAME.equals(name)
+                        && !ATTACHED_CONFIG_PROPERTIES_NAME.equals(name)) {
+                    filtered.addLast(ps);
+                }
+            }
+            Binder binder = new Binder(ConfigurationPropertySources.from(filtered));
+            BindResult<Object> bound = binder.bind(propertyKey, Object.class);
+            if (!bound.isBound() || bound.get() == null) {
+                return false;
+            }
+            Object val = bound.get();
+            return !(val instanceof String str) || StringUtils.hasText(str);
+        }
+        return StringUtils.hasText(environment.getProperty(propertyKey));
+    }
+
+    /**
+     * 解析当前生效的 SnailJob 服务端地址字符串（优先 {@code ateng.boot.job.snail.server}，缺失时回退探测原生 {@code snail-job.enabled + snail-job.server.host}）
+     *
+     * @param properties  统一配置属性（可为 null）
+     * @param environment Spring 运行环境（可为 null）
+     * @return 生效的服务端节点文本；未配置有效地址时返回空字符串
+     */
+    public static String resolveEffectiveServer(SnailJobProperties properties, Environment environment) {
+        if (properties != null && !parseServerNodes(properties.getServer()).isEmpty()) {
+            return properties.getServer().trim();
+        }
+        if (environment != null) {
+            Binder binder = Binder.get(environment);
+            boolean nativeEnabled = Boolean.TRUE.equals(
+                    binder.bind("snail-job.enabled", Boolean.class).orElse(Boolean.FALSE));
+            String nativeHost = binder.bind("snail-job.server.host", String.class).orElse(null);
+            if (nativeEnabled && StringUtils.hasText(nativeHost)) {
+                Integer nativePort = binder.bind("snail-job.server.port", Integer.class).orElse(null);
+                int port = (nativePort != null && nativePort >= 1 && nativePort <= 65535)
+                        ? nativePort
+                        : DEFAULT_SERVER_PORT;
+                return formatHostForUri(nativeHost) + ":" + port;
+            }
+        }
+        return "";
+    }
+
+    /**
+     * 为 HTTP/URI 上下文规范化主机名格式（裸 IPv6 地址自动包裹方括号）
+     *
+     * @param host 主机名或 IP
+     * @return 规范化后的 URI 主机文本
+     */
+    public static String formatHostForUri(String host) {
+        if (!StringUtils.hasText(host)) {
+            return "";
+        }
+        String trimmed = host.trim();
+        return (trimmed.contains(":") && !trimmed.startsWith("["))
+                ? "[" + trimmed + "]"
+                : trimmed;
+    }
+
+    /**
+     * 规范化服务端节点描述符
+     *
+     * @param host 主机名或 IP
+     * @param port 通信端口
+     * @param raw  规范化 {@code host:port} 标签
+     */
+    public record ServerNode(String host, int port, String raw) {
     }
 }

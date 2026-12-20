@@ -14,6 +14,11 @@ import java.io.InputStream;
 public class DefaultDocumentConverter implements DocumentConverter {
 
     @Override
+    public boolean isAvailable() {
+        return false;
+    }
+
+    @Override
     public byte[] docxToPdf(InputStream docxInputStream) {
         throw new UnsupportedConversionException(
                 DocumentResultCode.UNSUPPORTED_CONVERSION,

@@ -151,5 +151,131 @@ class BusinessExceptionTest {
         assertEquals(4001, restored.getCode());
         assertEquals("下游RPC调用失败", restored.getMsg());
         assertEquals("rpc-trace-9988", restored.getTraceId());
+        assertTrue(restored.isCustomMessage());
+        assertNull(restored.getMessageKey());
+        assertNull(restored.getArgs());
+    }
+
+    @Test
+    @DisplayName("IResultCode 默认 getMessageKey 返回 error.<code> 并支持枚举或实现类自定义覆写")
+    void shouldSupportDefaultAndOverriddenResultCodeMessageKey() {
+        assertEquals("error.400", CommonResultCode.BAD_REQUEST.getMessageKey());
+        assertEquals("error.500", CommonResultCode.INTERNAL_SERVER_ERROR.getMessageKey());
+
+        IResultCode nullCode = new IResultCode() {
+            @Override
+            public Integer getCode() {
+                return null;
+            }
+
+            @Override
+            public String getMsg() {
+                return "空码";
+            }
+        };
+        assertNull(nullCode.getMessageKey());
+
+        IResultCode customKeyCode = new IResultCode() {
+            @Override
+            public Integer getCode() {
+                return 40101;
+            }
+
+            @Override
+            public String getMsg() {
+                return "自定义键";
+            }
+
+            @Override
+            public String getMessageKey() {
+                return "auth.token.expired";
+            }
+        };
+        assertEquals("auth.token.expired", customKeyCode.getMessageKey());
+    }
+
+    @Test
+    @DisplayName("精确判定 customMessage 标志位以区分状态码默认文案与显式自定义文案")
+    void shouldAccuratelyDistinguishCustomMessageFlag() {
+        BusinessException fromCode = new BusinessException(CommonResultCode.BAD_REQUEST);
+        assertFalse(fromCode.isCustomMessage());
+        assertEquals("error.400", fromCode.getMessageKey());
+        assertNull(fromCode.getArgs());
+
+        BusinessException fromCodeWithCause = new BusinessException(CommonResultCode.FORBIDDEN, new RuntimeException("denied"));
+        assertFalse(fromCodeWithCause.isCustomMessage());
+        assertEquals("error.403", fromCodeWithCause.getMessageKey());
+
+        BusinessException fromCodeWithNullMsg = new BusinessException(CommonResultCode.NOT_FOUND, (String) null);
+        assertFalse(fromCodeWithNullMsg.isCustomMessage());
+        assertEquals("error.404", fromCodeWithNullMsg.getMessageKey());
+
+        BusinessException fromCodeWithCustomMsg = new BusinessException(CommonResultCode.BAD_REQUEST, "用户名格式非法");
+        assertTrue(fromCodeWithCustomMsg.isCustomMessage());
+        assertNull(fromCodeWithCustomMsg.getMessageKey());
+
+        BusinessException fromRawCodeAndMsg = new BusinessException(10002, "库存扣减失败");
+        assertTrue(fromRawCodeAndMsg.isCustomMessage());
+        assertNull(fromRawCodeAndMsg.getMessageKey());
+
+        BusinessException fromPlainMsg = new BusinessException("业务处理失败");
+        assertTrue(fromPlainMsg.isCustomMessage());
+        assertNull(fromPlainMsg.getMessageKey());
+    }
+
+    @Test
+    @DisplayName("支持 withMessageKey / withArgs / 全量构造与 args 防御性拷贝及序列化保持")
+    void shouldSupportMessageKeyAndDefensiveCopyAndSerialization() throws Exception {
+        Object[] inputArgs = new Object[]{"ORDER-1001", 3};
+        BusinessException exception = new BusinessException(CommonResultCode.CONFLICT, "订单冲突")
+                .withMessageKey("  order.stock.conflict  ", inputArgs);
+
+        // 写时防御性拷贝：篡改入参数组不影响异常内部参数
+        inputArgs[0] = "MUTATED-ORDER";
+        assertEquals("order.stock.conflict", exception.getMessageKey());
+        assertArrayEquals(new Object[]{"ORDER-1001", 3}, exception.getArgs());
+
+        // 读时防御性拷贝：篡改 getArgs() 返回值不影响内部参数
+        Object[] leakedArgs = exception.getArgs();
+        leakedArgs[1] = 999;
+        assertArrayEquals(new Object[]{"ORDER-1001", 3}, exception.getArgs());
+
+        // withArgs 仅更新参数且保留既有 messageKey
+        Object[] replacedArgs = new Object[]{"ORDER-2002"};
+        exception.withArgs(replacedArgs);
+        replacedArgs[0] = "MUTATED-2002";
+        assertEquals("order.stock.conflict", exception.getMessageKey());
+        assertArrayEquals(new Object[]{"ORDER-2002"}, exception.getArgs());
+
+        // 全量构造支持
+        BusinessException fullConstructed = new BusinessException(
+                CommonResultCode.TOO_MANY_REQUESTS, null, null, false, "  rate.limit.hit  ", 60);
+        assertFalse(fullConstructed.isCustomMessage());
+        assertEquals("rate.limit.hit", fullConstructed.getMessageKey());
+        assertArrayEquals(new Object[]{60}, fullConstructed.getArgs());
+
+        // 空白 messageKey 归一化为 null，空参数归一化为 null
+        BusinessException cleared = new BusinessException(CommonResultCode.BAD_REQUEST)
+                .withMessageKey("   ");
+        assertNull(cleared.getMessageKey());
+        assertNull(cleared.getArgs());
+
+        // Java 序列化与反序列化完整保留 messageKey、args 与 customMessage
+        byte[] bytes;
+        try (ByteArrayOutputStream baos = new ByteArrayOutputStream();
+             ObjectOutputStream oos = new ObjectOutputStream(baos)) {
+            oos.writeObject(exception);
+            bytes = baos.toByteArray();
+        }
+
+        BusinessException restored;
+        try (ByteArrayInputStream bais = new ByteArrayInputStream(bytes);
+             ObjectInputStream ois = new ObjectInputStream(bais)) {
+            restored = (BusinessException) ois.readObject();
+        }
+
+        assertEquals("order.stock.conflict", restored.getMessageKey());
+        assertArrayEquals(new Object[]{"ORDER-2002"}, restored.getArgs());
+        assertTrue(restored.isCustomMessage());
     }
 }

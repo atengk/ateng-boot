@@ -98,6 +98,7 @@ public class SnailJobEndpoint implements ApplicationContextAware {
 
         if (drainStateMachine != null) {
             result.put("draining", drainStateMachine.isDraining());
+            result.put("preStopTriggered", drainStateMachine.isPreStopTriggered());
             result.put("inFlightJobs", drainStateMachine.getInFlightJobCount());
             result.put("inFlightRetries", drainStateMachine.getInFlightRetryCount());
             result.put("totalInFlight", drainStateMachine.getTotalInFlightCount());

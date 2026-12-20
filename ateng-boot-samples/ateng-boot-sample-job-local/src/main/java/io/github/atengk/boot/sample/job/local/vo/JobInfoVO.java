@@ -137,6 +137,16 @@ public class JobInfoVO implements Serializable {
     private String tenantMode;
 
     /**
+     * 显式调度时区标识（空时沿用引擎全局或系统默认时区）
+     */
+    private String zone;
+
+    /**
+     * 是否启用看门狗集群互斥锁自动续期
+     */
+    private boolean clusterLockAutoRenew;
+
+    /**
      * 从内核模型转换为视图对象
      *
      * @param info 内核 JobInfo 对象
@@ -170,6 +180,8 @@ public class JobInfoVO implements Serializable {
                 .lastResultMsg(info.getLastResultMsg())
                 .executing(info.isExecuting())
                 .tenantMode(info.getTenantMode() != null ? info.getTenantMode().name() : null)
+                .zone(info.getZone())
+                .clusterLockAutoRenew(info.isClusterLockAutoRenew())
                 .build();
     }
 }

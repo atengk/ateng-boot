@@ -183,6 +183,25 @@ flowchart TD
 
 ---
 
+### 6. 多账号 Sa-Token 协同、双锁头单向退让、双关防呆与最小权限动态白名单 (#1201)
+
+1. **配置契约与显式级联回退**：
+   - 在 `OpenApiProperties` 新增顶层 `ateng.boot.openapi.satoken`（`enabled` 默认 `true`、`login-type`、`token-name`、`auto-whitelist` 默认 `true`），并在 `guard.satoken` 新增可选 `login-type` 覆盖项（支持 Swagger UI 展示的业务体系与生产文档访问守卫体系正交分离），本单保持单体系聚焦定位（多套异构认证头仍通过 `security-schemes` 声明）；
+   - 未配置 `login-type` 时严格遵循显式契约原则回退 `"login"`（`StpUtil.TYPE`），不隐式继承 `ateng.boot.satoken.primary-login-type`；锁头开关按 `ateng.boot.openapi.satoken.enabled` > `ateng.boot.satoken.openapi.enabled` > `true` 判定；`tokenName` 按 `ateng.boot.openapi.satoken.token-name` >（未显式配 `login-type` 时兼容回退 `ateng.boot.satoken.openapi.token-name`）> 目标 `StpLogic.getTokenName()` > `SaManager.getConfig().getTokenName()` > `"satoken"` 推导。
+2. **以 `@ConditionalOnMissingClass` 确立双锁头单向退让（Non-Obvious Trade-off）**：
+   - 经核查 `ateng-boot-openapi` 与 `ateng-boot-satoken` 共存时，两者各自装配 `SaTokenSecurityCustomizer` 与 `SaTokenOpenApiCustomizer` 会导致不同 `tokenName` 下出现双安全锁头，且后者缺少 `SecurityRequirement` 幂等去重；
+   - 选择在 `ateng-boot-satoken` 的 `OpenApiConfiguration` 上使用 `@ConditionalOnMissingClass("io.github.atengk.boot.openapi.autoconfigure.OpenApiAutoConfiguration")` 实施单向退让（而非 `@ConditionalOnMissingBean`），原因在于一旦用户配置 `ateng.boot.openapi.enabled=false`，`SaTokenSecurityCustomizer` 不会注册，若采用 `@ConditionalOnMissingBean` 反而会意外激活 `SaTokenOpenApiCustomizer`；同时在 `ateng-boot-satoken` 独立使用原生 SpringDoc 模式下保留 `SaTokenOpenApiCustomizer` 并补齐 `SecurityRequirement` 幂等防重。
+3. **五阶 `StpLogic` 内部解析与守卫单一真源**：
+   - 在 `ateng-boot-openapi` 增加 `<optional>true</optional>` 的 `ateng-boot-satoken` 编译依赖并通过 `OpenApiSaTokenSupport` 延迟内部类严格隔离类加载（无依赖零 `NoClassDefFoundError`），复用 `ateng-boot-realtime` 的五阶解析链（`Spring StpLogic Bean` > 默认 `"login"` 走 `StpUtil` > `SaManager.getStpLogic(type, false)` > `LoginHelper.getStpLogic(type)` 懒加载 > 纯 `sa-token` 未注册打 `WARN` 并返回 `null`），不新增公开 SPI；
+   - `OpenApiGuardFilter` 在 `SATOKEN` 模式下严格以解析出的目标 `StpLogic` 为单一真源执行 `isLogin()`、`hasRole(...)` 与 `hasPermission(...)`（未注册直接 Fail-Closed 401），不做绕过 `StpLogic` 的手拆 Header 兜底，防止文档放行与后续接口调用 401 语义割裂。
+4. **破例采用 `addFirst` 强制双关（`OpenApiEnvironmentPostProcessor` Trade-off）**：
+   - 区别于仓库内其他 `EnvironmentPostProcessor` 惯用的低优先级 `addLast` 兜底策略，`OpenApiEnvironmentPostProcessor`（注册于 `META-INF/spring.factories`）在 `ateng.boot.openapi.enabled=false` 时采用高优先级 **`addFirst`** 强制覆盖 `springdoc.api-docs.enabled=false` 与 `springdoc.swagger-ui.enabled=false`；
+   - 权衡依据：实际工程常在基础 `application.yml` 中配置 `springdoc.api-docs.enabled=true`，仅在 `application-prod.yml` 关闭 `ateng.boot.openapi.enabled=false`——若使用 `addLast`，公共配置中的 `true` 会胜出并引发端点装配及 `ProductionSanityChecker` 安全告警；而 `OpenApiGuardFilter` 本就对禁用状态返回 404，因此 `ateng.boot.openapi.enabled=false` 必须作为单一权威总开关彻底压制原生 SpringDoc。
+5. **`OpenApiSaTokenWhitelistProvider` 最小权限动态白名单**：
+   - 通过独立隔离的 `OpenApiSaTokenWhitelistConfiguration`（遵循 `ateng-boot-storage` 隔离范式），仅在 `ateng.boot.openapi.enabled=true` 且 `auto-whitelist=true` 时注册实现 `SaTokenWhitelistProvider` SPI 的 `OpenApiSaTokenWhitelistProvider`，动态覆盖基础 Swagger/OpenAPI 入口、`redirect-docs=true` 时的 `/docs` 与 `/doc`、`export.enabled=true` 时的 `/docs/export/**` 及合法自定义的 `springdoc.swagger-ui.path` / `springdoc.api-docs.path`（显式拦截 `/`、`*`、`?`、`;`、空白及 `..` 防止通配误放行），禁用时严禁注册且保持 `SaTokenProperties` 既有静态白名单字段 100% 向后兼容。
+
+---
+
 ## 质量与红线合规对照 (Robustness & Compliance)
 
 1. **九道成熟度防线无死角贯彻**：

@@ -17,6 +17,7 @@ public final class HttpRequestContextHolder {
     private static final ThreadLocal<Duration> READ_TIMEOUT_HOLDER = new ThreadLocal<>();
     private static final ThreadLocal<Duration> CONNECT_TIMEOUT_HOLDER = new ThreadLocal<>();
     private static final ThreadLocal<String> CLIENT_NAME_HOLDER = new ThreadLocal<>();
+    private static final ThreadLocal<Boolean> FOLLOW_REDIRECTS_HOLDER = new ThreadLocal<>();
 
     private HttpRequestContextHolder() {
     }
@@ -88,12 +89,35 @@ public final class HttpRequestContextHolder {
     }
 
     /**
+     * 设置当前线程单次请求的 3xx 自动重定向开关
+     *
+     * @param followRedirects 是否允许跟随 3xx 重定向（为 null 时等价移除）
+     */
+    public static void setFollowRedirects(Boolean followRedirects) {
+        if (followRedirects != null) {
+            FOLLOW_REDIRECTS_HOLDER.set(followRedirects);
+        } else {
+            FOLLOW_REDIRECTS_HOLDER.remove();
+        }
+    }
+
+    /**
+     * 获取当前线程单次请求的 3xx 自动重定向开关
+     *
+     * @return 当前绑定的重定向开关，若未绑定则返回 null
+     */
+    public static Boolean getFollowRedirects() {
+        return FOLLOW_REDIRECTS_HOLDER.get();
+    }
+
+    /**
      * 清理当前线程的所有单次上下文参数，防止线程复用污染
      */
     public static void clear() {
         READ_TIMEOUT_HOLDER.remove();
         CONNECT_TIMEOUT_HOLDER.remove();
         CLIENT_NAME_HOLDER.remove();
+        FOLLOW_REDIRECTS_HOLDER.remove();
     }
 
     /**
@@ -102,7 +126,7 @@ public final class HttpRequestContextHolder {
      * @return 不可变上下文快照
      */
     public static ContextSnapshot capture() {
-        return new ContextSnapshot(getReadTimeout(), getConnectTimeout(), getClientName());
+        return new ContextSnapshot(getReadTimeout(), getConnectTimeout(), getClientName(), getFollowRedirects());
     }
 
     /**
@@ -118,15 +142,28 @@ public final class HttpRequestContextHolder {
         setReadTimeout(snapshot.readTimeout());
         setConnectTimeout(snapshot.connectTimeout());
         setClientName(snapshot.clientName());
+        setFollowRedirects(snapshot.followRedirects());
     }
 
     /**
      * 单次 HTTP 请求动态上下文不可变快照
      *
-     * @param readTimeout    读取超时快照
-     * @param connectTimeout 建联超时快照
-     * @param clientName     逻辑客户端名称快照
+     * @param readTimeout     读取超时快照
+     * @param connectTimeout  建联超时快照
+     * @param clientName      逻辑客户端名称快照
+     * @param followRedirects 3xx 重定向控制开关快照
      */
-    public record ContextSnapshot(Duration readTimeout, Duration connectTimeout, String clientName) {
+    public record ContextSnapshot(Duration readTimeout, Duration connectTimeout, String clientName, Boolean followRedirects) {
+
+        /**
+         * 向后兼容的三参快照构造器
+         *
+         * @param readTimeout    读取超时快照
+         * @param connectTimeout 建联超时快照
+         * @param clientName     逻辑客户端名称快照
+         */
+        public ContextSnapshot(Duration readTimeout, Duration connectTimeout, String clientName) {
+            this(readTimeout, connectTimeout, clientName, null);
+        }
     }
 }

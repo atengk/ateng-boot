@@ -159,6 +159,39 @@ public final class SseStreamHelper {
     }
 
     /**
+     * 使用预序列化字符串直接推送 SSE 事件（避免多会话广播时重复 JSON 序列化）
+     *
+     * @param emitter           SSE 发射器
+     * @param id                事件 ID（可空）
+     * @param eventName         事件名称（可空）
+     * @param preSerializedData 预序列化好的 data 文本
+     * @return true 发送成功
+     */
+    public static boolean sendPreparedEvent(SseEmitter emitter,
+                                            String id,
+                                            String eventName,
+                                            String preSerializedData) {
+        if (emitter == null) {
+            return false;
+        }
+        try {
+            SseEmitter.SseEventBuilder builder = SseEmitter.event();
+            if (id != null && !id.isBlank()) {
+                builder.id(id);
+            }
+            if (eventName != null && !eventName.isBlank()) {
+                builder.name(eventName);
+            }
+            builder.data(preSerializedData != null ? preSerializedData : "");
+            emitter.send(builder);
+            return true;
+        } catch (Throwable t) {
+            handleSseError(emitter, t);
+            return false;
+        }
+    }
+
+    /**
      * 向客户端下发协议注释（如保活探针注释帧 :keepalive\n\n）
      *
      * @param emitter SSE 发送端
@@ -275,7 +308,7 @@ public final class SseStreamHelper {
      * @param data 原始数据载荷
      * @return 格式化后的字符串数据
      */
-    private static String formatDataPayload(Object data) {
+    public static String formatDataPayload(Object data) {
         if (data == null) {
             return "";
         }

@@ -80,6 +80,7 @@ public class TraceContextInterceptor implements ClientHttpRequestInterceptor {
             return;
         }
         headers.remove(HttpConstants.HEADER_PROPAGATE_CONTEXT_OVERRIDE);
+        headers.remove(HttpConstants.HEADER_PROPAGATE_TRACE_ID_OVERRIDE);
         headers.remove(HttpConstants.HEADER_CLIENT_NAME_OVERRIDE);
         headers.remove(HttpConstants.HEADER_STREAM_TRANSFER);
     }
@@ -91,6 +92,7 @@ public class TraceContextInterceptor implements ClientHttpRequestInterceptor {
 
         // 1. 读取并严格剥离内部控制头（绝对禁止泄露给外部网络物理层或后续日志拦截器，无论是否启用链路追踪）
         Boolean explicitPropagate = HttpInterceptorUtil.extractBooleanHeader(headers, HttpConstants.HEADER_PROPAGATE_CONTEXT_OVERRIDE);
+        Boolean explicitPropagateTraceId = HttpInterceptorUtil.extractBooleanHeader(headers, HttpConstants.HEADER_PROPAGATE_TRACE_ID_OVERRIDE);
         String explicitClientName = HttpInterceptorUtil.extractStringHeader(headers, HttpConstants.HEADER_CLIENT_NAME_OVERRIDE);
         if (stripStreamHeader) {
             headers.remove(HttpConstants.HEADER_STREAM_TRANSFER);
@@ -101,20 +103,27 @@ public class TraceContextInterceptor implements ClientHttpRequestInterceptor {
             return explicitClientName;
         }
 
-        // 2. 双轨自适应判定当前请求是否允许透传私有业务上下文
+        // 2. 双轨自适应判定当前请求是否允许透传私有业务上下文与链路追踪头
         String effectiveClientName = StringUtils.hasText(explicitClientName)
                 ? explicitClientName
                 : HttpRequestContextHolder.getClientName();
         boolean propagate = resolvePropagateContext(uri, explicitPropagate, effectiveClientName);
+        boolean propagateTraceId = resolvePropagateTraceId(uri, explicitPropagateTraceId, effectiveClientName, propagate);
 
-        // 3. 链路追踪 traceId 处理（MDC 为空时通过 IdUtil 自动生成短 UUID 兜底，保障全链路可观测性始终闭环）
+        // 3. 链路追踪 traceId 处理（支持显式禁用与剥离；启用时 MDC 为空由 IdUtil 生成兜底短 UUID）
         String traceIdHeader = tracing.getTraceIdHeader();
-        if (StringUtils.hasText(traceIdHeader) && !headers.containsKey(traceIdHeader)) {
-            String traceId = MDC.get(MDC_TRACE_ID_KEY);
-            if (!StringUtils.hasText(traceId)) {
-                traceId = IdUtil.fastSimpleUUID();
+        if (StringUtils.hasText(traceIdHeader)) {
+            if (propagateTraceId) {
+                if (!headers.containsKey(traceIdHeader)) {
+                    String traceId = MDC.get(MDC_TRACE_ID_KEY);
+                    if (!StringUtils.hasText(traceId)) {
+                        traceId = IdUtil.fastSimpleUUID();
+                    }
+                    headers.set(traceIdHeader, traceId);
+                }
+            } else {
+                headers.remove(traceIdHeader);
             }
-            headers.set(traceIdHeader, traceId);
         }
 
         // 4. 四维上下文中的敏感业务身份（租户标识、用户标识与忽略租户标志）
@@ -171,26 +180,69 @@ public class TraceContextInterceptor implements ClientHttpRequestInterceptor {
             return explicitPropagate;
         }
 
+        HttpTracingProperties tracing = properties.getTracing();
+        boolean defaultPropagate = tracing == null || tracing.isDefaultPropagateContext();
+
         Map<String, HttpClientItemProperties> clients = properties.getClients();
         if (clients == null || clients.isEmpty()) {
-            return true; // 默认内部微服务
+            return defaultPropagate;
         }
 
         // 2. 若单次调用显式指定了客户端名称，按客户端专属配置快速定位
         if (StringUtils.hasText(explicitClientName)) {
             HttpClientItemProperties item = clients.get(explicitClientName);
             if (item != null) {
-                return item.isPropagateContext();
+                return item.isPropagateContextSpecified() ? item.isPropagateContext() : defaultPropagate;
             }
         }
 
         // 3. 依据目标请求 URL 进行最长前缀自适应匹配 (Longest Prefix Match)
         Map.Entry<String, HttpClientItemProperties> matched = HttpInterceptorUtil.matchClientByUrl(uri, clients);
         if (matched != null && matched.getValue() != null) {
-            return matched.getValue().isPropagateContext();
+            HttpClientItemProperties matchedItem = matched.getValue();
+            return matchedItem.isPropagateContextSpecified() ? matchedItem.isPropagateContext() : defaultPropagate;
         }
 
-        // 4. 未匹配到外部配置，保底为内部信任（true）
+        // 4. 未匹配到外部配置，遵循全局默认策略（默认 true 保持向后兼容，可设为 false 开启零信任默认隔离）
+        return defaultPropagate;
+    }
+
+    /**
+     * 依据显式开关、命名客户端策略与全局非信任域 TraceId 策略判定是否出站注入 {@code traceId}
+     *
+     * @param uri                      目标请求绝对 URI
+     * @param explicitPropagateTraceId RequestOptions 显式指定的 TraceId 透传开关
+     * @param explicitClientName       生效的命名客户端名称
+     * @param propagateContext         已解析的业务上下文透传判定结果
+     * @return true 允许注入 TraceId，false 禁止注入并物理剥离
+     */
+    protected boolean resolvePropagateTraceId(URI uri,
+                                              Boolean explicitPropagateTraceId,
+                                              String explicitClientName,
+                                              boolean propagateContext) {
+        if (explicitPropagateTraceId != null) {
+            return explicitPropagateTraceId;
+        }
+
+        Map<String, HttpClientItemProperties> clients = properties.getClients();
+        if (clients != null && !clients.isEmpty()) {
+            if (StringUtils.hasText(explicitClientName)) {
+                HttpClientItemProperties item = clients.get(explicitClientName);
+                if (item != null && item.getPropagateTraceId() != null) {
+                    return item.getPropagateTraceId();
+                }
+            }
+
+            Map.Entry<String, HttpClientItemProperties> matched = HttpInterceptorUtil.matchClientByUrl(uri, clients);
+            if (matched != null && matched.getValue() != null && matched.getValue().getPropagateTraceId() != null) {
+                return matched.getValue().getPropagateTraceId();
+            }
+        }
+
+        if (!propagateContext) {
+            HttpTracingProperties tracing = properties.getTracing();
+            return tracing == null || tracing.isPropagateTraceIdOnUntrusted();
+        }
         return true;
     }
 }

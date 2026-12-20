@@ -5,23 +5,23 @@
 ## Language
 
 **HttpTemplate**:
-HTTP 模块命令式操作核心门面具体类，提供对称的动词 CRUD、RFC 5789 PATCH、HEAD/OPTIONS 元数据拉取、application/x-www-form-urlencoded 标准表单提交、大文件与 SSE 文本行零缓冲流式传输、ResponseEntity 完整实体包装及单次 RequestOptions 动态覆盖能力。
+HTTP 模块命令式操作核心门面具体类，提供对称的动词 CRUD、RFC 5789 PATCH、HEAD/OPTIONS 元数据拉取、application/x-www-form-urlencoded 标准表单提交、大文件与 SSE 文本行零缓冲流式传输、ResponseEntity 完整实体包装、`withDefaultOptions` 默认选项衍生（含 `RequestOptions.externalSafe()`）及单次 RequestOptions 动态覆盖能力。
 _Avoid_: RestTemplate, HttpUtil, WebClient, HttpClientHelper
 
 **ApacheHttpClient5Factory**:
-基于 Apache HttpClient 5 生产级池化连接管理器的物理连接工厂，提供后台空闲与过期连接自动驱逐、借出保活探测与快速失败租借。
+基于 Apache HttpClient 5 生产级池化连接管理器的物理连接工厂，提供后台空闲与过期连接自动驱逐、借出保活探测、快速失败租借、Opt-in 禁 3xx 重定向与安全 `DnsResolver` 挂载能力。
 _Avoid_: OkHttpFactory, PoolingClientFactory, HttpClientFactory
 
 **JdkHttpClientFactory**:
-基于 JDK 17 原生 HttpClient 的传输工厂实现，作为无 HttpClient 5 运行时环境下的零依赖优雅降级底座。
+基于 JDK 17 原生 HttpClient 的传输工厂实现，作为无 HttpClient 5 运行时环境下的零依赖优雅降级底座，支持 `Redirect.NEVER`/`NORMAL` 切换与建连前安全主机校验。
 _Avoid_: SimpleClientHttpRequestFactory, FallbackClientFactory
 
 **RequestOptions**:
-单次 HTTP 请求维度的不可变动态参数配置载荷，支持覆盖单次建联超时（`connectTimeout`）与读取超时（`readTimeout`）、注入自定义 Header、结构化 Query 参数、URI 模板变量、显式上下文透传开关及归属命名客户端标识（`clientName`）。
+单次 HTTP 请求维度的不可变动态参数配置载荷，支持覆盖单次建联超时（`connectTimeout`）与读取超时（`readTimeout`）、单次 3xx 重定向控制（`followRedirects`）、注入自定义 Header、结构化 Query 参数、URI 模板变量、显式业务上下文/TraceId 透传开关（含 `externalSafe()` / `disableContextPropagation()`）及归属命名客户端标识（`clientName`）。
 _Avoid_: HttpOptions, RequestConfig, CallOptions
 
 **HttpRequestContextHolder**:
-HTTP 单次请求与方法级动态上下文持有者，基于受管 `ThreadLocal` 维护单次请求或 `@HttpTimeout` 的 `readTimeout`、`connectTimeout` 及跨拦截器显式 `clientName` 路由标识，严格遵循 `try-finally` 现场还原不变量，杜绝线程池与虚拟线程复用污染。
+HTTP 单次请求与方法级动态上下文持有者，基于受管 `ThreadLocal` 维护单次请求或 `@HttpTimeout` 的 `readTimeout`、`connectTimeout`、单次 `followRedirects` 及跨拦截器显式 `clientName` 路由标识，严格遵循 `try-finally` 现场还原不变量，杜绝线程池与虚拟线程复用污染。
 _Avoid_: TimeoutContext, HttpThreadLocal, RequestContext
 
 **HttpRemoteException**:
@@ -37,7 +37,7 @@ _Avoid_: ResponseErrorHandler, ErrorInterceptor, HttpErrorDecoder
 _Avoid_: HttpClientCustomizer, HttpCustomizer
 
 **TraceContextInterceptor**:
-出站 HTTP 请求四维上下文透传与非信任域隔离拦截器，自动捕获 MDC 链路追踪标识、租户标识与用户标识注入标准请求头，并在目标为公网非信任服务时执行安全剥离。
+出站 HTTP 请求四维上下文透传与非信任域隔离拦截器，自动捕获 MDC 链路追踪标识、租户标识与用户标识注入标准请求头，支持零信任默认隔离与显式关闭 TraceId/上下文头透传，在目标为非信任域时执行物理安全剥离。
 _Avoid_: ContextInterceptor, HeaderInterceptor, TraceFilter
 
 **HttpLoggingInterceptor**:
@@ -87,4 +87,24 @@ _Avoid_: ScopedFactory, ClientFactoryWrapper, CustomRequestFactory
 **HttpSslUtil**:
 基于 JDK 17 标准安全包与 Apache HttpClient 5 构建的 TLS/mTLS 专用证书与安全上下文加载工具，提供 X.509 凭据解析、双向认证 KeyStore/TrustStore 初始化与安全校验能力。
 _Avoid_: SslUtil, CertUtil, TlsHelper
+
+**HttpDnsResolver**:
+引擎无关的 HTTP DNS 解析器扩展 SPI，在 Apache HttpClient 5 中桥接底层 `DnsResolver`、在 JDK 17 引擎中于建连前执行解析与安全策略核验。
+_Avoid_: DnsService, CustomDnsResolver
+
+**HttpHostAddressValidator**:
+出站目标网络地址安全校验器函数式 SPI，内建 `publicOnly()` 默认联动 `ateng-boot-core` `NetUtil.isInternalOrReservedAddress` 执行 Fail-Closed 内网/保留地址判定。
+_Avoid_: IpValidator, HostFilter, SsrfChecker
+
+**SafeDnsResolver**:
+装饰器式安全 DNS 解析器，对解析得到的全部 `InetAddress` 记录执行原子白名单校验（默认任意记录命中受限地址即整批中止），消除 SSRF 与 DNS Rebinding 窗口。
+_Avoid_: SecureDns, FilteringDnsResolver
+
+**SafeApacheDnsResolver**:
+Apache HttpClient 5 `DnsResolver` 安全适配器，将 `HttpDnsResolver`/`SafeDnsResolver` 或既有 Apache `DnsResolver` 包装后注入连接池管理器，确保域名解析与 TCP Socket 建连共用同一受检 IP。
+_Avoid_: ApacheDnsAdapter, CustomApacheDnsResolver
+
+**BlockedHostException**:
+继承自 `java.net.UnknownHostException` 的安全主机拦截受检异常，携带被拦截主机名与目标 `InetAddress`，触发 `HttpRetryInterceptor` 零重试快速失败透传。
+_Avoid_: SsrfException, HostDeniedException
 

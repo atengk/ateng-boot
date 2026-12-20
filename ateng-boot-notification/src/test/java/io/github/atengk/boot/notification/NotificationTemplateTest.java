@@ -1078,6 +1078,92 @@ class NotificationTemplateTest extends BaseNotificationTest {
         assertThat(fallbackResult.values()).allSatisfy(res -> assertTrue(res.isSuccess()));
     }
 
+    @Test
+    @DisplayName("验证直传 NotificationChannel 同步/异步/事务提交后/模板试发且零注册表污染")
+    void testDirectChannelSendOverloadsZeroRegistryPollution() throws Exception {
+        enqueueOkJson("{\"errcode\":0,\"errmsg\":\"ok\"}");
+        enqueueOkJson("{\"errcode\":0,\"errmsg\":\"ok\"}");
+        enqueueOkJson("{\"errcode\":0,\"errmsg\":\"ok\"}");
+        enqueueOkJson("{\"errcode\":0,\"errmsg\":\"ok\"}");
+
+        NotificationChannel ephemeral = NotificationChannel.builder()
+                .name("ephemeral-preview-bot")
+                .platform(Platform.WECOM)
+                .webhook(server.url("/wecom/ephemeral").toString())
+                .backupChannels(List.of("default-dingtalk"))
+                .build();
+
+        // 1. 同步直发
+        NotificationSendResult syncRes = template.send(ephemeral, TextMessage.of("直传临时渠道同步试发"));
+        assertTrue(syncRes.isSuccess());
+        assertEquals("ephemeral-preview-bot", syncRes.getChannel());
+        assertFalse(registry.has("ephemeral-preview-bot"), "临时直传渠道绝不能污染全局注册表");
+
+        // 2. 异步直发（透传四维上下文）
+        MDC.put("traceId", "trace-direct-999");
+        try {
+            NotificationSendResult asyncRes = template.sendAsync(ephemeral, TextMessage.of("直传临时渠道异步试发"))
+                    .get(5, TimeUnit.SECONDS);
+            assertTrue(asyncRes.isSuccess());
+        } finally {
+            MDC.clear();
+        }
+
+        // 3. 事务感知直发（无活跃事务时就地执行）
+        template.sendAfterCommit(ephemeral, TextMessage.of("直传临时渠道事务后试发"));
+
+        // 4. 模板直发
+        NotificationSendResult tplRes = template.sendTemplate(ephemeral, "临时渠道 ${env} 巡检通过", Map.of("env", "staging"));
+        assertTrue(tplRes.isSuccess());
+        assertFalse(registry.has("ephemeral-preview-bot"));
+
+        // 5. 模拟临时渠道故障：严格跳过 backupChannels 故障转移，直接抛出真实异常
+        server.enqueue(new MockResponse().setResponseCode(500).setBody("{\"errcode\":500,\"errmsg\":\"fail\"}"));
+        assertThrows(NotificationSendException.class,
+                () -> template.send(ephemeral, TextMessage.of("直传模式跳过容灾转移")));
+    }
+
+    @Test
+    @DisplayName("验证 SimpleNotificationTemplateRenderer 收敛 Core TemplateRenderUtil 防注入与 Markdown 转义")
+    void testTemplateRendererSecurityAndMarkdownEscaping() {
+        // 1. 禁止路径反射访问与裸输出指令
+        assertThrows(NotificationException.class,
+                () -> template.sendTemplate("default-dingtalk", "用户 ${user.class.classLoader}", Map.of()));
+        assertThrows(NotificationException.class,
+                () -> template.sendTemplate("default-dingtalk", "裸输出 $!{rawHtml}", Map.of("rawHtml", "<b>x</b>")));
+
+        // 2. MarkdownMessage 模板渲染时变量值自动转义危险提及与危险协议
+        enqueueOkJson("{\"errcode\":0,\"errmsg\":\"ok\"}");
+        MarkdownMessage mdTpl = new MarkdownMessage("告警 ${title}", "触发者: ${actor}, 链接: ${link}");
+        NotificationSendResult res = template.sendTemplate("default-dingtalk", mdTpl, Map.of(
+                "title", "通知",
+                "actor", "@all",
+                "link", "javascript:alert(1)"
+        ));
+        assertTrue(res.isSuccess());
+    }
+
+    @Test
+    @DisplayName("验证 evictChannelCache 与 evictAllChannelCache 联动驱逐动态缓存")
+    void testEvictChannelCacheFacade() {
+        registry.addProvider(name -> "dyn-facade".equals(name) ? NotificationChannel.builder()
+                .name("dyn-facade")
+                .platform(Platform.GENERIC)
+                .webhook(server.url("/generic/dyn").toString())
+                .build() : null);
+
+        assertNotNull(registry.get("dyn-facade"));
+        assertTrue(registry.has("dyn-facade"));
+
+        NotificationChannel evicted = template.evictChannelCache("dyn-facade");
+        assertNotNull(evicted);
+        assertFalse(registry.has("dyn-facade"));
+
+        assertNotNull(registry.get("dyn-facade"));
+        template.evictAllChannelCache();
+        assertEquals(0, registry.dynamicSize());
+    }
+
     private void assertAndClearCapturedContext(
             Map<String, NotificationSendResult> results,
             List<String> capturedTraceIds,

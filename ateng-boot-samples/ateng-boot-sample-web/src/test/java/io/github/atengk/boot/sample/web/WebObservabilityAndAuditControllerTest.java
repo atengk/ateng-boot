@@ -230,6 +230,8 @@ class WebObservabilityAndAuditControllerTest {
         assertThat(message).contains("\"token\":\"***\"");
         assertThat(message).doesNotContain("SuperSecretPassword123");
         assertThat(message).doesNotContain("secret-token-xyz");
+        // 验证响应中文消息在 Spring MVC 默认无 charset 响应头下不乱码
+        assertThat(message).contains("\"msg\":\"操作成功\"");
     }
 
     @Test

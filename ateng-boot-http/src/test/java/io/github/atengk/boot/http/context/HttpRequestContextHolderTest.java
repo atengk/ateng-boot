@@ -35,15 +35,18 @@ class HttpRequestContextHolderTest {
         HttpRequestContextHolder.setReadTimeout(readTimeout);
         HttpRequestContextHolder.setConnectTimeout(connectTimeout);
         HttpRequestContextHolder.setClientName("order-service");
+        HttpRequestContextHolder.setFollowRedirects(Boolean.FALSE);
 
         assertEquals(readTimeout, HttpRequestContextHolder.getReadTimeout());
         assertEquals(connectTimeout, HttpRequestContextHolder.getConnectTimeout());
         assertEquals("order-service", HttpRequestContextHolder.getClientName());
+        assertEquals(Boolean.FALSE, HttpRequestContextHolder.getFollowRedirects());
 
         HttpRequestContextHolder.clear();
         assertNull(HttpRequestContextHolder.getReadTimeout());
         assertNull(HttpRequestContextHolder.getConnectTimeout());
         assertNull(HttpRequestContextHolder.getClientName());
+        assertNull(HttpRequestContextHolder.getFollowRedirects());
     }
 
     @Test

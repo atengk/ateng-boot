@@ -12,13 +12,7 @@ import java.util.concurrent.atomic.AtomicReference;
 /**
  * 单机并发无锁滑动窗口限流器 (In-Memory Concurrent Lock-Free Sliding Window Rate Limiter)
  * <p>
- * 基于 {@link AtomicReference} 与 CAS 乐观无锁自旋机制，精细化切片滑动窗口：
- * <ul>
- *   <li><b>RPS 维度</b>：1 秒窗口细分为 10 个 100ms 纳秒级切片，滑动平滑消除毛刺突发；</li>
- *   <li><b>TPM 维度</b>：1 分钟窗口细分为 60 个 1s 滚动切片，精准追踪 Token 预算消耗；</li>
- *   <li><b>零锁高吞吐</b>：全程无 synchronized、无排他锁阻塞，毫秒级自旋 CAS 吞吐无损；</li>
- *   <li><b>有界防御</b>：依托 Core 底座 {@link ConcurrentLruCache} 实现最大容量淘汰与 TTL 过期，彻底消除高基数无界内存溢出风险。</li>
- * </ul>
+ * 支持租户/模型维度与个人用户双层滑动窗口限流，并通过 {@link AiRateLimitRuleProvider} 支持动态规则覆盖。
  * </p>
  *
  * @author Ateng
@@ -32,40 +26,80 @@ public class DefaultAiRateLimiter implements AiRateLimiter {
     private static final Duration DEFAULT_TRACKER_TTL = Duration.ofMinutes(10);
 
     private final AtengAiRateLimitProperties properties;
+    private final AiRateLimitRuleProvider ruleProvider;
     private final ConcurrentLruCache<String, LockFreeSlidingWindowTracker> trackers;
 
     public DefaultAiRateLimiter(AtengAiRateLimitProperties properties) {
-        this(properties, DEFAULT_MAX_CAPACITY, DEFAULT_TRACKER_TTL);
+        this(properties, DEFAULT_MAX_CAPACITY, DEFAULT_TRACKER_TTL, null);
+    }
+
+    public DefaultAiRateLimiter(AtengAiRateLimitProperties properties, AiRateLimitRuleProvider ruleProvider) {
+        this(properties, DEFAULT_MAX_CAPACITY, DEFAULT_TRACKER_TTL, ruleProvider);
     }
 
     public DefaultAiRateLimiter(AtengAiRateLimitProperties properties, int maxCapacity, Duration trackerTtl) {
+        this(properties, maxCapacity, trackerTtl, null);
+    }
+
+    public DefaultAiRateLimiter(
+            AtengAiRateLimitProperties properties,
+            int maxCapacity,
+            Duration trackerTtl,
+            AiRateLimitRuleProvider ruleProvider) {
         this.properties = properties != null ? properties : new AtengAiRateLimitProperties();
+        this.ruleProvider = ruleProvider != null ? ruleProvider : new DefaultAiRateLimitRuleProvider();
         this.trackers = new ConcurrentLruCache<>(Math.max(128, maxCapacity), trackerTtl);
     }
 
     @Override
     public boolean tryAcquire(String tenantId, String modelName, int estimatedTokens) {
+        return tryAcquire(tenantId, null, modelName, estimatedTokens);
+    }
+
+    @Override
+    public boolean tryAcquire(String tenantId, String userId, String modelName, int estimatedTokens) {
         if (!properties.isEnabled()) {
             return true;
         }
 
-        RateLimitRuleResolver.ResolvedRule rule = RateLimitRuleResolver.resolve(properties, tenantId, modelName);
-        if (!rule.hasLimit()) {
+        String cleanUser = StringUtils.hasText(userId) ? userId.trim() : null;
+        RateLimitRuleResolver.ResolvedRule tenantRule = ruleProvider.resolveTenantRule(properties, tenantId, cleanUser, modelName);
+        RateLimitRuleResolver.ResolvedRule userRule = cleanUser != null
+                ? ruleProvider.resolveUserRule(properties, tenantId, cleanUser, modelName)
+                : new RateLimitRuleResolver.ResolvedRule(0, 0);
+
+        boolean hasTenantLimit = tenantRule != null && tenantRule.hasLimit();
+        boolean hasUserLimit = userRule != null && userRule.hasLimit();
+        if (!hasTenantLimit && !hasUserLimit) {
             return true;
         }
 
-        String trackerKey = buildTrackerKey(tenantId, modelName);
         long now = System.currentTimeMillis();
 
-        LockFreeSlidingWindowTracker tracker = trackers.computeIfAbsent(trackerKey,
-                k -> new LockFreeSlidingWindowTracker(now));
-
-        boolean acquired = tracker.tryAcquire(now, estimatedTokens, rule.rps(), rule.tpm());
-        if (!acquired) {
-            log.warn("[AI-RATE-LIMIT] 触发微观突发流量限流 [target={}, rpsLimit={}, tpmLimit={}, currentRps={}, currentTpm={}]",
-                    trackerKey, rule.rps(), rule.tpm(), tracker.getCurrentRps(now), tracker.getCurrentTpm(now));
+        // 先检查用户个人层（若触发个人限流，不消耗租户池名额）
+        if (hasUserLimit) {
+            String userKey = buildUserTrackerKey(tenantId, cleanUser, modelName);
+            LockFreeSlidingWindowTracker userTracker = trackers.computeIfAbsent(userKey,
+                    k -> new LockFreeSlidingWindowTracker(now));
+            if (!userTracker.tryAcquire(now, estimatedTokens, userRule.rps(), userRule.tpm())) {
+                log.warn("[AI-RATE-LIMIT] 触发用户个人微观突发限流 [target={}, rpsLimit={}, tpmLimit={}, currentRps={}, currentTpm={}]",
+                        userKey, userRule.rps(), userRule.tpm(), userTracker.getCurrentRps(now), userTracker.getCurrentTpm(now));
+                return false;
+            }
         }
-        return acquired;
+
+        if (hasTenantLimit) {
+            String trackerKey = buildTrackerKey(tenantId, modelName);
+            LockFreeSlidingWindowTracker tracker = trackers.computeIfAbsent(trackerKey,
+                    k -> new LockFreeSlidingWindowTracker(now));
+            if (!tracker.tryAcquire(now, estimatedTokens, tenantRule.rps(), tenantRule.tpm())) {
+                log.warn("[AI-RATE-LIMIT] 触发租户微观突发流量限流 [target={}, rpsLimit={}, tpmLimit={}, currentRps={}, currentTpm={}]",
+                        trackerKey, tenantRule.rps(), tenantRule.tpm(), tracker.getCurrentRps(now), tracker.getCurrentTpm(now));
+                return false;
+            }
+        }
+
+        return true;
     }
 
     @Override
@@ -73,27 +107,27 @@ public class DefaultAiRateLimiter implements AiRateLimiter {
         return false;
     }
 
-    /**
-     * 获取指定维度的当前滑动窗口 RPS 计数 (用于可观测性与测试)
-     */
     public long getCurrentRps(String tenantId, String modelName) {
         String key = buildTrackerKey(tenantId, modelName);
         LockFreeSlidingWindowTracker tracker = trackers.get(key);
         return tracker != null ? tracker.getCurrentRps(System.currentTimeMillis()) : 0;
     }
 
-    /**
-     * 获取指定维度的当前滑动窗口 TPM Token 消耗计数 (用于可观测性与测试)
-     */
     public long getCurrentTpm(String tenantId, String modelName) {
         String key = buildTrackerKey(tenantId, modelName);
         LockFreeSlidingWindowTracker tracker = trackers.get(key);
         return tracker != null ? tracker.getCurrentTpm(System.currentTimeMillis()) : 0;
     }
 
-    /**
-     * 重置所有限流追踪器
-     */
+    public long getUserCurrentRps(String tenantId, String userId, String modelName) {
+        if (!StringUtils.hasText(userId)) {
+            return 0;
+        }
+        String key = buildUserTrackerKey(tenantId, userId.trim(), modelName);
+        LockFreeSlidingWindowTracker tracker = trackers.get(key);
+        return tracker != null ? tracker.getCurrentRps(System.currentTimeMillis()) : 0;
+    }
+
     public void reset() {
         trackers.clear();
     }
@@ -102,6 +136,12 @@ public class DefaultAiRateLimiter implements AiRateLimiter {
         String cleanTenant = StringUtils.hasText(tenantId) ? tenantId.trim() : "global";
         String cleanModel = StringUtils.hasText(modelName) ? modelName.trim() : "default";
         return cleanTenant + ":" + cleanModel;
+    }
+
+    private String buildUserTrackerKey(String tenantId, String userId, String modelName) {
+        String cleanTenant = StringUtils.hasText(tenantId) ? tenantId.trim() : "global";
+        String cleanModel = StringUtils.hasText(modelName) ? modelName.trim() : "default";
+        return cleanTenant + ":user:" + userId + ":" + cleanModel;
     }
 
     /**
@@ -133,7 +173,6 @@ public class DefaultAiRateLimiter implements AiRateLimiter {
                 long currentRps = rolled.sumRps();
                 long currentTpm = rolled.sumTpm();
 
-                // 1. 判定限流阈值
                 if (rpsLimit > 0 && currentRps + 1 > rpsLimit) {
                     snapshotRef.compareAndSet(current, rolled);
                     return false;
@@ -143,12 +182,10 @@ public class DefaultAiRateLimiter implements AiRateLimiter {
                     return false;
                 }
 
-                // 2. CAS 提交新计数
                 WindowSnapshot next = rolled.increment(nowMs, 1, tokenAcquire);
                 if (snapshotRef.compareAndSet(current, next)) {
                     return true;
                 }
-                // CAS 发生并发冲突，自旋重试
             }
         }
 
@@ -162,9 +199,6 @@ public class DefaultAiRateLimiter implements AiRateLimiter {
             return current.advanceTo(nowMs).sumTpm();
         }
 
-        /**
-         * 不可变窗口快照
-         */
         static class WindowSnapshot {
             final long rpsBaseSlot;
             final long[] rpsCounts;

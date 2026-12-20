@@ -43,6 +43,21 @@ public interface FlywayTargetResolver {
     }
 
     /**
+     * 解析当前容器内全部受管控的同库可插拔模块迁移目标列表
+     *
+     * @return 同库可插拔模块迁移目标列表（永不为 null）
+     */
+    default List<MigrationTarget> resolveModuleTargets() {
+        List<MigrationTarget> all = resolveTargets();
+        if (all == null || all.isEmpty()) {
+            return Collections.emptyList();
+        }
+        return all.stream()
+                .filter(target -> target != null && target.getKind() == MigrationTargetKind.MODULE)
+                .toList();
+    }
+
+    /**
      * 按目标数据源标识精确查找对应迁移目标描述符
      *
      * @param targetKey 目标数据源标识

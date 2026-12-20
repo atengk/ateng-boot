@@ -37,8 +37,8 @@ import org.springframework.util.StreamUtils;
 import org.springframework.util.StringUtils;
 
 import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
 import java.io.File;
-import java.io.FileInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
@@ -82,6 +82,7 @@ public class RagIngestionTemplate {
     private final EmbeddingStore<TextSegment> defaultStore;
     private final Executor executor;
     private final Bm25KeywordRetriever bm25Retriever;
+    private volatile long maxDocumentBytes;
 
     public RagIngestionTemplate(DocumentParserManager parserManager,
                                 EmbeddingTemplate embeddingTemplate,
@@ -110,6 +111,16 @@ public class RagIngestionTemplate {
                                 EmbeddingStore<TextSegment> defaultStore,
                                 Executor executor,
                                 Bm25KeywordRetriever bm25Retriever) {
+        this(parserManager, embeddingTemplate, defaultSplitter, defaultStore, executor, bm25Retriever, null);
+    }
+
+    public RagIngestionTemplate(DocumentParserManager parserManager,
+                                EmbeddingTemplate embeddingTemplate,
+                                DocumentSplitter defaultSplitter,
+                                EmbeddingStore<TextSegment> defaultStore,
+                                Executor executor,
+                                Bm25KeywordRetriever bm25Retriever,
+                                AtengAiRagProperties.IngestionProperties ingestionProperties) {
         Assert.notNull(parserManager, "parserManager 不能为空");
         Assert.notNull(embeddingTemplate, "embeddingTemplate 不能为空");
         this.parserManager = parserManager;
@@ -119,6 +130,9 @@ public class RagIngestionTemplate {
         this.defaultStore = defaultStore;
         this.executor = executor;
         this.bm25Retriever = bm25Retriever;
+        this.maxDocumentBytes = ingestionProperties != null
+                ? ingestionProperties.resolveMaxDocumentBytes()
+                : AtengAiRagProperties.IngestionProperties.DEFAULT_MAX_DOCUMENT_BYTES;
     }
 
     public RagIngestionTemplate(DocumentParserManager parserManager,
@@ -126,7 +140,7 @@ public class RagIngestionTemplate {
                                 DocumentSplitter defaultSplitter,
                                 ObjectProvider<EmbeddingStore<TextSegment>> defaultStoreProvider,
                                 Executor executor) {
-        this(parserManager, embeddingTemplate, defaultSplitter, defaultStoreProvider, executor, null);
+        this(parserManager, embeddingTemplate, defaultSplitter, defaultStoreProvider, executor, null, null);
     }
 
     public RagIngestionTemplate(DocumentParserManager parserManager,
@@ -135,6 +149,16 @@ public class RagIngestionTemplate {
                                 ObjectProvider<EmbeddingStore<TextSegment>> defaultStoreProvider,
                                 Executor executor,
                                 Bm25KeywordRetriever bm25Retriever) {
+        this(parserManager, embeddingTemplate, defaultSplitter, defaultStoreProvider, executor, bm25Retriever, null);
+    }
+
+    public RagIngestionTemplate(DocumentParserManager parserManager,
+                                EmbeddingTemplate embeddingTemplate,
+                                DocumentSplitter defaultSplitter,
+                                ObjectProvider<EmbeddingStore<TextSegment>> defaultStoreProvider,
+                                Executor executor,
+                                Bm25KeywordRetriever bm25Retriever,
+                                AtengAiRagProperties.IngestionProperties ingestionProperties) {
         Assert.notNull(parserManager, "parserManager 不能为空");
         Assert.notNull(embeddingTemplate, "embeddingTemplate 不能为空");
         this.parserManager = parserManager;
@@ -144,6 +168,9 @@ public class RagIngestionTemplate {
         this.defaultStore = null;
         this.executor = executor;
         this.bm25Retriever = bm25Retriever;
+        this.maxDocumentBytes = ingestionProperties != null
+                ? ingestionProperties.resolveMaxDocumentBytes()
+                : AtengAiRagProperties.IngestionProperties.DEFAULT_MAX_DOCUMENT_BYTES;
     }
 
     // ==================== 同步 Ingest API ====================
@@ -158,9 +185,20 @@ public class RagIngestionTemplate {
     public IngestResult ingest(Resource resource, IngestOptions options) {
         Assert.notNull(resource, "resource 不能为空");
         String filename = resource.getFilename();
+        long limit = resolveMaxDocumentBytes(options);
+        try {
+            long contentLength = resource.contentLength();
+            if (contentLength > limit) {
+                throw documentTooLargeException(filename, contentLength, limit);
+            }
+        } catch (IOException ignored) {
+            // 部分 Resource 实现无法预知流长度，交给有界流读取在传输期实时拦截
+        }
         try (InputStream in = resource.getInputStream()) {
-            byte[] bytes = StreamUtils.copyToByteArray(in);
+            byte[] bytes = readBoundedBytes(in, limit, filename);
             return doIngestBytes(bytes, filename, options);
+        } catch (AiException e) {
+            throw e;
         } catch (IOException e) {
             throw new AiException(AiResultCode.AI_PARSE_ERROR, "读取 Resource 资源失败: " + e.getMessage(), e);
         }
@@ -180,9 +218,16 @@ public class RagIngestionTemplate {
     public IngestResult ingest(File file, IngestOptions options) {
         Assert.notNull(file, "file 不能为空");
         Assert.isTrue(file.exists() && file.isFile(), "file 必须存在且为有效文件: " + file.getAbsolutePath());
-        try {
-            byte[] bytes = Files.readAllBytes(file.toPath());
+        long limit = resolveMaxDocumentBytes(options);
+        long fileSize = file.length();
+        if (fileSize > limit) {
+            throw documentTooLargeException(file.getName(), fileSize, limit);
+        }
+        try (InputStream in = Files.newInputStream(file.toPath())) {
+            byte[] bytes = readBoundedBytes(in, limit, file.getName());
             return doIngestBytes(bytes, file.getName(), options);
+        } catch (AiException e) {
+            throw e;
         } catch (IOException e) {
             throw new AiException(AiResultCode.AI_PARSE_ERROR, "读取物理文件失败: " + e.getMessage(), e);
         }
@@ -202,9 +247,12 @@ public class RagIngestionTemplate {
      */
     public IngestResult ingest(InputStream inputStream, String filename, IngestOptions options) {
         Assert.notNull(inputStream, "inputStream 不能为空");
+        long limit = resolveMaxDocumentBytes(options);
         try (InputStream stream = inputStream) {
-            byte[] bytes = StreamUtils.copyToByteArray(stream);
+            byte[] bytes = readBoundedBytes(stream, limit, filename);
             return doIngestBytes(bytes, filename, options);
+        } catch (AiException e) {
+            throw e;
         } catch (IOException e) {
             throw new AiException(AiResultCode.AI_PARSE_ERROR, "读取输入流数据失败: " + e.getMessage(), e);
         }
@@ -225,6 +273,10 @@ public class RagIngestionTemplate {
     public IngestResult ingest(String text, String docName, IngestOptions options) {
         Assert.hasText(text, "摄取文本内容 text 不能为空");
         byte[] bytes = text.getBytes(StandardCharsets.UTF_8);
+        long limit = resolveMaxDocumentBytes(options);
+        if (bytes.length > limit) {
+            throw documentTooLargeException(docName, bytes.length, limit);
+        }
         return doIngestBytes(bytes, StringUtils.hasText(docName) ? docName : "document.txt", options);
     }
 
@@ -384,24 +436,54 @@ public class RagIngestionTemplate {
      * @param docId 文档唯一业务标识 (不能为空)
      */
     public void deleteDocument(EmbeddingStore<TextSegment> store, String docId) {
+        deleteDocument(store, docId, null, null);
+    }
+
+    /**
+     * 按显式元数据作用域从默认向量库级联清理文档切片（自动叠加当前活跃租户上下文）
+     *
+     * @param docId         文档唯一业务标识 (不能为空)
+     * @param scopeMetadata 额外作用域隔离字段 (如 {@code Map.of("kb_id", "kb-01")}，可选)
+     */
+    public void deleteDocument(String docId, Map<String, Object> scopeMetadata) {
+        deleteDocument(resolveStore(null), docId, null, scopeMetadata);
+    }
+
+    /**
+     * 按指定租户与额外作用域从指定向量库物理级联清空文档所属向量切片
+     *
+     * @param store         目标向量存储库
+     * @param docId         文档唯一业务标识 (不能为空)
+     * @param tenantId      显式指定租户标识（为 null 时自动从当前 {@link TenantContextHolder} 解析，若非 ignoreTenant 则强制拦截隔离）
+     * @param scopeMetadata 额外作用域元数据字典 (如 {@code kb_id}，可选)
+     */
+    public void deleteDocument(EmbeddingStore<TextSegment> store,
+                               String docId,
+                               String tenantId,
+                               Map<String, Object> scopeMetadata) {
         Assert.hasText(docId, "docId 不能为空");
         if (store == null) {
             throw new IllegalArgumentException("目标 EmbeddingStore 不能为空");
         }
         String normalizedDocId = docId.trim();
-        Filter filter = MetadataFilterBuilder.metadataKey("doc_id").isEqualTo(normalizedDocId);
+        String effectiveTenantId = resolveEffectiveTenantId(tenantId);
+        Filter filter = buildScopedFilter("doc_id", normalizedDocId, effectiveTenantId, scopeMetadata);
         try {
             store.removeAll(filter);
-            log.info("RAG Ingestion: 成功依据 doc_id 级联清理知识库文档切片 [docId={}]", normalizedDocId);
+            log.info("RAG Ingestion: 成功依据 doc_id 级联清理知识库文档切片 [docId={}, tenantId={}]",
+                    normalizedDocId, effectiveTenantId);
         } catch (UnsupportedOperationException e) {
             log.warn("目标向量库 [{}] 不支持 removeAll(Filter) 级联物理删除，尝试适配降级清理: {}",
                     store.getClass().getSimpleName(), e.getMessage());
-            cleanStoreIfUnsupported(store, normalizedDocId);
+            cleanStoreIfUnsupported(store, normalizedDocId, effectiveTenantId, scopeMetadata);
         }
-        syncRemoveBm25(normalizedDocId);
+        syncRemoveBm25(normalizedDocId, effectiveTenantId, scopeMetadata);
     }
 
-    private void cleanStoreIfUnsupported(EmbeddingStore<TextSegment> store, String docId) {
+    private void cleanStoreIfUnsupported(EmbeddingStore<TextSegment> store,
+                                         String docId,
+                                         String tenantId,
+                                         Map<String, Object> scopeMetadata) {
         if (store == null) {
             return;
         }
@@ -486,7 +568,8 @@ public class RagIngestionTemplate {
                                 try {
                                     @SuppressWarnings("unchecked")
                                     java.util.Map<String, String> data = (java.util.Map<String, String>) hgetAllMethod.invoke(jedis, key);
-                                    if (data != null && docId.equals(data.get("doc_id"))) {
+                                    if (data != null && docId.equals(data.get("doc_id"))
+                                            && matchesTenantAndScope(data, tenantId, scopeMetadata)) {
                                         match = true;
                                     }
                                 } catch (Exception ignored) {
@@ -513,7 +596,7 @@ public class RagIngestionTemplate {
      * @param docId 文档唯一业务标识 (不能为空)
      */
     public void deleteDocument(String docId) {
-        deleteDocument(resolveStore(null), docId);
+        deleteDocument(resolveStore(null), docId, null, null);
     }
 
     // ==================== 核心执行流水线 ====================
@@ -531,21 +614,23 @@ public class RagIngestionTemplate {
         String docName = StringUtils.hasText(opts.getDocName())
                 ? opts.getDocName().trim()
                 : (StringUtils.hasText(defaultDocName) ? defaultDocName.trim() : "document.txt");
-        String tenantId = StringUtils.hasText(opts.getTenantId()) ? opts.getTenantId().trim() : TenantContextHolder.getTenantId();
+        String tenantId = resolveEffectiveTenantId(opts.getTenantId());
+        Map<String, Object> scopeMetadata = opts.getScopeMetadata();
         DeduplicationPolicy policy = opts.getPolicy() != null ? opts.getPolicy() : DeduplicationPolicy.OVERWRITE;
         EmbeddingStore<TextSegment> store = resolveStore(opts);
 
-        // 1. 幂等去重生命周期治理
+        // 1. 幂等去重生命周期治理（严格携带 tenant_id 与显式 scopeMetadata 进行隔离检索/覆盖）
         if (policy == DeduplicationPolicy.SKIP) {
-            boolean alreadyExists = checkDocumentHashExists(store, docHash);
+            boolean alreadyExists = checkDocumentHashExists(store, docHash, tenantId, scopeMetadata);
             if (alreadyExists) {
                 Duration duration = Duration.ofNanos(System.nanoTime() - startNano);
-                log.info("RAG Ingestion: 文档内容 SHA-256 哈希匹配，触发 SKIP 幂等策略跳过解析与切片 [docId={}, hash={}]", docId, docHash);
+                log.info("RAG Ingestion: 文档内容 SHA-256 哈希匹配，触发 SKIP 幂等策略跳过解析与切片 [docId={}, tenantId={}, hash={}]",
+                        docId, tenantId, docHash);
                 return IngestResult.skipped(docId, docName, docHash, tenantId, duration);
             }
         } else if (policy == DeduplicationPolicy.OVERWRITE) {
-            // 覆盖写入：写入前执行级联清理
-            deleteDocument(store, docId);
+            // 覆盖写入：写入前按租户+作用域执行级联清理
+            deleteDocument(store, docId, tenantId, scopeMetadata);
         }
 
         // 2. 格式嗅探与异构文档解析
@@ -576,11 +661,18 @@ public class RagIngestionTemplate {
             baseMetadata.put("user_id", userId);
         }
 
-        // 合并用户自定义业务元数据
+        // 合并用户自定义业务元数据与作用域隔离字段
         if (opts.getCustomMetadata() != null && !opts.getCustomMetadata().isEmpty()) {
             opts.getCustomMetadata().forEach((k, v) -> {
                 if (v != null) {
                     putSafeMetadata(baseMetadata, k, v);
+                }
+            });
+        }
+        if (scopeMetadata != null && !scopeMetadata.isEmpty()) {
+            scopeMetadata.forEach((k, v) -> {
+                if (StringUtils.hasText(k) && v != null) {
+                    putSafeMetadata(baseMetadata, k.trim(), v);
                 }
             });
         }
@@ -633,7 +725,10 @@ public class RagIngestionTemplate {
         return IngestResult.success(docId, docName, docHash, tenantId, segments.size(), segmentIds, duration, Map.of());
     }
 
-    private boolean checkDocumentHashExists(EmbeddingStore<TextSegment> store, String docHash) {
+    private boolean checkDocumentHashExists(EmbeddingStore<TextSegment> store,
+                                            String docHash,
+                                            String tenantId,
+                                            Map<String, Object> scopeMetadata) {
         if (store == null || !StringUtils.hasText(docHash)) {
             return false;
         }
@@ -651,7 +746,8 @@ public class RagIngestionTemplate {
                 probe = new Embedding(new float[dim]);
             }
 
-            Filter filter = MetadataFilterBuilder.metadataKey("doc_hash").isEqualTo(docHash.trim());
+            String normalizedHash = docHash.trim();
+            Filter filter = buildScopedFilter("doc_hash", normalizedHash, tenantId, scopeMetadata);
             EmbeddingSearchRequest request = EmbeddingSearchRequest.builder()
                     .queryEmbedding(probe)
                     .filter(filter)
@@ -663,7 +759,8 @@ public class RagIngestionTemplate {
                 TextSegment matched = searchResult.matches().get(0).embedded();
                 if (matched != null && matched.metadata() != null) {
                     String existingHash = matched.metadata().getString("doc_hash");
-                    return docHash.trim().equals(existingHash);
+                    return normalizedHash.equals(existingHash)
+                            && matchesTenantAndScopeMetadata(matched.metadata(), tenantId, scopeMetadata);
                 }
             }
         } catch (Exception e) {
@@ -788,15 +885,158 @@ public class RagIngestionTemplate {
         return bm25Retriever;
     }
 
+    public long getMaxDocumentBytes() {
+        return maxDocumentBytes;
+    }
+
+    public void setMaxDocumentBytes(long maxDocumentBytes) {
+        if (maxDocumentBytes <= 0) {
+            throw new IllegalArgumentException("maxDocumentBytes 必须大于 0");
+        }
+        this.maxDocumentBytes = maxDocumentBytes;
+    }
+
+    private long resolveMaxDocumentBytes(IngestOptions options) {
+        if (options != null && options.getMaxDocumentBytes() != null && options.getMaxDocumentBytes() > 0) {
+            return options.getMaxDocumentBytes();
+        }
+        return this.maxDocumentBytes > 0
+                ? this.maxDocumentBytes
+                : AtengAiRagProperties.IngestionProperties.DEFAULT_MAX_DOCUMENT_BYTES;
+    }
+
+    private static byte[] readBoundedBytes(InputStream in, long maxBytes, String docName) throws IOException {
+        ByteArrayOutputStream buffer = new ByteArrayOutputStream(8192);
+        byte[] chunk = new byte[8192];
+        long total = 0L;
+        int n;
+        while ((n = in.read(chunk)) != -1) {
+            total += n;
+            if (total > maxBytes) {
+                throw documentTooLargeException(docName, total, maxBytes);
+            }
+            buffer.write(chunk, 0, n);
+        }
+        return buffer.toByteArray();
+    }
+
+    private static AiException documentTooLargeException(String docName, long actualBytes, long maxBytes) {
+        String safeName = StringUtils.hasText(docName) ? docName.trim() : "<unknown>";
+        return new AiException(
+                AiResultCode.AI_DOCUMENT_TOO_LARGE,
+                String.format("摄取文档 [%s] 体积超出最大允许限制（当前至少 %d 字节 > 上限 %d 字节）",
+                        safeName, actualBytes, maxBytes)
+        );
+    }
+
+    private static String resolveEffectiveTenantId(String explicitTenantId) {
+        if (StringUtils.hasText(explicitTenantId)) {
+            return explicitTenantId.trim();
+        }
+        if (!TenantContextHolder.isIgnoreTenant() && StringUtils.hasText(TenantContextHolder.getTenantId())) {
+            return TenantContextHolder.getTenantId().trim();
+        }
+        return null;
+    }
+
+    private static Filter buildScopedFilter(String primaryKey,
+                                            String primaryValue,
+                                            String tenantId,
+                                            Map<String, Object> scopeMetadata) {
+        Filter combined = MetadataFilterBuilder.metadataKey(primaryKey).isEqualTo(primaryValue);
+        if (StringUtils.hasText(tenantId)) {
+            combined = combined.and(MetadataFilterBuilder.metadataKey("tenant_id").isEqualTo(tenantId.trim()));
+        }
+        if (scopeMetadata != null && !scopeMetadata.isEmpty()) {
+            for (Map.Entry<String, Object> entry : scopeMetadata.entrySet()) {
+                if (StringUtils.hasText(entry.getKey()) && entry.getValue() != null) {
+                    combined = combined.and(buildEqualityFilter(entry.getKey().trim(), entry.getValue()));
+                }
+            }
+        }
+        return combined;
+    }
+
+    private static Filter buildEqualityFilter(String key, Object value) {
+        MetadataFilterBuilder builder = MetadataFilterBuilder.metadataKey(key);
+        if (value instanceof Integer i) {
+            return builder.isEqualTo(i);
+        } else if (value instanceof Long l) {
+            return builder.isEqualTo(l);
+        } else if (value instanceof Float f) {
+            return builder.isEqualTo(f);
+        } else if (value instanceof Double d) {
+            return builder.isEqualTo(d);
+        } else if (value instanceof UUID u) {
+            return builder.isEqualTo(u);
+        }
+        return builder.isEqualTo(String.valueOf(value));
+    }
+
+    private static boolean matchesTenantAndScopeMetadata(Metadata metadata,
+                                                         String tenantId,
+                                                         Map<String, Object> scopeMetadata) {
+        if (metadata == null) {
+            return !StringUtils.hasText(tenantId) && (scopeMetadata == null || scopeMetadata.isEmpty());
+        }
+        if (StringUtils.hasText(tenantId) && !tenantId.trim().equals(metadata.getString("tenant_id"))) {
+            return false;
+        }
+        if (scopeMetadata != null && !scopeMetadata.isEmpty()) {
+            Map<String, Object> map = metadata.toMap();
+            for (Map.Entry<String, Object> entry : scopeMetadata.entrySet()) {
+                if (StringUtils.hasText(entry.getKey()) && entry.getValue() != null) {
+                    Object actual = map.get(entry.getKey().trim());
+                    if (actual == null || !String.valueOf(entry.getValue()).equals(String.valueOf(actual))) {
+                        return false;
+                    }
+                }
+            }
+        }
+        return true;
+    }
+
+    private static boolean matchesTenantAndScope(Map<String, String> metadataMap,
+                                                 String tenantId,
+                                                 Map<String, Object> scopeMetadata) {
+        if (metadataMap == null) {
+            return !StringUtils.hasText(tenantId) && (scopeMetadata == null || scopeMetadata.isEmpty());
+        }
+        if (StringUtils.hasText(tenantId) && !tenantId.trim().equals(metadataMap.get("tenant_id"))) {
+            return false;
+        }
+        if (scopeMetadata != null && !scopeMetadata.isEmpty()) {
+            for (Map.Entry<String, Object> entry : scopeMetadata.entrySet()) {
+                if (StringUtils.hasText(entry.getKey()) && entry.getValue() != null) {
+                    String actual = metadataMap.get(entry.getKey().trim());
+                    if (actual == null || !String.valueOf(entry.getValue()).equals(actual)) {
+                        return false;
+                    }
+                }
+            }
+        }
+        return true;
+    }
+
     private void syncAddBm25(List<TextSegment> segments) {
         if (this.bm25Retriever != null && segments != null && !segments.isEmpty()) {
             this.bm25Retriever.addSegments(segments);
         }
     }
 
-    private void syncRemoveBm25(String docId) {
-        if (this.bm25Retriever != null && StringUtils.hasText(docId)) {
-            this.bm25Retriever.removeByDocId(docId);
+    private void syncRemoveBm25(String docId, String tenantId, Map<String, Object> scopeMetadata) {
+        if (this.bm25Retriever == null || !StringUtils.hasText(docId)) {
+            return;
         }
+        String normalizedDocId = docId.trim();
+        boolean hasTenant = StringUtils.hasText(tenantId);
+        boolean hasScope = scopeMetadata != null && !scopeMetadata.isEmpty();
+        if (!hasTenant && !hasScope) {
+            this.bm25Retriever.removeByDocId(normalizedDocId);
+            return;
+        }
+        this.bm25Retriever.clearByFilter(meta -> meta != null
+                && normalizedDocId.equals(meta.getString("doc_id"))
+                && matchesTenantAndScopeMetadata(meta, tenantId, scopeMetadata));
     }
 }

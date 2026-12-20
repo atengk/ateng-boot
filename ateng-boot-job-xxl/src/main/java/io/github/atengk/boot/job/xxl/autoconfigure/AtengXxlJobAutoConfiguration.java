@@ -36,6 +36,7 @@ import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Conditional;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.scheduling.TaskScheduler;
 import org.springframework.util.StringUtils;
@@ -55,7 +56,7 @@ import java.util.concurrent.Executor;
  */
 @AutoConfiguration(after = AtengAsyncAutoConfiguration.class)
 @ConditionalOnClass(XxlJobSpringExecutor.class)
-@ConditionalOnProperty(prefix = "ateng.boot.job.xxl", name = "enabled", havingValue = "true", matchIfMissing = true)
+@Conditional(XxlJobConfiguredCondition.class)
 @EnableConfigurationProperties(XxlJobProperties.class)
 public class AtengXxlJobAutoConfiguration {
 
@@ -70,7 +71,7 @@ public class AtengXxlJobAutoConfiguration {
      */
     @Bean
     @ConditionalOnMissingBean(XxlJobSpringExecutor.class)
-    @ConditionalOnProperty(prefix = "ateng.boot.job.xxl", name = "admin-addresses")
+    @Conditional(XxlJobAdminConfiguredCondition.class)
     public XxlJobSpringExecutor xxlJobExecutor(
             XxlJobProperties properties,
             ObjectProvider<TaskScheduler> taskSchedulerProvider) {
@@ -108,6 +109,7 @@ public class AtengXxlJobAutoConfiguration {
         executor.setPort(properties.getPort());
         executor.setLogPath(properties.getLogPath());
         executor.setLogRetentionDays(properties.getLogRetentionDays());
+        executor.setGlueEnabled(properties.isGlueEnabled());
 
         if (properties.getTimeout() != null) {
             executor.setTimeout((int) properties.getTimeout().toSeconds());
@@ -139,6 +141,7 @@ public class AtengXxlJobAutoConfiguration {
      */
     @Bean
     @ConditionalOnClass(name = "ch.qos.logback.classic.LoggerContext")
+    @Conditional(XxlJobAdminConfiguredCondition.class)
     @ConditionalOnMissingBean
     @ConditionalOnProperty(prefix = "ateng.boot.job.xxl", name = "log-mirror-enabled", havingValue = "true", matchIfMissing = true)
     public XxlJobLogbackAppenderRegistrar xxlJobLogbackAppenderRegistrar() {
@@ -222,8 +225,8 @@ public class AtengXxlJobAutoConfiguration {
     @Bean
     @ConditionalOnClass(MeterRegistry.class)
     @ConditionalOnMissingBean
-    public XxlJobMetricsBinder xxlJobMetricsBinder() {
-        return new XxlJobMetricsBinder();
+    public XxlJobMetricsBinder xxlJobMetricsBinder(XxlJobProperties properties) {
+        return new XxlJobMetricsBinder(properties);
     }
 
     /**
@@ -246,6 +249,7 @@ public class AtengXxlJobAutoConfiguration {
      */
     @Bean
     @ConditionalOnClass(HealthIndicator.class)
+    @Conditional(XxlJobAdminConfiguredCondition.class)
     @ConditionalOnMissingBean(name = "xxlJobHealthIndicator")
     public XxlJobHealthIndicator xxlJobHealthIndicator(
             XxlJobProperties properties,
@@ -275,7 +279,9 @@ public class AtengXxlJobAutoConfiguration {
      */
     @Bean
     @ConditionalOnClass(Endpoint.class)
+    @Conditional(XxlJobAdminConfiguredCondition.class)
     @ConditionalOnMissingBean
+    @ConditionalOnProperty(prefix = "ateng.boot.job.xxl", name = "endpoint-enabled", havingValue = "true", matchIfMissing = true)
     public XxlJobEndpoint xxlJobEndpoint(
             XxlJobProperties properties,
             ObjectProvider<JobRuntimeGovernor> governorProvider) {

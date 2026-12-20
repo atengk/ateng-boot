@@ -21,7 +21,7 @@
 - **默认/CI 模式**：本工程坚守纯原生零重型外部依赖原则，无需安装任何外部中间件（零 Redis/DB/MQ 依赖），开箱即用，默认模式与 CI 流水线均 100% 全真自洽运行；
 - **Local 真实环境调优模式**：复制 `src/main/resources/application-local.example.yml` 为 `application-local.yml` 并按需调整（该文件已被 Git 忽略，CI 零风险），启动自动探测生效：
   - 支持在本地开启 **JDK 21+ 虚拟线程模式**（`spring.threads.virtual.enabled: true`）；
-  - 支持开启 **磁盘双文件异步切片落盘日志**（`ateng.boot.core.logging.file.enabled: true`）；
+  - 支持开启 **磁盘双文件滚动切片落盘日志**（`ateng.boot.core.logging.file.enabled: true`）；
   - 支持配置 **多网卡环境首选物理网段**（`ateng.boot.core.net.preferred-networks`）。
 
 ---
@@ -47,6 +47,7 @@
 | **PBKDF2 口令慢哈希与平滑升级校验** | `CoreSecurityController` | `POST /sample/core/security/password` | `curl -X POST "http://localhost:8080/sample/core/security/password" -H "Content-Type: application/json" -d '{"username":"alice.chen","rawPassword":"Ateng#Login2026!","legacyIterations":100000}'` |
 | **RSA-OAEP / PSS 与国密 SM2 非对称闭环** | `CoreSecurityController` | `POST /sample/core/security/asymmetric-crypto` | `curl -X POST "http://localhost:8080/sample/core/security/asymmetric-crypto" -H "Content-Type: application/json" -d '{"plaintext":"aesSessionKey=k-20261127-prod","signPayload":"POST\\n/api/settlement\\n1794052800000\\nnonce-9001","sm2UserId":"MERCHANT_APP_01"}'` |
 | **HKDF 密钥派生、HMAC-SHA512、流式摘要与 Packed AEAD** | `CoreSecurityController` | `POST /sample/core/security/kdf-and-stream` | `curl -X POST "http://localhost:8080/sample/core/security/kdf-and-stream" -H "Content-Type: application/json" -d '{"masterSecret":"ateng-tenant-master-key-2026","salt":"ateng-salt-v1","info":"tenant=t001:payload-enc","payload":"OrderNo=ORD20261127001&Amount=188.00","aad":"tenant=t001;scene=settlement"}'` |
+| **RFC 4648 Base32 编解码与容错校验** | `CoreSecurityController` | `POST /sample/core/security/base32` | `curl -X POST "http://localhost:8080/sample/core/security/base32" -H "Content-Type: application/json" -d '{"secretText":"12345678901234567890","formattedBase32":"gezd-gnbv gy3t-qojq gezd-gnbv gy3t-qojq"}'` |
 | **多维上下文与扩展快照跨线程透传** | `CoreAsyncAndContextController` | `POST /sample/core/async/propagate` | `curl -X POST "http://localhost:8080/sample/core/async/propagate" -H "Content-Type: application/json" -d '{"userId":"user-prod-8888","tenantId":"tenant-finance-001","customContextData":"CUSTOM-METRIC-TRACE-PAYLOAD"}'` |
 | **多业务受管线程池舱壁隔离协同** | `CoreAsyncAndContextController` | `POST /sample/core/async/export-report` | `curl -X POST "http://localhost:8080/sample/core/async/export-report" -H "Content-Type: application/json" -d '{"reportName":"Q4-Financial-Analysis.xlsx","format":"EXCEL"}'` |
 | **线程池监控探测与在线动态调优** | `CoreAsyncAndContextController` | `POST /sample/core/async/pool-governance` | `curl -X POST "http://localhost:8080/sample/core/async/pool-governance" -H "Content-Type: application/json" -d '{"poolName":"export","newCorePoolSize":6,"newMaxPoolSize":12}'` |
@@ -60,12 +61,15 @@
 | **大批量切片流转与有界租户配额缓存** | `CoreDataAndTreeController` | `POST /sample/core/data/batch-and-cache` | `curl -X POST "http://localhost:8080/sample/core/data/batch-and-cache" -H "Content-Type: application/json" -d '{"orderCodes":["ORD-001","ORD-002","ORD-003","ORD-004","ORD-005","ORD-006","ORD-007"],"sliceSize":3,"tenantId":"tenant-vip-001","tenantName":"VIP电商租户","quotaLimit":1000}'` |
 | **安全受限 SpEL 沙箱与高频算法原语** | `CoreDataAndTreeController` | `POST /sample/core/data/spel-and-primitives` | `curl -X POST "http://localhost:8080/sample/core/data/spel-and-primitives" -H "Content-Type: application/json" -d '{"expression":"#user.name + \"-\" + #user.status","simulateMaliciousSpel":true,"user":{"id":10086,"name":"诸葛孔明","status":1},"patchUser":{"name":"诸葛亮"},"rawString":"order_delivery_address","rawNumberStr":"1234567890123","baseDate":"2026-11-06"}'` |
 | **二进制 JSON 泛型/集合反序列化与合并** | `CoreDataAndTreeController` | `POST /sample/core/data/json-and-bean` | `curl -X POST "http://localhost:8080/sample/core/data/json-and-bean" -H "Content-Type: application/json" -d '{"users":[{"id":1001,"name":"张大伟","phone":"13812345678"}],"metadata":{"env":"prod","source":"sample"},"patchUser":{"name":"张伟"}}'` |
+| **零依赖防注入分通道模板渲染** | `CoreDataAndTreeController` | `POST /sample/core/data/template-render` | `curl -X POST "http://localhost:8080/sample/core/data/template-render" -H "Content-Type: application/json" -d '{"template":"<p>您好 ${userName}，订单 ${orderNo}</p>","variables":{"userName":"<b>张三</b>","orderNo":"ORD-20261209-01"},"channelMode":"HTML"}'` |
 | **系统环境基线防卫与网络探测** | `CoreSystemAndAuditController` | `GET /sample/core/system/baseline-and-net` | `curl "http://localhost:8080/sample/core/system/baseline-and-net?clientIp=192.168.1.188:8443&cidrPattern=192.168.1.0/24"` |
 | **慢方法告警与受管安全文件治理** | `CoreSystemAndAuditController` | `POST /sample/core/system/slow-alert-and-file` | `curl -X POST "http://localhost:8080/sample/core/system/slow-alert-and-file" -H "Content-Type: application/json" -d '{"taskId":"bench-task-999","secretToken":"secretToken-ABC-123456","filename":"../../malicious/path/export-audit.txt","content":"Ateng-Boot 2026 Core Baseline Audit File Content","maxReadBytes":512}'` |
 | **结构化操作/SQL 审计与异常诊断** | `CoreSystemAndAuditController` | `POST /sample/core/system/audit-and-diagnose` | `curl -X POST "http://localhost:8080/sample/core/system/audit-and-diagnose" -H "Content-Type: application/json" -d '{"module":"系统基线管理","operateType":"INSERT","description":"新增系统参数配置","sql":"SELECT id, config_key, config_value FROM sys_config WHERE id = 1","errorMessage":"底层数据库连接池耗尽拒绝连接"}'` |
 | **操作审计动作枚举字典选项下发** | `CoreSystemAndAuditController` | `GET /sample/core/system/audit-operate-types` | `curl "http://localhost:8080/sample/core/system/audit-operate-types"` |
 | **慢调用事件消费与慢 Bean 启动诊断** | `CoreSystemAndAuditController` | `POST /sample/core/system/slow-alert` | `curl -X POST "http://localhost:8080/sample/core/system/slow-alert" -H "Content-Type: application/json" -d '{"taskId":"slow-diag-001","secretToken":"secretToken-Demo-950"}'` |
 | **轻量级零依赖 User-Agent 解析与净化** | `CoreSystemAndAuditController` | `GET /sample/core/system/user-agent` | `curl "http://localhost:8080/sample/core/system/user-agent" -H "User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/126.0.0.0 Safari/537.36"` |
+| **框架与运行库真实版本号探测** | `CoreSystemAndAuditController` | `GET /sample/core/system/framework-version` | `curl "http://localhost:8080/sample/core/system/framework-version"` |
+| **出站 SSRF 内网与保留地址段判定** | `CoreSystemAndAuditController` | `GET /sample/core/system/ssrf-address-check` | `curl "http://localhost:8080/sample/core/system/ssrf-address-check?address=169.254.169.254"` |
 
 ---
 

@@ -41,6 +41,16 @@ public class JobExecutionRecord {
     private String traceId;
 
     /**
+     * 实际执行该任务的调度实例节点标识
+     */
+    private String nodeId;
+
+    /**
+     * 本次执行关联的租户标识（未启用租户或 IGNORE 模态时为 null）
+     */
+    private String tenantId;
+
+    /**
      * 触发类型
      */
     private TriggerType triggerType;

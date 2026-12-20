@@ -120,6 +120,12 @@ class AtengXxlJobSpringExecutorRegistrationTest {
         }
     }
 
+    @Test
+    @DisplayName("反射契约护栏：确保适配 xxl-job-core 3.5.0 的全部私有字段与方法反射绑定均解析非空")
+    void testXxlJobCoreReflectionBindingsContract() {
+        assertThat(AtengXxlJobSpringExecutor.getMissingReflectionBindings()).isEmpty();
+    }
+
     @Configuration(proxyBeanMethods = false)
     @EnableAspectJAutoProxy
     static class TestConfig {

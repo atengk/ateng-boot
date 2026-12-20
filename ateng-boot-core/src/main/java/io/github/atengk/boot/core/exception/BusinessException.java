@@ -4,6 +4,8 @@ import io.github.atengk.boot.core.code.CommonResultCode;
 import io.github.atengk.boot.core.code.IResultCode;
 import lombok.Getter;
 
+import java.util.Arrays;
+
 /**
  * 业务受控运行时异常体系
  *
@@ -38,6 +40,21 @@ public class BusinessException extends RuntimeException {
      * 可选跨进程链路追踪标识（用于 RPC/Feign 反序列化远端异常时透传原始 traceId）
      */
     private String traceId;
+
+    /**
+     * 可选国际化消息键（默认在基于 IResultCode 且未自定义文案时推导为 {@link IResultCode#getMessageKey()}）
+     */
+    private String messageKey;
+
+    /**
+     * 可选国际化消息格式化参数
+     */
+    private Object[] args;
+
+    /**
+     * 是否由调用方显式传入自定义覆写文案（true 表示显式自定义拼接文案，false 表示基于 IResultCode 默认文案）
+     */
+    private final boolean customMessage;
 
     /**
      * 基于预置状态码契约构造（默认无堆栈轻量模式）
@@ -91,8 +108,34 @@ public class BusinessException extends RuntimeException {
         this(resultCode != null ? resultCode.getCode() : CommonResultCode.INTERNAL_SERVER_ERROR.getCode(),
                 resolveMessage(resultCode, msg),
                 resultCode,
+                msg != null,
                 cause,
                 writableStackTrace);
+    }
+
+    /**
+     * 基于状态码契约、自定义提示信息、根因异常、可写堆栈开关与国际化消息键全量构造
+     *
+     * @param resultCode         状态码对象
+     * @param msg                自定义提示信息（null 时回退使用状态码默认文案）
+     * @param cause              原始异常
+     * @param writableStackTrace 是否写入并保留调用栈轨迹
+     * @param messageKey         国际化消息键（空白串归一化为 null）
+     * @param args               国际化消息格式化参数
+     */
+    public BusinessException(IResultCode resultCode,
+                             String msg,
+                             Throwable cause,
+                             boolean writableStackTrace,
+                             String messageKey,
+                             Object... args) {
+        this(resultCode != null ? resultCode.getCode() : CommonResultCode.INTERNAL_SERVER_ERROR.getCode(),
+                resolveMessage(resultCode, msg),
+                resultCode,
+                msg != null,
+                cause,
+                writableStackTrace);
+        withMessageKey(messageKey, args);
     }
 
     /**
@@ -125,7 +168,7 @@ public class BusinessException extends RuntimeException {
      * @param writableStackTrace 是否写入并保留调用栈轨迹
      */
     public BusinessException(Integer code, String msg, Throwable cause, boolean writableStackTrace) {
-        this(code, msg, null, cause, writableStackTrace);
+        this(code, msg, null, msg != null, cause, writableStackTrace);
     }
 
     /**
@@ -147,11 +190,18 @@ public class BusinessException extends RuntimeException {
         this(CommonResultCode.INTERNAL_SERVER_ERROR, msg, cause);
     }
 
-    private BusinessException(Integer code, String msg, IResultCode resultCode, Throwable cause, boolean writableStackTrace) {
+    private BusinessException(Integer code,
+                              String msg,
+                              IResultCode resultCode,
+                              boolean customMessage,
+                              Throwable cause,
+                              boolean writableStackTrace) {
         super(msg, cause, true, writableStackTrace);
         this.code = code;
         this.msg = msg;
         this.resultCode = resultCode;
+        this.customMessage = customMessage;
+        this.messageKey = (!customMessage && resultCode != null) ? normalizeText(resultCode.getMessageKey()) : null;
         this.writableStackTrace = writableStackTrace;
         if (writableStackTrace) {
             super.fillInStackTrace();
@@ -167,6 +217,23 @@ public class BusinessException extends RuntimeException {
         return resultCode != null ? resultCode.getMsg() : CommonResultCode.INTERNAL_SERVER_ERROR.getMsg();
     }
 
+    private static String normalizeText(String text) {
+        return (text != null && !text.isBlank()) ? text.trim() : null;
+    }
+
+    private static Object[] copyArgs(Object[] args) {
+        return (args != null && args.length > 0) ? Arrays.copyOf(args, args.length) : null;
+    }
+
+    /**
+     * 获取国际化消息格式化参数副本（防御性拷贝，避免外部篡改内部状态）
+     *
+     * @return 参数数组副本；未设置参数时返回 null
+     */
+    public Object[] getArgs() {
+        return copyArgs(this.args);
+    }
+
     /**
      * 链式绑定可选的跨进程链路追踪标识（空白字符串归一化为 null）
      *
@@ -174,7 +241,31 @@ public class BusinessException extends RuntimeException {
      * @return 当前异常实例
      */
     public BusinessException withTraceId(String traceId) {
-        this.traceId = (traceId != null && !traceId.isBlank()) ? traceId.trim() : null;
+        this.traceId = normalizeText(traceId);
+        return this;
+    }
+
+    /**
+     * 链式绑定可选的国际化消息键与格式化参数（空白消息键归一化为 null，参数执行防御性拷贝）
+     *
+     * @param messageKey 国际化消息键
+     * @param args       国际化消息格式化参数
+     * @return 当前异常实例
+     */
+    public BusinessException withMessageKey(String messageKey, Object... args) {
+        this.messageKey = normalizeText(messageKey);
+        this.args = copyArgs(args);
+        return this;
+    }
+
+    /**
+     * 链式绑定可选的国际化消息格式化参数（执行防御性拷贝，保留既有 messageKey）
+     *
+     * @param args 国际化消息格式化参数
+     * @return 当前异常实例
+     */
+    public BusinessException withArgs(Object... args) {
+        this.args = copyArgs(args);
         return this;
     }
 

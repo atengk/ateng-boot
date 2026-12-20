@@ -124,6 +124,56 @@ flowchart TD
    - `InMemoryRealtimeOfflineMessageProvider` 彻底移除全部 `synchronized` 关键字，改为每用户独立 `UserMailbox` + `ReentrantLock` 保护与 `retired` 状态重试闭环，严格在 `finally` 中判定 `isHeldByCurrentThread()` 后解锁，契合 JDK 21+ 虚拟线程防 Carrier Pinning 契约；
    - 新增配置开关 `ateng.boot.realtime.offline.auto-push-on-connect`（默认 `false`），在 `AtengWebSocketHandler#afterConnectionEstablished` 注册成功后针对实名认证用户自动拉取并按序补发离线消息；若下发中途异常，立即将失败项及后续未投递项按序回存以保障零丢消息。
 
+### 8. 多账号鉴权隔离、对称身份归一化与跨域防呆演进（#1199 专题）
+1. **单实例单域 `loginType` 隔离与动态 `StpLogic` 解析**：
+   - `ateng.boot.realtime.auth.login-type` 未配置或为 `"login"` 时严格回退默认 `StpUtil`，不隐式继承 `ateng.boot.satoken.primary-login-type`，保障存量单体系应用 100% 向后兼容与 `SessionKey` 三维坐标纯净；
+   - 配置自定义 `login-type` 时，每次握手鉴权按 `RealtimeStpLogicResolver`（可选 SPI）> Spring 容器 `StpLogic` Bean > `SaManager.getStpLogic(loginType, false)` > `LoginHelper.getStpLogic(loginType)`（仅当类路径存在 `ateng-boot-satoken`）顺序动态解析目标 `StpLogic`；仅引入纯 `sa-token-core` 且目标 `loginType` 未注册时直接拒绝握手并打印 `WARN` 日志，严禁私自实例化污染 `SaManager`。
+2. **统一三阶令牌提取（`RealtimeTokenExtractor`）与 `StpLogic.getTokenName()` 自动感知**：
+   - 将原分散在 `AtengHandshakeInterceptor` 与 `AtengSseController` 的 Query -> Header -> Cookie 凭据提取收敛至 `RealtimeTokenExtractor`，新增可选配置 `ateng.boot.realtime.auth.token-name` 作为三阶最高优先级统一令牌名（Cookie 阶段替换默认 `"satoken"` 兜底，Query `tokenQueryParamNames` 与 Header `headerName` 保留为安全次级回退，Header 兼容裸值与 `tokenPrefix`）；
+   - 未显式配置 `auth.token-name` 且引入 Sa-Token 时，自动探测目标 `StpLogic.getTokenName()` 并纳入三阶优先提取候选，既消除自定义 `tokenName` 体系的重复配置，又修复默认 `Header: satoken` 握手盲区。
+3. **对称复合 `loginId` 归一化（`RealtimeUserIdResolver` / `RealtimeUserIdentity`）与租户作用域强退**：
+   - 引入 `@FunctionalInterface` SPI `RealtimeUserIdResolver`（单抽象方法 `resolveUserId(loginType, loginId)` + `default resolveTenantId` + `default resolve(loginType, loginId, loginUser)` 返回不可变 `RealtimeUserIdentity(userId, tenantId)`），使 `SaTokenRealtimeAuthProvider` 握手与 `RealtimeSaTokenListener` 下线事件共享同一归一化规则，并在配置自定义 Bean 时以业务映射为绝对优先；
+   - 默认实现 `DefaultRealtimeUserIdResolver` 在无 `LoginUser` 回退场景下仅当首个 `_` 前缀可解析为合法 `Long` 时拆分为 `(userId, tenantId)`，避免无租户含下划线用户名（如 `user_abc`）在强退侧被误拆；
+   - `RealtimeSaTokenListener` 严格校验事件 `loginType` 匹配后再联动强退，保持按用户+租户维度切断全部长连接的轻量契约，并同步补齐 `RealtimeTemplate.kickoutUser(userId, tenantId, status)` 与集群 `KICKOUT` 信令 `tenantId` 过滤（`tenantId == null` 保持既有全租户踢人语义）。
+4. **WebSocket/SSE 跨域配置统一与高危通配符防呆**：
+   - 保持 `ateng.boot.realtime.cors.allowed-origins` 默认 `["*"]` 100% 向后兼容，新增 `allow-credentials`（默认 `false`），修复 `AtengWebSocketConfigurer` 空列表 `[]` 静默回退 `"*"` 缺陷；移除 `AtengSseController` 硬编码 `@CrossOrigin`，改由 `AtengSseConfiguration` 注册 `WebMvcConfigurer` 统一消费 `RealtimeProperties.CorsProperties`（精准作用于 `sse.path`）；
+   - 启动期校验：当 `allow-credentials=true` 且 `allowed-origins` 包含无边界全局通配符（`"*"`、`"http://*"`、`"https://*"`）时直接 Fail-Fast 抛出 `IllegalStateException`，对受限子域模式（如 `"https://*.example.com"`）合法放行；当 `allow-credentials=false` 且包含无边界 `"*"` 时打印生产安全提醒 `WARN` 日志。
+
+### 9. 单向 SSE 心跳保活豁免与非匿名鉴权防越权巩固（#1202 专题）
+1. **`GhostConnectionDetector` 双通道差异化探测**：
+   - `idleTimeout`（默认 `60s`）仅作用于需要客户端上行应答的双工 `ChannelType.WEBSOCKET`；
+   - `ChannelType.SSE` 为纯服务端单向下行流，豁免 `idleTimeout` 强杀（最大生命周期由 `ateng.boot.realtime.sse.default-timeout` 默认 `30m` 托管），且不因 `:keepalive` 注释保活刷新 `RealtimeSession.getLastActiveTime()`，保障单用户连接配额 FIFO 淘汰排序真实反映业务活跃度，并避免 `heartbeat.interval >= heartbeat.idleTimeout` 时误杀 SSE；
+   - 当 `SseStreamHelper.sendComment(emitter, "keepalive")` 返回 `false`（客户端断连或传输写失败）时，立即调用 `sessionManager.removeAndClose(sessionKey, RealtimeCloseStatus.IDLE_TIMEOUT)` 回收死链索引与发布下线事件，不被动等待 Servlet 异步回调。
+2. **`AtengSseController` 非匿名鉴权权威性与防参数篡改边界**：
+   - 只要容器存在 `RealtimeAuthHandshakeProvider` 且请求携带 Token（无论 `allowAnonymous` 取何值），强制执行 `authProvider.authenticate(token)`：无效令牌返回 `401 Unauthorized`；有效令牌下若 URL 传入与 `RealtimeAuthPayload` 冲突的 `?userId=` 或 `?tenantId=`，直接 Fail-Fast 返回 `403 Forbidden`，严格以令牌载荷身份为准（`?deviceType=` 维持多端坐标覆盖语义）；
+   - `allowAnonymous = false` 且存在 `authProvider` 时，未携带 Token 一律返回 `401`（禁止通过 `?userId=` 或 `request.getAttribute("userId")` 绕过）；
+   - `allowAnonymous = false` 且无 `authProvider` 时，忽略客户端不可信 URL `?userId=` / `?tenantId=`，仅信任服务端内部注入的 `request.getAttribute("userId")` 与可选 `request.getAttribute("tenantId")`，缺失则返回 `401`；
+   - 仅当 `allowAnonymous = true` 且未携带 Token（或无 `authProvider`）时，保持向后兼容允许 `?userId=` / `?tenantId=` 或服务端 Attribute 兜底，缺省生成 `anon:<clientId>`。
+
+### 10. 复合握手鉴权、多端点策略隔离、群组订阅鉴权与高频推流合流演进（#1224 已实施落地）
+
+> 本节记录针对 Issue `#1224` 经设计收敛并完成全栈实现与验证的演进架构决策。
+
+1. **多 WS 端点隔离策略与有序复合握手鉴权链**：
+   - 在维持 `ateng.boot.realtime.websocket.path`（默认 `/ws/realtime`，逻辑 `endpointId="default"`）100% 向后兼容的基础上，在 `WebSocketProperties` 新增 `Map<String, WebSocketEndpointProperties> endpoints`（如管理端与免登录只读投屏端点隔离）；每个附加端点独立配置 `path`、`allowedAuthTypes`、`allowAnonymous`、`tokenName`、`tokenQueryParamNames`、`readOnly`、`maxConnectionsPerUser`（`null` 继承全局、`0` 不限制）及子协议/跨域覆盖，并在启动期对重复或空白路径执行 Fail-Fast（`IllegalStateException`）；SSE 维持单端点 `/sse/realtime`；
+   - 解除 `AtengRealtimeAutoConfiguration` 中 `saTokenRealtimeAuthProvider` 的 `@ConditionalOnMissingBean(RealtimeAuthHandshakeProvider.class)` 互斥限制，改为 `@ConditionalOnMissingBean(SaTokenRealtimeAuthProvider.class)`，使业务自定义 Provider（如只读投屏票据、短票据）与默认 Sa-Token Provider 共存；
+   - `RealtimeAuthHandshakeProvider` 保留 `authenticate(String token)` 为唯一抽象方法以维持 `@FunctionalInterface` 兼容，新增 `default int getOrder()` 与基于传输中立上下文 `RealtimeHandshakeContext`（WS 传 `ServerHttpRequest`，SSE 通过 `ServletServerHttpRequest` 适配）的 `supports(RealtimeHandshakeContext, token)`（兼容 `supports(ServerHttpRequest, token)`）；复合链按序执行匹配 Provider：返回 `null` 继续向下回落，显式安全拒绝抛出 `RealtimeAuthRejectedException` 立即阻断（`401`），而鉴权成功但 `authType` 未命中当前端点 `allowedAuthTypes` 白名单则直接阻断返回 `403`。
+2. **自洽一次性 WS 握手短票据原语（`RealtimeHandshakeTicketService`）**：
+   - 在 `ateng-boot-realtime` 内定义不强绑 `ateng-boot-satoken` 的 `RealtimeHandshakeTicketService` 与 `RealtimeHandshakeTicketStore` SPI（带 `rtkt_` 前缀实现 $O(1)$ 识别防穿透、默认 `30s` TTL、单机 `ReentrantLock` 有界 `10_000` 容量与集群 Redisson `GETDEL`/Lua 原子消费），并在存在 `ateng-boot-satoken` 时提供可选快捷签发助手与 `ChallengeTokenHelper` / `TempTokenHelper` 弱依赖协同；
+   - `RealtimeHandshakeTicket` 绑定 `userId`、`tenantId`、`originTenantId`、`loginType`、`deviceType`、`authType`、`scopes`/`roles`/`permissions` 及可选目标 `endpointId`（握手时强制核验端点归属防止跨端点重放）；底座不自动暴露公共 HTTP `/ws/ticket` 控制器，由业务系统在鉴权与限流后自主签发。
+3. **受控超管切租户同步、`originTenantId` 强退一致性与 `Sec-WebSocket-Protocol` 防泄露**：
+   - 新增 `RealtimeTenantResolver` SPI，默认对齐 `ateng-boot-satoken` 的 `SaTokenProperties.TenantProperties` 安全链（仅当平台超管、`allowSuperAdminSwitch=true`、`platformTenantIds` 命中且 `TenantHeaderSwitchValidator` 通过时，才采信网关/请求头 `X-Tenant-Id`；短票据直传已切好的 `tenantId`；默认不采信 URL `?tenantId=` 切租户，SSE 对未授权 `?tenantId` 冲突维持 `403` 防护）；
+   - 在维持 `RealtimeSession.tenantId` 为 `Long` 兼容性的前提下，新增 `originTenantId` 记录用户原始归属租户；`RealtimeTemplate.kickoutUserLocally` 改为同时匹配 `tenantId` 或 `originTenantId`，彻底消除超管切租户后原租户登出/被踢时的集群漏踢盲区；
+   - 新增 `SubprotocolProperties`（`echoMode`：`WHITELIST` / `NONE` / `LEGACY`，默认 `WHITELIST`、`allowedProtocols` 默认 `["bearer", "realtime.v1"]`），并将子协议响应头协商移至鉴权通过之后执行，绝不原样回显提取出的 `token` 字面量。
+4. **群组订阅鉴权 SPI、内置 `$subscribe` 协议与只读会话零 Servlet 权限治理**：
+   - `RealtimeMessage` 新增 `EVENT_SUBSCRIBE = "$subscribe"` 与 `EVENT_UNSUBSCRIBE = "$unsubscribe"`，受 `ateng.boot.realtime.group.client-subscribe-enabled`（默认 `false`）控制；客户端订阅/退订统一通过 `{event}:reply` 回发 `Result`；
+   - 新增 `RealtimeGroupAuthProvider` SPI（`canJoin` / `canLeave`），当开启客户端订阅但未注册自定义实现时默认执行 Fail-Closed（`canJoin=false` 拒绝加入、`canLeave=true`），而后端代码直接调用 `RealtimeTemplate.joinGroup` 维持可信编排直通；
+   - 将 `authType`、`readOnly`、`scopes`、`roles`、`permissions` 沉淀为 `RealtimeAuthPayload` 与 `RealtimeSession` 一等只读属性（提供 `hasScope` / `hasPermission` / `hasRole` / `isReadOnly` 零 Servlet 依赖辅助方法）；当会话处于 `readOnly` 状态时，`AtengWebSocketHandler` 恒定放行心跳 `ping`，阻断自定义 `@RealtimeAction` / `RealtimeMessageListener` 与二进制上行帧，`$subscribe`/`$unsubscribe` 受 `allowSubscribeOnReadOnly`（默认 `true`）与 `RealtimeGroupAuthProvider` 双重受控。
+5. **高频推流预序列化、有界时间窗合流与慢客户端 `DROP_OLDEST_DROPPABLE` 防线**：
+   - 新增 `PreparedRealtimeMessage` 与 `sendRawText*` 原语，并在 `RealtimeTemplate.sendToSessions` 内部自动对批量扇出执行单次预序列化（WS `TextMessage` JSON 与 SSE `data` JSON 各自仅编码一次，不在 `RealtimeClusterPacket` 中携带双份冗余 JSON）；
+   - 新增发送端本地有界时间窗合流调度器 `RealtimeCoalescer`（显式门面 `sendToGroupCoalesced`，支持 `CoalesceMode.LATEST_ONLY` 覆盖最新值与 `CoalesceMode.MICRO_BATCH` 聚合成同 `event` 的 `RealtimeMessage<List<Object>>`；默认 `window=100ms`、`maxBatchSize=100`、`maxPendingKeys=10_000` 有界防 OOM；优先复用容器 `ThreadPoolTaskScheduler` 并在优雅停机时完成末次刷出），在合流窗口结束时一次性下发本地并发布单次集群 `RTopic` 广播；
+   - 权衡 Spring 原生 `ConcurrentWebSocketSessionDecorator` 私有队列无法拦截超限丢帧的约束，自研虚拟线程友好型 `ReentrantLock` 有界队列装饰器 `AtengWebSocketSessionDecorator` 替换之（保留 `ConcurrentWebSocketHandlerDecorator.CONCURRENT_SESSION_ATTR` 兼容）；`RealtimeMessage` 新增 `@JsonIgnore droppable` 标记，配合 `WebSocketProperties.BufferOverflowPolicy`（默认 `CLOSE` 兼容旧行为；`DROP_OLDEST_DROPPABLE` 超限时优先队头淘汰可丢弃旧帧，仅当关键帧仍超限才兜底断连）。
+
 ---
 
 ## 收益与不变量保证 (Consequences & Invariants)

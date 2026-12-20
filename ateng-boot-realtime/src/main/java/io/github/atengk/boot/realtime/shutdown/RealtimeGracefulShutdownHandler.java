@@ -7,6 +7,7 @@ import io.github.atengk.boot.realtime.constant.RealtimeCloseStatus;
 import io.github.atengk.boot.realtime.properties.RealtimeProperties;
 import io.github.atengk.boot.realtime.session.RealtimeSession;
 import io.github.atengk.boot.realtime.session.RealtimeSessionManager;
+import io.github.atengk.boot.realtime.template.RealtimeCoalescer;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.DisposableBean;
 import org.springframework.beans.factory.ObjectProvider;
@@ -41,20 +42,21 @@ public class RealtimeGracefulShutdownHandler implements SmartLifecycle {
     private final ObjectProvider<RealtimeClusterBroadcaster> clusterBroadcasterProvider;
     private final ObjectProvider<RealtimeClusterMetricsProvider> metricsReporterProvider;
     private final ObjectProvider<io.github.atengk.boot.realtime.group.RealtimeGroupManager> groupManagerProvider;
+    private final ObjectProvider<RealtimeCoalescer> coalescerProvider;
 
     private final AtomicBoolean running = new AtomicBoolean(false);
     private final AtomicBoolean draining = new AtomicBoolean(false);
 
     public RealtimeGracefulShutdownHandler(RealtimeProperties properties,
                                            RealtimeSessionManager sessionManager) {
-        this(properties, sessionManager, null, null, null);
+        this(properties, sessionManager, null, null, null, null);
     }
 
     public RealtimeGracefulShutdownHandler(RealtimeProperties properties,
                                            RealtimeSessionManager sessionManager,
                                            ObjectProvider<RealtimeClusterBroadcaster> clusterBroadcasterProvider,
                                            ObjectProvider<RealtimeClusterMetricsProvider> metricsReporterProvider) {
-        this(properties, sessionManager, clusterBroadcasterProvider, metricsReporterProvider, null);
+        this(properties, sessionManager, clusterBroadcasterProvider, metricsReporterProvider, null, null);
     }
 
     public RealtimeGracefulShutdownHandler(RealtimeProperties properties,
@@ -62,11 +64,21 @@ public class RealtimeGracefulShutdownHandler implements SmartLifecycle {
                                            ObjectProvider<RealtimeClusterBroadcaster> clusterBroadcasterProvider,
                                            ObjectProvider<RealtimeClusterMetricsProvider> metricsReporterProvider,
                                            ObjectProvider<io.github.atengk.boot.realtime.group.RealtimeGroupManager> groupManagerProvider) {
+        this(properties, sessionManager, clusterBroadcasterProvider, metricsReporterProvider, groupManagerProvider, null);
+    }
+
+    public RealtimeGracefulShutdownHandler(RealtimeProperties properties,
+                                           RealtimeSessionManager sessionManager,
+                                           ObjectProvider<RealtimeClusterBroadcaster> clusterBroadcasterProvider,
+                                           ObjectProvider<RealtimeClusterMetricsProvider> metricsReporterProvider,
+                                           ObjectProvider<io.github.atengk.boot.realtime.group.RealtimeGroupManager> groupManagerProvider,
+                                           ObjectProvider<RealtimeCoalescer> coalescerProvider) {
         this.properties = Objects.requireNonNull(properties, "properties must not be null");
         this.sessionManager = Objects.requireNonNull(sessionManager, "sessionManager must not be null");
         this.clusterBroadcasterProvider = clusterBroadcasterProvider;
         this.metricsReporterProvider = metricsReporterProvider;
         this.groupManagerProvider = groupManagerProvider;
+        this.coalescerProvider = coalescerProvider;
     }
 
     /**
@@ -107,6 +119,19 @@ public class RealtimeGracefulShutdownHandler implements SmartLifecycle {
             Duration quietPeriod = properties.getShutdown().getQuietPeriod();
             if (quietPeriod != null && !quietPeriod.isZero() && !quietPeriod.isNegative()) {
                 sleepQuietly(quietPeriod.toMillis());
+            }
+
+            // 1.5 在关闭活跃会话之前，先同步排空推送合流队列中尚待发送的最新/微批消息
+            RealtimeCoalescer coalescer = coalescerProvider != null ? coalescerProvider.getIfAvailable() : null;
+            if (coalescer != null) {
+                try {
+                    int flushed = coalescer.flushAll();
+                    if (flushed > 0) {
+                        log.info("[Realtime] 优雅停机 Phase 1.5: 已抢先冲刷合流挂起桶数量={}", flushed);
+                    }
+                } catch (Throwable t) {
+                    log.warn("[Realtime] 优雅停机冲刷合流器异常: error={}", t.getMessage());
+                }
             }
 
             // 2. Phase 2: 状态码广播 (Status Code Broadcast: 1012 SERVICE_RESTART)

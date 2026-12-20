@@ -105,6 +105,16 @@ public class WatermarkOptions {
     private Set<Integer> targetPages;
 
     /**
+     * 自定义水印中文字体路径（可选，支持 classpath: 前缀或受控本地路径；为空时由 DocumentFontResolver 自动探测）
+     */
+    private String customFontPath;
+
+    /**
+     * 单次允许处理的最大页数安全上限（可选，为 null 时回退全局配置 maxOperationPages）
+     */
+    private Integer maxPages;
+
+    /**
      * 打开加密 PDF 文档的密码（可选）
      */
     private String password;

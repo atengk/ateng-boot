@@ -23,6 +23,7 @@ import io.github.atengk.boot.mail.properties.MailAccountProperties;
 import io.github.atengk.boot.mail.properties.MailProperties;
 import io.github.atengk.boot.mail.provider.MailAccessTokenProvider;
 import io.github.atengk.boot.mail.provider.MailAccountProvider;
+import io.github.atengk.boot.mail.registry.MailAccountEvictBroadcaster;
 import io.github.atengk.boot.mail.registry.MailAccountRegistry;
 import io.github.atengk.boot.mail.resolver.MailAccountResolver;
 import io.github.atengk.boot.mail.resolver.TenantMailAccountResolver;
@@ -44,6 +45,7 @@ import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Conditional;
 import org.springframework.context.annotation.Configuration;
+import org.springframework.context.annotation.Import;
 import org.springframework.core.env.ConfigurableEnvironment;
 import org.springframework.core.env.EnumerablePropertySource;
 import org.springframework.core.env.Environment;
@@ -54,6 +56,7 @@ import org.springframework.util.StringUtils;
 import org.thymeleaf.spring6.SpringTemplateEngine;
 
 import java.nio.charset.StandardCharsets;
+import java.time.Clock;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -88,12 +91,14 @@ public class AtengMailAutoConfiguration {
     @Bean
     @ConditionalOnMissingBean
     public MailAccountRegistry mailAccountRegistry(MailProperties properties, Environment env,
-                                                   ObjectProvider<MailAccessTokenProvider> accessTokenProviderProvider) {
+                                                   ObjectProvider<MailAccessTokenProvider> accessTokenProviderProvider,
+                                                   ObjectProvider<Clock> clockProvider) {
         MailAccountRegistry registry = new MailAccountRegistry(
                 properties.getDefaultAccount(),
                 properties.getMaxDynamicAccounts(),
                 properties,
-                accessTokenProviderProvider.getIfAvailable()
+                accessTokenProviderProvider.getIfAvailable(),
+                clockProvider.getIfAvailable(Clock::systemDefaultZone)
         );
         Map<String, MailAccountProperties> accountMap = properties.getAccounts();
 
@@ -211,8 +216,66 @@ public class AtengMailAutoConfiguration {
 
     @Bean
     @ConditionalOnMissingBean
-    public MailAccountEvictListener mailAccountEvictListener(MailAccountRegistry registry) {
-        return new MailAccountEvictListener(registry);
+    public MailAccountEvictListener mailAccountEvictListener(
+            MailAccountRegistry registry,
+            ObjectProvider<MailAccountEvictBroadcaster> clusterBroadcasterProvider) {
+        return new MailAccountEvictListener(registry, clusterBroadcasterProvider.getIfAvailable());
+    }
+
+    /**
+     * 基于 Redis Pub/Sub 的跨节点动态发信账号驱逐集群广播配置（检测到 StringRedisTemplate Bean 时激活）
+     */
+    @Configuration(proxyBeanMethods = false)
+    @ConditionalOnClass(name = "org.springframework.data.redis.core.StringRedisTemplate")
+    @ConditionalOnBean(type = "org.springframework.data.redis.core.StringRedisTemplate")
+    @ConditionalOnProperty(prefix = "ateng.boot.mail.registry", name = "evict-pub-sub-enabled", havingValue = "true", matchIfMissing = true)
+    @Import(RedisPubSubMailConfiguration.class)
+    static class RedisAccountEvictConfiguration {
+
+        @Bean
+        @ConditionalOnMissingBean
+        public io.github.atengk.boot.mail.registry.RedisMailAccountEvictBroadcaster redisMailAccountEvictBroadcaster(
+                org.springframework.data.redis.core.StringRedisTemplate redisTemplate,
+                ApplicationEventPublisher eventPublisher,
+                MailProperties properties) {
+            String topic = properties.getRegistry() != null ? properties.getRegistry().getEvictTopic() : null;
+            return new io.github.atengk.boot.mail.registry.RedisMailAccountEvictBroadcaster(
+                    redisTemplate,
+                    eventPublisher,
+                    topic
+            );
+        }
+    }
+
+    /**
+     * Redis Pub/Sub 集群动态发信账号驱逐监听容器配置（隔离 RedisConnectionFactory 反射扫描边界）
+     */
+    @Configuration(proxyBeanMethods = false)
+    @ConditionalOnClass(name = {
+            "org.springframework.data.redis.connection.RedisConnectionFactory",
+            "org.springframework.data.redis.listener.RedisMessageListenerContainer"
+    })
+    @ConditionalOnBean(type = {
+            "org.springframework.data.redis.connection.RedisConnectionFactory",
+            "io.github.atengk.boot.mail.registry.RedisMailAccountEvictBroadcaster"
+    })
+    @ConditionalOnProperty(prefix = "ateng.boot.mail.registry", name = "evict-pub-sub-enabled", havingValue = "true", matchIfMissing = true)
+    static class RedisPubSubMailConfiguration {
+
+        @Bean
+        @ConditionalOnMissingBean(name = "mailAccountEvictRedisMessageListenerContainer")
+        public org.springframework.data.redis.listener.RedisMessageListenerContainer mailAccountEvictRedisMessageListenerContainer(
+                org.springframework.data.redis.connection.RedisConnectionFactory connectionFactory,
+                io.github.atengk.boot.mail.registry.RedisMailAccountEvictBroadcaster broadcaster) {
+            org.springframework.data.redis.listener.RedisMessageListenerContainer container =
+                    new org.springframework.data.redis.listener.RedisMessageListenerContainer();
+            container.setConnectionFactory(connectionFactory);
+            container.addMessageListener(
+                    broadcaster,
+                    new org.springframework.data.redis.listener.ChannelTopic(broadcaster.getTopic())
+            );
+            return container;
+        }
     }
 
     /**

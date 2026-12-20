@@ -23,4 +23,14 @@ public interface IResultCode extends Serializable {
      * @return 描述文案
      */
     String getMsg();
+
+    /**
+     * 获取国际化消息键（默认按 {@code "error." + getCode()} 约定推导）
+     *
+     * @return 国际化消息键；当状态码为 null 时返回 null
+     */
+    default String getMessageKey() {
+        Integer code = getCode();
+        return code != null ? "error." + code : null;
+    }
 }

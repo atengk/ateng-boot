@@ -33,7 +33,7 @@ public class GuardDemoResponse implements Serializable {
     private int blockedCount;
 
     /**
-     * 触发拦截时的业务错误码（如 40007 / 40008 / 40009）
+     * 触发拦截时的业务错误码（如 52010 / 52011 / 52012）
      */
     private Integer triggeredResultCode;
 

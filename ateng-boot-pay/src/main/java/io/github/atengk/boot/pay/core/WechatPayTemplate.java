@@ -66,6 +66,7 @@ import io.github.atengk.boot.pay.config.properties.PayTransferProperties;
 import io.github.atengk.boot.pay.config.properties.WechatMerchantProperties;
 import io.github.atengk.boot.pay.config.properties.WechatPayProperties;
 import io.github.atengk.boot.pay.core.certificate.WechatAutoCertificateManager;
+import io.github.atengk.boot.pay.core.merchant.MerchantEvictEvent;
 import io.github.atengk.boot.pay.core.merchant.NamedMerchantRegistry;
 import io.github.atengk.boot.pay.enums.PayChannel;
 import io.github.atengk.boot.pay.enums.PayRefundState;
@@ -181,6 +182,7 @@ public class WechatPayTemplate {
         this.namedMerchantRegistry = Objects.requireNonNull(namedMerchantRegistry, "NamedMerchantRegistry 不能为空");
         this.wechatAutoCertificateManager = Objects.requireNonNull(wechatAutoCertificateManager, "WechatAutoCertificateManager 不能为空");
         this.payProperties = payProperties != null ? payProperties : new PayProperties();
+        this.namedMerchantRegistry.addEvictListener(this::handleMerchantEvictEvent);
 
         WechatPayProperties.ReverseRetryProperties retryProps = this.payProperties.getWechat() != null
                 ? this.payProperties.getWechat().getReverseRetry()
@@ -298,6 +300,77 @@ public class WechatPayTemplate {
         this.holderCache.clear();
     }
 
+    /**
+     * 按规范商户逻辑键或微信商户号精准热驱逐本地服务持有者与关联证书/公钥缓存
+     *
+     * @param keyOrMchId 商户逻辑键或微信商户号
+     */
+    public void evictMerchant(String keyOrMchId) {
+        if (keyOrMchId == null || keyOrMchId.isBlank()) {
+            return;
+        }
+        String target = keyOrMchId.trim();
+        holderCache.entrySet().removeIf(entry -> {
+            WechatServiceHolder holder = entry.getValue();
+            boolean match = target.equals(entry.getKey())
+                    || (holder != null && target.equals(holder.getMchId()));
+            if (match && holder != null) {
+                evictHolderDependencies(holder);
+            }
+            return match;
+        });
+        // 若此前仅通过回调门面预热过自动证书（未触发模板 holderCache），也一并清理对应商户证书任务
+        wechatAutoCertificateManager.unregisterMerchant(target);
+    }
+
+    /**
+     * 全量清理微信商户服务持有者缓存及关联自动证书与公钥缓存
+     */
+    public void clearClientCache() {
+        holderCache.forEach((key, holder) -> evictHolderDependencies(holder));
+        holderCache.clear();
+    }
+
+    private void evictHolderDependencies(WechatServiceHolder holder) {
+        if (holder == null) {
+            return;
+        }
+        if (holder.getMchId() != null && !holder.getMchId().isBlank()) {
+            wechatAutoCertificateManager.unregisterMerchant(holder.getMchId());
+        }
+        if (holder.getPublicKeySource() != null && !holder.getPublicKeySource().isBlank()) {
+            PayKeyLoader.evictPublicKey(holder.getPublicKeySource());
+        }
+    }
+
+    private void handleMerchantEvictEvent(MerchantEvictEvent event) {
+        if (event == null) {
+            return;
+        }
+        if (event.clearAll()) {
+            clearClientCache();
+            wechatAutoCertificateManager.clearAll();
+            PayKeyLoader.clearPublicKeyCache();
+            return;
+        }
+        if (event.channel() != PayChannel.WECHAT_PAY) {
+            return;
+        }
+        if (event.merchantKey() != null) {
+            evictMerchant(event.merchantKey());
+        }
+        WechatMerchantProperties snapshot = event.wechatMerchant();
+        if (snapshot != null) {
+            if (snapshot.getMchId() != null && !snapshot.getMchId().isBlank()) {
+                evictMerchant(snapshot.getMchId());
+            }
+            String pubKeySource = snapshot.resolvePublicKeySource();
+            if (pubKeySource != null) {
+                PayKeyLoader.evictPublicKey(pubKeySource);
+            }
+        }
+    }
+
 
     // =========================================================================
     // 1. Native 扫码支付 (生成二维码链接由用户扫描)
@@ -311,8 +384,9 @@ public class WechatPayTemplate {
      */
     public PayResponse payNative(WechatPayRequest request) {
         validateCheckoutRequest(request);
-        WechatMerchantProperties merchantProps = resolveMerchant(request);
-        WechatServiceHolder holder = getServiceHolder(merchantProps);
+        NamedMerchantRegistry.ResolvedMerchant<WechatMerchantProperties> resolved = resolveMerchantDetail(request);
+        WechatMerchantProperties merchantProps = resolved.properties();
+        WechatServiceHolder holder = getServiceHolder(resolved);
         boolean isPartner = isPartnerMode(merchantProps, request);
         int fen = CurrencyUtil.yuanToFenInt(request.getAmount());
         String notifyUrl = resolveNotifyUrl(merchantProps, request);
@@ -418,8 +492,9 @@ public class WechatPayTemplate {
      */
     public PayResponse payJsapi(WechatPayRequest request) {
         validateCheckoutRequest(request);
-        WechatMerchantProperties merchantProps = resolveMerchant(request);
-        WechatServiceHolder holder = getServiceHolder(merchantProps);
+        NamedMerchantRegistry.ResolvedMerchant<WechatMerchantProperties> resolved = resolveMerchantDetail(request);
+        WechatMerchantProperties merchantProps = resolved.properties();
+        WechatServiceHolder holder = getServiceHolder(resolved);
         boolean isPartner = isPartnerMode(merchantProps, request);
         int fen = CurrencyUtil.yuanToFenInt(request.getAmount());
         String notifyUrl = resolveNotifyUrl(merchantProps, request);
@@ -575,8 +650,9 @@ public class WechatPayTemplate {
      */
     public PayResponse payH5(WechatPayRequest request) {
         validateCheckoutRequest(request);
-        WechatMerchantProperties merchantProps = resolveMerchant(request);
-        WechatServiceHolder holder = getServiceHolder(merchantProps);
+        NamedMerchantRegistry.ResolvedMerchant<WechatMerchantProperties> resolved = resolveMerchantDetail(request);
+        WechatMerchantProperties merchantProps = resolved.properties();
+        WechatServiceHolder holder = getServiceHolder(resolved);
         boolean isPartner = isPartnerMode(merchantProps, request);
         int fen = CurrencyUtil.yuanToFenInt(request.getAmount());
         String notifyUrl = resolveNotifyUrl(merchantProps, request);
@@ -698,8 +774,9 @@ public class WechatPayTemplate {
      */
     public PayResponse payApp(WechatPayRequest request) {
         validateCheckoutRequest(request);
-        WechatMerchantProperties merchantProps = resolveMerchant(request);
-        WechatServiceHolder holder = getServiceHolder(merchantProps);
+        NamedMerchantRegistry.ResolvedMerchant<WechatMerchantProperties> resolved = resolveMerchantDetail(request);
+        WechatMerchantProperties merchantProps = resolved.properties();
+        WechatServiceHolder holder = getServiceHolder(resolved);
         boolean isPartner = isPartnerMode(merchantProps, request);
         int fen = CurrencyUtil.yuanToFenInt(request.getAmount());
         String notifyUrl = resolveNotifyUrl(merchantProps, request);
@@ -835,8 +912,9 @@ public class WechatPayTemplate {
         if (request.getAuthCode() == null || request.getAuthCode().isBlank()) {
             throw new PayException(PayResultCode.PAY_PARAM_INVALID, "条码付收单必须提供用户付款码 [authCode]");
         }
-        WechatMerchantProperties merchantProps = resolveMerchant(request);
-        WechatServiceHolder holder = getServiceHolder(merchantProps);
+        NamedMerchantRegistry.ResolvedMerchant<WechatMerchantProperties> resolved = resolveMerchantDetail(request);
+        WechatMerchantProperties merchantProps = resolved.properties();
+        WechatServiceHolder holder = getServiceHolder(resolved);
         boolean isPartner = isPartnerMode(merchantProps, request);
         int fen = CurrencyUtil.yuanToFenInt(request.getAmount());
 
@@ -908,8 +986,9 @@ public class WechatPayTemplate {
                 && (request.getTransactionId() == null || request.getTransactionId().isBlank())) {
             throw new PayException(PayResultCode.PAY_PARAM_INVALID, "查询订单必须提供 [outTradeNo] 或 [transactionId]");
         }
-        WechatMerchantProperties merchantProps = resolveMerchant(request);
-        WechatServiceHolder holder = getServiceHolder(merchantProps);
+        NamedMerchantRegistry.ResolvedMerchant<WechatMerchantProperties> resolved = resolveMerchantDetail(request);
+        WechatMerchantProperties merchantProps = resolved.properties();
+        WechatServiceHolder holder = getServiceHolder(resolved);
         boolean isPartner = isPartnerMode(merchantProps, request);
 
         return executeWithExceptionTranslation("queryOrder", () -> {
@@ -984,8 +1063,9 @@ public class WechatPayTemplate {
         if (request.getOutTradeNo() == null || request.getOutTradeNo().isBlank()) {
             throw new PayException(PayResultCode.PAY_PARAM_INVALID, "关闭订单必须提供商户订单号 [outTradeNo]");
         }
-        WechatMerchantProperties merchantProps = resolveMerchant(request);
-        WechatServiceHolder holder = getServiceHolder(merchantProps);
+        NamedMerchantRegistry.ResolvedMerchant<WechatMerchantProperties> resolved = resolveMerchantDetail(request);
+        WechatMerchantProperties merchantProps = resolved.properties();
+        WechatServiceHolder holder = getServiceHolder(resolved);
         boolean isPartner = isPartnerMode(merchantProps, request);
 
         return executeWithExceptionTranslation("closeOrder", () -> {
@@ -1055,8 +1135,9 @@ public class WechatPayTemplate {
         if (request == null || request.getOutTradeNo() == null || request.getOutTradeNo().isBlank()) {
             throw new PayException(PayResultCode.PAY_PARAM_INVALID, "撤销订单必须提供商户订单号 [outTradeNo]");
         }
-        WechatMerchantProperties merchantProps = resolveMerchant(request);
-        WechatServiceHolder holder = getServiceHolder(merchantProps);
+        NamedMerchantRegistry.ResolvedMerchant<WechatMerchantProperties> resolved = resolveMerchantDetail(request);
+        WechatMerchantProperties merchantProps = resolved.properties();
+        WechatServiceHolder holder = getServiceHolder(resolved);
         boolean isPartner = isPartnerMode(merchantProps, request);
         String resolvedSubMchId = isPartner ? requirePartnerSubMchId(merchantProps, request, "撤销订单") : null;
 
@@ -1327,8 +1408,9 @@ public class WechatPayTemplate {
      */
     public PayRefundResponse refund(WechatRefundRequest request) {
         validateRefundRequest(request);
-        WechatMerchantProperties merchantProps = resolveMerchant(request.getMerchantKey());
-        WechatServiceHolder holder = getServiceHolder(merchantProps);
+        NamedMerchantRegistry.ResolvedMerchant<WechatMerchantProperties> resolved = resolveMerchantDetail(request.getMerchantKey());
+        WechatMerchantProperties merchantProps = resolved.properties();
+        WechatServiceHolder holder = getServiceHolder(resolved);
         boolean isPartner = isPartnerMode(merchantProps, request.getSubMchId());
         long refundFen = CurrencyUtil.yuanToFen(request.getRefundAmount());
         long totalFen = CurrencyUtil.yuanToFen(request.getTotalAmount());
@@ -1416,8 +1498,9 @@ public class WechatPayTemplate {
         if (request.getOutRefundNo() == null || request.getOutRefundNo().isBlank()) {
             throw new PayException(PayResultCode.PAY_PARAM_INVALID, "查询微信退款必须提供商户退款单号 [outRefundNo]");
         }
-        WechatMerchantProperties merchantProps = resolveMerchant(request.getMerchantKey());
-        WechatServiceHolder holder = getServiceHolder(merchantProps);
+        NamedMerchantRegistry.ResolvedMerchant<WechatMerchantProperties> resolved = resolveMerchantDetail(request.getMerchantKey());
+        WechatMerchantProperties merchantProps = resolved.properties();
+        WechatServiceHolder holder = getServiceHolder(resolved);
         boolean isPartner = isPartnerMode(merchantProps, request.getSubMchId());
 
         return executeWithExceptionTranslation("queryRefund", () -> {
@@ -1720,7 +1803,7 @@ public class WechatPayTemplate {
      * 获取默认商户的微信配置对象（逃生舱）
      */
     public Config getWechatConfig() {
-        return getServiceHolder(resolveMerchant((String) null)).getConfig();
+        return getServiceHolder(resolveMerchantDetail((String) null)).getConfig();
     }
 
     /**
@@ -1729,14 +1812,14 @@ public class WechatPayTemplate {
      * @param merchantKey 商户别名或商户号
      */
     public Config getWechatConfig(String merchantKey) {
-        return getServiceHolder(namedMerchantRegistry.resolveWechatMerchant(merchantKey)).getConfig();
+        return getServiceHolder(namedMerchantRegistry.resolveWechatMerchantDetail(merchantKey)).getConfig();
     }
 
     /**
      * 获取默认商户的官方 HTTP 客户端（逃生舱）
      */
     public HttpClient getHttpClient() {
-        return getServiceHolder(resolveMerchant((String) null)).getHttpClient();
+        return getServiceHolder(resolveMerchantDetail((String) null)).getHttpClient();
     }
 
     /**
@@ -1752,7 +1835,7 @@ public class WechatPayTemplate {
      * @param merchantKey 商户别名或商户号
      */
     public HttpClient getHttpClient(String merchantKey) {
-        return getServiceHolder(namedMerchantRegistry.resolveWechatMerchant(merchantKey)).getHttpClient();
+        return getServiceHolder(namedMerchantRegistry.resolveWechatMerchantDetail(merchantKey)).getHttpClient();
     }
 
     /**
@@ -1768,35 +1851,35 @@ public class WechatPayTemplate {
      * 获取直连商户 JSAPI 支付服务扩展实例（逃生舱）
      */
     public JsapiServiceExtension getJsapiService() {
-        return getServiceHolder(resolveMerchant((String) null)).getJsapiServiceExtension();
+        return getServiceHolder(resolveMerchantDetail((String) null)).getJsapiServiceExtension();
     }
 
     /**
      * 获取直连商户 Native 扫码支付服务实例（逃生舱）
      */
     public NativePayService getNativePayService() {
-        return getServiceHolder(resolveMerchant((String) null)).getNativePayService();
+        return getServiceHolder(resolveMerchantDetail((String) null)).getNativePayService();
     }
 
     /**
      * 获取直连商户 H5 手机网页支付服务实例（逃生舱）
      */
     public H5Service getH5Service() {
-        return getServiceHolder(resolveMerchant((String) null)).getH5Service();
+        return getServiceHolder(resolveMerchantDetail((String) null)).getH5Service();
     }
 
     /**
      * 获取直连商户 App 支付服务扩展实例（逃生舱）
      */
     public AppServiceExtension getAppService() {
-        return getServiceHolder(resolveMerchant((String) null)).getAppServiceExtension();
+        return getServiceHolder(resolveMerchantDetail((String) null)).getAppServiceExtension();
     }
 
     /**
      * 获取微信退款服务实例（逃生舱）
      */
     public RefundService getRefundService() {
-        return getServiceHolder(resolveMerchant((String) null)).getRefundService();
+        return getServiceHolder(resolveMerchantDetail((String) null)).getRefundService();
     }
 
     // =========================================================================
@@ -1825,8 +1908,9 @@ public class WechatPayTemplate {
             throw new PayException(PayResultCode.PAY_PARAM_INVALID, "添加分账与分账方的关系类型 [relationType] 不能为空");
         }
 
-        WechatMerchantProperties merchantProps = resolveMerchant(merchantKey);
-        WechatServiceHolder holder = getServiceHolder(merchantProps);
+        NamedMerchantRegistry.ResolvedMerchant<WechatMerchantProperties> resolved = resolveMerchantDetail(merchantKey);
+        WechatMerchantProperties merchantProps = resolved.properties();
+        WechatServiceHolder holder = getServiceHolder(resolved);
         boolean isPartner = isPartnerMode(merchantProps, request.getSubMchid());
 
         if (request.getAppid() == null || request.getAppid().isBlank()) {
@@ -1870,8 +1954,9 @@ public class WechatPayTemplate {
             throw new PayException(PayResultCode.PAY_PARAM_INVALID, "删除分账接收方账号 [account] 不能为空");
         }
 
-        WechatMerchantProperties merchantProps = resolveMerchant(merchantKey);
-        WechatServiceHolder holder = getServiceHolder(merchantProps);
+        NamedMerchantRegistry.ResolvedMerchant<WechatMerchantProperties> resolved = resolveMerchantDetail(merchantKey);
+        WechatMerchantProperties merchantProps = resolved.properties();
+        WechatServiceHolder holder = getServiceHolder(resolved);
         boolean isPartner = isPartnerMode(merchantProps, request.getSubMchid());
 
         if (request.getAppid() == null || request.getAppid().isBlank()) {
@@ -1918,8 +2003,9 @@ public class WechatPayTemplate {
             throw new PayException(PayResultCode.PAY_PARAM_INVALID, "请求分账接收方列表 [receivers] 不能为空");
         }
 
-        WechatMerchantProperties merchantProps = resolveMerchant(merchantKey);
-        WechatServiceHolder holder = getServiceHolder(merchantProps);
+        NamedMerchantRegistry.ResolvedMerchant<WechatMerchantProperties> resolved = resolveMerchantDetail(merchantKey);
+        WechatMerchantProperties merchantProps = resolved.properties();
+        WechatServiceHolder holder = getServiceHolder(resolved);
         boolean isPartner = isPartnerMode(merchantProps, request.getSubMchid());
 
         if (request.getAppid() == null || request.getAppid().isBlank()) {
@@ -1966,8 +2052,9 @@ public class WechatPayTemplate {
             throw new PayException(PayResultCode.PAY_PARAM_INVALID, "查询分账微信支付订单号 [transactionId] 不能为空");
         }
 
-        WechatMerchantProperties merchantProps = resolveMerchant(merchantKey);
-        WechatServiceHolder holder = getServiceHolder(merchantProps);
+        NamedMerchantRegistry.ResolvedMerchant<WechatMerchantProperties> resolved = resolveMerchantDetail(merchantKey);
+        WechatMerchantProperties merchantProps = resolved.properties();
+        WechatServiceHolder holder = getServiceHolder(resolved);
         boolean isPartner = isPartnerMode(merchantProps, request.getSubMchid());
 
         if (isPartner && (request.getSubMchid() == null || request.getSubMchid().isBlank())) {
@@ -2045,8 +2132,9 @@ public class WechatPayTemplate {
             throw new PayException(PayResultCode.PAY_PARAM_INVALID, "解冻分账原因描述 [description] 不能为空");
         }
 
-        WechatMerchantProperties merchantProps = resolveMerchant(merchantKey);
-        WechatServiceHolder holder = getServiceHolder(merchantProps);
+        NamedMerchantRegistry.ResolvedMerchant<WechatMerchantProperties> resolved = resolveMerchantDetail(merchantKey);
+        WechatMerchantProperties merchantProps = resolved.properties();
+        WechatServiceHolder holder = getServiceHolder(resolved);
         boolean isPartner = isPartnerMode(merchantProps, request.getSubMchid());
 
         if (isPartner && (request.getSubMchid() == null || request.getSubMchid().isBlank())) {
@@ -2130,8 +2218,9 @@ public class WechatPayTemplate {
             throw new PayException(PayResultCode.PAY_PARAM_INVALID, "分账回退原因描述 [description] 不能为空");
         }
 
-        WechatMerchantProperties merchantProps = resolveMerchant(merchantKey);
-        WechatServiceHolder holder = getServiceHolder(merchantProps);
+        NamedMerchantRegistry.ResolvedMerchant<WechatMerchantProperties> resolved = resolveMerchantDetail(merchantKey);
+        WechatMerchantProperties merchantProps = resolved.properties();
+        WechatServiceHolder holder = getServiceHolder(resolved);
         boolean isPartner = isPartnerMode(merchantProps, request.getSubMchid());
 
         if (isPartner && (request.getSubMchid() == null || request.getSubMchid().isBlank())) {
@@ -2172,8 +2261,9 @@ public class WechatPayTemplate {
             throw new PayException(PayResultCode.PAY_PARAM_INVALID, "商户分账单号 [outOrderNo] 不能为空");
         }
 
-        WechatMerchantProperties merchantProps = resolveMerchant(merchantKey);
-        WechatServiceHolder holder = getServiceHolder(merchantProps);
+        NamedMerchantRegistry.ResolvedMerchant<WechatMerchantProperties> resolved = resolveMerchantDetail(merchantKey);
+        WechatMerchantProperties merchantProps = resolved.properties();
+        WechatServiceHolder holder = getServiceHolder(resolved);
         boolean isPartner = isPartnerMode(merchantProps, request.getSubMchid());
 
         if (isPartner && (request.getSubMchid() == null || request.getSubMchid().isBlank())) {
@@ -2239,8 +2329,9 @@ public class WechatPayTemplate {
         if (request.getTransactionId() == null || request.getTransactionId().isBlank()) {
             throw new PayException(PayResultCode.PAY_PARAM_INVALID, "微信支付订单号 [transactionId] 不能为空");
         }
-        WechatMerchantProperties merchantProps = resolveMerchant(merchantKey);
-        WechatServiceHolder holder = getServiceHolder(merchantProps);
+        NamedMerchantRegistry.ResolvedMerchant<WechatMerchantProperties> resolved = resolveMerchantDetail(merchantKey);
+        WechatMerchantProperties merchantProps = resolved.properties();
+        WechatServiceHolder holder = getServiceHolder(resolved);
         return executeWithExceptionTranslation("queryProfitSharingAmount", () ->
                 holder.getProfitsharingService().queryOrderAmount(request)
         );
@@ -2271,8 +2362,9 @@ public class WechatPayTemplate {
         if (request.getSubMchid() == null || request.getSubMchid().isBlank()) {
             throw new PayException(PayResultCode.PAY_PARAM_INVALID, "子商户号 [subMchid] 不能为空");
         }
-        WechatMerchantProperties merchantProps = resolveMerchant(merchantKey);
-        WechatServiceHolder holder = getServiceHolder(merchantProps);
+        NamedMerchantRegistry.ResolvedMerchant<WechatMerchantProperties> resolved = resolveMerchantDetail(merchantKey);
+        WechatMerchantProperties merchantProps = resolved.properties();
+        WechatServiceHolder holder = getServiceHolder(resolved);
         return executeWithExceptionTranslation("queryProfitSharingMerchantRatio", () ->
                 holder.getProfitsharingService().queryMerchantRatio(request)
         );
@@ -2296,8 +2388,8 @@ public class WechatPayTemplate {
      */
     public ProfitsharingService getProfitsharingService(String merchantKey) {
         assertProfitSharingEnabled();
-        WechatMerchantProperties merchantProps = resolveMerchant(merchantKey);
-        return getServiceHolder(merchantProps).getProfitsharingService();
+        NamedMerchantRegistry.ResolvedMerchant<WechatMerchantProperties> resolved = resolveMerchantDetail(merchantKey);
+        return getServiceHolder(resolved).getProfitsharingService();
     }
 
     /**
@@ -2331,8 +2423,9 @@ public class WechatPayTemplate {
         validateTransferRequest(request);
 
         String key = (merchantKey != null && !merchantKey.isBlank()) ? merchantKey : request.getMerchantKey();
-        WechatMerchantProperties merchantProps = resolveMerchant(key);
-        WechatServiceHolder holder = getServiceHolder(merchantProps);
+        NamedMerchantRegistry.ResolvedMerchant<WechatMerchantProperties> resolved = resolveMerchantDetail(key);
+        WechatMerchantProperties merchantProps = resolved.properties();
+        WechatServiceHolder holder = getServiceHolder(resolved);
 
         if (Boolean.TRUE.equals(request.getLegacyBatchMode())) {
             return initiateLegacyBatchTransfer(merchantProps, holder, request);
@@ -2515,8 +2608,9 @@ public class WechatPayTemplate {
                     "商户转账单号 [outBillNo] 与微信转账单号 [transferBillNo] 不能同时为空");
         }
 
-        WechatMerchantProperties merchantProps = resolveMerchant(merchantKey);
-        WechatServiceHolder holder = getServiceHolder(merchantProps);
+        NamedMerchantRegistry.ResolvedMerchant<WechatMerchantProperties> resolved = resolveMerchantDetail(merchantKey);
+        WechatMerchantProperties merchantProps = resolved.properties();
+        WechatServiceHolder holder = getServiceHolder(resolved);
 
         String url = hasOut
                 ? String.format(MCH_TRANSFER_QUERY_BY_OUT_NO_URL, urlEncodePath(outBillNo.trim()))
@@ -2568,8 +2662,9 @@ public class WechatPayTemplate {
             throw new PayException(PayResultCode.PAY_PARAM_INVALID, "撤销微信转账单必须提供商户转账单号 [outBillNo]");
         }
 
-        WechatMerchantProperties merchantProps = resolveMerchant(merchantKey);
-        WechatServiceHolder holder = getServiceHolder(merchantProps);
+        NamedMerchantRegistry.ResolvedMerchant<WechatMerchantProperties> resolved = resolveMerchantDetail(merchantKey);
+        WechatMerchantProperties merchantProps = resolved.properties();
+        WechatServiceHolder holder = getServiceHolder(resolved);
 
         String url = String.format(MCH_TRANSFER_CANCEL_URL, urlEncodePath(outBillNo.trim()));
         HttpHeaders headers = buildJsonHttpHeaders();
@@ -2738,8 +2833,9 @@ public class WechatPayTemplate {
         }
         String realDetailNo = (outDetailNo != null && !outDetailNo.isBlank()) ? outDetailNo : outBatchNo;
 
-        WechatMerchantProperties merchantProps = resolveMerchant(merchantKey);
-        WechatServiceHolder holder = getServiceHolder(merchantProps);
+        NamedMerchantRegistry.ResolvedMerchant<WechatMerchantProperties> resolved = resolveMerchantDetail(merchantKey);
+        WechatMerchantProperties merchantProps = resolved.properties();
+        WechatServiceHolder holder = getServiceHolder(resolved);
 
         GetTransferDetailByOutNoRequest queryReq = new GetTransferDetailByOutNoRequest();
         queryReq.setOutBatchNo(outBatchNo);
@@ -2790,8 +2886,9 @@ public class WechatPayTemplate {
         if (outBatchNo == null || outBatchNo.isBlank()) {
             throw new PayException(PayResultCode.PAY_PARAM_INVALID, "商家批次单号 [outBatchNo] 不能为空");
         }
-        WechatMerchantProperties merchantProps = resolveMerchant(merchantKey);
-        WechatServiceHolder holder = getServiceHolder(merchantProps);
+        NamedMerchantRegistry.ResolvedMerchant<WechatMerchantProperties> resolved = resolveMerchantDetail(merchantKey);
+        WechatMerchantProperties merchantProps = resolved.properties();
+        WechatServiceHolder holder = getServiceHolder(resolved);
 
         GetTransferBatchByOutNoRequest request = new GetTransferBatchByOutNoRequest();
         request.setOutBatchNo(outBatchNo);
@@ -2820,8 +2917,8 @@ public class WechatPayTemplate {
      */
     public TransferBatchService getTransferBatchService(String merchantKey) {
         assertTransferEnabled();
-        WechatMerchantProperties merchantProps = resolveMerchant(merchantKey);
-        return getServiceHolder(merchantProps).getTransferBatchService();
+        NamedMerchantRegistry.ResolvedMerchant<WechatMerchantProperties> resolved = resolveMerchantDetail(merchantKey);
+        return getServiceHolder(resolved).getTransferBatchService();
     }
 
     /**
@@ -2914,9 +3011,10 @@ public class WechatPayTemplate {
         if (request == null || request.getBillDate() == null || request.getBillDate().isBlank()) {
             throw new PayException(PayResultCode.PAY_PARAM_INVALID, "对账单日期 (billDate) 不能为空");
         }
-        WechatMerchantProperties merchantProps = resolveMerchant(merchantKey);
+        NamedMerchantRegistry.ResolvedMerchant<WechatMerchantProperties> resolved = resolveMerchantDetail(merchantKey);
+        WechatMerchantProperties merchantProps = resolved.properties();
         populatePartnerSubMchidIfNeeded(merchantProps, request);
-        WechatServiceHolder holder = getServiceHolder(merchantProps);
+        WechatServiceHolder holder = getServiceHolder(resolved);
         return executeWithExceptionTranslation("downloadTradeBill", () ->
                 holder.billDownloadServiceExtension.getTradeBill(request)
         );
@@ -2943,8 +3041,9 @@ public class WechatPayTemplate {
         if (request == null || request.getBillDate() == null || request.getBillDate().isBlank()) {
             throw new PayException(PayResultCode.PAY_PARAM_INVALID, "对账单日期 (billDate) 不能为空");
         }
-        WechatMerchantProperties merchantProps = resolveMerchant(merchantKey);
-        WechatServiceHolder holder = getServiceHolder(merchantProps);
+        NamedMerchantRegistry.ResolvedMerchant<WechatMerchantProperties> resolved = resolveMerchantDetail(merchantKey);
+        WechatMerchantProperties merchantProps = resolved.properties();
+        WechatServiceHolder holder = getServiceHolder(resolved);
         return executeWithExceptionTranslation("downloadFundFlowBill", () ->
                 holder.billDownloadServiceExtension.getFundFlowBill(request)
         );
@@ -2971,9 +3070,10 @@ public class WechatPayTemplate {
         if (request == null || request.getBillDate() == null || request.getBillDate().isBlank()) {
             throw new PayException(PayResultCode.PAY_PARAM_INVALID, "对账单日期 (billDate) 不能为空");
         }
-        WechatMerchantProperties merchantProps = resolveMerchant(merchantKey);
+        NamedMerchantRegistry.ResolvedMerchant<WechatMerchantProperties> resolved = resolveMerchantDetail(merchantKey);
+        WechatMerchantProperties merchantProps = resolved.properties();
         populatePartnerSubMchidIfNeeded(merchantProps, request);
-        WechatServiceHolder holder = getServiceHolder(merchantProps);
+        WechatServiceHolder holder = getServiceHolder(resolved);
         return executeWithExceptionTranslation("queryTradeBill", () ->
                 holder.billDownloadService.getTradeBill(request)
         );
@@ -3000,8 +3100,9 @@ public class WechatPayTemplate {
         if (request == null || request.getBillDate() == null || request.getBillDate().isBlank()) {
             throw new PayException(PayResultCode.PAY_PARAM_INVALID, "对账单日期 (billDate) 不能为空");
         }
-        WechatMerchantProperties merchantProps = resolveMerchant(merchantKey);
-        WechatServiceHolder holder = getServiceHolder(merchantProps);
+        NamedMerchantRegistry.ResolvedMerchant<WechatMerchantProperties> resolved = resolveMerchantDetail(merchantKey);
+        WechatMerchantProperties merchantProps = resolved.properties();
+        WechatServiceHolder holder = getServiceHolder(resolved);
         return executeWithExceptionTranslation("queryFundFlowBill", () ->
                 holder.billDownloadService.getFundFlowBill(request)
         );
@@ -3028,8 +3129,9 @@ public class WechatPayTemplate {
         if (downloadUrl == null || downloadUrl.isBlank()) {
             throw new PayException(PayResultCode.PAY_PARAM_INVALID, "对账单下载地址不能为空");
         }
-        WechatMerchantProperties merchantProps = resolveMerchant(merchantKey);
-        WechatServiceHolder holder = getServiceHolder(merchantProps);
+        NamedMerchantRegistry.ResolvedMerchant<WechatMerchantProperties> resolved = resolveMerchantDetail(merchantKey);
+        WechatMerchantProperties merchantProps = resolved.properties();
+        WechatServiceHolder holder = getServiceHolder(resolved);
         return executeWithExceptionTranslation("downloadBillStream", () ->
                 holder.httpClient.download(downloadUrl)
         );
@@ -3042,7 +3144,7 @@ public class WechatPayTemplate {
      * @return 微信官方 BillDownloadService
      */
     public BillDownloadService getBillDownloadService(String merchantKey) {
-        return getServiceHolder(resolveMerchant(merchantKey)).getBillDownloadService();
+        return getServiceHolder(resolveMerchantDetail(merchantKey)).getBillDownloadService();
     }
 
     /**
@@ -3052,24 +3154,24 @@ public class WechatPayTemplate {
      * @return 微信官方 BillDownloadServiceExtension
      */
     public BillDownloadServiceExtension getBillDownloadServiceExtension(String merchantKey) {
-        return getServiceHolder(resolveMerchant(merchantKey)).getBillDownloadServiceExtension();
+        return getServiceHolder(resolveMerchantDetail(merchantKey)).getBillDownloadServiceExtension();
     }
 
     // =========================================================================
     // 11. 私有解析与因果异常转译机制
     // =========================================================================
 
-    private WechatMerchantProperties resolveMerchant(WechatPayRequest request) {
+    private NamedMerchantRegistry.ResolvedMerchant<WechatMerchantProperties> resolveMerchantDetail(WechatPayRequest request) {
         String key = request != null ? (request.getMerchantKey() != null ? request.getMerchantKey() : request.getMchId()) : null;
-        return resolveMerchant(key);
+        return resolveMerchantDetail(key);
     }
 
-    private WechatMerchantProperties resolveMerchant(String merchantKey) {
+    private NamedMerchantRegistry.ResolvedMerchant<WechatMerchantProperties> resolveMerchantDetail(String merchantKey) {
         String key = merchantKey;
         if (key == null || key.isBlank()) {
             key = io.github.atengk.boot.pay.core.context.PayContextHolder.getMerchantId();
         }
-        return namedMerchantRegistry.resolveWechatMerchant(key);
+        return namedMerchantRegistry.resolveWechatMerchantDetail(key);
     }
 
     private boolean isPartnerMode(WechatMerchantProperties merchantProps, WechatPayRequest request) {
@@ -3189,12 +3291,16 @@ public class WechatPayTemplate {
         return packageVal;
     }
 
-    private WechatServiceHolder getServiceHolder(WechatMerchantProperties props) {
-        String key = props.getMchId();
-        if (key == null || key.isBlank()) {
+    private WechatServiceHolder getServiceHolder(NamedMerchantRegistry.ResolvedMerchant<WechatMerchantProperties> resolved) {
+        WechatMerchantProperties props = resolved.properties();
+        String mchId = props.getMchId();
+        if (mchId == null || mchId.isBlank()) {
             throw new PayException(PayResultCode.PAY_PARAM_INVALID, "微信商户号 [mchId] 不能为空");
         }
-        return holderCache.computeIfAbsent(key, k -> createServiceHolder(props));
+        String cacheKey = (resolved.resolvedKey() != null && !resolved.resolvedKey().isBlank())
+                ? resolved.resolvedKey()
+                : mchId;
+        return holderCache.computeIfAbsent(cacheKey, k -> createServiceHolder(props));
     }
 
     private WechatServiceHolder createServiceHolder(WechatMerchantProperties props) {
@@ -3246,7 +3352,7 @@ public class WechatPayTemplate {
                         .writeTimeoutMs(writeTimeoutMs)
                         .build();
 
-        return new WechatServiceHolder(config, httpClient);
+        return new WechatServiceHolder(props.getMchId(), props.resolvePublicKeySource(), config, httpClient);
     }
 
     private <T> T executeWithExceptionTranslation(String operation, Supplier<T> supplier) {
@@ -3275,6 +3381,8 @@ public class WechatPayTemplate {
      * 单商户微信官方 SDK 客户端服务持有容器
      */
     private static class WechatServiceHolder {
+        private final String mchId;
+        private final String publicKeySource;
         private final Config config;
         private final HttpClient httpClient;
 
@@ -3295,7 +3403,9 @@ public class WechatPayTemplate {
         private final com.wechat.pay.java.service.partnerpayments.h5.H5Service partnerH5Service;
         private final com.wechat.pay.java.service.partnerpayments.app.AppServiceExtension partnerAppServiceExtension;
 
-        public WechatServiceHolder(Config config, HttpClient httpClient) {
+        public WechatServiceHolder(String mchId, String publicKeySource, Config config, HttpClient httpClient) {
+            this.mchId = mchId;
+            this.publicKeySource = publicKeySource;
             this.config = config;
             this.httpClient = httpClient;
 
@@ -3317,6 +3427,14 @@ public class WechatPayTemplate {
                     .config(config).httpClient(httpClient).build();
             this.partnerAppServiceExtension = new com.wechat.pay.java.service.partnerpayments.app.AppServiceExtension.Builder()
                     .config(config).httpClient(httpClient).build();
+        }
+
+        public String getMchId() {
+            return mchId;
+        }
+
+        public String getPublicKeySource() {
+            return publicKeySource;
         }
 
         public Config getConfig() {

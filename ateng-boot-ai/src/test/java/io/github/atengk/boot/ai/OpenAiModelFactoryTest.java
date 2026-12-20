@@ -158,6 +158,47 @@ class OpenAiModelFactoryTest {
         assertThat(root.path("response_format").path("json_schema").path("schema").path("additionalProperties").asBoolean()).isFalse();
     }
 
+    @Test
+    @DisplayName("closeModel 优雅关闭 Chat/Streaming/Embedding 模型底层 OkHttpClient 线程池并防御空/非客户端对象")
+    void testCloseModelGracefullyShutsDownOkHttpClient() {
+        AiModelConfig config = new AiModelConfig();
+        config.setBaseUrl("https://api.openai.com/v1");
+        config.setApiKey("test-api-key");
+        config.setModelName("gpt-4o-mini");
+
+        OpenAiChatModel chatModel = OpenAiModelFactory.createChatModel(config, Collections.emptyList());
+        OpenAiStreamingChatModel streamingModel = OpenAiModelFactory.createStreamingChatModel(
+                config, Collections.emptyList(), new io.github.atengk.boot.ai.streaming.ActiveStreamRegistry());
+        dev.langchain4j.model.openai.OpenAiEmbeddingModel embeddingModel = OpenAiModelFactory.createEmbeddingModel(config);
+
+        okhttp3.OkHttpClient chatHttp = OpenAiModelFactory.extractOkHttpClient(chatModel);
+        okhttp3.OkHttpClient streamHttp = OpenAiModelFactory.extractOkHttpClient(streamingModel);
+        okhttp3.OkHttpClient embHttp = OpenAiModelFactory.extractOkHttpClient(embeddingModel);
+
+        assertThat(chatHttp).isNotNull();
+        assertThat(streamHttp).isNotNull();
+        assertThat(embHttp).isNotNull();
+        assertThat(chatHttp.dispatcher().executorService().isShutdown()).isFalse();
+        assertThat(streamHttp.dispatcher().executorService().isShutdown()).isFalse();
+        assertThat(embHttp.dispatcher().executorService().isShutdown()).isFalse();
+
+        assertThat(OpenAiModelFactory.closeModel(chatModel)).isTrue();
+        assertThat(OpenAiModelFactory.closeModel(streamingModel)).isTrue();
+        assertThat(OpenAiModelFactory.closeModel(embeddingModel)).isTrue();
+
+        assertThat(chatHttp.dispatcher().executorService().isShutdown()).isTrue();
+        assertThat(streamHttp.dispatcher().executorService().isShutdown()).isTrue();
+        assertThat(embHttp.dispatcher().executorService().isShutdown()).isTrue();
+
+        // 空值或普通对象应安全跳过
+        assertThat(OpenAiModelFactory.closeModel(null)).isFalse();
+        assertThat(OpenAiModelFactory.closeModel("plain-object")).isFalse();
+
+        // 验证便捷构建重载
+        assertThat(OpenAiModelFactory.createManagedChatModel(config, null)).isNotNull();
+        assertThat(OpenAiModelFactory.createManagedStreamingChatModel(config, null, (io.github.atengk.boot.ai.streaming.ActiveStreamRegistry) null)).isNotNull();
+    }
+
     static class TestSchemaDto {
         private String title;
         private int count;

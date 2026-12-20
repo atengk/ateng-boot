@@ -10,6 +10,8 @@ import dev.langchain4j.store.embedding.EmbeddingSearchRequest;
 import dev.langchain4j.store.embedding.EmbeddingSearchResult;
 import dev.langchain4j.store.embedding.filter.MetadataFilterBuilder;
 import dev.langchain4j.store.embedding.inmemory.InMemoryEmbeddingStore;
+import io.github.atengk.boot.ai.exception.AiException;
+import io.github.atengk.boot.ai.exception.AiResultCode;
 import io.github.atengk.boot.ai.properties.AtengAiRagProperties;
 import io.github.atengk.boot.ai.rag.fusion.Bm25KeywordRetriever;
 import io.github.atengk.boot.ai.rag.parser.DocumentParserManager;
@@ -24,9 +26,14 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import org.springframework.core.io.ByteArrayResource;
 
+import java.io.ByteArrayInputStream;
+import java.io.File;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -459,5 +466,85 @@ class RagIngestionTemplateTest {
         syncedTemplate.deleteDocument("DOC-BM25-1");
         assertThat(bm25Retriever.size()).isZero();
         assertThat(bm25Retriever.retrieve(dev.langchain4j.rag.query.Query.from("量子密钥演进"))).isEmpty();
+    }
+
+    @Test
+    @DisplayName("多租户及知识库 Scope 隔离：同哈希 SKIP 查重与同 doc_id deleteDocument 互不串扰越权")
+    void testMultiTenantAndScopeIsolationForDedupAndDelete() {
+        Bm25KeywordRetriever bm25Retriever = new Bm25KeywordRetriever(20);
+        RagIngestionTemplate isolatedTemplate = new RagIngestionTemplate(
+                parserManager, embeddingTemplate, splitter, embeddingStore, null, bm25Retriever);
+        String sharedContent = "跨租户标准规范原文内容，用于验证相同内容哈希与相同文档编码物理隔离。";
+
+        // 1. 租户 A 使用 SKIP 策略摄取共享内容成功
+        TenantContextHolder.setTenantId("tenant-A");
+        IngestResult tenantAResult = isolatedTemplate.ingest(sharedContent, "spec.txt", IngestOptions.builder()
+                .docId("DOC-SAME-ID")
+                .policy(DeduplicationPolicy.SKIP)
+                .scopeMetadata(Map.of("kb_id", "kb-alpha"))
+                .build());
+        assertThat(tenantAResult.isSkipped()).isFalse();
+
+        // 2. 租户 B 使用 SKIP 策略上传相同哈希内容，必须正常摄取而不得误判为已存在
+        TenantContextHolder.setTenantId("tenant-B");
+        IngestResult tenantBResult = isolatedTemplate.ingest(sharedContent, "spec.txt", IngestOptions.builder()
+                .docId("DOC-SAME-ID")
+                .policy(DeduplicationPolicy.SKIP)
+                .scopeMetadata(Map.of("kb_id", "kb-alpha"))
+                .build());
+        assertThat(tenantBResult.isSkipped()).isFalse();
+
+        // 同租户 A 下另一知识库 kb-beta 使用 SKIP 同样不误命中 kb-alpha
+        TenantContextHolder.setTenantId("tenant-A");
+        IngestResult tenantAKbBetaResult = isolatedTemplate.ingest(sharedContent, "spec.txt", IngestOptions.builder()
+                .docId("DOC-SAME-ID")
+                .policy(DeduplicationPolicy.SKIP)
+                .scopeMetadata(Map.of("kb_id", "kb-beta"))
+                .build());
+        assertThat(tenantAKbBetaResult.isSkipped()).isFalse();
+
+        // 3. 租户 B 删除同名 docId 后，租户 A 的向量切片与 BM25 索引切片必须完整保留
+        TenantContextHolder.setTenantId("tenant-B");
+        isolatedTemplate.deleteDocument("DOC-SAME-ID");
+
+        TenantContextHolder.setTenantId("tenant-A");
+        assertThat(bm25Retriever.retrieve(dev.langchain4j.rag.query.Query.from("标准规范"))).isNotEmpty();
+        EmbeddingSearchResult<TextSegment> remainA = embeddingStore.search(EmbeddingSearchRequest.builder()
+                .queryEmbedding(new Embedding(new float[]{0.1f, 0.2f, 0.3f, 0.4f}))
+                .filter(MetadataFilterBuilder.metadataKey("tenant_id").isEqualTo("tenant-A"))
+                .maxResults(10)
+                .build());
+        assertThat(remainA.matches()).isNotEmpty();
+    }
+
+    @Test
+    @DisplayName("单文档最大字节上限守卫：流、物理文件、Resource 与长文本超限立即抛 AI_DOCUMENT_TOO_LARGE")
+    void testMaxDocumentBytesGuard(@TempDir Path tempDir) throws Exception {
+        AtengAiRagProperties.IngestionProperties ingestionProps = new AtengAiRagProperties.IngestionProperties();
+        ingestionProps.setMaxDocumentBytes(32L);
+        RagIngestionTemplate boundedTemplate = new RagIngestionTemplate(
+                parserManager, embeddingTemplate, splitter, embeddingStore, null, null, ingestionProps);
+
+        String oversizedText = "这是一个长度绝对超过三十二字节上限的测试文档内容";
+        byte[] oversizedBytes = oversizedText.getBytes(StandardCharsets.UTF_8);
+
+        assertThatThrownBy(() -> boundedTemplate.ingest(oversizedText, "large.txt"))
+                .isInstanceOf(AiException.class)
+                .hasFieldOrPropertyWithValue("code", AiResultCode.AI_DOCUMENT_TOO_LARGE.getCode());
+
+        assertThatThrownBy(() -> boundedTemplate.ingest(new ByteArrayInputStream(oversizedBytes), "stream.txt"))
+                .isInstanceOf(AiException.class)
+                .hasFieldOrPropertyWithValue("code", AiResultCode.AI_DOCUMENT_TOO_LARGE.getCode());
+
+        assertThatThrownBy(() -> boundedTemplate.ingest(new ByteArrayResource(oversizedBytes, "res.txt")))
+                .isInstanceOf(AiException.class)
+                .hasFieldOrPropertyWithValue("code", AiResultCode.AI_DOCUMENT_TOO_LARGE.getCode());
+
+        Path largeFile = tempDir.resolve("large-doc.txt");
+        Files.write(largeFile, oversizedBytes);
+        File fileObj = largeFile.toFile();
+        assertThatThrownBy(() -> boundedTemplate.ingest(fileObj))
+                .isInstanceOf(AiException.class)
+                .hasFieldOrPropertyWithValue("code", AiResultCode.AI_DOCUMENT_TOO_LARGE.getCode());
     }
 }

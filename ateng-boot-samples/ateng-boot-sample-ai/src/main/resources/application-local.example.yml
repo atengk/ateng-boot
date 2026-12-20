@@ -92,6 +92,16 @@ ateng:
         max-results: 3
         min-score: 0.6
         model-name: text-embedding-3-small
+        # 可选：两阶段交叉重排配置 (支持阿里百炼 gte-rerank-v2 与 OpenAI/TEI 兼容服务；api-key 未填时自动回落 rag.model / ai.model)
+        # rerank:
+        #   enabled: true
+        #   protocol: AUTO
+        #   base-url: https://dashscope.aliyuncs.com/api/v1/services/rerank/text-rerank/text-rerank
+        #   api-key: YOUR_DASHSCOPE_API_KEY
+        #   model-name: gte-rerank-v2
+        #   top-k: 3
+        #   min-score: 0.2
+        #   timeout: 10s
         hybrid:
           enabled: false
           dense-weight: 1.0

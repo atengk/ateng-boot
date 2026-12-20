@@ -5,10 +5,12 @@ import io.github.atengk.boot.storage.exception.StorageException;
 import io.github.atengk.boot.storage.exception.StorageResultCode;
 import io.github.atengk.boot.storage.factory.StorageDriverFactory;
 import io.github.atengk.boot.storage.model.PresignedDownloadRequest;
+import io.github.atengk.boot.storage.model.PresignedUploadRequest;
 import io.github.atengk.boot.storage.model.PresignedUrl;
 import io.github.atengk.boot.storage.model.StorageObject;
 import io.github.atengk.boot.storage.properties.StorageProperties;
 import io.github.atengk.boot.storage.properties.StorageSourceProperties;
+import io.github.atengk.boot.storage.util.StorageSecurityUtil;
 import org.springframework.boot.test.context.TestConfiguration;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Primary;
@@ -16,9 +18,11 @@ import org.springframework.context.annotation.Profile;
 
 import java.io.ByteArrayInputStream;
 import java.io.InputStream;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
@@ -233,6 +237,42 @@ public class SampleStorageTestS3Config {
             return PresignedUrl.builder()
                     .url(presigned)
                     .expiration(Instant.now().plus(request.getDuration()))
+                    .build();
+        }
+
+        @Override
+        public PresignedUrl getPresignedUploadUrl(PresignedUploadRequest request) {
+            if (request == null) {
+                throw new StorageException(StorageResultCode.OPERATION_FAILED, "预签名直传请求参数不能为空");
+            }
+            String cleanPath = StorageSecurityUtil.normalizePath(request.getPath());
+            StorageSecurityUtil.validatePresignedUploadConstraints(
+                    request.getContentLength(), request.getMaxSizeBytes(), request.getHeaders());
+            Duration duration = (request.getDuration() != null && !request.getDuration().isNegative() && !request.getDuration().isZero())
+                    ? request.getDuration()
+                    : Duration.ofMinutes(15);
+
+            Map<String, String> signedHeaders = new LinkedHashMap<>();
+            if (request.getContentType() != null && !request.getContentType().isBlank()) {
+                signedHeaders.put("Content-Type", request.getContentType().trim());
+            }
+            if (request.getHeaders() != null && !request.getHeaders().isEmpty()) {
+                request.getHeaders().forEach((k, v) -> {
+                    if (k != null && v != null) {
+                        signedHeaders.put(k, v);
+                    }
+                });
+            }
+
+            String signedHeaderParam = request.getContentLength() != null ? "content-length%3Bhost" : "host";
+            String presigned = "http://localhost:9000/ateng-test/" + cleanPath
+                    + "?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-SignedHeaders=" + signedHeaderParam
+                    + "&X-Amz-Signature=mock-sig";
+            return PresignedUrl.builder()
+                    .url(presigned)
+                    .expiration(Instant.now().plus(duration))
+                    .httpMethod("PUT")
+                    .headers(signedHeaders)
                     .build();
         }
 

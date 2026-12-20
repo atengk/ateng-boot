@@ -21,6 +21,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.Predicate;
 import java.util.function.Supplier;
 
 /**
@@ -129,6 +130,57 @@ public class Bm25KeywordRetriever implements ContentRetriever {
         try {
             ensureStatefulInitializedLocked();
             corpus.addAll(segments);
+        } finally {
+            if (lock.isHeldByCurrentThread()) {
+                lock.unlock();
+            }
+        }
+    }
+
+    /**
+     * 按分片批量加载预置或持久化恢复的语料切片至当前有状态倒排索引（线程安全追加装配）
+     *
+     * @param segments 目标分片切片集合 (null 或空集合直接忽略)
+     */
+    public void loadAll(List<TextSegment> segments) {
+        addSegments(segments);
+    }
+
+    /**
+     * 按租户与文档标识增量剔除指定文档切片（当提供 tenantId 时强制叠加 {@code tenant_id} 匹配校验，严防跨租户误删）
+     *
+     * @param docId    文档唯一业务标识
+     * @param tenantId 归属租户标识（可为 null；为空时退回单 docId 清理）
+     * @return 实际被剔除的切片数
+     */
+    public int removeByDocId(String docId, String tenantId) {
+        if (!StringUtils.hasText(docId)) {
+            return 0;
+        }
+        if (!StringUtils.hasText(tenantId)) {
+            return removeByDocId(docId);
+        }
+        String normalizedDocId = docId.trim();
+        String normalizedTenantId = tenantId.trim();
+        return clearByFilter(meta -> meta != null
+                && normalizedDocId.equals(meta.getString("doc_id"))
+                && normalizedTenantId.equals(meta.getString("tenant_id")));
+    }
+
+    /**
+     * 按元数据断言过滤条件精准清理匹配的语料分片（例如按 {@code tenant_id} 或 {@code kb_id} 卸载单个知识库索引分片）
+     *
+     * @param metadataPredicate 元数据匹配断言（为 null 时直接返回 0）
+     * @return 实际被清理的切片数量
+     */
+    public int clearByFilter(Predicate<Metadata> metadataPredicate) {
+        if (metadataPredicate == null) {
+            return 0;
+        }
+        lock.lock();
+        try {
+            ensureStatefulInitializedLocked();
+            return corpus.removeByFilter(metadataPredicate);
         } finally {
             if (lock.isHeldByCurrentThread()) {
                 lock.unlock();
@@ -482,6 +534,29 @@ public class Bm25KeywordRetriever implements ContentRetriever {
             if (seqIds == null || seqIds.isEmpty()) {
                 return 0;
             }
+            return removeSeqIds(seqIds, false);
+        }
+
+        int removeByFilter(Predicate<Metadata> predicate) {
+            if (predicate == null || documents.isEmpty()) {
+                return 0;
+            }
+            List<Integer> matchedSeqIds = new ArrayList<>();
+            for (IndexedDoc doc : documents.values()) {
+                Metadata meta = doc.segment() != null && doc.segment().metadata() != null
+                        ? doc.segment().metadata()
+                        : new Metadata();
+                if (predicate.test(meta)) {
+                    matchedSeqIds.add(doc.seqId());
+                }
+            }
+            if (matchedSeqIds.isEmpty()) {
+                return 0;
+            }
+            return removeSeqIds(matchedSeqIds, true);
+        }
+
+        private int removeSeqIds(Collection<Integer> seqIds, boolean cleanupDocIdMap) {
             int removed = 0;
             for (Integer seqId : seqIds) {
                 IndexedDoc removedDoc = documents.remove(seqId);
@@ -490,6 +565,15 @@ public class Bm25KeywordRetriever implements ContentRetriever {
                 }
                 removed++;
                 totalDocLength -= removedDoc.docLength();
+                if (cleanupDocIdMap && removedDoc.docId() != null) {
+                    Set<Integer> docSeqs = docIdToSeqIds.get(removedDoc.docId());
+                    if (docSeqs != null) {
+                        docSeqs.remove(seqId);
+                        if (docSeqs.isEmpty()) {
+                            docIdToSeqIds.remove(removedDoc.docId());
+                        }
+                    }
+                }
                 for (String term : removedDoc.termFreq().keySet()) {
                     Map<Integer, Integer> posting = postings.get(term);
                     if (posting != null) {

@@ -13,6 +13,7 @@ import io.github.atengk.boot.pay.config.properties.PayProfitSharingProperties;
 import io.github.atengk.boot.pay.config.properties.PayProperties;
 import io.github.atengk.boot.pay.config.properties.PayTransferProperties;
 import io.github.atengk.boot.pay.core.context.PayContextHolder;
+import io.github.atengk.boot.pay.core.merchant.MerchantEvictEvent;
 import io.github.atengk.boot.pay.core.merchant.NamedMerchantRegistry;
 import io.github.atengk.boot.pay.enums.PayChannel;
 import io.github.atengk.boot.pay.enums.PayRefundState;
@@ -100,6 +101,7 @@ public class AlipayTemplate {
     public AlipayTemplate(NamedMerchantRegistry namedMerchantRegistry, PayProperties payProperties) {
         this.namedMerchantRegistry = Objects.requireNonNull(namedMerchantRegistry, "NamedMerchantRegistry 不能为空");
         this.payProperties = payProperties != null ? payProperties : new PayProperties();
+        this.namedMerchantRegistry.addEvictListener(this::handleMerchantEvictEvent);
     }
 
     public AlipayTemplate(NamedMerchantRegistry namedMerchantRegistry) {
@@ -174,8 +176,9 @@ public class AlipayTemplate {
      */
     public PayResponse payPage(AlipayPayRequest request) {
         validateCheckoutRequest(request);
-        AlipayAppProperties appProps = resolveApp(request);
-        AlipayClientHolder holder = getClientHolder(appProps);
+        NamedMerchantRegistry.ResolvedMerchant<AlipayAppProperties> resolved = resolveAppDetail(request);
+        AlipayAppProperties appProps = resolved.properties();
+        AlipayClientHolder holder = getClientHolder(resolved);
         String notifyUrl = resolveNotifyUrl(appProps, request);
         String returnUrl = resolveReturnUrl(appProps, request);
         String appAuthToken = resolveAppAuthToken(appProps, request);
@@ -232,8 +235,9 @@ public class AlipayTemplate {
      */
     public PayResponse payWap(AlipayPayRequest request) {
         validateCheckoutRequest(request);
-        AlipayAppProperties appProps = resolveApp(request);
-        AlipayClientHolder holder = getClientHolder(appProps);
+        NamedMerchantRegistry.ResolvedMerchant<AlipayAppProperties> resolved = resolveAppDetail(request);
+        AlipayAppProperties appProps = resolved.properties();
+        AlipayClientHolder holder = getClientHolder(resolved);
         String notifyUrl = resolveNotifyUrl(appProps, request);
         String returnUrl = resolveReturnUrl(appProps, request);
         String appAuthToken = resolveAppAuthToken(appProps, request);
@@ -288,8 +292,9 @@ public class AlipayTemplate {
      */
     public PayResponse payApp(AlipayPayRequest request) {
         validateCheckoutRequest(request);
-        AlipayAppProperties appProps = resolveApp(request);
-        AlipayClientHolder holder = getClientHolder(appProps);
+        NamedMerchantRegistry.ResolvedMerchant<AlipayAppProperties> resolved = resolveAppDetail(request);
+        AlipayAppProperties appProps = resolved.properties();
+        AlipayClientHolder holder = getClientHolder(resolved);
         String notifyUrl = resolveNotifyUrl(appProps, request);
         String appAuthToken = resolveAppAuthToken(appProps, request);
 
@@ -345,8 +350,9 @@ public class AlipayTemplate {
         if (request.getAuthCode() == null || request.getAuthCode().isBlank()) {
             throw new PayException(PayResultCode.PAY_PARAM_INVALID, "条码收单场景必须指定付款码条码 [authCode]");
         }
-        AlipayAppProperties appProps = resolveApp(request);
-        AlipayClientHolder holder = getClientHolder(appProps);
+        NamedMerchantRegistry.ResolvedMerchant<AlipayAppProperties> resolved = resolveAppDetail(request);
+        AlipayAppProperties appProps = resolved.properties();
+        AlipayClientHolder holder = getClientHolder(resolved);
         String notifyUrl = resolveNotifyUrl(appProps, request);
         String appAuthToken = resolveAppAuthToken(appProps, request);
 
@@ -417,8 +423,9 @@ public class AlipayTemplate {
      */
     public PayResponse payQr(AlipayPayRequest request) {
         validateCheckoutRequest(request);
-        AlipayAppProperties appProps = resolveApp(request);
-        AlipayClientHolder holder = getClientHolder(appProps);
+        NamedMerchantRegistry.ResolvedMerchant<AlipayAppProperties> resolved = resolveAppDetail(request);
+        AlipayAppProperties appProps = resolved.properties();
+        AlipayClientHolder holder = getClientHolder(resolved);
         String notifyUrl = resolveNotifyUrl(appProps, request);
         String appAuthToken = resolveAppAuthToken(appProps, request);
 
@@ -488,8 +495,9 @@ public class AlipayTemplate {
         if (!hasBuyerId && !hasBuyerOpenId) {
             throw new PayException(PayResultCode.PAY_PARAM_INVALID, "支付宝小程序下单 buyerId 与 buyerOpenId 必须二选一填入其一");
         }
-        AlipayAppProperties appProps = resolveApp(request);
-        AlipayClientHolder holder = getClientHolder(appProps);
+        NamedMerchantRegistry.ResolvedMerchant<AlipayAppProperties> resolved = resolveAppDetail(request);
+        AlipayAppProperties appProps = resolved.properties();
+        AlipayClientHolder holder = getClientHolder(resolved);
         String notifyUrl = resolveNotifyUrl(appProps, request);
         String appAuthToken = resolveAppAuthToken(appProps, request);
 
@@ -550,8 +558,9 @@ public class AlipayTemplate {
      */
     public PayResponse queryOrder(AlipayPayRequest request) {
         validateQueryRequest(request);
-        AlipayAppProperties appProps = resolveApp(request);
-        AlipayClientHolder holder = getClientHolder(appProps);
+        NamedMerchantRegistry.ResolvedMerchant<AlipayAppProperties> resolved = resolveAppDetail(request);
+        AlipayAppProperties appProps = resolved.properties();
+        AlipayClientHolder holder = getClientHolder(resolved);
         String appAuthToken = resolveAppAuthToken(appProps, request);
 
         return executeWithExceptionTranslation("queryOrder", () -> {
@@ -632,8 +641,9 @@ public class AlipayTemplate {
      */
     public PayResponse closeOrder(AlipayPayRequest request) {
         validateQueryRequest(request);
-        AlipayAppProperties appProps = resolveApp(request);
-        AlipayClientHolder holder = getClientHolder(appProps);
+        NamedMerchantRegistry.ResolvedMerchant<AlipayAppProperties> resolved = resolveAppDetail(request);
+        AlipayAppProperties appProps = resolved.properties();
+        AlipayClientHolder holder = getClientHolder(resolved);
         String appAuthToken = resolveAppAuthToken(appProps, request);
 
         return executeWithExceptionTranslation("closeOrder", () -> {
@@ -701,8 +711,9 @@ public class AlipayTemplate {
      */
     public PayResponse cancelOrder(AlipayPayRequest request) {
         validateQueryRequest(request);
-        AlipayAppProperties appProps = resolveApp(request);
-        AlipayClientHolder holder = getClientHolder(appProps);
+        NamedMerchantRegistry.ResolvedMerchant<AlipayAppProperties> resolved = resolveAppDetail(request);
+        AlipayAppProperties appProps = resolved.properties();
+        AlipayClientHolder holder = getClientHolder(resolved);
         String appAuthToken = resolveAppAuthToken(appProps, request);
 
         return executeWithExceptionTranslation("cancelOrder", () -> {
@@ -775,8 +786,9 @@ public class AlipayTemplate {
      */
     public PayRefundResponse refund(AlipayRefundRequest request) {
         validateRefundRequest(request);
-        AlipayAppProperties appProps = resolveApp(request.getAppKey());
-        AlipayClientHolder holder = getClientHolder(appProps);
+        NamedMerchantRegistry.ResolvedMerchant<AlipayAppProperties> resolved = resolveAppDetail(request.getAppKey());
+        AlipayAppProperties appProps = resolved.properties();
+        AlipayClientHolder holder = getClientHolder(resolved);
         String appAuthToken = resolveAppAuthToken(appProps, request.getAppAuthToken());
 
         return executeWithExceptionTranslation("refund", () -> {
@@ -883,8 +895,9 @@ public class AlipayTemplate {
                 && (request.getTradeNo() == null || request.getTradeNo().isBlank())) {
             throw new PayException(PayResultCode.PAY_PARAM_INVALID, "查询支付宝退款必须提供商户原订单号 [outTradeNo] 或支付宝交易号 [tradeNo]");
         }
-        AlipayAppProperties appProps = resolveApp(request.getAppKey());
-        AlipayClientHolder holder = getClientHolder(appProps);
+        NamedMerchantRegistry.ResolvedMerchant<AlipayAppProperties> resolved = resolveAppDetail(request.getAppKey());
+        AlipayAppProperties appProps = resolved.properties();
+        AlipayClientHolder holder = getClientHolder(resolved);
         String appAuthToken = resolveAppAuthToken(appProps, request.getAppAuthToken());
 
         return executeWithExceptionTranslation("queryRefund", () -> {
@@ -1000,8 +1013,9 @@ public class AlipayTemplate {
         validateTransferRequest(request);
 
         String key = (appKey != null && !appKey.isBlank()) ? appKey : request.getAppKey();
-        AlipayAppProperties appProps = resolveApp(key);
-        AlipayClientHolder holder = getClientHolder(appProps);
+        NamedMerchantRegistry.ResolvedMerchant<AlipayAppProperties> resolved = resolveAppDetail(key);
+        AlipayAppProperties appProps = resolved.properties();
+        AlipayClientHolder holder = getClientHolder(resolved);
 
         AlipayFundTransUniTransferRequest alipayRequest = new AlipayFundTransUniTransferRequest();
         AlipayFundTransUniTransferModel model = new AlipayFundTransUniTransferModel();
@@ -1089,8 +1103,9 @@ public class AlipayTemplate {
             throw new PayException(PayResultCode.PAY_PARAM_INVALID, "商户转账单号 [outBizNo] 与支付宝转账单号 [orderId] 不能同时为空");
         }
 
-        AlipayAppProperties appProps = resolveApp(appKey);
-        AlipayClientHolder holder = getClientHolder(appProps);
+        NamedMerchantRegistry.ResolvedMerchant<AlipayAppProperties> resolved = resolveAppDetail(appKey);
+        AlipayAppProperties appProps = resolved.properties();
+        AlipayClientHolder holder = getClientHolder(resolved);
 
         AlipayFundTransCommonQueryRequest queryRequest = new AlipayFundTransCommonQueryRequest();
         AlipayFundTransCommonQueryModel model = new AlipayFundTransCommonQueryModel();
@@ -1284,8 +1299,9 @@ public class AlipayTemplate {
             throw new PayException(PayResultCode.PAY_PARAM_INVALID, "支付宝对账单日期 [billDate] 不能为空");
         }
         String realBillType = (billType != null && !billType.isBlank()) ? billType : "trade";
-        AlipayAppProperties appProps = resolveApp(merchantKey);
-        AlipayClientHolder holder = getClientHolder(appProps);
+        NamedMerchantRegistry.ResolvedMerchant<AlipayAppProperties> resolved = resolveAppDetail(merchantKey);
+        AlipayAppProperties appProps = resolved.properties();
+        AlipayClientHolder holder = getClientHolder(resolved);
         String appAuthToken = resolveAppAuthToken(appProps, (String) null);
 
         return executeWithExceptionTranslation("queryBillDownloadUrl", () -> {
@@ -1698,8 +1714,9 @@ public class AlipayTemplate {
                                                            String appKey,
                                                            String explicitAppAuthToken,
                                                            AlipayRequest<R> alipayRequest) {
-        AlipayAppProperties appProps = resolveApp(appKey);
-        AlipayClientHolder holder = getClientHolder(appProps);
+        NamedMerchantRegistry.ResolvedMerchant<AlipayAppProperties> resolved = resolveAppDetail(appKey);
+        AlipayAppProperties appProps = resolved.properties();
+        AlipayClientHolder holder = getClientHolder(resolved);
         String token = resolveAppAuthToken(appProps, explicitAppAuthToken);
         return executeWithExceptionTranslation(operationName, () -> {
             R response = executeApi(holder, alipayRequest, token);
@@ -1777,7 +1794,7 @@ public class AlipayTemplate {
      * 获取当前默认应用的官方原生 AlipayClient 实例
      */
     public AlipayClient getAlipayClient() {
-        return getClientHolder(namedMerchantRegistry.resolveAlipayApp(null)).alipayClient();
+        return getClientHolder(namedMerchantRegistry.resolveAlipayAppDetail(null)).alipayClient();
     }
 
     /**
@@ -1793,7 +1810,7 @@ public class AlipayTemplate {
      * @param appKey 应用配置键或 AppId
      */
     public AlipayClient getAlipayClient(String appKey) {
-        return getClientHolder(namedMerchantRegistry.resolveAlipayApp(appKey)).alipayClient();
+        return getClientHolder(namedMerchantRegistry.resolveAlipayAppDetail(appKey)).alipayClient();
     }
 
     /**
@@ -1821,38 +1838,104 @@ public class AlipayTemplate {
      * @param customClient 自定义客户端实例
      */
     public void setCustomAlipayClient(String appKey, AlipayClient customClient) {
-        AlipayAppProperties appProps = namedMerchantRegistry.resolveAlipayApp(appKey);
-        holderCache.put(appKey, new AlipayClientHolder(appProps, customClient, appProps.isCertMode()));
-        if (appProps.getAppId() != null) {
-            holderCache.put(appProps.getAppId(), new AlipayClientHolder(appProps, customClient, appProps.isCertMode()));
+        NamedMerchantRegistry.ResolvedMerchant<AlipayAppProperties> resolved = namedMerchantRegistry.resolveAlipayAppDetail(appKey);
+        AlipayAppProperties appProps = resolved.properties();
+        AlipayClientHolder holder = new AlipayClientHolder(appProps, customClient, appProps.isCertMode());
+        if (resolved.resolvedKey() != null && !resolved.resolvedKey().isBlank()) {
+            holderCache.put(resolved.resolvedKey(), holder);
         }
+        if (appKey != null && !appKey.isBlank()) {
+            holderCache.put(appKey.trim(), holder);
+        }
+        if (appProps.getAppId() != null && !appProps.getAppId().isBlank()) {
+            holderCache.put(appProps.getAppId().trim(), holder);
+        }
+    }
+
+    /**
+     * 按规范应用逻辑键或 AppId 精准热驱逐本地支付宝客户端缓存及关联公钥缓存
+     *
+     * @param keyOrAppId 应用逻辑键或支付宝 AppId
+     */
+    public void evictApp(String keyOrAppId) {
+        if (keyOrAppId == null || keyOrAppId.isBlank()) {
+            return;
+        }
+        String target = keyOrAppId.trim();
+        holderCache.entrySet().removeIf(entry -> {
+            AlipayClientHolder holder = entry.getValue();
+            boolean match = target.equals(entry.getKey())
+                    || (holder != null && holder.properties() != null && target.equals(holder.properties().getAppId()));
+            if (match && holder != null) {
+                evictHolderPublicKey(holder.properties());
+            }
+            return match;
+        });
     }
 
     /**
      * 清理应用客户端持有者缓存（主要用于运行态动态配置刷新或单测桩切换）
      */
     public void clearClientCache() {
+        holderCache.values().forEach(holder -> {
+            if (holder != null) {
+                evictHolderPublicKey(holder.properties());
+            }
+        });
         this.holderCache.clear();
+    }
+
+    private void evictHolderPublicKey(AlipayAppProperties properties) {
+        if (properties != null && !properties.isCertMode()
+                && properties.getAlipayPublicKey() != null && !properties.getAlipayPublicKey().isBlank()) {
+            PayKeyLoader.evictPublicKey(properties.getAlipayPublicKey());
+        }
+    }
+
+    private void handleMerchantEvictEvent(MerchantEvictEvent event) {
+        if (event == null) {
+            return;
+        }
+        if (event.clearAll()) {
+            clearClientCache();
+            return;
+        }
+        if (event.channel() != PayChannel.ALIPAY) {
+            return;
+        }
+        if (event.merchantKey() != null) {
+            evictApp(event.merchantKey());
+        }
+        AlipayAppProperties snapshot = event.alipayApp();
+        if (snapshot != null) {
+            if (snapshot.getAppId() != null && !snapshot.getAppId().isBlank()) {
+                evictApp(snapshot.getAppId());
+            }
+            evictHolderPublicKey(snapshot);
+        }
     }
 
     // =========================================================================
     // 内部私有辅助逻辑
     // =========================================================================
 
-    private AlipayAppProperties resolveApp(AlipayPayRequest request) {
+    private NamedMerchantRegistry.ResolvedMerchant<AlipayAppProperties> resolveAppDetail(AlipayPayRequest request) {
         String key = (request != null && request.getAppKey() != null && !request.getAppKey().isBlank())
                 ? request.getAppKey()
                 : (request != null ? request.getAppId() : null);
-        return resolveApp(key);
+        return resolveAppDetail(key);
     }
 
-    private AlipayAppProperties resolveApp(String appKey) {
-        String key = (appKey != null && !appKey.isBlank()) ? appKey : PayContextHolder.getMerchantId();
-        return namedMerchantRegistry.resolveAlipayApp(key);
+    private NamedMerchantRegistry.ResolvedMerchant<AlipayAppProperties> resolveAppDetail(String appKey) {
+        String key = (appKey != null && !appKey.isBlank()) ? appKey : PayContextHolder.getAppId();
+        return namedMerchantRegistry.resolveAlipayAppDetail(key);
     }
 
-    private AlipayClientHolder getClientHolder(AlipayAppProperties properties) {
-        String cacheKey = properties.getAppId() != null ? properties.getAppId() : "default";
+    private AlipayClientHolder getClientHolder(NamedMerchantRegistry.ResolvedMerchant<AlipayAppProperties> resolved) {
+        AlipayAppProperties properties = resolved.properties();
+        String cacheKey = (resolved.resolvedKey() != null && !resolved.resolvedKey().isBlank())
+                ? resolved.resolvedKey()
+                : (properties.getAppId() != null ? properties.getAppId() : NamedMerchantRegistry.DEFAULT_KEY);
         return holderCache.computeIfAbsent(cacheKey, k -> createClientHolder(properties));
     }
 

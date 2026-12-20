@@ -8,6 +8,7 @@ import dev.langchain4j.model.output.Response;
 import dev.langchain4j.rag.content.Content;
 import dev.langchain4j.service.TokenStream;
 import dev.langchain4j.service.tool.ToolExecution;
+import io.github.atengk.boot.ai.properties.AtengAiStreamingProperties;
 import io.github.atengk.boot.ai.streaming.event.AgentStreamEvent;
 import io.github.atengk.boot.ai.streaming.event.AgentStreamListener;
 import io.github.atengk.boot.core.context.UserContextHolder;
@@ -16,6 +17,9 @@ import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
 import org.slf4j.MDC;
+import org.springframework.http.HttpHeaders;
+import org.springframework.http.MediaType;
+import org.springframework.http.ResponseEntity;
 import org.springframework.web.servlet.mvc.method.annotation.ResponseBodyEmitter;
 import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 
@@ -445,6 +449,64 @@ class SseTokenStreamBridgeTest {
         assertThat(extractSseString(sent.get(1))).contains("event:guardrail_replaced").contains("安全替换提示");
         assertThat(extractSseString(sent.get(2))).contains("event:done");
         verify(emitter, times(1)).complete();
+    }
+
+    @Test
+    @DisplayName("桥接器直接接收 structured reasoning_content 与正文混排增量触发双通道推流")
+    void testBridgeStructuredReasoningAndContentStreaming() throws Exception {
+        SseEmitter emitter = mock(SseEmitter.class);
+        SseTokenStreamBridge bridge = new SseTokenStreamBridge(emitter);
+        StringBuilder listenerReasoning = new StringBuilder();
+        bridge.addListener(new AgentStreamListener() {
+            @Override
+            public void onReasoning(String token) {
+                listenerReasoning.append(token);
+            }
+        });
+
+        bridge.onReasoning("结构化思考1");
+        bridge.onNext("结构化思考2", "<think>内嵌标签思考</think>最终答复");
+
+        assertThat(listenerReasoning.toString()).isEqualTo("结构化思考1结构化思考2内嵌标签思考");
+        ArgumentCaptor<SseEmitter.SseEventBuilder> captor = ArgumentCaptor.forClass(SseEmitter.SseEventBuilder.class);
+        verify(emitter, times(4)).send(captor.capture());
+
+        List<SseEmitter.SseEventBuilder> builders = captor.getAllValues();
+        assertThat(extractSseString(builders.get(0))).contains("event:reasoning").contains("结构化思考1");
+        assertThat(extractSseString(builders.get(1))).contains("event:reasoning").contains("结构化思考2");
+        assertThat(extractSseString(builders.get(2))).contains("event:reasoning").contains("内嵌标签思考");
+        assertThat(extractSseString(builders.get(3))).contains("event:text").contains("最终答复");
+    }
+
+    @Test
+    @DisplayName("SSE 防缓冲响应头默认注入 X-Accel-Buffering: no，显式关闭配置时不注入")
+    void testAntiBufferingHeadersToggle() throws Exception {
+        AtengAiStreamingProperties defaultProps = new AtengAiStreamingProperties();
+        SseEmitter enabledEmitter = SseTokenStreamBridge.createEmitter(defaultProps);
+
+        // 1. 验证 ResponseEntity 包装响应头
+        ResponseEntity<SseEmitter> entity = SseTokenStreamBridge.toResponseEntity(enabledEmitter, defaultProps);
+        assertThat(entity.getHeaders().getContentType()).isEqualTo(MediaType.TEXT_EVENT_STREAM);
+        assertThat(entity.getHeaders().getFirst("X-Accel-Buffering")).isEqualTo("no");
+        assertThat(entity.getHeaders().getCacheControl()).contains("no-cache");
+
+        // 2. 验证 SseEmitter extendResponse 钩子自动注入
+        HttpHeaders hookHeaders = new HttpHeaders();
+        org.springframework.http.server.ServerHttpResponse mockResponse =
+                mock(org.springframework.http.server.ServerHttpResponse.class);
+        when(mockResponse.getHeaders()).thenReturn(hookHeaders);
+        java.lang.reflect.Method extendMethod = ResponseBodyEmitter.class.getDeclaredMethod(
+                "extendResponse", org.springframework.http.server.ServerHttpResponse.class);
+        extendMethod.setAccessible(true);
+        extendMethod.invoke(enabledEmitter, mockResponse);
+        assertThat(hookHeaders.getFirst("X-Accel-Buffering")).isEqualTo("no");
+
+        // 3. 关闭 antiBufferingEnabled 后不再写入对应头
+        AtengAiStreamingProperties disabledProps = new AtengAiStreamingProperties();
+        disabledProps.setAntiBufferingEnabled(false);
+        HttpHeaders disabledHeaders = new HttpHeaders();
+        SseTokenStreamBridge.applyAntiBufferingHeaders(disabledHeaders, disabledProps);
+        assertThat(disabledHeaders.containsKey("X-Accel-Buffering")).isFalse();
     }
 
     private static String extractSseString(SseEmitter.SseEventBuilder builder) {

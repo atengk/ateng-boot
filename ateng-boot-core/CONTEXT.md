@@ -108,6 +108,10 @@ _Avoid_: TenantContextCopy, TenantStackSnapshot
 供外部多租户接入以提供当前租户上下文标识（租户 ID）的函数式 SPI 接口。
 _Avoid_: TenantSupplier, TenantResolver
 
+**TenantIgnoreTableProvider**:
+供各基础设施模块与业务插件声明免受行级多租户过滤表名集合的函数式 SPI 契约，用于以零编译耦合方式向持久层多租户处理器贡献平台级与元信息忽略表。
+_Avoid_: IgnoreTableSupplier, TenantExcludeTableProvider, TenantWhitelistProvider
+
 **SensitiveType**:
 敏感数据脱敏类型枚举，统一内聚映射 DesensitizeUtil 核心脱敏算法，供 Jackson 序列化与 Excel 导出跨模块复用。
 _Avoid_: MaskType, DesensitizeType
@@ -286,7 +290,7 @@ _Avoid_: WindowLimiter, SlidingCounter, RateLimiterUtil
 _Avoid_: TimeWatcher, CostTimer, ProfilerUtil
 
 **NetUtil**:
-网络与内网通信地址识别通用工具类，提供多物理网卡内网非回环 IPv4 智能探测、本地空闲端口安全校验与远程服务端口连通性探针。
+网络与内网通信地址识别通用工具类，提供多物理网卡内网非回环 IPv4 智能探测、本地空闲端口安全校验、远程服务端口连通性探针及零 DNS 阻塞的 SSRF 内网/保留地址段判定（`isInternalOrReservedAddress` / `isPublicAddress`，全覆盖 IPv4/IPv6/CGNAT/ULA/Benchmark 与 IPv4-mapped/NAT64/6to4 内嵌校验）。
 _Avoid_: NetworkUtil, IpUtil, PortUtil
 
 **ConvertUtil**:
@@ -306,7 +310,7 @@ _Avoid_: HexCodec, HexHelper, ByteHexUtil
 _Avoid_: StrUtil, StringHelper, StringUtils
 
 **SpelUtil**:
-基于 Spring 表达式引擎与 AST 语法树有界缓存构建的静态门面，提供线程安全、方法入参自适应绑定与防注入安全求值。
+基于 Spring 表达式引擎与 AST 语法树有界缓存构建的静态门面，提供线程安全、只读 `MapAccessor` 嵌套 `Map` 点路径求值、方法入参自适应绑定与防注入/防 DoS/ReDoS 安全护栏（`EvaluationOptions` 管控长度上限、AST 深度/节点上限、禁用 `matches` 与禁用写操作）。
 _Avoid_: SpelHelper, ExpressionUtil, SpelParser
 
 **ConcurrentLruCache**:
@@ -406,7 +410,7 @@ _Avoid_: IpMatcher, SubnetUtil, IpWhitelistChecker
 _Avoid_: SystemInitConfig, TimezoneInitializer, EnvBootstrap
 
 **LoggingEnvironmentPostProcessor**:
-无需维护 XML 配置文件即可自动注入彩色控制台、MDC traceId 追踪格式与双文件滚动落盘的零 XML 日志引擎后置处理器。
+无需维护 XML 配置文件即可自动复用 Spring Boot 原生日志格式、按需注入 MDC `traceId` 关联标记与双文件滚动落盘的零 XML 日志引擎后置处理器。
 _Avoid_: LogbackConfig, LoggingInitializer, XmlFreeLogConfig
 
 **SlowAlert**:
@@ -430,7 +434,7 @@ _Avoid_: ShutdownLogger, UptimeListener, ExitHook
 _Avoid_: MemoryCacheProperties, LruProperties
 
 **LoggingProperties**:
-核心日志引擎与文件持久化嵌套配置属性类，统管总开关、`ConsoleProperties` 高亮控制台输出及 `FileProperties` 双文件滚动归档策略。
+核心日志引擎与文件持久化嵌套配置属性类，统管总开关、`ConsoleProperties`（兼容保留的关联开关）及 `FileProperties` 双文件滚动归档策略。
 _Avoid_: LogProperties, LogbackProperties
 
 **NetProperties**:
@@ -490,7 +494,8 @@ _Avoid_: ClientInfoUtil, BrowserParser, UaDetector
 _Avoid_: ClientInfo, UserAgentVO, BrowserInfo, DeviceAgent
 
 **RsaUtil**:
-纯 JDK 原生 RSA 非对称加解密与数字签名原语门面，统一提供 2048/3072/4096 密钥对生成、X.509/PKCS#8 密钥解析与 PEM 编解码、单块 `RSA-OAEP-SHA256`（`MGF1-SHA256`）加解密及 `SHA256withRSA` / `RSASSA-PSS` 签验。
+纯 JDK 原生 RSA 非对称加解密与数字签名原语门面，统一提供 2048/3072/4096 密钥对生成、X.509/PKCS#8 密钥解析与 PEM 编解码、单块 `RSA-OAEP-SHA256`（`MGF1-SHA256`）加解密、`SHA256withRSA` / `RSASSA-PSS` 签验，以及无符号大端序 Base64URL `n`/`e` 标准 RSA JWK 导出解析与 RFC 7638 SHA-256 `kid` Thumbprint 计算。
+_Avoid_: RsaHelper, RsaCryptoUtil, RsaCipherUtil, AsymmetricUtil
 _Avoid_: RsaHelper, RsaCryptoUtil, RsaCipherUtil, AsymmetricUtil
 
 **Sm2Util**:
@@ -500,6 +505,19 @@ _Avoid_: Sm2Helper, Sm2CryptoUtil, GmSm2Util, NationalSm2Util
 **HkdfUtil**:
 纯 JDK 原生 RFC 5869 基于 HMAC 的密钥派生原语门面，支持 `HKDF-SHA256` 与国密 `HKDF-SM3` 提取-扩展（Extract-and-Expand）及多用途子密钥域隔离派生。
 _Avoid_: KdfUtil, KeyDeriveUtil, KeyDerivationUtil, HkdfHelper
+
+**VersionUtil**:
+纯 JDK 原生框架与构件版本号解析门面，采用“Maven 精确坐标元数据（`pom.properties`）优先、JAR 清单 `Implementation-Version` 回退”双级策略安全解析构件真实版本，并统一提供 `UNKNOWN_VERSION` 占位常量与防路径穿越坐标校验。
+_Avoid_: AppVersionUtil, FrameworkVersionHelper, ManifestVersionUtil, PomVersionUtil
+
+**Base32Util**:
+纯 JDK 17 原生 RFC 4648 Base32 编解码工具类，支持标准填充与无填充（`encodeWithoutPadding`）、大小写不敏感与空白/连字符容错解码，以及非法字符、错误填充与 RFC 4648 §3.5 非零尾位严格 Fail-Fast 校验，面向 TOTP 多因素认证密钥编码场景。
+_Avoid_: Base32Codec, Base32Helper, TotpBase32Util
+
+**TemplateRenderUtil**:
+纯 JDK 17 零外部依赖防注入占位符模板渲染门面，提供单趟线性扁平 `${var}` 替换与有序变量提取（`extractVariables`），严格禁止 `.` 路径反射与 `$!{}` 默认裸输出，支持 `STRICT`/`EMPTY`/`KEEP` 缺失策略与 `PLAIN_TEXT`/`EMAIL_HEADER`/`HTML`/`MARKDOWN`/`SMS` 五大分通道安全转义预设（`ChannelEscapeMode`、`MissingVariableStrategy`、`RenderOptions`）。
+_Avoid_: StringTemplateUtil, PlaceholderRenderUtil, SafeTemplateRenderer, TemplateEngineUtil
+
 
 
 

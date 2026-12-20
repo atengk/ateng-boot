@@ -157,6 +157,16 @@ flowchart TD
   - 自动识别表头占位符 `{i18n:message.code}`，联动 Spring `MessageSource` 与 `LocaleContextHolder.getLocale()` 动态转译；
   - 支持 `{i18n:code:default}` 缺省文本回退，并在无 Spring 容器、Key 失配或配置关闭时平滑原样保底输出。
 
+### 10. 大数据集流式取消探针、物理行号回调与抗 OOM 差错导出演进 (#1237)
+针对万级至十万级大数据集异步导入导出场景，在保持向后兼容的前提下确立三项核心架构权衡：
+1. **导出与导入取消统一抛出 `ExcelCancelledException`（`409 CONFLICT`）并联动线程中断**：
+   - 导出侧 `StreamingPageExportTemplate#cancelledChecker` 与导入侧 `BatchValidationListener` 均同时响应外部 `BooleanSupplier` 与 `Thread.currentThread().isInterrupted()`；命中后立即中断写入/读取并抛出继承自 `BusinessException` 的 `ExcelCancelledException(Operation, processedRows)`，防止 `void` 流式读取方法静默早停被误判为成功，也避免 `ExcelSecurityUtil` 异常转译将其误包装为 `500`；导出取消时自动跳过空表初始化、AES-256 加密封包与 `100%` 进度上报并清理临时文件，导入取消时丢弃半批未消费缓冲且不触发收尾回调。
+2. **流式导入物理行号回调与 `O(batchSize)` 流式错误消费默认解除 500 行熔断**：
+   - 新增 `BatchValidationListener.builder(Class<T>)` 与 `ExcelUtil.readBatchRowsWithValidation(...)`，无需强迫导入 DTO 实现 `ExcelRowAware` 即可直接分批回调携带精确 1-based 物理行号的 `List<ExcelRowData<T>>`，并通过 `ExcelReadProgress` 快照按批次节流上报进度；
+   - 新增 `streamingErrorConsumer(Consumer<List<ExcelErrorRow>>)`，每累计满批即刻刷出并清空内存缓冲；在接入流式错误消费且未显式设置 `maxErrorRows` 时默认关闭 `500` 行熔断（亦提供 `unlimitedErrorRows()` 显式开关），彻底打通万级以上错误行到流式差错导出的 `O(batchSize)` 恒定内存闭环；同步修复 `ExcelUtil.readBatchWithValidation` 在触及 `maxErrorRows` 熔断时因 Fesod 跳过 `doAfterAllAnalysed` 导致的末批刷出缺失。
+3. **SXSSF 流式差错隔离默认关闭悬浮批注以规避 `XSSFCommentsTable` 堆溢出**：
+   - 新增 `StreamingFailSplitWriter<T>`（`ExcelUtil.streamingFailedRows`）与批感知升级版 `FailSplitRowWriteHandler`：在 SXSSF 流式写出下仅保留工作簿级缓存浅粉红单元格标红与末尾 `【失败原因】` 列（可选在末尾追加 `【原始行号】` 列以保持实体列 0-based 索引零偏移），默认关闭 POI 单元格悬浮批注（可按需通过 `enableCellComments(true)` / `maxCommentRows(n)` 显式开启），彻底避免数万行批注对象常驻 POI `XSSFCommentsTable` 堆内存触发 `OutOfMemoryError`；支持懒初始化（0 错误默认不创建输出流与空文件）、`maxPreviewErrors`（自动剥离 `rowData` 轻量内存预览）与 `maxWriteRows` 双正交上限保护；原有 `ExcelFeedbackUtil.renderErrorFeedback` 保留面向小文件的原表批注兼容性并补充 `sheetIndex` 重载。
+
 ---
 
 ## 后果与权衡 (Consequences & Trade-offs)

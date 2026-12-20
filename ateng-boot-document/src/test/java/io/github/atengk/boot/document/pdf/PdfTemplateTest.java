@@ -1,28 +1,44 @@
 package io.github.atengk.boot.document.pdf;
 
 import io.github.atengk.boot.core.context.UserContextHolder;
+import io.github.atengk.boot.document.enums.CrossPageSealEdge;
+import io.github.atengk.boot.document.enums.KeywordStampOccurrence;
 import io.github.atengk.boot.document.enums.PageNumberPosition;
 import io.github.atengk.boot.document.enums.WatermarkLayer;
+import io.github.atengk.boot.document.exception.DocumentFontException;
 import io.github.atengk.boot.document.exception.DocumentResultCode;
 import io.github.atengk.boot.document.exception.PdfOperationException;
 import io.github.atengk.boot.document.font.DocumentFontResolver;
+import io.github.atengk.boot.document.pdf.model.CrossPageSealOptions;
 import io.github.atengk.boot.document.pdf.model.ImageStampOptions;
+import io.github.atengk.boot.document.pdf.model.KeywordStampOptions;
 import io.github.atengk.boot.document.pdf.model.PageNumberOptions;
 import io.github.atengk.boot.document.pdf.model.PdfMetadata;
 import io.github.atengk.boot.document.pdf.model.SecurityOptions;
 import io.github.atengk.boot.document.pdf.model.WatermarkOptions;
 import io.github.atengk.boot.document.properties.DocumentProperties;
 import org.apache.pdfbox.Loader;
+import org.apache.pdfbox.cos.COSName;
 import org.apache.pdfbox.pdmodel.PDDocument;
 import org.apache.pdfbox.pdmodel.PDDocumentInformation;
 import org.apache.pdfbox.pdmodel.PDPage;
 import org.apache.pdfbox.pdmodel.PDPageContentStream;
+import org.apache.pdfbox.pdmodel.common.PDMetadata;
 import org.apache.pdfbox.pdmodel.common.PDRectangle;
+import org.apache.pdfbox.pdmodel.font.PDFont;
+import org.apache.pdfbox.pdmodel.font.PDType0Font;
 import org.apache.pdfbox.pdmodel.font.PDType1Font;
 import org.apache.pdfbox.pdmodel.font.Standard14Fonts;
 import org.apache.pdfbox.pdmodel.graphics.PDXObject;
 import org.apache.pdfbox.pdmodel.graphics.image.PDImageXObject;
+import org.apache.pdfbox.rendering.ImageType;
+import org.apache.pdfbox.rendering.PDFRenderer;
 import org.apache.pdfbox.text.PDFTextStripper;
+
+import javax.imageio.ImageIO;
+import java.awt.Color;
+import java.awt.Graphics2D;
+import java.awt.image.BufferedImage;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.DisplayName;
@@ -36,6 +52,7 @@ import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Calendar;
@@ -1122,6 +1139,475 @@ class PdfTemplateTest {
                         .dpi(120.0f)
                         .build());
         assertThat(pdfTemplate.extractText(redacted)).doesNotContain("SecretToken-Alpha").doesNotContain("Confidential");
+    }
+
+    @Test
+    @DisplayName("WatermarkOptions.customFontPath 指定与缺省回退及单文件 TTF 水印子集嵌入体积收敛验证")
+    void testWatermarkCustomFontPathAndSubsetEmbedding(@TempDir Path tempDir) throws Exception {
+        // 构建仅使用标准西文字体的空白底板 PDF，排除底板正文对嵌入式 Type0 字体统计的干扰
+        byte[] asciiBasePdf;
+        try (PDDocument doc = new PDDocument(); ByteArrayOutputStream baos = new ByteArrayOutputStream()) {
+            PDPage page = new PDPage(PDRectangle.A4);
+            doc.addPage(page);
+            try (PDPageContentStream cs = new PDPageContentStream(doc, page)) {
+                cs.beginText();
+                cs.setFont(new PDType1Font(Standard14Fonts.FontName.HELVETICA), 12);
+                cs.newLineAtOffset(50, 750);
+                cs.showText("Base Document");
+                cs.endText();
+            }
+            doc.save(baos);
+            asciiBasePdf = baos.toByteArray();
+        }
+
+        // 1. 验证单文件 TTF 水印默认启用子集嵌入，体积与字体流显著小于全量嵌入模式
+        DocumentProperties fullProps = createTestProperties();
+        fullProps.getPdf().setFontSubsetEnabled(false);
+        PdfTemplate fullFontPdfTemplate = new PdfTemplate(fullProps);
+
+        WatermarkOptions subsetCheckOpts = WatermarkOptions.builder()
+                .text("内部机密")
+                .build();
+        byte[] subsetWatermarked = pdfTemplate.addWatermarkToBytes(asciiBasePdf, subsetCheckOpts);
+        byte[] fullWatermarked = fullFontPdfTemplate.addWatermarkToBytes(asciiBasePdf, subsetCheckOpts);
+
+        assertThat(subsetWatermarked.length).isLessThan(fullWatermarked.length);
+        assertThat(pdfTemplate.extractText(subsetWatermarked).replaceAll("\\s+", "")).contains("内部机密");
+
+        try (PDDocument subsetDoc = Loader.loadPDF(subsetWatermarked);
+             PDDocument fullDoc = Loader.loadPDF(fullWatermarked)) {
+            PDType0Font subsetType0 = findFirstType0Font(subsetDoc);
+            PDType0Font fullType0 = findFirstType0Font(fullDoc);
+            assertThat(subsetType0).isNotNull();
+            assertThat(fullType0).isNotNull();
+            assertThat(subsetType0.getName()).matches("^[A-Z]{6}\\+.*");
+            assertThat(fullType0.getName()).doesNotMatch("^[A-Z]{6}\\+.*");
+            assertThat(subsetType0.getDescendantFont().getFontDescriptor().getFontFile2().getLength())
+                    .isLessThan(fullType0.getDescendantFont().getFontDescriptor().getFontFile2().getLength());
+        }
+
+        // 2. 验证在全局无可用中文字体的隔离环境下，通过 WatermarkOptions.customFontPath 指定 classpath 与物理字体路径
+        DocumentProperties noFontProps = new DocumentProperties();
+        noFontProps.getPdf().setFontPath("");
+        DocumentFontResolver emptyDirResolver = new DocumentFontResolver(noFontProps.getPdf(), List.of(tempDir.toString()));
+        PdfTemplate isolatedTemplate = new PdfTemplate(noFontProps, emptyDirResolver);
+
+        byte[] classpathCustomWatermarked = isolatedTemplate.addWatermarkToBytes(asciiBasePdf,
+                WatermarkOptions.builder()
+                        .text("专项自定义字体水印")
+                        .customFontPath("classpath:fonts/test-cjk.ttf")
+                        .build());
+        assertThat(isolatedTemplate.extractText(classpathCustomWatermarked).replaceAll("\\s+", ""))
+                .contains("专项自定义字体水印");
+
+        Path physicalCustomFont = tempDir.resolve("wm-custom.ttf");
+        try (InputStream is = getClass().getResourceAsStream("/fonts/test-cjk.ttf")) {
+            assertThat(is).isNotNull();
+            Files.copy(is, physicalCustomFont);
+        }
+        WatermarkOptions setterOptions = WatermarkOptions.ofText("本地路径水印");
+        setterOptions.setCustomFontPath(physicalCustomFont.toAbsolutePath().toString());
+        byte[] physicalCustomWatermarked = isolatedTemplate.addWatermarkToBytes(asciiBasePdf, setterOptions);
+        assertThat(isolatedTemplate.extractText(physicalCustomWatermarked).replaceAll("\\s+", ""))
+                .contains("本地路径水印");
+
+        // 3. 验证 customFontPath 留空/空白时正确回退默认策略，指定非法路径时快速失败抛出 DocumentFontException
+        WatermarkOptions blankCustomFontAscii = WatermarkOptions.builder()
+                .text("FALLBACK-ASCII")
+                .customFontPath("   ")
+                .build();
+        byte[] fallbackAscii = isolatedTemplate.addWatermarkToBytes(asciiBasePdf, blankCustomFontAscii);
+        assertThat(isolatedTemplate.extractText(fallbackAscii)).contains("FALLBACK-ASCII");
+
+        WatermarkOptions blankCustomFontCjk = WatermarkOptions.builder()
+                .text("缺省回退中文")
+                .customFontPath(" ")
+                .build();
+        assertThatThrownBy(() -> isolatedTemplate.addWatermarkToBytes(asciiBasePdf, blankCustomFontCjk))
+                .isInstanceOf(DocumentFontException.class)
+                .hasFieldOrPropertyWithValue("resultCode", DocumentResultCode.FONT_NOT_FOUND);
+
+        WatermarkOptions missingCustomFont = WatermarkOptions.builder()
+                .text("缺失自定义字体")
+                .customFontPath("classpath:fonts/not-exists.ttf")
+                .build();
+        assertThatThrownBy(() -> isolatedTemplate.addWatermarkToBytes(asciiBasePdf, missingCustomFont))
+                .isInstanceOf(DocumentFontException.class)
+                .hasFieldOrPropertyWithValue("resultCode", DocumentResultCode.FONT_NOT_FOUND);
+    }
+
+    private PDType0Font findFirstType0Font(PDDocument document) throws IOException {
+        PDPage page = document.getPage(0);
+        for (COSName fontName : page.getResources().getFontNames()) {
+            PDFont font = page.getResources().getFont(fontName);
+            if (font instanceof PDType0Font type0Font) {
+                return type0Font;
+            }
+        }
+        return null;
+    }
+
+    @Test
+    @DisplayName("旋转与偏移 CropBox 视觉坐标校准：90°/180°/270° 坐标盖章、关键字盖章与跨页骑缝章渲染落点命中校验")
+    void testStampAndCrossPageSealWithRotationAndCropBoxOffset() throws Exception {
+        byte[] solidRedStamp = createSolidColorPng(100, 100, new Color(220, 20, 20, 255));
+
+        for (int rotation : new int[]{0, 90, 180, 270}) {
+            PDRectangle cropBox = rotation == 0
+                    ? PDRectangle.A4
+                    : new PDRectangle(20, 30, 500, 700);
+            float visW = (rotation == 90 || rotation == 270) ? cropBox.getHeight() : cropBox.getWidth();
+            float visH = (rotation == 90 || rotation == 270) ? cropBox.getWidth() : cropBox.getHeight();
+
+            byte[] twoPageRotatedPdf = createRotatedCropBoxPdf(2, rotation, cropBox, "ANCHOR");
+
+            // 1. 绝对坐标盖章：视觉左下角 (60, 80)，尺寸 40x40
+            byte[] coordStamped = pdfTemplate.addImageStampToBytes(twoPageRotatedPdf,
+                    ImageStampOptions.of(solidRedStamp, 0, 60.0f, 80.0f, 40.0f, 40.0f));
+            try (PDDocument doc = Loader.loadPDF(coordStamped)) {
+                BufferedImage img = new PDFRenderer(doc).renderImageWithDPI(0, 72.0f, ImageType.RGB);
+                assertThat(hasRedPixelNear(img, 80, Math.round(visH - 100.0f), 2)).isTrue();
+                assertThat(isWhitePixel(img, Math.round(visW - 20.0f), 20)).isTrue();
+            }
+
+            // 2. 关键字自动盖章：ANCHOR 位于视觉 (120, 220)，盖印 50x50 红章
+            byte[] keywordStamped = pdfTemplate.stampAtKeywordToBytes(twoPageRotatedPdf,
+                    KeywordStampOptions.builder()
+                            .keyword("ANCHOR")
+                            .stampImage(solidRedStamp)
+                            .width(50.0f)
+                            .height(50.0f)
+                            .occurrence(KeywordStampOccurrence.FIRST)
+                            .build());
+            try (PDDocument doc = Loader.loadPDF(keywordStamped)) {
+                BufferedImage img = new PDFRenderer(doc).renderImageWithDPI(0, 72.0f, ImageType.RGB);
+                assertThat(hasRedPixelNear(img, 145, Math.round(visH - 245.0f), 6)).isTrue();
+                assertThat(isWhitePixel(img, 20, 20)).isTrue();
+            }
+
+            // 3. 跨页骑缝章：右边缘居中贴合，width=80, height=80, margin=0
+            byte[] crossSealed = pdfTemplate.stampCrossPageSealToBytes(twoPageRotatedPdf,
+                    CrossPageSealOptions.builder()
+                            .sealImage(solidRedStamp)
+                            .edge(CrossPageSealEdge.RIGHT)
+                            .width(80.0f)
+                            .height(80.0f)
+                            .margin(0.0f)
+                            .build());
+            try (PDDocument doc = Loader.loadPDF(crossSealed)) {
+                PDFRenderer renderer = new PDFRenderer(doc);
+                for (int p = 0; p < 2; p++) {
+                    BufferedImage img = renderer.renderImageWithDPI(p, 72.0f, ImageType.RGB);
+                    int expectedX = Math.round(visW - 20.0f);
+                    int expectedY = Math.round(visH / 2.0f);
+                    assertThat(hasRedPixelNear(img, expectedX, expectedY, 3)).isTrue();
+                    assertThat(isWhitePixel(img, 20, expectedY)).isTrue();
+                }
+            }
+        }
+    }
+
+    @Test
+    @DisplayName("KeywordStampOptions.ignoreCase 大小写敏感开关正反验证")
+    void testKeywordStampIgnoreCase() throws Exception {
+        byte[] pdfBytes;
+        try (PDDocument doc = new PDDocument(); ByteArrayOutputStream baos = new ByteArrayOutputStream()) {
+            PDPage page = new PDPage(PDRectangle.A4);
+            doc.addPage(page);
+            try (PDPageContentStream cs = new PDPageContentStream(doc, page)) {
+                cs.beginText();
+                cs.setFont(new PDType1Font(Standard14Fonts.FontName.HELVETICA), 12);
+                cs.newLineAtOffset(60, 680);
+                cs.showText("Contract NO: 2026-001");
+                cs.newLineAtOffset(0, -120);
+                cs.showText("contract no: 2026-002");
+                cs.endText();
+            }
+            doc.save(baos);
+            pdfBytes = baos.toByteArray();
+        }
+
+        // 1. 默认 ignoreCase=false：小写查询无法命中 "Contract NO:"
+        assertThatThrownBy(() -> pdfTemplate.stampAtKeywordToBytes(pdfBytes,
+                KeywordStampOptions.builder()
+                        .keyword("Contract no:")
+                        .stampImage("classpath:images/seal.png")
+                        .build()))
+                .isInstanceOf(PdfOperationException.class)
+                .hasFieldOrPropertyWithValue("resultCode", DocumentResultCode.KEYWORD_NOT_FOUND);
+
+        // 2. 显式 ignoreCase=false：依然严格区分大小写
+        assertThatThrownBy(() -> pdfTemplate.stampAtKeywordToBytes(pdfBytes,
+                KeywordStampOptions.builder()
+                        .keyword("CONTRACT NO:")
+                        .stampImage("classpath:images/seal.png")
+                        .ignoreCase(false)
+                        .build()))
+                .isInstanceOf(PdfOperationException.class)
+                .hasFieldOrPropertyWithValue("resultCode", DocumentResultCode.KEYWORD_NOT_FOUND);
+
+        // 3. 开启 ignoreCase=true：成功命中全部混合大小写锚点并压印印章
+        byte[] stamped = pdfTemplate.stampAtKeywordToBytes(pdfBytes,
+                KeywordStampOptions.builder()
+                        .keyword("CONTRACT NO:")
+                        .stampImage("classpath:images/seal.png")
+                        .width(40.0f)
+                        .height(40.0f)
+                        .occurrence(KeywordStampOccurrence.ALL)
+                        .ignoreCase(true)
+                        .build());
+
+        try (PDDocument doc = Loader.loadPDF(stamped)) {
+            assertThat(doc.getPage(0).getResources().getXObjectNames()).isNotEmpty();
+        }
+    }
+
+    private static byte[] createSolidColorPng(int width, int height, Color color) throws IOException {
+        BufferedImage img = new BufferedImage(width, height, BufferedImage.TYPE_INT_ARGB);
+        Graphics2D g = img.createGraphics();
+        try {
+            g.setColor(color);
+            g.fillRect(0, 0, width, height);
+        } finally {
+            g.dispose();
+        }
+        ByteArrayOutputStream baos = new ByteArrayOutputStream();
+        ImageIO.write(img, "PNG", baos);
+        return baos.toByteArray();
+    }
+
+    private static byte[] createRotatedCropBoxPdf(int pages, int rotation, PDRectangle cropBox, String anchorText)
+            throws IOException {
+        try (PDDocument doc = new PDDocument(); ByteArrayOutputStream baos = new ByteArrayOutputStream()) {
+            PDType1Font font = new PDType1Font(Standard14Fonts.FontName.HELVETICA_BOLD);
+            for (int i = 0; i < pages; i++) {
+                PDPage page = new PDPage(PDRectangle.A4);
+                page.setRotation(rotation);
+                page.setCropBox(cropBox);
+                doc.addPage(page);
+
+                try (PDPageContentStream cs = new PDPageContentStream(doc, page)) {
+                    cs.saveGraphicsState();
+                    PdfRedactionSupport.applyVisualCoordinateTransform(cs, cropBox, rotation);
+                    cs.beginText();
+                    cs.setFont(font, 14);
+                    cs.newLineAtOffset(120, 220);
+                    cs.showText(anchorText);
+                    cs.endText();
+                    cs.restoreGraphicsState();
+                }
+            }
+            doc.save(baos);
+            return baos.toByteArray();
+        }
+    }
+
+    private static boolean hasRedPixelNear(BufferedImage img, int centerX, int centerY, int radius) {
+        int minX = Math.max(0, centerX - radius);
+        int maxX = Math.min(img.getWidth() - 1, centerX + radius);
+        int minY = Math.max(0, centerY - radius);
+        int maxY = Math.min(img.getHeight() - 1, centerY + radius);
+        for (int x = minX; x <= maxX; x++) {
+            for (int y = minY; y <= maxY; y++) {
+                int rgb = img.getRGB(x, y);
+                int r = (rgb >> 16) & 0xFF;
+                int g = (rgb >> 8) & 0xFF;
+                int b = rgb & 0xFF;
+                if (r > 180 && g < 80 && b < 80) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private static boolean isWhitePixel(BufferedImage img, int x, int y) {
+        int clampedX = Math.max(0, Math.min(img.getWidth() - 1, x));
+        int clampedY = Math.max(0, Math.min(img.getHeight() - 1, y));
+        int rgb = img.getRGB(clampedX, clampedY);
+        int r = (rgb >> 16) & 0xFF;
+        int g = (rgb >> 8) & 0xFF;
+        int b = rgb & 0xFF;
+        return r > 240 && g > 240 && b > 240;
+    }
+
+    @Test
+    @DisplayName("多操作最大页数安全防线：redact/addWatermark/stampCrossPageSeal/split/merge 超页数快速失败与 Option 覆写")
+    void testOperationMaxPagesGuard(@TempDir Path tempDir) throws Exception {
+        byte[] threePagePdf = createFixedPagesPdf(3);
+        byte[] twoPagePdf = createFixedPagesPdf(2);
+        byte[] onePagePdf = createFixedPagesPdf(1);
+
+        DocumentProperties limitProps = createTestProperties();
+        limitProps.getPdf().setDefaultMaxRenderPages(2);
+        limitProps.getPdf().setMaxOperationPages(2);
+        PdfTemplate limitedTemplate = new PdfTemplate(limitProps);
+
+        // 1. redact 默认受 defaultMaxRenderPages (2) 拦截
+        assertThatThrownBy(() -> limitedTemplate.redactKeywordsToBytes(threePagePdf, List.of("Page")))
+                .isInstanceOf(PdfOperationException.class)
+                .hasFieldOrPropertyWithValue("resultCode", DocumentResultCode.PDF_RENDER_EXCEEDED_MAX_PAGES);
+
+        // 2. addWatermark / stampCrossPageSeal / split / splitToBytes / merge 默认受 maxOperationPages (2) 拦截
+        assertThatThrownBy(() -> limitedTemplate.addWatermarkToBytes(threePagePdf, "CONFIDENTIAL"))
+                .isInstanceOf(PdfOperationException.class)
+                .hasFieldOrPropertyWithValue("resultCode", DocumentResultCode.PDF_RENDER_EXCEEDED_MAX_PAGES);
+
+        assertThatThrownBy(() -> limitedTemplate.stampCrossPageSealToBytes(threePagePdf,
+                CrossPageSealOptions.of("classpath:images/seal.png")))
+                .isInstanceOf(PdfOperationException.class)
+                .hasFieldOrPropertyWithValue("resultCode", DocumentResultCode.PDF_RENDER_EXCEEDED_MAX_PAGES);
+
+        assertThatThrownBy(() -> limitedTemplate.split(threePagePdf, tempDir.toFile(), "sp_", null))
+                .isInstanceOf(PdfOperationException.class)
+                .hasFieldOrPropertyWithValue("resultCode", DocumentResultCode.PDF_RENDER_EXCEEDED_MAX_PAGES);
+
+        assertThatThrownBy(() -> limitedTemplate.splitToBytes(threePagePdf, 1))
+                .isInstanceOf(PdfOperationException.class)
+                .hasFieldOrPropertyWithValue("resultCode", DocumentResultCode.PDF_RENDER_EXCEEDED_MAX_PAGES);
+
+        assertThatThrownBy(() -> limitedTemplate.mergeToBytes(List.of(twoPagePdf, onePagePdf)))
+                .isInstanceOf(PdfOperationException.class)
+                .hasFieldOrPropertyWithValue("resultCode", DocumentResultCode.PDF_RENDER_EXCEEDED_MAX_PAGES);
+
+        // 3. Option 级别 maxPages 显式覆写允许放行
+        assertThat(limitedTemplate.addWatermarkToBytes(threePagePdf,
+                WatermarkOptions.builder().text("ALLOWED").maxPages(5).build())).isNotEmpty();
+        assertThat(limitedTemplate.stampCrossPageSealToBytes(threePagePdf,
+                CrossPageSealOptions.builder().sealImage("classpath:images/seal.png").maxPages(5).build())).isNotEmpty();
+        assertThat(limitedTemplate.redactToBytes(threePagePdf,
+                io.github.atengk.boot.document.pdf.model.RedactOptions.builder()
+                        .keywords(List.of("Page")).maxPages(5).build())).isNotEmpty();
+    }
+
+    @Test
+    @DisplayName("SecurityOptions.password 支持已加密源 PDF 权限重加密与错口令脱敏拦截")
+    void testReProtectEncryptedPdfWithSourcePassword() throws Exception {
+        byte[] rawPdf = createFixedPagesPdf(1);
+        String oldUserPass = "OldUser#Secret99";
+        String oldOwnerPass = "OldOwner#Secret99";
+        byte[] encryptedOnce = pdfTemplate.protectToBytes(rawPdf, SecurityOptions.builder()
+                .userPassword(oldUserPass)
+                .ownerPassword(oldOwnerPass)
+                .canPrint(true)
+                .canCopy(true)
+                .build());
+
+        // 1. 未传源口令或传错口令均被拦截且异常消息不回显敏感明文口令
+        assertThatThrownBy(() -> pdfTemplate.protectToBytes(encryptedOnce, SecurityOptions.builder()
+                .userPassword("NewUser#1")
+                .ownerPassword("NewOwner#1")
+                .build()))
+                .isInstanceOf(PdfOperationException.class)
+                .hasFieldOrPropertyWithValue("resultCode", DocumentResultCode.PASSWORD_ERROR);
+
+        String wrongPass = "WrongSecret#999";
+        assertThatThrownBy(() -> pdfTemplate.protectToBytes(encryptedOnce, SecurityOptions.builder()
+                .password(wrongPass)
+                .userPassword("NewUser#1")
+                .ownerPassword("NewOwner#1")
+                .build()))
+                .isInstanceOf(PdfOperationException.class)
+                .hasFieldOrPropertyWithValue("resultCode", DocumentResultCode.PASSWORD_ERROR)
+                .satisfies(ex -> assertThat(ex.getMessage()).doesNotContain(wrongPass));
+
+        // 2. 传入正确源口令重加密为新策略（禁止打印、禁止复制）
+        String newUserPass = "NewUser#2026";
+        String newOwnerPass = "NewOwner#2026";
+        byte[] reEncrypted = pdfTemplate.protectToBytes(encryptedOnce, SecurityOptions.builder()
+                .password(oldOwnerPass)
+                .userPassword(newUserPass)
+                .ownerPassword(newOwnerPass)
+                .canPrint(false)
+                .canCopy(false)
+                .build());
+
+        assertThatThrownBy(() -> pdfTemplate.inspectMetadata(reEncrypted, oldUserPass))
+                .isInstanceOf(PdfOperationException.class)
+                .hasFieldOrPropertyWithValue("resultCode", DocumentResultCode.PASSWORD_ERROR);
+
+        PdfMetadata newMeta = pdfTemplate.inspectMetadata(reEncrypted, newUserPass);
+        assertThat(newMeta.isEncrypted()).isTrue();
+        assertThat(newMeta.isCanPrint()).isFalse();
+        assertThat(newMeta.isCanExtractContent()).isFalse();
+    }
+
+    @Test
+    @DisplayName("RedactOptions.stripMetadata(true) 物理涂黑同步剥离摘要字典、XMP 元数据与冗余页面资源")
+    void testRedactWithStripMetadataAndResourceCleanup() throws Exception {
+        byte[] pdfWithMetaAndXmp;
+        try (PDDocument doc = new PDDocument(); ByteArrayOutputStream baos = new ByteArrayOutputStream()) {
+            PDDocumentInformation info = new PDDocumentInformation();
+            info.setTitle("内部敏感财务底稿");
+            info.setAuthor("张三-财务总监");
+            info.setSubject("Q4 机密预算");
+            doc.setDocumentInformation(info);
+
+            PDMetadata xmp = new PDMetadata(doc);
+            xmp.importXMPMetadata("<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\"/></x:xmpmeta>"
+                    .getBytes(StandardCharsets.UTF_8));
+            doc.getDocumentCatalog().setMetadata(xmp);
+
+            PDPage page = new PDPage(PDRectangle.A4);
+            doc.addPage(page);
+            try (PDPageContentStream cs = new PDPageContentStream(doc, page)) {
+                cs.beginText();
+                cs.setFont(new PDType1Font(Standard14Fonts.FontName.HELVETICA), 12);
+                cs.newLineAtOffset(50, 700);
+                cs.showText("SensitiveToken-2026 PublicLine");
+                cs.endText();
+            }
+            doc.save(baos);
+            pdfWithMetaAndXmp = baos.toByteArray();
+        }
+
+        // 1. 默认 stripMetadata=false 保留元数据
+        byte[] redactedKeepMeta = pdfTemplate.redactToBytes(pdfWithMetaAndXmp,
+                io.github.atengk.boot.document.pdf.model.RedactOptions.builder()
+                        .keywords(List.of("SensitiveToken-2026"))
+                        .build());
+        PdfMetadata keptMeta = pdfTemplate.inspectMetadata(redactedKeepMeta);
+        assertThat(keptMeta.getTitle()).isEqualTo("内部敏感财务底稿");
+        assertThat(keptMeta.getAuthor()).isEqualTo("张三-财务总监");
+
+        // 2. 开启 stripMetadata=true：剥离摘要字典、Catalog XMP 并清理受影响页冗余字体资源
+        byte[] redactedStripped = pdfTemplate.redactToBytes(pdfWithMetaAndXmp,
+                io.github.atengk.boot.document.pdf.model.RedactOptions.builder()
+                        .keywords(List.of("SensitiveToken-2026"))
+                        .stripMetadata(true)
+                        .build());
+        assertThat(pdfTemplate.extractText(redactedStripped)).doesNotContain("SensitiveToken-2026");
+
+        PdfMetadata strippedMeta = pdfTemplate.inspectMetadata(redactedStripped);
+        assertThat(strippedMeta.getTitle()).isNullOrEmpty();
+        assertThat(strippedMeta.getAuthor()).isNullOrEmpty();
+        assertThat(strippedMeta.getSubject()).isNullOrEmpty();
+
+        try (PDDocument doc = Loader.loadPDF(redactedStripped)) {
+            assertThat(doc.getDocumentCatalog().getMetadata()).isNull();
+            PDPage page = doc.getPage(0);
+            assertThat(page.getResources().getFontNames()).isEmpty();
+            assertThat(page.getResources().getXObjectNames()).hasSize(1);
+        }
+    }
+
+    private static byte[] createFixedPagesPdf(int pageCount) throws IOException {
+        try (PDDocument doc = new PDDocument(); ByteArrayOutputStream baos = new ByteArrayOutputStream()) {
+            PDType1Font font = new PDType1Font(Standard14Fonts.FontName.HELVETICA);
+            for (int i = 0; i < pageCount; i++) {
+                PDPage page = new PDPage(PDRectangle.A4);
+                doc.addPage(page);
+                try (PDPageContentStream cs = new PDPageContentStream(doc, page)) {
+                    cs.beginText();
+                    cs.setFont(font, 12);
+                    cs.newLineAtOffset(50, 700);
+                    cs.showText("Page " + (i + 1));
+                    cs.endText();
+                }
+            }
+            doc.save(baos);
+            return baos.toByteArray();
+        }
     }
 
     private static byte[] createSamplePdfWithCJK(String content) {

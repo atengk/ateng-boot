@@ -15,16 +15,16 @@
 | **Word 浮动印章** | 独立浮动公章签名图层与线程清理 | `FloatingPicture`<br>`FloatingPictureRenderPolicy` | - | `FloatingPicture.of(pictureData[, dx, dy, relH, relV])` / `ofBytes(...)` / `ofFile(...)` / `ofStream(...)`；`WordTemplate.render` 外层 `finally` 调用 `FloatingPictureRenderPolicy.clear()` 确定性清理 ThreadLocal；可选图元为 `null` 时优雅清空 | `WordTemplateTest`<br>`WordContractController` |
 | **Word 转档桥接** | Word 渲染直出 PDF 跨格式桥接 | `WordTemplate`<br>`DocumentConverter` | `converter.gotenberg.*` | `renderToPdf(source, data, target[, configure, converter])` / `renderToPdfToBytes(source, data[, configure, converter])`（内部委托 `DocumentConverter.docxToPdf`） | `WordTemplateTest`<br>`DocumentConvertController` |
 | **PDF 双模暗水印** | 文本 + Logo 图片平铺矩阵水印与旋转校准 | `PdfTemplate`<br>`WatermarkOptions`<br>`WatermarkLayer` | `watermark.default-text`<br>`watermark.opacity`<br>`watermark.rotation`<br>`watermark.font-size`<br>`watermark.color`<br>`watermark.layer`<br>`watermark.row-spacing`<br>`watermark.col-spacing` | `addWatermark(source, target[, options\|watermarkText])` / `addWatermarkToBytes(...)`；`addImageWatermark(source, target, image[, options])` / `addImageWatermarkToBytes(...)`；支持多行 `\n`、`page.getRotation()` 与 `CropBox` 校准、`skipPages`、`targetPages`、`password`；`WatermarkOptions.ofDefault()` / `ofText(...)` / `ofImage(...)` | `PdfTemplateTest`<br>`PdfWatermarkSealController` |
-| **PDF 盖章与骑缝章** | 绝对坐标盖章、关键字自动盖章与跨页骑缝章 | `PdfTemplate`<br>`ImageStampOptions`<br>`KeywordStampOptions`<br>`KeywordStampOccurrence`<br>`TextPositionMatch`<br>`CrossPageSealOptions`<br>`CrossPageSealEdge` | - | 绝对盖章：`addImageStamp(...)` / `addImageStampToBytes(...)`；关键字定位：`findTextPositions(source, keyword[, password])`、`stampAtKeyword(source, target, options)` / `stampAtKeywordToBytes(...)`（支持 `FIRST`/`LAST`/`ALL`、`offsetX`/`offsetY`、`failIfNotFound`）；跨页骑缝章：`stampCrossPageSeal(...)` / `stampCrossPageSealToBytes(...)` | `PdfTemplateTest`<br>`PdfTemplateCrossPageSealTest`<br>`PdfWatermarkSealController` |
+| **PDF 盖章与骑缝章** | 绝对坐标盖章、关键字自动盖章与跨页骑缝章 | `PdfTemplate`<br>`ImageStampOptions`<br>`KeywordStampOptions`<br>`KeywordStampOccurrence`<br>`TextPositionMatch`<br>`CrossPageSealOptions`<br>`CrossPageSealEdge` | - | 绝对盖章：`addImageStamp(...)` / `addImageStampToBytes(...)`；关键字定位：`findTextPositions(source, keyword[, password])`、`stampAtKeyword(source, target, options)` / `stampAtKeywordToBytes(...)`（支持 `FIRST`/`LAST`/`ALL`、`offsetX`/`offsetY`、`ignoreCase`、`failIfNotFound`）；跨页骑缝章：`stampCrossPageSeal(...)` / `stampCrossPageSealToBytes(...)`（均适配 `CropBox` 与 `/Rotate` 视觉坐标） | `PdfTemplateTest`<br>`PdfTemplateCrossPageSealTest`<br>`PdfWatermarkSealController` |
 | **PDF 物理涂黑脱敏** | 命中页高清光栅化不可逆遮罩重封 | `PdfTemplate`<br>`RedactOptions`<br>`RedactArea` | `pdf.redaction-dpi` | `redact(source, target, options)` / `redactToBytes(source, options)`；`redactKeywords(source, target, keywords[, password])` / `redactKeywordsToBytes(...)`；`redactAreas(source, target, areas[, password])` / `redactAreasToBytes(...)`（支持 `maskColor`/`color`、`ignoreCase`、`failIfNotFound`）；命中页按 `200 DPI` 光栅涂黑并 `image.flush()`，未命中页保持矢量无损 | `PdfTemplateTest`<br>`PdfFormSecurityController` |
 | **PDF 元数据治理** | 11 维元数据自省、增量更新、隐私剥离与文本抽取 | `PdfTemplate`<br>`PdfMetadata`<br>`PdfMetadataUpdate` | - | `inspectMetadata(source[, password])`；`updateMetadata(source, target, update)` / `updateMetadataToBytes(...)`；`stripMetadata(source, target[, password])` / `stripMetadataToBytes(...)`；`extractText(source[, startPage, endPage, password])`；`getPageCount(source[, password])` | `PdfTemplateTest`<br>`PdfFormSecurityController`<br>`PdfPageOpsController` |
 | **PDF 动态表单** | AcroForm 8 维自省、填报、矢量扁平化与 XFA 熔断 | `PdfTemplate`<br>`FormOptions`<br>`PdfFormFieldDescriptor`<br>`FieldCategory` | - | `fillForm(source, target, formData[, options])` / `fillFormToBytes(...)`；`listFormFields(source[, password])`；`getFormFields(source[, password])`；`hasAcroForm(source[, password])`；动态 XFA 强制抛出 `57008 PDF_XFA_UNSUPPORTED` | `PdfTemplateFormTest`<br>`PdfFormSecurityController` |
 | **PDF 编排与图转** | 合并、拆分、提取、删除、重排、插入、旋转与图转 PDF | `PdfTemplate`<br>`ImageToPdfOptions`<br>`PageNumberOptions`<br>`PageNumberPosition` | - | `merge(...)` / `mergeToBytes(pdfSources[, password])`；`split(...)` / `splitToBytes(source[, splitAtPage, password])`；`extractPageRange*` / `extractPages*`；`deletePages*`；`reorderPages*`；`insertPages*`；`imagesToPdf(imageSources, target[, options])` / `imagesToPdfToBytes(...)`；`rotatePages*`；`addPageNumbers*`（支持全量 `password` 穿透） | `PdfTemplateTest`<br>`PdfPageOpsController` |
 | **PDF 安全与渲染** | 256 位 AES 权限锁（随机默认管理密码）与防 OOM 渲染 | `PdfTemplate`<br>`SecurityOptions`<br>`PdfRenderOptions`<br>`PageImageConsumer` | `pdf.default-render-dpi`<br>`pdf.max-render-dpi`<br>`pdf.default-max-render-pages` | `protect(source, target, options\|userPassword, ownerPassword)` / `protectToBytes(...)`（未传 `ownerPassword` 时以 `SecureRandom` 随机生成）；`unprotect*` / `isEncrypted`；`renderPageToImage*` / `renderPageToPng*` / `renderPageToImageBytes` / `renderPageToBytes(source[, pageIndex, options])` / `renderAllPagesToPng*` / `renderAllPagesToBytes(source, options)` / `renderPages*` | `PdfTemplateRenderTest`<br>`PdfFormSecurityController`<br>`PdfPageOpsController` |
 | **PDF 转档桥接** | DOCX / HTML 转 PDF 跨格式门面桥接 | `PdfTemplate`<br>`DocumentConverter` | `converter.gotenberg.*` | `fromDocx(docxSource, target[, converter])` / `fromDocxToBytes(...)`；`fromHtml(htmlSource, target[, converter])` / `fromHtmlToBytes(...)` | `PdfTemplateTest`<br>`DocumentConvertController` |
-| **中文字体探测** | CJK 云原生三级探测（虚拟线程安全 `ReentrantLock`） | `DocumentFontResolver`<br>`ResolvedFont`<br>`FontResolutionTier` | `pdf.font-path`<br>`pdf.preferred-font-names` | `resolveFont()` / `loadFont(document[, customPath])` / `isFontAvailable()` / `clearCache()` / `getCachedFont()`；`FontResolutionTier`（实现 `IBaseEnum<String>`：`CONFIG` / `SYSTEM`）；纯 ASCII 回退、含中文缺失字形快速失败抛出 `57003` | `DocumentFontResolverTest`<br>`PdfPageOpsController` |
+| **中文字体探测** | CJK 云原生三级探测（虚拟线程安全 `ReentrantLock`） | `DocumentFontResolver`<br>`ResolvedFont`<br>`FontResolutionTier` | `pdf.font-path`<br>`pdf.font-subset-enabled`<br>`pdf.preferred-font-names` | `resolveFont()` / `loadFont(document[, customPath])` / `isFontAvailable()` / `clearCache()` / `getCachedFont()`；`FontResolutionTier`（实现 `IBaseEnum<String>`：`CONFIG` / `SYSTEM`）；默认开启 TTF/OTF/TTC 子集嵌入收敛 PDF 体积；纯 ASCII 回退、含中文缺失字形快速失败抛出 `57003` | `DocumentFontResolverTest`<br>`PdfPageOpsController` |
 | **水印宏解析器** | 动态操作人、租户、时间宏解析与手机号脱敏掩码 | `WatermarkMacroParser` | `watermark.default-text` | `parse(templateString, variables)`；支持 `#{user.name}` / `#{user.nickname}`、`#{user.code}` / `#{user.username}`、`#{user.phone}` / `#{user.mobile}`（脱敏掩码）、`#{tenantId}`、`#{traceId}`、`#{now('pattern')}` 及 `!'默认值'` 回退 | `WatermarkMacroParserTest`<br>`PdfWatermarkSealController` |
-| **跨格式转换 SPI** | Gotenberg `RestClient` 条件装配适配器与默认防卫 | `DocumentConverter`<br>`DefaultDocumentConverter`<br>`GotenbergDocumentConverter` | `converter.gotenberg.enabled`<br>`converter.gotenberg.base-url`<br>`converter.gotenberg.connect-timeout`<br>`converter.gotenberg.read-timeout` | `docxToPdf(InputStream)` / `htmlToPdf(InputStream)`；`GotenbergDocumentConverter` 以 `@ConditionalOnClass(RestClient.class)` + 属性开关条件装配，`Duration` 超时 + `maxDocumentSize` 容量熔断；缺省 `DefaultDocumentConverter` 快速失败抛 `57004` | `GotenbergDocumentConverterTest`<br>`DocumentConvertController` |
+| **跨格式转换 SPI** | Gotenberg `RestClient` 条件装配适配器与默认防卫 | `DocumentConverter`<br>`DefaultDocumentConverter`<br>`GotenbergDocumentConverter` | `converter.gotenberg.enabled`<br>`converter.gotenberg.base-url`<br>`converter.gotenberg.connect-timeout`<br>`converter.gotenberg.read-timeout` | `isAvailable()` 无异常探测；`docxToPdf(InputStream[, options])` / `htmlToPdf(InputStream[, options])`；`GotenbergDocumentConverter` 以 `@ConditionalOnClass(RestClient.class)` + 属性开关条件装配，`Duration` 超时、输入/输出双端 `maxDocumentSize` 熔断且禁用 3xx 重定向；缺省 `DefaultDocumentConverter` 快速失败抛 `57004` | `GotenbergDocumentConverterTest`<br>`DocumentConvertController` |
 | **浏览器流式响应** | Word / PDF / 渲染图像 RFC 6266 流式直出 | `WordWebUtil`<br>`PdfWebUtil` | - | `WordWebUtil`：`prepareResponse` / `write` / `download` / `writeToResponse`；`PdfWebUtil`：`prepareResponse` / `prepareImageResponse` / `write` / `download` / `preview` / `writeToResponse` / `writeImageToResponse` / `previewImage` / `downloadImage`（自动识别 PNG/JPEG MIME 与防缓存头） | `WordWebUtilTest`<br>`PdfWebUtilTest`<br>`PdfPageOpsController` |
 | **自动装配与配置** | 防御性自动装配、全局容量上限与枚举契约 | `AtengDocumentAutoConfiguration`<br>`DocumentProperties`<br>`DocumentWordProperties`<br>`DocumentPdfProperties`<br>`DocumentWatermarkProperties`<br>`DocumentConverterProperties` | `enabled`<br>`in-memory-threshold`<br>`max-document-size`<br>`temp-dir` | `@AutoConfiguration` + `@ConditionalOnMissingBean` 守卫；全局枚举统一实现 `IBaseEnum<String>`（`WatermarkLayer`、`PageNumberPosition`、`CrossPageSealEdge`、`KeywordStampOccurrence`、`FontResolutionTier`、`FieldCategory`）；`10MB` 溢盘 + `100MB` 硬熔断 | `AtengDocumentAutoConfigurationTest`<br>`DocumentEnumsTest`<br>`DocumentPropertiesTest` |
 | **因果异常与点检** | 业务异常体系（`57000`~`57014`）与 16 场景落盘验真 | `DocumentException`<br>`WordRenderException`<br>`PdfOperationException`<br>`DocumentFontException`<br>`UnsupportedConversionException`<br>`DocumentResultCode`<br>`DocumentAuditExportTest` | - | 全部继承 `BusinessException` 并 100% 保留原始 `cause`；状态码覆盖 `57000`~`57014`；`DocumentAuditExportTest` 落盘 16 大场景产物并生成 `audit-manifest.json` SHA-256 验真清单 | `DocumentExceptionAndResultCodeTest`<br>`DocumentAuditExportTest` |
@@ -90,8 +90,12 @@ ateng:
         template-base-dir: "classpath:/templates/word/"
         spring-el-enabled: false
         spring-el-strict: false
+        min-inflate-ratio: 0.01
+        max-entry-size: 50MB
+        max-entry-count: 10000
       pdf:
         font-path: ""
+        font-subset-enabled: true
         preferred-font-names:
           - "SimSun"
           - "Microsoft YaHei"
@@ -101,6 +105,7 @@ ateng:
         default-render-dpi: 150.0
         max-render-dpi: 600.0
         default-max-render-pages: 50
+        max-operation-pages: 500
         redaction-dpi: 200.0
       watermark:
         default-text: "#{user.nickname!''} #{now('yyyy-MM-dd')}"
@@ -438,7 +443,7 @@ byte[] imgWatermarkedPdf = pdfTemplate.addWatermarkToBytes(STATEMENT_TEMPLATE_PA
 ```
 
 #### 核心机制与边界说明
-- **文本/图片双模**：`WatermarkOptions.image` 非空时优先按矩阵平铺图片水印（亦提供 `addImageWatermark*` 便捷重载）；文本水印支持 `\n` 多行拆分绘制，消除多行水印崩溃；
+- **文本/图片双模**：`WatermarkOptions.image` 非空时优先按矩阵平铺图片水印（亦提供 `addImageWatermark*` 便捷重载）；文本水印支持 `\n` 多行拆分绘制，消除多行水印崩溃，并支持通过 `customFontPath`（`classpath:` 或受控本地路径）覆写单次水印专用字体；
 - **旋转与 CropBox 对齐**：水印坐标系优先对齐 `page.getCropBox()`（回退 `MediaBox`）并自适应补偿 `page.getRotation()`（90°/180°/270° 扫描件不倒置偏移）；含非 ASCII 中文而缺失中文字体时前置 Fail-Fast 抛出 `57003 DocumentFontException`；
 - **动态宏与脱敏掩码规则（`WatermarkMacroParser`）**：
 
@@ -488,7 +493,8 @@ byte[] keywordStampedPdf = pdfTemplate.stampAtKeywordToBytes(STATEMENT_TEMPLATE_
 
 #### 核心机制与边界说明
 - `findTextPositions` 基于自定义 `PDFTextStripper` 提取 `TextPosition` 并统一换算为 PDF 左下角物理坐标系（单位 `pt`）；
-- `KeywordStampOptions` 默认采用 `KeywordStampOccurrence.LAST`（落款优先）与 `failIfNotFound = true`（未命中快速失败抛出 `57012 KEYWORD_NOT_FOUND`）。
+- `KeywordStampOptions` 默认采用 `KeywordStampOccurrence.LAST`（落款优先）、`ignoreCase = false`（可按需开启忽略大小写匹配）与 `failIfNotFound = true`（未命中快速失败抛出 `57012 KEYWORD_NOT_FOUND`）；
+- 坐标盖章、关键字盖章与跨页骑缝章均对齐当前页 `CropBox` 与 `/Rotate`（`0°/90°/180°/270°`）视觉坐标系，确保旋转扫描件印章方向正向且落点精准。
 
 ---
 
@@ -733,6 +739,7 @@ ateng:
     document:
       pdf:
         font-path: "" # 支持物理绝对路径或 classpath:fonts/sample-cjk.ttf
+        font-subset-enabled: true # 默认开启单文件 TTF/OTF 与 TTC 字体子集嵌入
         preferred-font-names:
           - "SimSun"
           - "Microsoft YaHei"
@@ -858,11 +865,16 @@ mvn test -pl ateng-boot-document,ateng-boot-samples/ateng-boot-sample-document -
 | `ateng.boot.document.word.template-base-dir` | `String` | `classpath:/templates/word/` | Word 模板扫描默认基准路径前缀 |
 | `ateng.boot.document.word.spring-el-enabled` | `boolean` | `false` | 是否默认启用 poi-tl SpringEL（默认关闭防范注入） |
 | `ateng.boot.document.word.spring-el-strict` | `boolean` | `false` | 开启 SpringEL 后缺失属性是否严格抛出异常 |
+| `ateng.boot.document.word.min-inflate-ratio` | `double` | `0.01` | OOXML (`.docx`) ZIP 最小允许膨胀比下限（`<= 0` 关闭） |
+| `ateng.boot.document.word.max-entry-size` | `DataSize` | `50MB` | OOXML 单个 ZIP 条目解压后最大允许体积上限 |
+| `ateng.boot.document.word.max-entry-count` | `int` | `10000` | OOXML 压缩包允许的最大条目总数上限 |
 | `ateng.boot.document.pdf.font-path` | `String` | `""` | 自定义中文字体物理路径（支持绝对路径或 `classpath:`） |
+| `ateng.boot.document.pdf.font-subset-enabled` | `boolean` | `true` | 是否开启中文字体子集嵌入（单文件 `.ttf`/`.otf` 与 `.ttc` 通用；关闭可回退全量嵌入） |
 | `ateng.boot.document.pdf.preferred-font-names` | `List<String>` | `SimSun, Microsoft YaHei, Source Han Sans CN, WenQuanYi Micro Hei, PingFang SC` | 系统字体自适应扫描候选偏好名称列表 |
 | `ateng.boot.document.pdf.default-render-dpi` | `float` | `150.0` | PDF 页面转图像默认渲染分辨率 DPI |
 | `ateng.boot.document.pdf.max-render-dpi` | `float` | `600.0` | PDF 页面渲染允许的最大 DPI 安全上限 |
-| `ateng.boot.document.pdf.default-max-render-pages` | `int` | `50` | `renderAllPages*` 单次最多允许渲染页数安全上限 |
+| `ateng.boot.document.pdf.default-max-render-pages` | `int` | `50` | `renderAllPages*` 与 `redact` 默认单次最多允许处理页数安全上限 |
+| `ateng.boot.document.pdf.max-operation-pages` | `int` | `500` | 水印、骑缝章、合并、拆分等常规批量操作单次最大页数上限 |
 | `ateng.boot.document.pdf.redaction-dpi` | `float` | `200.0` | PDF 物理涂黑脱敏光栅化重封默认 DPI |
 | `ateng.boot.document.watermark.default-text` | `String` | `#{user.nickname!''} #{now('yyyy-MM-dd')}` | 默认防泄密水印动态宏文本模板 |
 | `ateng.boot.document.watermark.opacity` | `float` | `0.2` | 水印不透明度（0.0 ~ 1.0） |

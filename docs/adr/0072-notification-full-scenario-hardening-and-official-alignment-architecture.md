@@ -161,3 +161,23 @@ flowchart TD
    - 清除主源码全部 `Executors` / `new Thread` / `ForkJoinPool.commonPool()`，改由 Spring 受管 `notificationAlertTaskScheduler`（`ThreadPoolTaskScheduler`）驱动防风暴聚合与四维 `AsyncContext` 快照跨窗还原，并支持 `@NotifyAlert.detailUrl` 与 `alert.detail-url` `${traceId}` 插值跳转；
    - `NotificationOperations` / `NotificationTemplate` 新增 `sendBroadcast` / `sendBroadcastAsync` 对称并发广播门面，实现 Fail-Fast 校验、去重保序与单点故障隔离；
    - `ateng-boot-sample-notification` 新增 `@Profile("!local")` 离线仿真网关 `NotificationMockGatewayController` 与 `MockWebhookRecordStore`，默认指向本机端口仿真端点实现零外部依赖端到端体验。
+
+---
+
+## 演进注记 (Spec #1225 Evolution Note, 2026-12-10)
+
+针对企业多租户动态渠道试发、集群密钥轮换热失效、多 Pod 防风暴协同与消息体防注入合规缺口（对应 GitHub Issue `#1225`），经设计推演确立以下不可逆接口契约与架构权衡（将在实施阶段同步落地并由 `ateng-boot-sample-notification` 闭环验证）：
+
+1. **门面直传 `NotificationChannel` 重载与执行边界**：
+   - 在 `NotificationOperations` 与 `NotificationTemplate` 中直接补充 `NotificationChannel` 重载（覆盖 `send`、`sendAsync`、`sendAfterCommit` 与 `sendTemplate`），保持既有多参数重载风格而非另起 `sendWithChannel` 同义方法（同时保留既有 5 参/9 参 `NotificationTemplate` 构造器，确保 `ateng-boot-sample-admin` 的 `RecordingNotificationTemplate` 零破坏兼容）；
+   - 直传模式严禁将临时 `NotificationChannel` 写入全局 `NotificationChannelRegistry`，并**跳过 `backupChannels` 顺延故障转移**以暴露单渠道试发真实状态，同时保留 `NotificationRateLimiter` 频控与 `NotificationSendEvent` 生命周期事件发布。
+2. **注册中心动静物理隔离、有界 LRU+TTL 与 Redis 集群热驱逐**：
+   - `NotificationChannelRegistry` 将静态 YAML 配置池与 `NotificationChannelProvider` 懒加载动态缓存物理隔离：`getAll()` / `size()` 严格仅返回静态池（根治 `ateng-boot-observability` 中 `NotificationSafeHealthIndicator` 误把动态租户渠道纳入健康探测的泄漏隐患）；`has()` 兼容检查静态池与未过期动态缓存；动态缓存依托本模块内聚的 `ReentrantLock` 有界 LRU+TTL 容器实现（`ateng.boot.notification.registry.*`，默认 `dynamic-cache-max-size=1024`、`dynamic-cache-ttl=30m`，TTL `<= 0` 或 `null` 仅走容量淘汰，不做负缓存），保持变更聚焦于通知模块而不横向修改 `ateng-boot-core`/`ateng-boot-sms`；
+   - `NotificationOperations` / `NotificationTemplate` 新增 `evictChannelCache` / `evictAllChannelCache`（注册中心对称暴露 `evictDynamic` / `evictAllDynamic` / `dynamicSize`）；扩展 `NotificationChannelEvictEvent`（保留既有 3 参构造器向后兼容，新增 `fromCluster` 与 `clearAll` 标记），引入 `NotificationChannelEvictBroadcaster` / `RedisNotificationChannelEvictBroadcaster`（携带 `nodeId` 防回环）与 `NotificationChannelEvictListener`，仅由动态缓存驱逐动作触发跨节点广播（本地静态 `register`/`unregister` 保持单机作用域），并修复 `AbstractNotificationProvider` 对 `clearAll=true` 联动清空定制超时 `RestClient` 缓存。
+3. **分布式 `@NotifyAlert` Leader-Pod 防风暴协同与向后兼容默认开关**：
+   - 权衡“Redis ZSet 持久化快照 + 全集群定时轮询”与“Leader-Pod 抢窗调度”后，采用 **Leader-Pod 调度 + Cluster Hash Tag 双键原子消费**方案：通过 `{fingerprint}:active`（`PX = windowMs`，存放 `windowId`）原子竞选首发 Leader Pod，其余 Pod 原子累加 `{fingerprint}:count:{windowId}`（`PX = windowMs + 60s` 宽限期防 Leader 调度微延迟丢数并保障宕机自动 TTL 回收），Window 到期后由 Leader Pod 的受管 `TaskScheduler` 原子读取并清理计数发送 `【告警汇总】`（`reset()` 仅清理本节点持有窗口关联键，严禁 `KEYS *`）；
+   - `NotificationAlertProperties` 新增 `distributed=false`、`redis-key-prefix="ateng:notification:alert:storm:"` 与 `fail-open-on-redis-error=true`（Redis 异常时平滑降级为单机内存窗口抑制）；为严守向后兼容，`rate-limit.distributed` 与 `alert.distributed` 均保持默认 `false`，当容器存在 `StringRedisTemplate` 且未开启分布式模式时输出明确的集群风险启动提示。
+4. **无按钮卡片降级 Markdown、未授权提及中和与 `TemplateRenderUtil` 统一**：
+   - 鉴于企微 `template_card` 与钉钉 `actionCard` 在开放平台协议层强制校验 `card_action` / `singleURL` 非空（直接删字段会导致真实平台网关拒收），新增 `ateng.boot.notification.card-action-fallback-strategy` 与枚举 `CardActionFallbackStrategy`（`DOWNGRADE_TO_MARKDOWN` [默认] / `FALLBACK_DEFAULT_URL` / `OMIT_ACTION`）：仅当存在非空 `singleActionUrl` 或有效非空 `url` 按钮时才输出交互卡片，否则默认降级为原生 `markdown`（企微保留 `<font color>` 标题色与 `@`、钉钉保留标题/主图与 `@`），彻底消除向用户静默注入 `https://work.weixin.qq.com` 与 `https://open.dingtalk.com` 假链接的痛点；
+   - 在 `WeComMarkdownSanitizer` 与 `FeishuPayloadBuilder` 中，于 `MentionTarget` 显式授权注入**之前**对原始正文内未授权 `<@all>` / `<@userId>` 中和为 `@\u200B$1`、对飞书 `<at ...>...</at>` 去标签中和为纯文本（空标签转 `@\u200Ball`），受 `ateng.boot.notification.sanitize-untrusted-mentions`（默认 `true`）控制；
+   - `NotificationTemplateRenderer` 新增向后兼容的 `default render(content, vars, ChannelEscapeMode)` 默认方法，`SimpleNotificationTemplateRenderer` 底层收敛委托至 Core `TemplateRenderUtil`（默认 `MissingVariableStrategy.KEEP` 保向后兼容，对 `MarkdownMessage`/`CardMessage` 正文按 `ChannelEscapeMode.MARKDOWN` 执行防注入转义）。

@@ -162,6 +162,8 @@ flowchart TD
   - **默认倒序与扫描上限权衡**：因底层 `SaTokenDao.searchData` 经 Redis `SCAN` 与 `HashSet` 返回无序结果，在 `OnlineSessionProperties` 新增 `default-sort-by-login-time-desc`（默认 `true`），所有未显式关闭排序的分页入口均在 `min(query.maxScanLimit, onlineSessionMaxScanLimit)` 采样上限内构建会话并按 `loginTime DESC (nullsLast)` → `tokenValue ASC (nullsLast)` 全序排列；超大基数集群可通过 YAML 关闭默认排序或单次 `OnlineUserQuery.sortByLoginTimeDesc(false)` 回退“仅组装当前页”快速分页路径；
   - **修正缺失时间语义**：`buildOnlineUser` 依次从 `SaTerminalInfo.getCreateTime()`、`userSession.getCreateTime()` 与 `tokenSession.getCreateTime()` 提取有效正数时间戳，移除原先在 `loginTime == null` 时伪造 `System.currentTimeMillis()` 的兜底逻辑，使未知登录时间的异常会话真实保持 `null` 并在倒序排序中稳定置后；
   - **`prioritizeTokenValue` 过滤隔离与窗口外 `O(1)` 兜底**：`OnlineUserQuery` 新增 `sortByLoginTimeDesc`（`Boolean`，`null` 跟随全局默认）与 `prioritizeTokenValue`（`String`，不计入 `hasNoFilterCriteria()`），并保留原 9 参构造器保证向后兼容；置顶操作在分页切片前完成，严格受全部过滤条件（含 `tenantId`）与会话有效性约束防止跨租户泄漏；若合法目标未落入前 `scanLimit` 扫描窗口，执行一次 `O(1)` `getLoginIdByToken` 直查并复核过滤条件后置于首位，同时裁剪尾部维持总结果不超过 `scanLimit`。
+- **OpenAPI 跨模块共存退让与独立模式幂等防重 (#1201)**：
+  - `OpenApiConfiguration` 增加 `@ConditionalOnMissingClass("io.github.atengk.boot.openapi.autoconfigure.OpenApiAutoConfiguration")`，与 `ateng-boot-openapi` 共存时自动退让由 `SaTokenSecurityCustomizer` 唯一接管锁头消除双锁头冲突（权衡详参 [ADR-0068](./0068-openapi-full-scenario-hardening-and-security-governance-architecture.md)）；独立模式下 `SaTokenOpenApiCustomizer` 保持轻量定位并补齐 `SecurityScheme` 与 `SecurityRequirement` 幂等防重。
 
 ---
 

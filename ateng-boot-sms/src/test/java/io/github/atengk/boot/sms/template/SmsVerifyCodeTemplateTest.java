@@ -1,14 +1,17 @@
 package io.github.atengk.boot.sms.template;
 
+import io.github.atengk.boot.core.context.TenantContextHolder;
 import io.github.atengk.boot.sms.exception.SmsRateLimitException;
 import io.github.atengk.boot.sms.exception.SmsVerifyCodeException;
 import io.github.atengk.boot.sms.limiter.InMemorySmsRateLimiter;
+import io.github.atengk.boot.sms.limiter.SmsRateLimitPermit;
 import io.github.atengk.boot.sms.properties.SmsChannelProperties;
 import io.github.atengk.boot.sms.properties.SmsProperties;
 import io.github.atengk.boot.sms.properties.SmsRateLimitProperties;
 import io.github.atengk.boot.sms.properties.SmsVerifyCodeProperties;
 import io.github.atengk.boot.sms.provider.MockSmsProvider;
 import io.github.atengk.boot.sms.repository.InMemorySmsVerifyCodeRepository;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -57,6 +60,11 @@ class SmsVerifyCodeTemplateTest {
         repository = new InMemorySmsVerifyCodeRepository();
 
         verifyCodeTemplate = new SmsVerifyCodeTemplate(smsTemplate, properties, rateLimiter, repository);
+    }
+
+    @AfterEach
+    void tearDown() {
+        TenantContextHolder.clear();
     }
 
     @Test
@@ -254,5 +262,109 @@ class SmsVerifyCodeTemplateTest {
         String code = verifyCodeTemplate.generateAndSend(phone, bizType, "SMS_TPL", "mock", "测试签名", ip);
         assertNotNull(code);
         assertTrue(verifyCodeTemplate.verify(phone, code, bizType));
+    }
+
+    @Test
+    @DisplayName("测试租户/命名空间隔离：同手机号在不同租户下验证码与频控互不覆盖、互不连坐")
+    void testTenantNamespaceIsolation() {
+        String phone = "13800138010";
+        String bizType = "login";
+        String ip = "203.0.113.1";
+
+        String codeA = verifyCodeTemplate.generateAndSend(phone, bizType, "SMS_TPL", "mock", "签名A", ip, "tenant-a");
+        String codeB = verifyCodeTemplate.generateAndSend(phone, bizType, "SMS_TPL", "mock", "签名B", ip, "tenant-b");
+
+        assertNotNull(codeA);
+        assertNotNull(codeB);
+
+        // tenant-b 下使用 tenant-a 的验证码不会覆盖或核销 tenant-a
+        assertFalse(verifyCodeTemplate.check("tenant-b", phone, codeA, bizType));
+        assertTrue(verifyCodeTemplate.check("tenant-a", phone, codeA, bizType));
+        assertTrue(verifyCodeTemplate.check("tenant-b", phone, codeB, bizType));
+
+        // 核销 tenant-a 后不影响 tenant-b，且默认无命名空间也互不干扰
+        assertTrue(verifyCodeTemplate.verify("tenant-a", phone, codeA, bizType));
+        assertFalse(verifyCodeTemplate.check(phone, codeA, bizType));
+        assertTrue(verifyCodeTemplate.verify("tenant-b", phone, codeB, bizType));
+
+        // 开启 tenantIsolationEnabled 后通过 TenantContextHolder 自动隔离
+        properties.getVerifyCode().setTenantIsolationEnabled(true);
+        String codeT1 = TenantContextHolder.runWithTenant("tenant-1",
+                () -> verifyCodeTemplate.generateAndSend(phone, "bind"));
+        String codeT2 = TenantContextHolder.runWithTenant("tenant-2",
+                () -> verifyCodeTemplate.generateAndSend(phone, "bind"));
+        assertTrue(TenantContextHolder.runWithTenant("tenant-1",
+                () -> verifyCodeTemplate.verify(phone, codeT1, "bind")));
+        assertTrue(TenantContextHolder.runWithTenant("tenant-2",
+                () -> verifyCodeTemplate.verify(phone, codeT2, "bind")));
+
+        // 自定义 SmsVerifyCodeNamespaceResolver SPI 优先级生效
+        SmsVerifyCodeTemplate spiTemplate = new SmsVerifyCodeTemplate(
+                smsTemplate, properties, rateLimiter, repository, () -> "spi-ns");
+        String spiCode = spiTemplate.generateAndSend(phone, "spi_biz");
+        assertTrue(verifyCodeTemplate.verify("spi-ns", phone, spiCode, "spi_biz"));
+    }
+
+    @Test
+    @DisplayName("测试独立 IP 限流阈值：企业 NAT 出口多用户并发不误封，且 IP 超限拦截不消耗手机号配额")
+    void testIndependentIpRateLimitThresholds() {
+        SmsRateLimitProperties limitProps = new SmsRateLimitProperties();
+        limitProps.setPerMinute(1);
+        limitProps.setPerHour(5);
+        limitProps.setPerDay(10);
+        limitProps.setIpEnabled(true);
+        limitProps.setIpPerMinute(3);
+        limitProps.setIpPerHour(10);
+        limitProps.setIpPerDay(20);
+
+        InMemorySmsRateLimiter limiter = new InMemorySmsRateLimiter(limitProps);
+        String natIp = "198.51.100.88";
+
+        // 同一 NAT IP 下 3 个不同手机号在 1 分钟内全部放行（不再因共享 perMinute=1 误封）
+        limiter.acquire("verify", "13800138101", natIp);
+        limiter.acquire("verify", "13800138102", natIp);
+        limiter.acquire("verify", "13800138103", natIp);
+
+        // 第 4 个手机号触发 IP 分钟上限拦截
+        assertThrows(SmsRateLimitException.class, () -> limiter.acquire("verify", "13800138104", natIp));
+
+        // 关键防连坐校验：第 4 个手机号自身配额已被回滚，更换 IP 后可立即通过
+        assertDoesNotThrow(() -> limiter.acquire("verify", "13800138104", "198.51.100.89"));
+
+        // 关闭 IP 限流开关后不再受 IP 阈值限制
+        limitProps.setIpEnabled(false);
+        assertDoesNotThrow(() -> limiter.acquire("verify", "13800138105", natIp));
+    }
+
+    @Test
+    @DisplayName("测试发信失败时按需回滚滑动窗口配额与验证码")
+    void testRateLimitQuotaRollbackOnSendFailure() {
+        String phone = "13800138020";
+        String ip = "192.0.2.50";
+
+        // 1. 默认 rollbackRateLimitOnFailure=true：通道不存在导致发信失败时，退还已扣减的频控配额
+        properties.getVerifyCode().setRollbackRateLimitOnFailure(true);
+        assertThrows(io.github.atengk.boot.sms.exception.SmsException.class, () ->
+                verifyCodeTemplate.generateAndSend(phone, "login", "SMS_TPL", "non_existing_channel", "签名", ip));
+
+        // 立即使用正确渠道重发，因配额已回滚所以能够成功
+        String code = verifyCodeTemplate.generateAndSend(phone, "login", "SMS_TPL", "mock", "签名", ip);
+        assertTrue(verifyCodeTemplate.verify(phone, code, "login"));
+
+        // 2. 显式关闭 rollbackRateLimitOnFailure=false：发信失败不退还配额，立即重发触发限流
+        String phoneNoRollback = "13800138021";
+        properties.getVerifyCode().setRollbackRateLimitOnFailure(false);
+        assertThrows(io.github.atengk.boot.sms.exception.SmsException.class, () ->
+                verifyCodeTemplate.generateAndSend(phoneNoRollback, "login", "SMS_TPL", "non_existing_channel", "签名", ip));
+        assertThrows(SmsRateLimitException.class, () ->
+                verifyCodeTemplate.generateAndSend(phoneNoRollback, "login", "SMS_TPL", "mock", "签名", ip));
+
+        // 3. 验证 SmsRateLimitPermit.empty() 回滚幂等安全与空手机号前置 Fail-Fast
+        rateLimiter.rollback(SmsRateLimitPermit.empty());
+        rateLimiter.rollback(null);
+        assertThrows(io.github.atengk.boot.core.exception.BusinessException.class,
+                () -> rateLimiter.acquireWithPermit("verify:tenant-a", null, ip));
+        assertThrows(io.github.atengk.boot.core.exception.BusinessException.class,
+                () -> rateLimiter.acquireWithPermit("verify:tenant-a", "   ", ip));
     }
 }

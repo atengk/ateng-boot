@@ -12,6 +12,7 @@ import io.github.atengk.boot.flyway.enums.MigrationTargetKind;
 import io.github.atengk.boot.flyway.exception.FlywayException;
 import io.github.atengk.boot.flyway.model.MigrationTarget;
 import io.github.atengk.boot.flyway.properties.AtengFlywayProperties;
+import io.github.atengk.boot.flyway.spi.FlywayModuleRegistration;
 import io.github.atengk.boot.flyway.spi.FlywayTargetResolver;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -32,12 +33,13 @@ import java.util.Optional;
 import java.util.Set;
 
 /**
- * 动态多数据源、主从解包与 SaaS 物理租户目标路由器（L1 + L2 + L3）
+ * 动态多数据源、主从解包、同库可插拔模块与 SaaS 物理租户目标路由器（L1 + L2 + Module + L3）
  * <p>
  * 与 {@link DynamicRoutingDataSource} / {@code AtengDynamicRoutingDataSource} 协同工作（零源码入侵）：
  * <ul>
  *     <li><b>L1 主从防穿透</b>：通过物理直连解包定位主库 {@code DataSource}，永久剔除 {@code slave}、{@code *_slave} 与只读 {@link GroupDataSource}；</li>
  *     <li><b>L2 静态库隔离纳管</b>：仅纳管在 {@code ateng.boot.flyway.datasources} 中显式声明的业务数据源；</li>
+ *     <li><b>Module 同库可插拔模块</b>：解析 {@link FlywayModuleRegistration} 与 {@code ateng.boot.flyway.modules}，按 {@code order} 绑定宿主物理库与独立历史表；</li>
  *     <li><b>L3 SaaS 物理租户路由</b>：开启租户迁移后自动归并租户前缀（兼容 {@code tenant_&lt;id&gt;_master}）与 {@link TenantDataSourceProvider} 映射的租户物理库并物理隔离目录。</li>
  * </ul>
  * </p>
@@ -56,6 +58,7 @@ public class DynamicDatasourceFlywayTargetResolver implements FlywayTargetResolv
     private final DataSource containerDataSource;
     private final DatasourceProperties datasourceProperties;
     private final TenantDataSourceProvider tenantDataSourceProvider;
+    private final List<FlywayModuleRegistration> moduleRegistrations;
 
     /**
      * 构造动态多数据源目标路由器
@@ -65,7 +68,7 @@ public class DynamicDatasourceFlywayTargetResolver implements FlywayTargetResolv
      */
     public DynamicDatasourceFlywayTargetResolver(AtengFlywayProperties properties,
                                                  DataSource containerDataSource) {
-        this(properties, null, containerDataSource, null, null);
+        this(properties, null, containerDataSource, null, null, Collections.emptyList());
     }
 
     /**
@@ -78,7 +81,7 @@ public class DynamicDatasourceFlywayTargetResolver implements FlywayTargetResolv
     public DynamicDatasourceFlywayTargetResolver(AtengFlywayProperties properties,
                                                  FlywayProperties flywayProperties,
                                                  DataSource containerDataSource) {
-        this(properties, flywayProperties, containerDataSource, null, null);
+        this(properties, flywayProperties, containerDataSource, null, null, Collections.emptyList());
     }
 
     /**
@@ -95,17 +98,41 @@ public class DynamicDatasourceFlywayTargetResolver implements FlywayTargetResolv
                                                  DataSource containerDataSource,
                                                  DatasourceProperties datasourceProperties,
                                                  TenantDataSourceProvider tenantDataSourceProvider) {
+        this(properties, flywayProperties, containerDataSource, datasourceProperties,
+                tenantDataSourceProvider, Collections.emptyList());
+    }
+
+    /**
+     * 构造支持 L1/L2/Module/L3 全量目标路由解析的完整动态目标路由器
+     *
+     * @param properties               ateng-boot-flyway 配置属性
+     * @param flywayProperties         Spring Boot 原生 Flyway 属性（可为 null）
+     * @param containerDataSource      容器主数据源 Bean（可为 null）
+     * @param datasourceProperties     ateng-boot-datasource 配置属性（可为 null）
+     * @param tenantDataSourceProvider 租户数据源映射解析器（可为 null）
+     * @param moduleRegistrations      同库模块迁移注册 SPI 列表（可为 null）
+     */
+    public DynamicDatasourceFlywayTargetResolver(AtengFlywayProperties properties,
+                                                 FlywayProperties flywayProperties,
+                                                 DataSource containerDataSource,
+                                                 DatasourceProperties datasourceProperties,
+                                                 TenantDataSourceProvider tenantDataSourceProvider,
+                                                 List<FlywayModuleRegistration> moduleRegistrations) {
         this.properties = Objects.requireNonNull(properties, "properties 不能为空");
         this.flywayProperties = flywayProperties;
         this.containerDataSource = containerDataSource;
         this.datasourceProperties = datasourceProperties;
         this.tenantDataSourceProvider = tenantDataSourceProvider;
+        this.moduleRegistrations = moduleRegistrations != null
+                ? List.copyOf(moduleRegistrations)
+                : Collections.emptyList();
     }
 
     @Override
     public List<MigrationTarget> resolveTargets() {
         if (!(containerDataSource instanceof DynamicRoutingDataSource routingDataSource)) {
-            return new SingleDataSourceFlywayTargetResolver(properties, flywayProperties, containerDataSource)
+            return new SingleDataSourceFlywayTargetResolver(
+                    properties, flywayProperties, containerDataSource, moduleRegistrations)
                     .resolveTargets();
         }
 
@@ -132,6 +159,26 @@ public class DynamicDatasourceFlywayTargetResolver implements FlywayTargetResolv
 
         // L2: 仅纳管在 ateng.boot.flyway.datasources 中显式声明的非从库、非租户静态业务源
         addStaticDatasourceTargets(targets, physicalMap, readOnlyGroupMemberKeys, primaryKey, staticPolicy, tenantDsToId);
+
+        // Module: 绑定同库可插拔模块（严格位于主库与静态业务库之后、物理租户库之前）
+        AtengFlywayProperties.DataSourceMigrationProperties primaryOverride = properties.getDatasources().get(primaryKey);
+        DataSource primaryPhysical = unwrapDynamicDataSource(physicalMap.get(primaryKey));
+        AtengFlywayProperties.CredentialProperties primaryCred = resolveCredential(
+                properties.getCredential(),
+                primaryOverride != null ? primaryOverride.getCredential() : null);
+        ModuleTargetResolverSupport.appendModuleTargets(targets,
+                ModuleTargetResolverSupport.ModuleBindingContext.builder()
+                        .atengProperties(properties)
+                        .flywayProperties(flywayProperties)
+                        .moduleRegistrations(moduleRegistrations)
+                        .primaryKey(primaryKey)
+                        .primaryPhysical(primaryPhysical)
+                        .primaryCredential(primaryCred)
+                        .physicalMap(physicalMap)
+                        .readOnlyGroupMembers(readOnlyGroupMemberKeys)
+                        .dataSourceUnwrapper(DynamicDatasourceFlywayTargetResolver::unwrapDynamicDataSource)
+                        .staticPolicy(staticPolicy)
+                        .build());
 
         // L3: 纳管全部物理租户库
         addTenantTargets(targets, physicalMap, tenantDsToId);
@@ -302,7 +349,7 @@ public class DynamicDatasourceFlywayTargetResolver implements FlywayTargetResolv
                     .tenantId(tenantId)
                     .dataSource(tenantPhysical)
                     .credential(tenantCred)
-                    .migrationConfig(mergeMigrationConfig(tenantProps, perTargetOverride))
+                    .migrationConfig(TargetRoutingSupport.mergeMigrationConfig(tenantProps, perTargetOverride))
                     .failurePolicy(tenantPolicy)
                     .build());
         }
@@ -404,76 +451,6 @@ public class DynamicDatasourceFlywayTargetResolver implements FlywayTargetResolv
             return datasourceProperties.getMultiTenancy().getDataSourcePrefix().trim();
         }
         return DEFAULT_TENANT_PREFIX;
-    }
-
-    private AtengFlywayProperties.DataSourceMigrationProperties mergeMigrationConfig(
-            AtengFlywayProperties.DataSourceMigrationProperties base,
-            AtengFlywayProperties.DataSourceMigrationProperties override) {
-        AtengFlywayProperties.DataSourceMigrationProperties merged = new AtengFlywayProperties.DataSourceMigrationProperties();
-        java.util.List<String> locations = firstNonEmptyList(
-                override != null ? override.getLocations() : null, base.getLocations());
-        if (locations != null) {
-            merged.setLocations(locations);
-        }
-        merged.setVendor(firstNonBlank(override != null ? override.getVendor() : null, base.getVendor()));
-        merged.setTable(firstNonBlank(override != null ? override.getTable() : null, base.getTable()));
-        merged.setSchemas(firstNonEmptyOrCopy(
-                override != null ? override.getSchemas() : null, base.getSchemas()));
-        merged.setDefaultSchema(firstNonBlank(override != null ? override.getDefaultSchema() : null, base.getDefaultSchema()));
-        merged.setBaselineOnMigrate(firstNonNull(
-                override != null ? override.getBaselineOnMigrate() : null, base.getBaselineOnMigrate()));
-        merged.setBaselineVersion(firstNonBlank(override != null ? override.getBaselineVersion() : null, base.getBaselineVersion()));
-        merged.setBaselineDescription(firstNonBlank(
-                override != null ? override.getBaselineDescription() : null, base.getBaselineDescription()));
-        merged.setValidateOnMigrate(firstNonNull(
-                override != null ? override.getValidateOnMigrate() : null, base.getValidateOnMigrate()));
-        merged.setOutOfOrder(firstNonNull(
-                override != null ? override.getOutOfOrder() : null, base.getOutOfOrder()));
-        merged.setEncoding(firstNonNull(
-                override != null ? override.getEncoding() : null, base.getEncoding()));
-        merged.setTarget(firstNonBlank(override != null ? override.getTarget() : null, base.getTarget()));
-        merged.setIgnoreMigrationPatterns(firstNonEmptyOrCopy(
-                override != null ? override.getIgnoreMigrationPatterns() : null, base.getIgnoreMigrationPatterns()));
-        merged.setInstalledBy(firstNonBlank(override != null ? override.getInstalledBy() : null, base.getInstalledBy()));
-        merged.setExecuteInTransaction(firstNonNull(
-                override != null ? override.getExecuteInTransaction() : null, base.getExecuteInTransaction()));
-        merged.setGroup(firstNonNull(
-                override != null ? override.getGroup() : null, base.getGroup()));
-        merged.setMixed(firstNonNull(
-                override != null ? override.getMixed() : null, base.getMixed()));
-        if (!CollectionUtils.isEmpty(base.getPlaceholders())) {
-            merged.getPlaceholders().putAll(base.getPlaceholders());
-        }
-        if (override != null && !CollectionUtils.isEmpty(override.getPlaceholders())) {
-            merged.getPlaceholders().putAll(override.getPlaceholders());
-        }
-        return merged;
-    }
-
-    private String firstNonBlank(String primary, String fallback) {
-        return StringUtils.hasText(primary) ? primary : fallback;
-    }
-
-    private static <T> T firstNonNull(T primary, T fallback) {
-        return primary != null ? primary : fallback;
-    }
-
-    private static <T> java.util.List<T> firstNonEmptyList(java.util.List<T> primary, java.util.List<T> fallback) {
-        if (!CollectionUtils.isEmpty(primary)) {
-            return new ArrayList<>(primary);
-        }
-        if (!CollectionUtils.isEmpty(fallback)) {
-            return new ArrayList<>(fallback);
-        }
-        return null;
-    }
-
-    private static <T> java.util.List<T> firstNonEmptyOrCopy(java.util.List<T> primary, java.util.List<T> fallback) {
-        java.util.List<T> selected = firstNonEmptyList(primary, fallback);
-        if (selected != null) {
-            return selected;
-        }
-        return fallback != null ? new ArrayList<>(fallback) : null;
     }
 
     private Map<String, DataSource> safePhysicalMap(DynamicRoutingDataSource routingDataSource) {

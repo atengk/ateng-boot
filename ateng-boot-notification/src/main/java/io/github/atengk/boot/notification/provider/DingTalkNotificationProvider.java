@@ -3,11 +3,13 @@ package io.github.atengk.boot.notification.provider;
 import com.fasterxml.jackson.databind.JsonNode;
 import io.github.atengk.boot.core.util.JsonUtil;
 import io.github.atengk.boot.notification.adapter.DingTalkPayloadBuilder;
+import io.github.atengk.boot.notification.adapter.NotificationPayloadOptions;
 import io.github.atengk.boot.notification.channel.NotificationChannel;
 import io.github.atengk.boot.notification.exception.NotificationResultCode;
 import io.github.atengk.boot.notification.exception.NotificationSendException;
 import io.github.atengk.boot.notification.model.NotificationMessage;
 import io.github.atengk.boot.notification.model.Platform;
+import io.github.atengk.boot.notification.properties.NotificationProperties;
 import io.github.atengk.boot.notification.util.NotificationDesensitizeUtil;
 import io.github.atengk.boot.notification.util.NotificationSignUtil;
 import lombok.extern.slf4j.Slf4j;
@@ -28,8 +30,19 @@ import java.util.Map;
 @Slf4j
 public class DingTalkNotificationProvider extends AbstractNotificationProvider {
 
+    private final NotificationPayloadOptions payloadOptions;
+
     public DingTalkNotificationProvider() {
+        this(NotificationPayloadOptions.defaults());
+    }
+
+    public DingTalkNotificationProvider(NotificationProperties properties) {
+        this(NotificationPayloadOptions.from(properties));
+    }
+
+    public DingTalkNotificationProvider(NotificationPayloadOptions payloadOptions) {
         super(Platform.DINGTALK);
+        this.payloadOptions = payloadOptions != null ? payloadOptions : NotificationPayloadOptions.defaults();
     }
 
     @Override
@@ -51,7 +64,7 @@ public class DingTalkNotificationProvider extends AbstractNotificationProvider {
         }
 
         // 2. 转译构建钉钉专有 Payload
-        Map<String, Object> payload = DingTalkPayloadBuilder.INSTANCE.buildPayload(message);
+        Map<String, Object> payload = DingTalkPayloadBuilder.INSTANCE.buildPayload(message, payloadOptions);
 
         // 3. 执行 HTTP POST 发送（传入不可变 URI 实例，防止 RestClient 对已编码的 sign 二次编码）
         ResponseEntity<String> response = restClient.post()

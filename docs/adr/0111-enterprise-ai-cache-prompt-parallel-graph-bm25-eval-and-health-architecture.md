@@ -37,6 +37,21 @@
 - **`Bm25KeywordRetriever` & `RagIngestionTemplate` 联动**：在 100% 保留原有 4 个构造器基础上升级为 `ReentrantLock` 守护的增量倒排索引（`addSegments`/`removeByDocId`/`rebuild`/`clear`/`size`），由 `RagIngestionTemplate` 在 `ingest`/`OVERWRITE`/`deleteDocument` 成功后自动同步，并下推 `TenantContextHolder` 与 `DynamicFilterContextHolder` 过滤；同时修复 `ReciprocalRankFuser` 读取整型 `chunk_index` 元数据兼容性缺陷。
 - **显式按需 `RagEvaluator`**：仅在显式调用 `evaluate(RagEvaluationRequest)` 时通过 `AiTemplate.chatForObject` 产出 `faithfulness`、`answerRelevance`、`contextRecall`、`overallScore`（归一化 `[0.0, 1.0]`）与 `reasoning`，严禁挂载至日常 `AiTemplate.chat` 在线热路径。
 
+### 2.5 配额模型隔离、用户双层限流、动态策略与异步结算闭环（#1279 增量修订）
+- **模型隔离与三层配额守卫**：修复 `RedisAiQuotaChecker` 与 `DefaultAiQuotaChecker` 未将 `modelName` 纳入计费主键的缺陷；引入 `QuotaWindow`（`DAILY` 2 天 TTL / `MONTHLY` 35 天 TTL）与 `isolateByModel=true` 默认按模型隔离开关，并行防卫 `租户总量 + tenant:model + tenant:user` 三层维度。
+- **双层限流与四维用户上下文透传**：`AiTemplate`、`EmbeddingTemplate`、`DynamicRoutingChatLanguageModel` 与 `DynamicRoutingStreamingChatLanguageModel` 统一抽取并透传 `UserContextHolder.getUserId()`，触发用户级与租户级联合滑动窗口限流（Redis 单 Lua 原生双键判定）。
+- **动态策略与异步结算 SPI**：新增 `AiQuotaPolicyResolver` 与 `AiRateLimitRuleProvider` 支持运行时动态规则覆盖；新增 `AiUsageSettlementListener` / `AiUsageSettlementEvent`，依托 Core 受管线程池与 `AsyncContext.wrap` 异步广播消费结算事件，并在 `SseTokenStreamBridge` / 流式异常中断时通过 `FallbackTokenEstimator` 按已产出分片完成 `cancelled=true` 保底结算。
+
+### 2.6 流式动态路由对等治理、`delta.reasoning_content` 兼容与 SSE 防缓冲（#1268 增量修订）
+- **流式动态路由对等闭环 (`DynamicRoutingStreamingChatLanguageModel`)**：补齐 `preGuardrail`、`semanticCache`（命中模拟流式吐出、未命中正常完结后异步条件回写）与实时流式后置护栏（`StreamingGuardrailSession`，命中 `BLOCK`/`REPLACE` 触发 `ActiveStreamRegistry` 物理断流并禁止污染缓存，同时结算已输出半程 Token 为 `cancelled=true`）。
+- **`delta.reasoning_content` 透明适配**：新增 `ReasoningContentSseInterceptor` 挂载于 `OpenAiModelFactory` 流式客户端，自动将 `choices[*].delta.reasoning_content` 转换为标准 `<think>...</think>` 分片，配合 `ReasonerTokenExtractor#feed(reasoning, content)`（支持文本态二次重入 `<think>`）与 `SseTokenStreamBridge#onReasoning` 无损下发 `event: reasoning`。
+- **SSE 反向代理防缓冲控制**：新增 `AtengAiStreamingProperties`（`ateng.boot.ai.streaming.anti-buffering-enabled=true` 默认生效），通过 `SseTokenStreamBridge.createEmitter(...)`（覆写 `SseEmitter#extendResponse`）、`toResponseEntity(...)` 与 `applyAntiBufferingHeaders(...)` 默认注入 `X-Accel-Buffering: no` 与 `Cache-Control: no-cache, no-transform`。
+
+### 2.7 RAG 多租户隔离修复、单文档防 OOM 守卫与可插拔 VectorStoreProvider / BM25 分片 SPI（#1269 增量修订）
+- **查重与删除租户/Scope 强制隔离**：修复 `RagIngestionTemplate#checkDocumentHashExists` 与 `#deleteDocument` 仅按 `doc_hash`/`doc_id` 查询与清理的安全缺陷；在存在活跃租户（非 `ignoreTenant`）时强制叠拼 `tenant_id` 与显式 `IngestOptions#scopeMetadata`（如 `kb_id`）过滤条件，同步下推至 Redis 降级路径及 `Bm25KeywordRetriever`。
+- **单文档体积上限守卫**：新增 `AtengAiRagProperties.IngestionProperties#maxDocumentSize`（`DataSize`，默认 `50MB`）与 `AI_DOCUMENT_TOO_LARGE`（`61028`），在文件与有界流读取前即刻 Fail-Fast 拦截超大载荷防止堆 OOM。
+- **持久化向量加载与 BM25 分片装卸 SPI**：新增 `VectorStoreProvider` SPI 接入 `VectorStoreFactory`（`AUTO` 无外部引擎或 `CUSTOM` 时按需恢复自定义向量存储），并为 `Bm25KeywordRetriever` 增加线程安全的 `loadAll`、`clearByFilter(Predicate<Metadata>)` 与 `removeByDocId(docId, tenantId)` 分片辅助方法。
+
 ---
 
 ## 3. 后果与权衡 (Consequences & Trade-offs)

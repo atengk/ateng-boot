@@ -1,5 +1,6 @@
 package io.github.atengk.boot.notification;
 
+import io.github.atengk.boot.notification.model.CardActionFallbackStrategy;
 import io.github.atengk.boot.notification.model.Platform;
 import io.github.atengk.boot.notification.properties.NotificationChannelProperties;
 import io.github.atengk.boot.notification.properties.NotificationProperties;
@@ -30,6 +31,16 @@ class NotificationPropertiesTest {
         assertEquals(Duration.ofSeconds(3), properties.getConnectTimeout());
         assertEquals(Duration.ofSeconds(5), properties.getReadTimeout());
         assertEquals(DataSize.ofMegabytes(2), properties.getMaxImageSize());
+        assertEquals(CardActionFallbackStrategy.DOWNGRADE_TO_MARKDOWN, properties.getCardActionFallbackStrategy());
+        assertTrue(properties.isSanitizeUntrustedMentions());
+
+        // 注册中心动态缓存默认值
+        assertNotNull(properties.getRegistry());
+        assertTrue(properties.getRegistry().isDynamicCacheEnabled());
+        assertEquals(1024, properties.getRegistry().getDynamicCacheMaxSize());
+        assertEquals(Duration.ofMinutes(30), properties.getRegistry().getDynamicCacheTtl());
+        assertTrue(properties.getRegistry().isEvictPubSubEnabled());
+        assertEquals("ateng:notification:channel:evict", properties.getRegistry().getEvictTopic());
 
         // 频控默认值
         assertNotNull(properties.getRateLimit());
@@ -42,6 +53,9 @@ class NotificationPropertiesTest {
         // 告警默认值
         assertNotNull(properties.getAlert());
         assertTrue(properties.getAlert().isEnabled());
+        assertFalse(properties.getAlert().isDistributed());
+        assertEquals("ateng:notification:alert:storm:", properties.getAlert().getRedisKeyPrefix());
+        assertTrue(properties.getAlert().isFailOpenOnRedisError());
         assertEquals(Duration.ofSeconds(60), properties.getAlert().getSuppressWindow());
         assertTrue(properties.getAlert().isIncludeArgs());
 

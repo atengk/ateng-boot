@@ -85,6 +85,16 @@ public class JobInfo {
     private Duration clusterLockMinHoldTime;
 
     /**
+     * 集群互斥锁自动续期生效开关
+     */
+    private boolean clusterLockAutoRenew;
+
+    /**
+     * 任务生效调度时区标识
+     */
+    private String zone;
+
+    /**
      * 任务业务描述
      */
     private String description;

@@ -214,7 +214,7 @@ class PromptControllerIntegrationTest {
 
         mockMvc.perform(post("/sample/ai/prompt/agent-chat")
                         .contentType(MediaType.APPLICATION_JSON)
-                        .content(objectMapper.writeValueAsString(new AiPromptAgentChatRequest("再讲讲高可用"))))
+                        .content(objectMapper.writeValueAsString(new AiPromptAgentChatRequest("请用不超过30字简述高可用的核心目标"))))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.code").value("200"));
         if (!isLocalProfile()) {
@@ -225,5 +225,54 @@ class PromptControllerIntegrationTest {
         mockMvc.perform(post("/sample/ai/prompt/refresh").param("code", "advisor-system"))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.code").value("200"));
+
+        // 7. 作用域多租户注册、scope 优先渲染与全局基线兜底及定向失效闭环
+        AiPromptRegisterRequest scopedRegister = new AiPromptRegisterRequest(
+                "customer-support", "3.0.0", "prod",
+                "【VIP专享】尊贵的 {{userName}}，正在为您优先加急处理 {{topic}}",
+                List.of("userName", "topic"), "VIP 租户专享客服模板", "tenant-vip");
+        mockMvc.perform(post("/sample/ai/prompt/register")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(scopedRegister)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code").value("200"))
+                .andExpect(jsonPath("$.data.scope").value("tenant-vip"));
+
+        // 命中 tenant-vip 作用域
+        AiPromptRenderRequest scopedRender = new AiPromptRenderRequest(
+                "customer-support", "prod", null,
+                Map.of("userName", "Ateng", "topic", "极速退款"), true, "tenant-vip");
+        mockMvc.perform(post("/sample/ai/prompt/render")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(scopedRender)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code").value("200"))
+                .andExpect(jsonPath("$.data.scope").value("tenant-vip"))
+                .andExpect(jsonPath("$.data.renderedContent", containsString("VIP专享")));
+
+        // 未定制作用域自动回落全局基线
+        AiPromptRenderRequest fallbackRender = new AiPromptRenderRequest(
+                "customer-support", "prod", null,
+                Map.of("userName", "Ateng", "topic", "普通咨询"), true, "tenant-normal");
+        mockMvc.perform(post("/sample/ai/prompt/render")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(fallbackRender)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code").value("200"))
+                .andExpect(jsonPath("$.data.renderedContent", containsString("Ateng")));
+
+        // 定向失效 tenant-vip 后再度查询回退全局基线
+        mockMvc.perform(post("/sample/ai/prompt/invalidate")
+                        .param("scope", "tenant-vip")
+                        .param("code", "customer-support"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code").value("200"));
+
+        mockMvc.perform(get("/sample/ai/prompt/detail")
+                        .param("scope", "tenant-vip")
+                        .param("code", "customer-support"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code").value("200"))
+                .andExpect(jsonPath("$.data.version").value("1.0.0"));
     }
 }

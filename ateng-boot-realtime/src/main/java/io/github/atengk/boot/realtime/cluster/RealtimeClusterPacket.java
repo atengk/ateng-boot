@@ -74,6 +74,16 @@ public class RealtimeClusterPacket implements Serializable {
     private Set<String> excludeSessionKeys;
 
     /**
+     * 可选：预构建原始文本广播载体（仅 sendRawText* 路径填充，常规消息路径恒为 null 不膨胀数据包）
+     */
+    private String rawText;
+
+    /**
+     * 慢消费者背压策略下是否允许作为可丢弃帧优先驱逐（仅在为 {@code true} 时随广播包透传）
+     */
+    private Boolean droppable;
+
+    /**
      * 广播发送时间戳（毫秒）
      */
     @Builder.Default
@@ -107,6 +117,7 @@ public class RealtimeClusterPacket implements Serializable {
                 .targetKey(userId != null ? String.valueOf(userId) : null)
                 .tenantId(tenantId)
                 .message(message)
+                .droppable(message != null && message.isDroppableFlag() ? Boolean.TRUE : null)
                 .excludeSessionKeys(toExcludeKeySet(excludeSessionKeys))
                 .build();
     }
@@ -130,6 +141,7 @@ public class RealtimeClusterPacket implements Serializable {
                 .broadcastType(ClusterBroadcastType.GROUP)
                 .targetKey(groupId)
                 .message(message)
+                .droppable(message != null && message.isDroppableFlag() ? Boolean.TRUE : null)
                 .excludeSessionKeys(toExcludeKeySet(excludeSessionKeys))
                 .build();
     }
@@ -144,6 +156,7 @@ public class RealtimeClusterPacket implements Serializable {
                 .targetKey(tenantId != null ? String.valueOf(tenantId) : null)
                 .tenantId(tenantId)
                 .message(message)
+                .droppable(message != null && message.isDroppableFlag() ? Boolean.TRUE : null)
                 .build();
     }
 
@@ -164,6 +177,7 @@ public class RealtimeClusterPacket implements Serializable {
                 .sourceNodeId(sourceNodeId)
                 .broadcastType(ClusterBroadcastType.ALL)
                 .message(message)
+                .droppable(message != null && message.isDroppableFlag() ? Boolean.TRUE : null)
                 .excludeSessionKeys(toExcludeKeySet(excludeSessionKeys))
                 .build();
     }
@@ -185,10 +199,29 @@ public class RealtimeClusterPacket implements Serializable {
      * 构建踢人下线信令广播包
      */
     public static RealtimeClusterPacket ofKickout(String sourceNodeId, Object userId, Integer closeStatusCode, String reason) {
+        return ofKickout(sourceNodeId, userId, null, closeStatusCode, reason);
+    }
+
+    /**
+     * 构建租户作用域踢人下线信令广播包
+     *
+     * @param sourceNodeId    源节点标识
+     * @param userId          目标用户标识
+     * @param tenantId        可选租户标识（为 null 时匹配该用户全部租户会话）
+     * @param closeStatusCode 关闭状态码
+     * @param reason          关闭原因说明
+     * @return 集群踢人信令包
+     */
+    public static RealtimeClusterPacket ofKickout(String sourceNodeId,
+                                                  Object userId,
+                                                  Long tenantId,
+                                                  Integer closeStatusCode,
+                                                  String reason) {
         return RealtimeClusterPacket.builder()
                 .sourceNodeId(sourceNodeId)
                 .broadcastType(ClusterBroadcastType.KICKOUT)
                 .targetKey(userId != null ? String.valueOf(userId) : null)
+                .tenantId(tenantId)
                 .closeStatusCode(closeStatusCode)
                 .reason(reason)
                 .build();
@@ -216,6 +249,36 @@ public class RealtimeClusterPacket implements Serializable {
                 .tenantId(tenantId)
                 .closeStatusCode(closeStatusCode)
                 .reason(reason)
+                .build();
+    }
+
+    /**
+     * 构建原始 JSON 文本广播包（零反序列化直通跨节点）
+     */
+    public static RealtimeClusterPacket ofRawText(String sourceNodeId,
+                                                  ClusterBroadcastType broadcastType,
+                                                  String targetKey,
+                                                  Long tenantId,
+                                                  String rawText) {
+        return ofRawText(sourceNodeId, broadcastType, targetKey, tenantId, rawText, false);
+    }
+
+    /**
+     * 构建原始 JSON 文本广播包（零反序列化直通跨节点，支持透传可丢弃标记）
+     */
+    public static RealtimeClusterPacket ofRawText(String sourceNodeId,
+                                                  ClusterBroadcastType broadcastType,
+                                                  String targetKey,
+                                                  Long tenantId,
+                                                  String rawText,
+                                                  boolean droppable) {
+        return RealtimeClusterPacket.builder()
+                .sourceNodeId(sourceNodeId)
+                .broadcastType(broadcastType)
+                .targetKey(targetKey)
+                .tenantId(tenantId)
+                .rawText(rawText)
+                .droppable(droppable ? Boolean.TRUE : null)
                 .build();
     }
 }

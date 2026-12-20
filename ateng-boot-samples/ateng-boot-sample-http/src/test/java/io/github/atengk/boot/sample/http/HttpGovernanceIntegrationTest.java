@@ -39,6 +39,7 @@ public class HttpGovernanceIntegrationTest {
         registry.add("sample.order-service.url", () -> "http://localhost:" + port + "/mock/provider");
         registry.add("sample.wechat-pay.url", () -> "http://localhost:" + port + "/mock/provider/wechat");
         registry.add("sample.flaky-service.url", () -> "http://localhost:" + port);
+        registry.add("sample.external-safe.url", () -> "http://localhost:" + port + "/mock/provider/external");
     }
 
     @Autowired
@@ -126,5 +127,20 @@ public class HttpGovernanceIntegrationTest {
                 .andExpect(jsonPath("$.data.clients[?(@.clientName=='scoped-proxy-client')].proxyEndpoint", hasItem("127.0.0.1:8888")))
                 .andExpect(jsonPath("$.data.clients[?(@.clientName=='mtls-service')].sslEnabled", hasItem(true)))
                 .andExpect(jsonPath("$.data.clients[?(@.clientName=='mtls-service')].keyStoreType", hasItem("PKCS12")));
+    }
+
+    @Test
+    @DisplayName("场景 6: 外部出站安全防线演练，禁 3xx 重定向、SafeDnsResolver 拦截内网地址与零内部头外泄")
+    void testOutboundSecurityHardening() throws Exception {
+        mockMvc.perform(get("/sample/http/governance/security-hardening")
+                        .param("redirectStatus", "307"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code").value(200))
+                .andExpect(jsonPath("$.data.redirectHttpStatus").value(307))
+                .andExpect(jsonPath("$.data.locationHeader").value("/mock/provider/external/redirect-target"))
+                .andExpect(jsonPath("$.data.redirectBlocked").value(true))
+                .andExpect(jsonPath("$.data.internalHeadersStripped").value(true))
+                .andExpect(jsonPath("$.data.internalDnsBlocked").value(true))
+                .andExpect(jsonPath("$.data.blockedTargetHost").value("127.0.0.1"));
     }
 }

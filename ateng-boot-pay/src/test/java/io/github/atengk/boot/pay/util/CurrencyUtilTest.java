@@ -100,4 +100,22 @@ class CurrencyUtilTest {
         assertThatThrownBy(() -> CurrencyUtil.alipayStringToYuan("-10.00"))
                 .isInstanceOf(PayException.class);
     }
+
+    @Test
+    @DisplayName("精度归一化对齐: stripTrailingZeros 后 10.500 与 0.010 合法通过，10.123 严格拦截")
+    void testValidateAmountTrailingZerosNormalization() {
+        CurrencyUtil.validateAmount(new BigDecimal("10.500"));
+        CurrencyUtil.validateAmount(new BigDecimal("10.000"));
+        CurrencyUtil.validateAmount(new BigDecimal("0.010"));
+        assertThat(CurrencyUtil.yuanToFen(new BigDecimal("10.500"))).isEqualTo(1050L);
+        assertThat(CurrencyUtil.yuanToFen(new BigDecimal("0.010"))).isEqualTo(1L);
+        assertThat(CurrencyUtil.yuanToAlipayString(new BigDecimal("10.500"))).isEqualTo("10.50");
+
+        assertThatThrownBy(() -> CurrencyUtil.validateAmount(new BigDecimal("10.123")))
+                .isInstanceOf(PayException.class)
+                .hasFieldOrPropertyWithValue("resultCode", PayResultCode.PAY_AMOUNT_INVALID);
+        assertThatThrownBy(() -> CurrencyUtil.validateAmount(new BigDecimal("0.001")))
+                .isInstanceOf(PayException.class)
+                .hasFieldOrPropertyWithValue("resultCode", PayResultCode.PAY_AMOUNT_INVALID);
+    }
 }

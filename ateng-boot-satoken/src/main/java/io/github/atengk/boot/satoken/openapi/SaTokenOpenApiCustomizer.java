@@ -40,24 +40,32 @@ public class SaTokenOpenApiCustomizer implements GlobalOpenApiCustomizer {
             tokenName = "satoken";
         }
 
-        // 1. 注册 SecurityScheme 组件
-        SecurityScheme securityScheme = new SecurityScheme()
-                .type(SecurityScheme.Type.APIKEY)
-                .name(tokenName)
-                .in(SecurityScheme.In.HEADER)
-                .description("Sa-Token 访问凭据 (Token)，请在此填入登录后获取的有效 Token");
-
+        // 1. 注册 SecurityScheme 组件（防重幂等）
+        final String schemeKey = tokenName;
         Components components = openApi.getComponents();
         if (components == null) {
             components = new Components();
             openApi.setComponents(components);
         }
-        components.addSecuritySchemes(tokenName, securityScheme);
+        boolean added = false;
+        if (components.getSecuritySchemes() == null || !components.getSecuritySchemes().containsKey(schemeKey)) {
+            SecurityScheme securityScheme = new SecurityScheme()
+                    .type(SecurityScheme.Type.APIKEY)
+                    .name(schemeKey)
+                    .in(SecurityScheme.In.HEADER)
+                    .description("Sa-Token 访问凭据 (Token)，请在此填入登录后获取的有效 Token");
+            components.addSecuritySchemes(schemeKey, securityScheme);
+            added = true;
+        }
 
-        // 2. 全局添加 SecurityRequirement
-        SecurityRequirement securityRequirement = new SecurityRequirement().addList(tokenName);
-        openApi.addSecurityItem(securityRequirement);
+        // 2. 全局添加 SecurityRequirement（防重幂等）
+        if (openApi.getSecurity() == null || openApi.getSecurity().stream().noneMatch(sr -> sr.containsKey(schemeKey))) {
+            openApi.addSecurityItem(new SecurityRequirement().addList(schemeKey));
+            added = true;
+        }
 
-        log.info("Sa-Token OpenAPI 鉴权组件已自动挂载: tokenName={}", tokenName);
+        if (added) {
+            log.info("Sa-Token OpenAPI 鉴权组件已自动挂载: tokenName={}", schemeKey);
+        }
     }
 }

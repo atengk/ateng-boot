@@ -1,14 +1,19 @@
 package io.github.atengk.boot.storage.driver;
 
+import io.github.atengk.boot.core.util.BatchSliceUtil;
 import io.github.atengk.boot.storage.exception.StorageException;
 import io.github.atengk.boot.storage.exception.StorageResultCode;
+import io.github.atengk.boot.storage.model.PrefixCleanupResult;
 import io.github.atengk.boot.storage.model.PresignedDownloadRequest;
 import io.github.atengk.boot.storage.model.PresignedUploadRequest;
 import io.github.atengk.boot.storage.model.PresignedUrl;
 import io.github.atengk.boot.storage.model.StorageObject;
+import io.github.atengk.boot.storage.util.StorageSecurityUtil;
 
 import java.io.InputStream;
 import java.time.Duration;
+import java.time.Instant;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
@@ -394,6 +399,110 @@ public interface StorageDriver extends AutoCloseable {
      */
     default int cleanExpiredChunkSessions(Duration maxAge) {
         return 0;
+    }
+
+    /**
+     * 按安全目录前缀与对象修改时间（TTL）扫描并分批幂等清理过期对象
+     *
+     * @param prefix                安全目录前缀（禁止根路径 / 或包含路径穿越段）
+     * @param maxAge                对象最大存活保留时长（必须大于 0；lastModified 早于 now - maxAge 判定为超期）
+     * @param batchSize             单批删除数量（<= 0 时使用默认值 500）
+     * @param maxDeletePerRun       单次执行允许删除的最大对象数（<= 0 表示不限制）
+     * @param pruneEmptyDirectories 清理完成后是否回收前缀内部空目录
+     * @return 前缀清理统计结果
+     */
+    default PrefixCleanupResult cleanExpiredObjects(
+            String prefix,
+            Duration maxAge,
+            int batchSize,
+            int maxDeletePerRun,
+            boolean pruneEmptyDirectories) {
+        return cleanExpiredObjects(prefix, maxAge, batchSize, maxDeletePerRun, pruneEmptyDirectories, Instant.now());
+    }
+
+    /**
+     * 按安全目录前缀、指定基准时间与对象修改时间（TTL）扫描并分批幂等清理过期对象
+     *
+     * @param prefix                安全目录前缀（禁止根路径 / 或包含路径穿越段）
+     * @param maxAge                对象最大存活保留时长（必须大于 0；lastModified 早于 now - maxAge 判定为超期）
+     * @param batchSize             单批删除数量（<= 0 时使用默认值 500）
+     * @param maxDeletePerRun       单次执行允许删除的最大对象数（<= 0 表示不限制）
+     * @param pruneEmptyDirectories 清理完成后是否回收前缀内部空目录
+     * @param now                   基准当前时间（为空时回退至 {@link Instant#now()}）
+     * @return 前缀清理统计结果
+     */
+    default PrefixCleanupResult cleanExpiredObjects(
+            String prefix,
+            Duration maxAge,
+            int batchSize,
+            int maxDeletePerRun,
+            boolean pruneEmptyDirectories,
+            Instant now) {
+        String safePrefix = StorageSecurityUtil.validateLifecyclePrefix(prefix);
+        if (maxAge == null || maxAge.isNegative() || maxAge.isZero()) {
+            throw new StorageException(StorageResultCode.OPERATION_FAILED, "生命周期清理 TTL maxAge 必须大于 0");
+        }
+        Instant effectiveNow = now != null ? now : Instant.now();
+        Instant cutoff = effectiveNow.minus(maxAge);
+        int effectiveBatchSize = batchSize > 0 ? Math.min(batchSize, 1000) : 500;
+        long startNanos = System.nanoTime();
+
+        List<StorageObject> objects = list(safePrefix, true);
+        long scannedCount = 0;
+        List<String> expiredPaths = new ArrayList<>();
+        boolean truncated = false;
+        if (objects != null) {
+            for (StorageObject obj : objects) {
+                if (obj == null || obj.isDirectory() || obj.getPath() == null || obj.getPath().isBlank()) {
+                    continue;
+                }
+                scannedCount++;
+                Instant lastModified = obj.getLastModified();
+                if (lastModified != null && lastModified.isBefore(cutoff)) {
+                    if (maxDeletePerRun > 0 && expiredPaths.size() >= maxDeletePerRun) {
+                        truncated = true;
+                        break;
+                    }
+                    expiredPaths.add(obj.getPath());
+                }
+            }
+        }
+
+        long deletedCount = 0;
+        long failedCount = 0;
+        for (List<String> slice : BatchSliceUtil.slice(expiredPaths, effectiveBatchSize)) {
+            try {
+                if (deleteBatch(slice)) {
+                    deletedCount += slice.size();
+                } else {
+                    failedCount += slice.size();
+                }
+            } catch (Exception batchEx) {
+                for (String path : slice) {
+                    try {
+                        if (delete(path)) {
+                            deletedCount++;
+                        } else {
+                            failedCount++;
+                        }
+                    } catch (Exception singleEx) {
+                        failedCount++;
+                    }
+                }
+            }
+        }
+
+        long elapsedMillis = (System.nanoTime() - startNanos) / 1_000_000L;
+        return PrefixCleanupResult.builder()
+                .prefix(safePrefix)
+                .scannedCount(scannedCount)
+                .expiredCount(expiredPaths.size())
+                .deletedCount(deletedCount)
+                .failedCount(failedCount)
+                .prunedDirectoryCount(0L)
+                .truncated(truncated)
+                .elapsedMillis(elapsedMillis)
+                .build();
     }
 
     /**

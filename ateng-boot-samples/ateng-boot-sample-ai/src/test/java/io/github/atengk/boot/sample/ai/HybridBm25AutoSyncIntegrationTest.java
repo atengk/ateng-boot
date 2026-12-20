@@ -145,8 +145,8 @@ class HybridBm25AutoSyncIntegrationTest {
         assertThat(bm25KeywordRetriever.retrieve(Query.from("鲲鹏量子密码"))).isEmpty();
 
         // 租户 B 删除文档后，稀疏 BM25 索引同步剔除
-        ragIngestionTemplate.deleteDocument("DOC-HYBRID-B");
         TenantContextHolder.setTenantId("tenant-cloud-b");
+        ragIngestionTemplate.deleteDocument("DOC-HYBRID-B");
         assertThat(bm25KeywordRetriever.retrieve(Query.from("鲲鹏量子密码"))).isEmpty();
 
         // 租户 A 使用 OVERWRITE 更新同 docId 内容，旧词“天枢云原生网关”应立即失效

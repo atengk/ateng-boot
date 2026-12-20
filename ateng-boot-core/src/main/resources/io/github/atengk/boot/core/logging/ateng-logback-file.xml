@@ -15,7 +15,7 @@
         </rollingPolicy>
         <encoder>
             <pattern>${FILE_LOG_PATTERN}</pattern>
-            <charset>UTF-8</charset>
+            <charset>${FILE_LOG_CHARSET}</charset>
         </encoder>
     </appender>
 
@@ -34,7 +34,7 @@
         </rollingPolicy>
         <encoder>
             <pattern>${FILE_LOG_PATTERN}</pattern>
-            <charset>UTF-8</charset>
+            <charset>${FILE_LOG_CHARSET}</charset>
         </encoder>
     </appender>
 

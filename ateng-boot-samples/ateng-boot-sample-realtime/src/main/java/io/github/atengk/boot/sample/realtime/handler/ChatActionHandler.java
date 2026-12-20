@@ -1,11 +1,13 @@
 package io.github.atengk.boot.sample.realtime.handler;
 
+import io.github.atengk.boot.core.code.CommonResultCode;
 import io.github.atengk.boot.core.exception.BusinessException;
 import io.github.atengk.boot.core.model.Result;
 import io.github.atengk.boot.realtime.annotation.RealtimeAction;
 import io.github.atengk.boot.realtime.model.RealtimeMessage;
 import io.github.atengk.boot.realtime.model.SessionKey;
 import io.github.atengk.boot.realtime.session.RealtimeSession;
+import io.github.atengk.boot.realtime.session.RealtimeSessionContextHolder;
 import io.github.atengk.boot.realtime.template.RealtimeTemplate;
 import io.github.atengk.boot.sample.realtime.dto.OrderConfirmActionRequest;
 import lombok.RequiredArgsConstructor;
@@ -121,5 +123,22 @@ public class ChatActionHandler {
     public Result<String> handleOrderConfirm(OrderConfirmActionRequest payload) {
         log.info("[Sample] 收到订单确认请求: orderId={}, quantity={}", payload.getOrderId(), payload.getQuantity());
         return Result.success("已确认订单 [" + payload.getOrderId() + "]，数量 " + payload.getQuantity());
+    }
+
+    /**
+     * 验证 Zero-Servlet 上行调度上下文与权限视图读取（仅非只读端点的实名/短票据会话可执行）
+     */
+    @RealtimeAction("screen:inspect-context")
+    public Result<Map<String, Object>> inspectSessionContext() {
+        RealtimeSession current = RealtimeSessionContextHolder.getSession();
+        if (current == null) {
+            return Result.failure(CommonResultCode.INTERNAL_SERVER_ERROR.getCode(), "SessionContextHolder missing");
+        }
+        return Result.success(Map.of(
+                "userId", String.valueOf(current.getUserId()),
+                "authType", String.valueOf(current.getAuthType()),
+                "readOnly", current.isReadOnly(),
+                "scopes", current.getScopes()
+        ));
     }
 }

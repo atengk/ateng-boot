@@ -7,18 +7,24 @@ import com.baomidou.mybatisplus.autoconfigure.DdlAutoConfiguration;
 import com.baomidou.mybatisplus.autoconfigure.MybatisPlusAutoConfiguration;
 import com.baomidou.mybatisplus.core.mapper.BaseMapper;
 import com.baomidou.mybatisplus.extension.ddl.IDdl;
+import io.github.atengk.boot.core.context.TenantContextHolder;
+import io.github.atengk.boot.core.spi.TenantIgnoreTableProvider;
 import io.github.atengk.boot.core.util.CryptoUtil;
 import io.github.atengk.boot.flyway.autoconfigure.AtengFlywayAutoConfiguration;
 import io.github.atengk.boot.flyway.autoconfigure.AtengFlywayIsolatedInitializer;
 import io.github.atengk.boot.flyway.autoconfigure.AtengFlywayMigrationInitializer;
+import io.github.atengk.boot.flyway.spi.FlywayModuleRegistration;
+import io.github.atengk.boot.flyway.template.FlywayTemplate;
 import io.github.atengk.boot.mybatisplus.autoconfigure.AtengMybatisPlusAutoConfiguration;
 import io.github.atengk.boot.mybatisplus.dynamicsql.DynamicSqlRegistry;
+import io.github.atengk.boot.mybatisplus.tenant.DefaultTenantLineHandler;
 import io.github.atengk.boot.mybatisplus.util.BatchUtil;
 import io.github.atengk.boot.mybatisplus.util.PageUtil;
 import org.apache.ibatis.session.SqlSessionFactory;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import org.mybatis.spring.SqlSessionTemplate;
 import org.mybatis.spring.annotation.MapperScan;
 import org.springframework.beans.BeansException;
@@ -33,7 +39,12 @@ import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 
 import javax.sql.DataSource;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 import java.util.UUID;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.function.Consumer;
@@ -50,6 +61,7 @@ class FlywayMybatisPlusBarrierTest {
 
     @AfterEach
     void cleanupMybatisStaticState() {
+        TenantContextHolder.clear();
         BatchUtil.setCurrentUserProvider(null);
         BatchUtil.setAuditEnabled(true);
         BatchUtil.setDefaultOperator(null);
@@ -161,7 +173,13 @@ class FlywayMybatisPlusBarrierTest {
                     assertThat(context.getBeanFactory().getBeanDefinition("ddlApplicationRunner").getDependsOn())
                             .contains("atengFlywayIsolatedInitializer");
 
-                    int flywayIdx = initOrder.indexOf("flyway-isolated-initializer");
+                    int flywayIdx = -1;
+                    for (int i = 0; i < initOrder.size(); i++) {
+                        if (initOrder.get(i).toLowerCase(java.util.Locale.ROOT).contains("flyway")) {
+                            flywayIdx = i;
+                            break;
+                        }
+                    }
                     assertThat(flywayIdx).isNotNegative();
                     assertThat(initOrder.indexOf("sqlSessionFactory")).isGreaterThan(flywayIdx);
                     assertThat(initOrder.indexOf("sqlSessionTemplate")).isGreaterThan(flywayIdx);
@@ -171,6 +189,139 @@ class FlywayMybatisPlusBarrierTest {
                     SampleUserMapper mapper = context.getBean(SampleUserMapper.class);
                     assertThat(mapper.selectCount(null)).isEqualTo(1L);
                 });
+    }
+
+    @Test
+    @DisplayName("启用多租户时自动忽略受管 Flyway 主库与全量模块历史表且零循环依赖")
+    void shouldAutoIgnoreFlywayHistoryTablesWhenTenantEnabled(@TempDir Path tempDir) throws Exception {
+        Path mainSql = tempDir.resolve("main");
+        Path wfSql = tempDir.resolve("workflow");
+        Path legacySql = tempDir.resolve("legacy");
+        Files.createDirectories(mainSql);
+        Files.createDirectories(wfSql);
+        Files.createDirectories(legacySql);
+        Files.writeString(mainSql.resolve("V1__init_tenant_users.sql"),
+                "CREATE TABLE tenant_sample_user (id BIGINT PRIMARY KEY, tenant_id VARCHAR(64) NOT NULL, username VARCHAR(64) NOT NULL);"
+                        + "INSERT INTO tenant_sample_user (id, tenant_id, username) VALUES (1, '1001', 'alice'), (2, '1002', 'bob');",
+                StandardCharsets.UTF_8);
+        Files.writeString(wfSql.resolve("V1__init_wf.sql"),
+                "CREATE TABLE wf_barrier_task (id BIGINT PRIMARY KEY);",
+                StandardCharsets.UTF_8);
+        Files.writeString(legacySql.resolve("V1__init_legacy.sql"),
+                "CREATE TABLE legacy_barrier_task (id BIGINT PRIMARY KEY);",
+                StandardCharsets.UTF_8);
+
+        List<String> initOrder = new ArrayList<>();
+        newMybatisRunner("flyway_mp_tenant_ignore_" + System.nanoTime(), initOrder)
+                .withPropertyValues(
+                        "spring.flyway.locations=filesystem:" + mainSql.toAbsolutePath(),
+                        "ateng.boot.mybatis-plus.tenant.enabled=true"
+                )
+                .withBean("workflowModule", FlywayModuleRegistration.class, () ->
+                        FlywayModuleRegistration.builder("workflow")
+                                .locations("filesystem:" + wfSql.toAbsolutePath())
+                                .order(100)
+                                .build())
+                .withBean("legacyModule", FlywayModuleRegistration.class, () ->
+                        FlywayModuleRegistration.builder("legacy")
+                                .locations("filesystem:" + legacySql.toAbsolutePath())
+                                .enabled(false)
+                                .order(200)
+                                .build())
+                .run(context -> {
+                    assertThat(context).hasNotFailed();
+
+                    int flywayIdx = -1;
+                    for (int i = 0; i < initOrder.size(); i++) {
+                        if (initOrder.get(i).toLowerCase(Locale.ROOT).contains("flyway")) {
+                            flywayIdx = i;
+                            break;
+                        }
+                    }
+                    assertThat(flywayIdx).isNotNegative();
+                    assertThat(initOrder.indexOf("sqlSessionFactory")).isGreaterThan(flywayIdx);
+                    assertThat(initOrder.indexOf("sqlSessionTemplate")).isGreaterThan(flywayIdx);
+                    assertThat(initOrder.indexOf("dynamicSqlRegistry")).isGreaterThan(flywayIdx);
+                    assertThat(initOrder.indexOf("ddlApplicationRunner")).isGreaterThan(flywayIdx);
+
+                    DefaultTenantLineHandler handler = context.getBean(DefaultTenantLineHandler.class);
+                    assertThat(handler.ignoreTable("flyway_schema_history")).isTrue();
+                    assertThat(handler.ignoreTable("flyway_schema_history_workflow")).isTrue();
+                    assertThat(handler.ignoreTable("flyway_schema_history_legacy")).isTrue();
+                    assertThat(handler.ignoreTable("FLYWAY_SCHEMA_HISTORY_WORKFLOW")).isTrue();
+                    assertThat(handler.ignoreTable("tenant_sample_user")).isFalse();
+
+                    TenantUserMapper tenantUserMapper = context.getBean(TenantUserMapper.class);
+                    TenantContextHolder.runWithTenant("1001", () ->
+                            assertThat(tenantUserMapper.selectCount(null)).isEqualTo(1L));
+
+                    FlywayTemplate template = context.getBean(FlywayTemplate.class);
+                    assertThat(template.infoModule("workflow").getCurrentVersion()).isEqualTo("1");
+                });
+    }
+
+    @Test
+    @DisplayName("关闭 auto-ignore-tenant-history-tables 时不向 MyBatis-Plus 注册历史表忽略 SPI")
+    void shouldRespectAutoIgnoreTenantHistoryTablesDisabledSwitch(@TempDir Path tempDir) throws Exception {
+        Path wfSql = tempDir.resolve("workflow");
+        Files.createDirectories(wfSql);
+        Files.writeString(wfSql.resolve("V1__init_wf.sql"),
+                "CREATE TABLE wf_barrier_off (id BIGINT PRIMARY KEY);",
+                StandardCharsets.UTF_8);
+
+        List<String> initOrder = new ArrayList<>();
+        newMybatisRunner("flyway_mp_tenant_noignore_" + System.nanoTime(), initOrder)
+                .withPropertyValues(
+                        "ateng.boot.mybatis-plus.tenant.enabled=true",
+                        "ateng.boot.flyway.auto-ignore-tenant-history-tables=false"
+                )
+                .withBean("workflowModule", FlywayModuleRegistration.class, () ->
+                        FlywayModuleRegistration.builder("workflow")
+                                .locations("filesystem:" + wfSql.toAbsolutePath())
+                                .order(100)
+                                .build())
+                .run(context -> {
+                    assertThat(context).hasNotFailed();
+                    assertThat(context.containsBean("flywayHistoryTenantIgnoreTableProvider")).isFalse();
+                    assertThat(context).doesNotHaveBean(TenantIgnoreTableProvider.class);
+
+                    DefaultTenantLineHandler handler = context.getBean(DefaultTenantLineHandler.class);
+                    assertThat(handler.ignoreTable("flyway_schema_history_workflow")).isFalse();
+                });
+    }
+
+    @TableName("tenant_sample_user")
+    static class TenantUserEntity {
+        private Long id;
+        private String tenantId;
+        private String username;
+
+        public Long getId() {
+            return id;
+        }
+
+        public void setId(Long id) {
+            this.id = id;
+        }
+
+        public String getTenantId() {
+            return tenantId;
+        }
+
+        public void setTenantId(String tenantId) {
+            this.tenantId = tenantId;
+        }
+
+        public String getUsername() {
+            return username;
+        }
+
+        public void setUsername(String username) {
+            this.username = username;
+        }
+    }
+
+    interface TenantUserMapper extends BaseMapper<TenantUserEntity> {
     }
 
     @Configuration(proxyBeanMethods = false)

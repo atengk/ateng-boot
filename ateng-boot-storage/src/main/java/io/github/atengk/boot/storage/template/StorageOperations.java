@@ -3,6 +3,7 @@ package io.github.atengk.boot.storage.template;
 import io.github.atengk.boot.core.model.PageQuery;
 import io.github.atengk.boot.core.model.PageResult;
 import io.github.atengk.boot.storage.model.HashAlgorithm;
+import io.github.atengk.boot.storage.model.PrefixCleanupResult;
 import io.github.atengk.boot.storage.model.PresignedDownloadRequest;
 import io.github.atengk.boot.storage.model.PresignedUploadRequest;
 import io.github.atengk.boot.storage.model.PresignedUrl;
@@ -731,6 +732,36 @@ public interface StorageOperations {
      */
     default int cleanExpiredChunkSessions() {
         return cleanExpiredChunkSessions(Duration.ofHours(24));
+    }
+
+    /**
+     * 编程式按安全目录前缀与过期时长清理超期对象（使用默认批次 500、不限制单轮数量且清理空子目录）
+     *
+     * @param prefix 安全目录前缀（禁止根路径 / 或包含路径穿越段）
+     * @param maxAge 对象最大存活保留时长（必须大于 0）
+     * @return 前缀清理统计结果
+     */
+    default PrefixCleanupResult cleanExpiredObjects(String prefix, Duration maxAge) {
+        return cleanExpiredObjects(prefix, maxAge, 500, 0, true);
+    }
+
+    /**
+     * 编程式按安全目录前缀与过期时长分批清理超期对象
+     *
+     * @param prefix                安全目录前缀（禁止根路径 / 或包含路径穿越段）
+     * @param maxAge                对象最大存活保留时长（必须大于 0）
+     * @param batchSize             单批删除数量（<= 0 时使用默认值 500）
+     * @param maxDeletePerRun       单次执行允许删除的最大对象数（<= 0 表示不限制）
+     * @param pruneEmptyDirectories 清理完成后是否回收前缀内部空目录
+     * @return 前缀清理统计结果
+     */
+    default PrefixCleanupResult cleanExpiredObjects(
+            String prefix,
+            Duration maxAge,
+            int batchSize,
+            int maxDeletePerRun,
+            boolean pruneEmptyDirectories) {
+        throw new UnsupportedOperationException("Current storage operations does not support prefix lifecycle cleanup");
     }
 
     /**

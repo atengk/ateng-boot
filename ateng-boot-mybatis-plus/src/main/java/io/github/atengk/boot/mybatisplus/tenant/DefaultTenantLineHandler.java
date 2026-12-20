@@ -2,6 +2,7 @@ package io.github.atengk.boot.mybatisplus.tenant;
 
 import com.baomidou.mybatisplus.extension.plugins.handler.TenantLineHandler;
 import io.github.atengk.boot.core.context.TenantContextHolder;
+import io.github.atengk.boot.core.spi.TenantIgnoreTableProvider;
 import io.github.atengk.boot.mybatisplus.properties.MybatisPlusProperties;
 import net.sf.jsqlparser.expression.Expression;
 import net.sf.jsqlparser.expression.LongValue;
@@ -11,14 +12,15 @@ import net.sf.jsqlparser.expression.StringValue;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.util.Collection;
 import java.util.Collections;
-import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.Locale;
 import java.util.Set;
 
 /**
  * 默认行级多租户处理器实现
- * 负责从 TenantContextHolder 提取当前租户并构建自适应 JSqlParser 表达式，维护表白名单比对
+ * 负责从 TenantContextHolder 提取当前租户并构建自适应 JSqlParser 表达式，维护表白名单与 SPI 贡献忽略表比对
  *
  * @author Ateng
  * @since 2026-10-16
@@ -31,24 +33,59 @@ public class DefaultTenantLineHandler implements TenantLineHandler {
     private final Set<String> ignoreTableSet;
 
     public DefaultTenantLineHandler(MybatisPlusProperties.TenantProperties properties) {
+        this(properties, Collections.emptyList());
+    }
+
+    /**
+     * 构造融合静态忽略表与跨模块 SPI 忽略表的默认行级多租户处理器
+     *
+     * @param properties           行级多租户配置属性（可为 null）
+     * @param ignoreTableProviders 免租户过滤表白名单贡献 SPI 集合（可为 null）
+     */
+    public DefaultTenantLineHandler(MybatisPlusProperties.TenantProperties properties,
+                                    Collection<TenantIgnoreTableProvider> ignoreTableProviders) {
         this.tenantColumn = (properties != null && properties.getColumn() != null && !properties.getColumn().isBlank())
                 ? properties.getColumn().trim()
                 : "tenant_id";
-        if (properties != null && properties.getIgnoreTables() != null && !properties.getIgnoreTables().isEmpty()) {
-            Set<String> set = new HashSet<>();
-            for (String table : properties.getIgnoreTables()) {
-                if (table != null && !table.isBlank()) {
-                    set.add(cleanTableName(table));
+        Set<String> merged = new LinkedHashSet<>();
+        if (properties != null) {
+            addCleanedTables(merged, properties.getIgnoreTables());
+        }
+        if (ignoreTableProviders != null) {
+            for (TenantIgnoreTableProvider provider : ignoreTableProviders) {
+                if (provider != null) {
+                    addCleanedTables(merged, provider.getIgnoreTables());
                 }
             }
-            this.ignoreTableSet = Collections.unmodifiableSet(set);
-        } else {
-            this.ignoreTableSet = Collections.emptySet();
         }
+        this.ignoreTableSet = merged.isEmpty() ? Collections.emptySet() : Collections.unmodifiableSet(merged);
     }
 
     public DefaultTenantLineHandler() {
-        this(new MybatisPlusProperties.TenantProperties());
+        this(new MybatisPlusProperties.TenantProperties(), Collections.emptyList());
+    }
+
+    /**
+     * 获取当前生效的归一化免多租户过滤表名不可变集合
+     *
+     * @return 归一化忽略表名集合（永不为 null）
+     */
+    public Set<String> getIgnoreTables() {
+        return ignoreTableSet;
+    }
+
+    private static void addCleanedTables(Set<String> target, Collection<String> tables) {
+        if (tables == null || tables.isEmpty()) {
+            return;
+        }
+        for (String table : tables) {
+            if (table != null && !table.isBlank()) {
+                String cleaned = cleanTableName(table);
+                if (!cleaned.isEmpty()) {
+                    target.add(cleaned);
+                }
+            }
+        }
     }
 
     @Override

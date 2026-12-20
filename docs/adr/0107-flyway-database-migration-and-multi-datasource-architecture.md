@@ -1,9 +1,9 @@
 # ADR-0107: Flyway 数据库版本化迁移与多数据源协同架构决策
 
 - **状态**：`Accepted`
-- **日期**：2026-11-17（2026-11-19 演进修订）
+- **日期**：2026-11-17（2026-11-19、2026-12-02 演进修订）
 - **作者**：Ateng
-- **归属模块**：`ateng-boot-flyway` / `ateng-boot-datasource` / `ateng-boot-mybatis-plus` / `ateng-boot-observability` / `samples`
+- **归属模块**：`ateng-boot-flyway` / `ateng-boot-core` / `ateng-boot-datasource` / `ateng-boot-mybatis-plus` / `ateng-boot-observability` / `samples`
 - **相关决策**：
   - [ADR-0003: 基于 BOM Import 机制的无侵入依赖统管](./0003-dependency-management-via-bom-import.md)
   - [ADR-0006: 技术依赖基线锁定与安全升级策略](./0006-dependency-baseline-and-upgrade-strategy.md)
@@ -127,3 +127,30 @@ flowchart TB
 5. **多目标可观测作用域、`fail-on-pending` 门禁与低基数 Prometheus 防线（#1115）**
    - 引入 `ObservabilityTargetScope`（`PRIMARY` / `PRIMARY_AND_STATIC` 默认 / `ALL`），`FlywayHealthIndicator` 按作用域隔离汇总各目标版本与待执行数（单库查询失败独立记为 `ERROR` 而不掩盖其余库），支持显式开启 `fail-on-pending=true`（含 `DISABLED` 模式）；
    - `FlywayMetricsBinder` 将 `ateng.flyway.migrations.pending` 扩展至作用域总量并绑定 `summaryVersion` 即时失效缓存；默认开启 `aggregate-tenant-metrics=true`，上报 `Counter`/`Timer` 时将物理租户 `target` 标签归一化为 `"tenant"` 并附加低基数 `kind` 标签，免疫千租户 TSDB 高基数指标爆炸。
+
+---
+
+## 5. 演进修订记录（#1198 同库多可插拔模块独立迁移与多租户历史表零耦合联动，2026-12-02）
+
+为支撑“核心内核 + 多可插拔功能/插件模块（共享同一业务主库或指定静态库）”架构下的独立版本化迁移、插件热插拔裁剪防崩及行级多租户自动协同，本 ADR 在保持单库与既有 L1/L2/L3 多数据源契约 100% 向后兼容的前提下增量收敛以下 5 项演进决策：
+
+1. **统一 `MigrationTarget` 抽象与命名空间隔离（`MigrationTargetKind.MODULE`）**
+   - 将同库可插拔模块统一纳入 `MigrationTarget` 模型（新增 `MigrationTargetKind.MODULE`，`targetKey` 固定采用 `module:<name>` 命名空间并经 `MigrationTarget.moduleTargetKey(name)` 规范化构造），杜绝与物理数据源标识 `dsKey` 发生命名碰撞；模块直接复用 `FlywayTemplate`、`ProductionSafetyGuard`、`FlywayLockProvider`（按 `module:<name>` 独立锁桶防并发重入且不阻塞其余模块）、`TransientFlywayExecutor`、领域事件、`FlywayHealthIndicator`（自动纳入 `ObservabilityTargetScope.PRIMARY_AND_STATIC` 与 `ALL` 作用域并保留 `kind="MODULE"`）及 `FlywayMetricsBinder`（保留低基数 `target="module:<name>"` 与 `kind="MODULE"` 标签，不做租户折叠）；
+   - 模块默认绑定宿主 `PRIMARY` 主库，支持可选指定 `dataSourceKey` 指向容器内 L1/L2 静态业务库或配置独立隔离 DDL `credential`，**暂不向 L3 SaaS 物理租户库做笛卡尔积自动展开**，保持单库插件化与物理分库租户的职责正交解耦；
+   - 启动期迁移执行顺序固定为 `PRIMARY → STATIC_DATASOURCE → MODULE（按 order 升序、同 order 按 name 字典序稳定破平）→ TENANT`，默认继承 `ateng.boot.flyway.static-failure-policy`（`FAIL_FAST`）；
+   - 上下文占位符自动注入保留宿主物理库的 `ateng_ds_key` 并新增只读 `ateng_module_name`（配置键 `ateng.boot.flyway.placeholder.module-name`，绝不覆盖用户显式声明占位符）；`FlywayTemplate` 补充纯模块名快捷对称门面（`migrateModule` / `validateModule` / `pendingModule` / `infoModule` / `baselineModule` / `repairModule` 与 `*AllModules` 批处理方法）及只读历史表清单查询 `getManagedHistoryTables()`。
+2. **同库非空 Schema 首次挂载的 Baseline 安全默认（`baselineOnMigrate=true` + `baselineVersion="0"`）**
+   - **真实权衡与 Flyway 10 硬约束**：主库先完成迁移后共享 Schema 已非空（已存在主库历史表与业务表），插件模块首次挂载并启用独立历史表时，若沿用全局 `baseline-on-migrate=false` 会因 Flyway 非空 Schema 检查直接启动崩溃；而若仅开启 `baseline-on-migrate=true` 却沿用 Flyway 默认 `baseline-version="1"`，则插件首个脚本 `V1__*.sql` 会被判定为 `<= baselineVersion` 而被静默跳过建表；
+   - 因此约定模块未显式配置时默认使用 `baselineOnMigrate = true` 与 `baselineVersion = "0"`（允许 SPI 或 YAML 按需显式覆写，例如接管存量表时覆写为 `"1"`），主库仍严格维持 `baseline-on-migrate = false` 不变。
+3. **SPI 与 YAML 合并覆写、插件裁剪孤儿防线与防撞校验**
+   - 新增 `FlywayModuleRegistration` SPI 接口（提供链式不可变 `Builder`）与等价可选配置 `ateng.boot.flyway.modules.<name>`（`ModuleMigrationProperties` 继承 `DataSourceMigrationProperties` 并使用可空 `Boolean enabled`、`Integer order` 与 `String dataSourceKey`），按 **YAML 非空字段覆写同名 SPI Bean** 规则合并；
+   - `table` 缺省推导为 `flyway_schema_history_<sanitizedName>`（全小写、`-` 转 `_` 并校验合法 SQL 标识符），SPI 未指定 `locations` 时默认推导为 `classpath:db/migration/<name>`；
+   - **裁剪插件 JAR 孤儿 YAML 覆写防线**：无对应 `FlywayModuleRegistration` Bean 的纯 YAML 模块必须显式配置 `locations` 才生效；仅包含 `order`/`enabled`/`table` 等局部覆写且无对应 SPI Bean 的残留配置判定为“已裁剪模块的孤儿覆写”，启动时打印 `WARN` 日志并静默跳过（零迁移、零副作用），彻底规避 `validate-on-migrate=true` 因残留历史表与缺脚本导致启动崩溃；
+   - 同一模块名重复注册多个 SPI Bean，或同一目标物理库下多模块/主库解析出大小写不敏感相同历史表名时，在解析阶段 Fail-Fast 抛出 `FlywayException(CONFIG_INVALID)`。
+4. **全局扩展零广播隔离与模块级 `clean` 无条件硬熔断**
+   - 为避免宿主主库的容器级 `JavaMigration`、`Callback`、`FlywayConfigurationCustomizer` 与 `FlywayMigrationStrategy` 错配广播污染可插拔模块，模块目标默认**完全隔离**上述容器全局 Bean；模块所需局部扩展通过 `FlywayModuleRegistration` 自身携带 `javaMigrations`、`callbacks` 与 `customizers` 声明并仅作用于该模块，且模块定制器执行完毕后依然强制执行 `ProductionSafetyGuard` 后置重验；
+   - 鉴于 Flyway 原生 `clean()` 会清空整个目标 Schema 下的全部对象（将连带销毁同库主库与其他模块数据表），`FlywayTemplate.clean(...)` 对 `MigrationTargetKind.MODULE` 目标**无条件拦截**并抛出 `FlywayException(CLEAN_FORBIDDEN)`。
+5. **跨模块行级多租户历史表零耦合自动排除（`TenantIgnoreTableProvider` + `FlywayHistoryTableRegistry`）**
+   - **选型权衡**：`ateng-boot-flyway` 与 `ateng-boot-mybatis-plus` 在编译期互不强依赖，且启动期存在 `AtengMybatisPlusDependsOnDatabaseInitializationDetector` 初始化顺序屏障，直接由持久层探查 `Flyway`/`DataSource` 极易引入循环依赖；
+   - 因此在 `ateng-boot-core` 新增极简函数式 SPI `io.github.atengk.boot.core.spi.TenantIgnoreTableProvider`（`Set<String> getIgnoreTables()`），由 `ateng-boot-mybatis-plus` 的 `DefaultTenantLineHandler` 构造期聚合全部 `ObjectProvider<TenantIgnoreTableProvider>` 合并进不可变忽略表集合（保留原构造器向后兼容）；
+   - 在 `ateng-boot-flyway` 新增纯元数据组件 `FlywayHistoryTableRegistry`（仅读取 `FlywayProperties`、`AtengFlywayProperties` 与 `ObjectProvider<FlywayModuleRegistration>`，零 `DataSource`/`Flyway` 依赖），提供 `getEnabledHistoryTables()` 与 `getAllHistoryTables()`（覆盖主库历史表、静态/租户历史表覆写及所有已注册模块表含已禁用滞留表），并在条件装配中默认自动注册基于该注册表的 `TenantIgnoreTableProvider` Bean（受 `ateng.boot.flyway.auto-ignore-tenant-history-tables=true` 控制）。

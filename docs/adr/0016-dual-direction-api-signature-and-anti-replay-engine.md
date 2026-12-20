@@ -119,6 +119,16 @@ public interface ApiSigner {
 - 严格遵循 [ADR-0002](./0002-explicit-result-contract-no-response-body-advice.md)，加签验签收口于 `ApiSignAspect` 切面，**坚决不使用全局 ResponseBodyAdvice 隐式包装**；
 - 切面直接环绕获取 Controller 显式声明的 `Result<?>` 强类型对象，完成出站加签并经由 `ServletUtil.getResponse().setHeader(...)` 注入响应头，前后端契约清晰透明、零副作用。
 
+### 7. 开放平台多应用主体 (`SignAppPrincipal`)、Scope 授权、双密钥轮换与 Fail-Closed 演进 (#1222)
+- **背景与痛点**：在多租户对外开放平台场景下，原有 `@ApiSign` 存在四项局限：① `resolveAppId` 在缺失请求头时静默回退 `appId = "default"`；② 查无验签密钥直接抛出 `500 INTERNAL_SERVER_ERROR` 而非 `401`/`403`；③ 缺少 `IdempotentKeyStore` 时静默跳过 Nonce 防重放（Fail-Open）；④ `SignKeyProvider` 仅能返回单个静态密钥字符串，无法表达应用启停状态、有效期、主副密钥平滑轮换、IP 白名单、接口 Scope 授权及归属租户/用户上下文。
+- **决策**：
+  - **零破坏扩展 `SignKeyProvider` 与不可变主体模型 `SignAppPrincipal`**：在现有 `SignKeyProvider` 接口新增 `default SignAppPrincipal getPrincipal(String appId)`（默认返回 `null`），`DefaultSignKeyProvider` 保持单应用 YAML 配置定位，多应用主体统一通过 SPI 对接数据库/缓存。`SignAppPrincipal` 采用 `@Getter @Builder` 不可变构建器模型，承载 `appId`、`enabled`、`expiresAt`、主副密钥（HMAC `secretKey`/`secondarySecretKey` 与非对称 `publicKey`/`secondaryPublicKey`/`privateKey` 及分算法密钥）、`allowedIps`、`scopes`、`tenantId` 与 `userId`；主体内某算法密钥为空时允许安全回退 `SignKeyProvider#getVerifyKey` / `getSignKey`；
+  - **主副双密钥平滑轮换**：入站验签先尝试主验签密钥，失败且存在非空副验签密钥时自动回退尝试副密钥；出站响应加签统一使用**主密钥**，确保轮换窗口期可控收敛；
+  - **可配请求头双绑别名与零耦合联动**：`WebProperties.SignProperties` 保持已有 `headerAppId`/`headerTimestamp`/`headerNonce`/`headerSignature` 并增补 `appIdHeader`/`timestampHeader`/`nonceHeader`/`signatureHeader` 委托别名实现双绑兼容；`ateng-boot-openapi` `OperationGovernanceCustomizer` 保持零编译依赖，通过 Spring `Environment` 动态读取自定义头名；`AtengWebAutoConfiguration` 在同时启用 XSS 与 Sign 时自动将生效签名头合并至 `XssFilter` 排除集；
+  - **严格回退防卫与 Nonce Fail-Closed 开关**：新增 `allowDefaultFallback`（默认 `true` 保持兼容；设为 `false` 时仅对入站 `verifyRequest=true` 且缺 `appId` 头的请求按 `401 UNAUTHORIZED` 快速拒绝，`verifyRequest=false` 纯出站端点仍允许回退）与 `requireNonceStore`（默认 `false`；设为 `true` 且容器缺失 `IdempotentKeyStore` 时在请求期严格抛出 `500 INTERNAL_SERVER_ERROR`，绝不私自降级至单机内存）；
+  - **纵深校验顺序与精细化错误码映射**：入站仅在 `verifyRequest=true` 时按顺序执行：`(1) 解析 appId` → `(2) 提取主体并前置校验 enabled/expiresAt/allowedIps`（禁用/过期/IP越界返回 `403 FORBIDDEN`）→ `(3) 必填头与时间戳窗口`（`400 BAD_REQUEST`）→ `(4) Nonce 防重放加锁`（重放 `40003 REPEAT_SUBMIT`，缺失必需存储 `500`）→ `(5) 摘要与主副密钥验签`（未识别应用或查无任何可用验签密钥统一映射 `401 UNAUTHORIZED`，签名不匹配保持 `400 BAD_REQUEST`）→ `(6) Scope 权限判定`（验签成功后核对 `@ApiSign(scopes, scopeMode)`，支持 `ScopeMode.ALL`/`ANY` 与冒号前缀通配符如 `order:*`/`*`，方法级注解覆盖类级，缺失权限返回 `403 FORBIDDEN`）；出站缺失加签私钥仍保持 `500 INTERNAL_SERVER_ERROR`；
+  - **已验签归属上下文透传与 `Encrypt-then-Sign` 对齐**：验签成功后将 `SignAppPrincipal` 写入 `ApiSignAspect.VERIFIED_PRINCIPAL_ATTRIBUTE`；通过 `PrincipalContextBinding`（包装 `TenantContextHolder.capturePrevious`/`setTenantId`/`restore` 与 `UserContextHolder.capturePrevious`/`setUserId`/`restore`）在主体携带非空 `tenantId` 时强制绑定租户（防止伪造 `X-Tenant-Id` 越权），在主体携带非空 `userId` 且 `UserContextHolder.get()` 为空时兜底绑定（防止覆盖 Sa-Token 登录用户），并在 `try-with-resources`/`finally` 确定性清理；在 `Encrypt-then-Sign` 场景下由 `ApiCryptoFilter` 调用 `ApiSignAspect#bindPrincipalContextFromFilter` 并标记 `FILTER_CONTEXT_BOUND_ATTRIBUTE`，确保 `@RateLimiter` / `@Idempotent` / `@OperateLog` / Controller 全链路单次透传不重复入栈。
+
 ---
 
 ## 后果与权衡 (Consequences & Trade-offs)

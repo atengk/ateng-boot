@@ -11,7 +11,12 @@ import org.slf4j.LoggerFactory;
 
 import java.io.*;
 import java.math.BigDecimal;
+import java.nio.ByteBuffer;
+import java.nio.CharBuffer;
 import java.nio.charset.Charset;
+import java.nio.charset.CharsetDecoder;
+import java.nio.charset.CoderResult;
+import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
 import java.util.*;
 import java.util.function.Consumer;
@@ -40,6 +45,8 @@ public class PayBillParser {
 
     private static final byte[] GZIP_MAGIC = new byte[]{(byte) 0x1f, (byte) 0x8b};
     private static final byte[] ZIP_MAGIC = new byte[]{0x50, 0x4b};
+    private static final int CHARSET_PROBE_BYTES = 16 * 1024;
+    private static final Charset GBK_CHARSET = Charset.forName("GBK");
 
     /**
      * 解析财务对账单流为内存全量结果（默认字符集探测）
@@ -93,8 +100,8 @@ public class PayBillParser {
         Consumer<PayBillEntry> consumer = entryConsumer != null ? entryConsumer : entry -> {};
 
         try {
-            // 使用 BufferedInputStream 支持 mark / reset 探测魔数
-            BufferedInputStream bis = new BufferedInputStream(inputStream);
+            // 使用 BufferedInputStream 支持 mark / reset 探测魔数与默认字符集
+            BufferedInputStream bis = new BufferedInputStream(inputStream, CHARSET_PROBE_BYTES);
             bis.mark(4);
             byte[] header = new byte[4];
             int read = bis.read(header);
@@ -111,7 +118,7 @@ public class PayBillParser {
             } else {
                 // 3. 原始未压缩 CSV 文本流
                 log.debug("Detected plain uncompressed CSV bill stream");
-                Charset charset = defaultCharset != null ? defaultCharset : StandardCharsets.UTF_8;
+                Charset charset = defaultCharset != null ? defaultCharset : detectCsvCharset(bis);
                 return parseCsvStream(bis, charset, consumer);
             }
         } catch (PayException e) {
@@ -125,9 +132,10 @@ public class PayBillParser {
      * 解压并解析 GZIP 输入流
      */
     private PayBillSummary parseGzipStream(InputStream in, Charset defaultCharset, Consumer<PayBillEntry> consumer) throws IOException {
-        Charset charset = defaultCharset != null ? defaultCharset : StandardCharsets.UTF_8;
-        try (GZIPInputStream gzipIn = new GZIPInputStream(in)) {
-            return parseCsvStream(gzipIn, charset, consumer);
+        try (GZIPInputStream gzipIn = new GZIPInputStream(in);
+             BufferedInputStream bis = new BufferedInputStream(gzipIn, CHARSET_PROBE_BYTES)) {
+            Charset charset = defaultCharset != null ? defaultCharset : detectCsvCharset(bis);
+            return parseCsvStream(bis, charset, consumer);
         }
     }
 
@@ -135,7 +143,7 @@ public class PayBillParser {
      * 解压并解析 ZIP 压缩包输入流（自动遍历内含的 CSV 文件，合并明细渠道与官方汇总信息且与条目顺序无关）
      */
     private PayBillSummary parseZipStream(InputStream in, Charset defaultCharset, Consumer<PayBillEntry> consumer) throws IOException {
-        Charset charset = defaultCharset != null ? defaultCharset : Charset.forName("GBK");
+        Charset entryNameCharset = defaultCharset != null ? defaultCharset : GBK_CHARSET;
         PayBillSummary merged = PayBillSummary.builder().build();
         PayBillSummary commentFallback = PayBillSummary.builder().build();
         boolean appliedTableSummary = false;
@@ -145,7 +153,7 @@ public class PayBillParser {
         BigDecimal fallbackRefund = BigDecimal.ZERO;
         BigDecimal fallbackFee = BigDecimal.ZERO;
 
-        try (ZipInputStream zipIn = new ZipInputStream(in, charset)) {
+        try (ZipInputStream zipIn = new ZipInputStream(in, entryNameCharset)) {
             ZipEntry entry;
             while ((entry = zipIn.getNextEntry()) != null) {
                 if (entry.isDirectory()) {
@@ -157,7 +165,9 @@ public class PayBillParser {
                 }
                 log.debug("Unpacking ZIP entry: {}", name);
                 NonClosingInputStream ncis = new NonClosingInputStream(zipIn);
-                CsvParseOutcome outcome = parseCsvStreamWithMeta(ncis, charset, consumer);
+                BufferedInputStream entryBis = new BufferedInputStream(ncis, CHARSET_PROBE_BYTES);
+                Charset entryCharset = defaultCharset != null ? defaultCharset : detectCsvCharset(entryBis);
+                CsvParseOutcome outcome = parseCsvStreamWithMeta(entryBis, entryCharset, consumer);
                 PayBillSummary part = outcome.summary();
 
                 if (merged.getChannel() == null && part.getChannel() != null) {
@@ -595,6 +605,52 @@ public class PayBillParser {
         } catch (Exception e) {
             return null;
         }
+    }
+
+    /**
+     * 基于 O(1) 常数内存窗口自适应探测 CSV 文本流的字符集（UTF-8 / GBK）
+     */
+    private static Charset detectCsvCharset(BufferedInputStream bis) throws IOException {
+        bis.mark(CHARSET_PROBE_BYTES);
+        byte[] sample = new byte[CHARSET_PROBE_BYTES];
+        int total = 0;
+        while (total < sample.length) {
+            int n = bis.read(sample, total, sample.length - total);
+            if (n == -1) {
+                break;
+            }
+            total += n;
+        }
+        bis.reset();
+
+        if (total == 0) {
+            return StandardCharsets.UTF_8;
+        }
+        if (total >= 3
+                && (sample[0] & 0xFF) == 0xEF
+                && (sample[1] & 0xFF) == 0xBB
+                && (sample[2] & 0xFF) == 0xBF) {
+            return StandardCharsets.UTF_8;
+        }
+        return isValidUtf8(sample, total) ? StandardCharsets.UTF_8 : GBK_CHARSET;
+    }
+
+    private static boolean isValidUtf8(byte[] bytes, int length) {
+        CharsetDecoder decoder = StandardCharsets.UTF_8.newDecoder()
+                .onMalformedInput(CodingErrorAction.REPORT)
+                .onUnmappableCharacter(CodingErrorAction.REPORT);
+        ByteBuffer inBuf = ByteBuffer.wrap(bytes, 0, length);
+        CharBuffer outBuf = CharBuffer.allocate(length);
+        boolean endOfInput = length < CHARSET_PROBE_BYTES;
+        CoderResult result = decoder.decode(inBuf, outBuf, endOfInput);
+        if (result.isError()) {
+            return false;
+        }
+        if (endOfInput) {
+            CoderResult flushResult = decoder.flush(outBuf);
+            return !flushResult.isError();
+        }
+        return true;
     }
 
     /**

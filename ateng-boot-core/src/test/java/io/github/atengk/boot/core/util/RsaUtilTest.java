@@ -3,11 +3,17 @@ package io.github.atengk.boot.core.util;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
+import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
+import java.security.KeyFactory;
 import java.security.KeyPair;
 import java.security.PrivateKey;
 import java.security.PublicKey;
 import java.security.interfaces.RSAKey;
+import java.security.interfaces.RSAPublicKey;
+import java.security.spec.RSAPublicKeySpec;
+import java.util.Base64;
+import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -163,5 +169,113 @@ class RsaUtilTest {
         assertFalse(RsaUtil.verifyPssBase64(payload, pssSigB64, "invalid-pub-key"));
         assertThrows(IllegalArgumentException.class, () -> RsaUtil.signPss(null, kp.getPrivate()));
         assertThrows(IllegalArgumentException.class, () -> RsaUtil.signSha256(payloadBytes, null));
+    }
+
+    @Test
+    @DisplayName("RFC 7638 官方测试向量: 剥离 MSB=1 模数前导 0x00 符号字节并精确匹配 Thumbprint kid")
+    void shouldMatchRfc7638OfficialVectorAndStripLeadingSignByte() throws Exception {
+        String officialN = "0vx7agoebGcQSuuPiLJXZptN9nndrQmbXEps2aiAFbWhM78LhWx4cbbfAAtVT86zwu1RK7aPFFxuhDR1L6tSoc_BJECPebWKRXjBZCiFV4n3oknjhMstn64tZ_2W-5JsGY4Hc5n9yBXArwl93lqt7_RN5w6Cf0h4QyQ5v-65YGjQR0_FDW2QvzqY368QQMicAtaSqzs8KJZgnYb9c7d0zgdAZHzu6qMQvRL5hajrn1n91CbOpbISD08qNLyrdkt-bFTWhAI4vMQFh6WeZu0fM4lFd2NcRwr3XPksINHaQ-G_xBniIqbw0Ls1jF44-csFCur-kEgU8awapJzKnqDKgw";
+        String officialE = "AQAB";
+        String expectedThumbprint = "NzbLsXh8uDCcd-6MNwXF4W_7noWXFZAfHkxZsRGC9Xs";
+
+        BigInteger modulus = new BigInteger(1, Base64.getUrlDecoder().decode(officialN));
+        BigInteger exponent = new BigInteger(1, Base64.getUrlDecoder().decode(officialE));
+        RSAPublicKey officialKey = (RSAPublicKey) KeyFactory.getInstance("RSA")
+                .generatePublic(new RSAPublicKeySpec(modulus, exponent));
+
+        // 确认该模数最高位为 1，导致 BigInteger.toByteArray() 含 257 字节且首字节为 0x00
+        byte[] signedBytes = officialKey.getModulus().toByteArray();
+        assertEquals(257, signedBytes.length);
+        assertEquals(0x00, signedBytes[0]);
+
+        byte[] unsignedBytes = RsaUtil.toUnsignedBigEndianBytes(officialKey.getModulus());
+        assertEquals(256, unsignedBytes.length);
+        assertEquals((byte) 0xD2, unsignedBytes[0]);
+
+        assertEquals(officialN, RsaUtil.encodeModulusBase64Url(officialKey));
+        assertEquals(officialE, RsaUtil.encodeExponentBase64Url(officialKey));
+        assertEquals(expectedThumbprint, RsaUtil.computeJwkThumbprint(officialKey));
+        assertEquals(expectedThumbprint, RsaUtil.computeJwkThumbprint((PublicKey) officialKey));
+
+        Map<String, Object> jwk = RsaUtil.toJwkMap(officialKey);
+        assertEquals("RSA", jwk.get("kty"));
+        assertEquals("sig", jwk.get("use"));
+        assertEquals("RS256", jwk.get("alg"));
+        assertEquals(expectedThumbprint, jwk.get("kid"));
+        assertEquals(officialN, jwk.get("n"));
+        assertEquals(officialE, jwk.get("e"));
+        assertThrows(UnsupportedOperationException.class, () -> jwk.put("extra", "immutable"));
+    }
+
+    @Test
+    @DisplayName("标准 RSA 公钥 JWK 导出、自定义元数据、JDK 对称互转与签名互认")
+    void shouldExportAndRoundTripJwkAcrossKeySizesAndVerifySignature() {
+        for (int keySize : new int[]{2048, 3072, 4096}) {
+            KeyPair kp = RsaUtil.generateKeyPair(keySize);
+            RSAPublicKey rsaPublicKey = (RSAPublicKey) kp.getPublic();
+
+            Map<String, Object> jwk = RsaUtil.toJwkMap(kp.getPublic());
+            String n = (String) jwk.get("n");
+            String e = (String) jwk.get("e");
+            String kid = (String) jwk.get("kid");
+
+            assertFalse(n.contains("="));
+            assertFalse(e.contains("="));
+            assertFalse(kid.contains("="));
+            assertEquals(keySize / 8, Base64.getUrlDecoder().decode(n).length);
+            assertEquals(keySize / 8, RsaUtil.toUnsignedBigEndianBytes(rsaPublicKey.getModulus()).length);
+
+            RSAPublicKey restored = RsaUtil.parsePublicKeyFromJwk(jwk);
+            assertArrayEquals(rsaPublicKey.getEncoded(), restored.getEncoded());
+
+            byte[] data = ("oidc-jwk-verify-" + keySize).getBytes(StandardCharsets.UTF_8);
+            byte[] signature = RsaUtil.signSha256(data, kp.getPrivate());
+            assertTrue(RsaUtil.verifySha256(data, signature, restored));
+
+            Map<String, Object> customJwk = RsaUtil.toJwkMap(rsaPublicKey, "custom-kid-" + keySize, "enc", "RSA-OAEP-256");
+            assertEquals("custom-kid-" + keySize, customJwk.get("kid"));
+            assertEquals("enc", customJwk.get("use"));
+            assertEquals("RSA-OAEP-256", customJwk.get("alg"));
+        }
+    }
+
+    @Test
+    @DisplayName("JWK 与无符号整数边界参数及非法输入防御校验")
+    void shouldValidateUnsignedIntegerAndJwkBoundaryInputs() {
+        assertArrayEquals(new byte[]{0}, RsaUtil.toUnsignedBigEndianBytes(BigInteger.ZERO));
+        assertEquals("AA", RsaUtil.encodeBase64UrlUInt(BigInteger.ZERO));
+        assertArrayEquals(new byte[]{(byte) 0x80}, RsaUtil.toUnsignedBigEndianBytes(BigInteger.valueOf(0x80)));
+
+        assertThrows(IllegalArgumentException.class, () -> RsaUtil.toUnsignedBigEndianBytes(null));
+        assertThrows(IllegalArgumentException.class, () -> RsaUtil.toUnsignedBigEndianBytes(BigInteger.ONE.negate()));
+        assertThrows(IllegalArgumentException.class, () -> RsaUtil.encodeModulusBase64Url(null));
+        assertThrows(IllegalArgumentException.class, () -> RsaUtil.encodeExponentBase64Url(null));
+        assertThrows(IllegalArgumentException.class, () -> RsaUtil.computeJwkThumbprint((RSAPublicKey) null));
+        assertThrows(IllegalArgumentException.class, () -> RsaUtil.toJwkMap((RSAPublicKey) null));
+
+        PublicKey nonRsaPublicKey = new PublicKey() {
+            @Override
+            public String getAlgorithm() {
+                return "EC";
+            }
+
+            @Override
+            public String getFormat() {
+                return "X.509";
+            }
+
+            @Override
+            public byte[] getEncoded() {
+                return new byte[0];
+            }
+        };
+        assertThrows(IllegalArgumentException.class, () -> RsaUtil.computeJwkThumbprint(nonRsaPublicKey));
+        assertThrows(IllegalArgumentException.class, () -> RsaUtil.toJwkMap(nonRsaPublicKey));
+
+        assertThrows(IllegalArgumentException.class, () -> RsaUtil.parsePublicKeyFromJwk(null));
+        assertThrows(IllegalArgumentException.class, () -> RsaUtil.parsePublicKeyFromJwk(Map.of()));
+        assertThrows(IllegalArgumentException.class, () -> RsaUtil.parsePublicKeyFromJwk(Map.of("kty", "EC", "n", "AQAB", "e", "AQAB")));
+        assertThrows(IllegalArgumentException.class, () -> RsaUtil.parsePublicKeyFromJwk(Map.of("kty", "RSA", "e", "AQAB")));
+        assertThrows(IllegalArgumentException.class, () -> RsaUtil.parsePublicKeyFromJwk(Map.of("kty", "RSA", "n", "!!!invalid", "e", "AQAB")));
     }
 }

@@ -1,14 +1,20 @@
 package io.github.atengk.boot.openapi.guard;
 
+import cn.dev33.satoken.SaManager;
+import cn.dev33.satoken.config.SaTokenConfig;
+import cn.dev33.satoken.stp.StpLogic;
 import cn.dev33.satoken.stp.StpUtil;
 import io.github.atengk.boot.openapi.properties.GuardMode;
 import io.github.atengk.boot.openapi.properties.OpenApiProperties;
 import jakarta.servlet.FilterChain;
 import jakarta.servlet.ServletException;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.mockito.MockedStatic;
+import org.springframework.beans.factory.support.StaticListableBeanFactory;
+import org.springframework.boot.test.context.FilteredClassLoader;
 import org.springframework.mock.web.MockHttpServletRequest;
 import org.springframework.mock.web.MockHttpServletResponse;
 
@@ -39,6 +45,18 @@ class OpenApiGuardFilterTest {
         properties = new OpenApiProperties();
         filter = new OpenApiGuardFilter(properties);
         filterChain = mock(FilterChain.class);
+    }
+
+    @AfterEach
+    void tearDownSaTokenState() {
+        if (SaManager.stpLogicMap != null) {
+            SaManager.stpLogicMap.remove("admin");
+            SaManager.stpLogicMap.remove("member");
+            SaManager.stpLogicMap.remove("lazyAdmin");
+            SaManager.stpLogicMap.remove("unregistered");
+        }
+        SaManager.setConfig(new SaTokenConfig());
+        SaManager.setStpInterface(new cn.dev33.satoken.stp.StpInterfaceDefaultImpl());
     }
 
     @Test
@@ -617,5 +635,84 @@ class OpenApiGuardFilterTest {
 
         verify(filterChain, times(1)).doFilter(request, response);
         assertThat(response.getStatus()).isEqualTo(200);
+    }
+
+    @Test
+    @DisplayName("Sa-Token 多账号体系：支持 satoken.login-type 继承与 guard.satoken.login-type 覆写并按单一 StpLogic 真源校验")
+    void testCustomLoginTypeAndGuardOverrideSingleSourceOfTruth() throws ServletException, IOException {
+        // 1. guard.satoken.login-type 优先覆盖 satoken.login-type
+        properties.getGuard().setMode(GuardMode.SATOKEN);
+        properties.getSatoken().setLoginType("member");
+        properties.getGuard().getSatoken().setLoginType("admin");
+        properties.getGuard().getSatoken().setRoles(List.of("doc-admin"));
+
+        StpLogic adminBeanLogic = mock(StpLogic.class);
+        when(adminBeanLogic.getLoginType()).thenReturn("admin");
+        when(adminBeanLogic.isLogin()).thenReturn(true);
+        when(adminBeanLogic.hasRole("doc-admin")).thenReturn(true);
+
+        StpLogic memberLogic = mock(StpLogic.class);
+        when(memberLogic.getLoginType()).thenReturn("member");
+        when(memberLogic.isLogin()).thenReturn(true);
+
+        StaticListableBeanFactory beanFactory = new StaticListableBeanFactory();
+        beanFactory.addBean("adminStpLogic", adminBeanLogic);
+        beanFactory.addBean("memberStpLogic", memberLogic);
+
+        OpenApiGuardFilter customFilter = new OpenApiGuardFilter(properties, beanFactory);
+        customFilter.afterPropertiesSet();
+
+        MockHttpServletRequest request = new MockHttpServletRequest("GET", "/docs");
+        MockHttpServletResponse response = new MockHttpServletResponse();
+        FilterChain chain = mock(FilterChain.class);
+        customFilter.doFilter(request, response, chain);
+
+        verify(chain, times(1)).doFilter(request, response);
+        verify(adminBeanLogic, times(1)).isLogin();
+        verify(adminBeanLogic, times(1)).hasRole("doc-admin");
+        verify(memberLogic, never()).isLogin();
+
+        // 2. 未配置 guard.satoken.login-type 时，继承 satoken.login-type，并在无角色时返回 403
+        properties.getGuard().getSatoken().setLoginType(null);
+        when(memberLogic.isLogin()).thenReturn(true);
+        when(memberLogic.hasRole("doc-admin")).thenReturn(false);
+
+        MockHttpServletResponse forbiddenResp = new MockHttpServletResponse();
+        FilterChain forbiddenChain = mock(FilterChain.class);
+        customFilter.doFilter(new MockHttpServletRequest("GET", "/v3/api-docs"), forbiddenResp, forbiddenChain);
+
+        verify(forbiddenChain, never()).doFilter(any(), any());
+        assertThat(forbiddenResp.getStatus()).isEqualTo(403);
+        verify(memberLogic, times(1)).isLogin();
+    }
+
+    @Test
+    @DisplayName("Sa-Token 多账号体系：支持 LoginHelper 懒加载及纯 sa-token 未注册体系 Fail-Closed 返回 401")
+    void testLazyLoginHelperAndPureSaTokenFailClosed() throws ServletException, IOException {
+        properties.getGuard().setMode(GuardMode.SATOKEN);
+        properties.getGuard().getSatoken().setLoginType("lazyAdmin");
+
+        // 1. 存在 ateng-boot-satoken 时通过 LoginHelper 懒加载并执行真实 StpLogic.isLogin()（未登录返回 401）
+        OpenApiGuardFilter lazyFilter = new OpenApiGuardFilter(properties);
+        lazyFilter.afterPropertiesSet();
+        MockHttpServletResponse unauthResp = new MockHttpServletResponse();
+        lazyFilter.doFilter(new MockHttpServletRequest("GET", "/docs"), unauthResp, mock(FilterChain.class));
+        assertThat(unauthResp.getStatus()).isEqualTo(401);
+        assertThat(SaManager.stpLogicMap).containsKey("lazyAdmin");
+
+        // 2. 纯 sa-token 下（无 ateng-boot-satoken）未注册的 loginType 应 Fail-Closed 返回 401 且不污染 SaManager
+        ClassLoader withoutAtengSaToken = new FilteredClassLoader(
+                candidate -> candidate.startsWith("io.github.atengk.boot.satoken."));
+        ClassLoader originalCl = Thread.currentThread().getContextClassLoader();
+        try {
+            Thread.currentThread().setContextClassLoader(withoutAtengSaToken);
+            properties.getGuard().getSatoken().setLoginType("unregistered");
+            MockHttpServletResponse unregisteredResp = new MockHttpServletResponse();
+            lazyFilter.doFilter(new MockHttpServletRequest("GET", "/docs"), unregisteredResp, mock(FilterChain.class));
+            assertThat(unregisteredResp.getStatus()).isEqualTo(401);
+            assertThat(SaManager.stpLogicMap).doesNotContainKey("unregistered");
+        } finally {
+            Thread.currentThread().setContextClassLoader(originalCl);
+        }
     }
 }

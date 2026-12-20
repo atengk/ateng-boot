@@ -43,16 +43,35 @@ public class JobLockHandle {
      */
     private final boolean acquired;
 
+    /**
+     * 是否因底层存储连接或命令执行异常导致加锁失败（用于区分“锁被他人竞争持有”与“存储故障”）
+     */
+    private final boolean error;
+
+    /**
+     * 底层存储异常原因（仅当 {@link #error} 为 true 时非空）
+     */
+    @Getter(lombok.AccessLevel.NONE)
+    @ToString.Exclude
+    private final Throwable cause;
+
     public JobLockHandle(String lockKey, String lockOwner, Instant leaseExpireAt, boolean acquired) {
-        this(lockKey, lockOwner, leaseExpireAt, acquired, acquired ? Instant.now() : null);
+        this(lockKey, lockOwner, leaseExpireAt, acquired, acquired ? Instant.now() : null, false, null);
     }
 
     public JobLockHandle(String lockKey, String lockOwner, Instant leaseExpireAt, boolean acquired, Instant acquiredAt) {
+        this(lockKey, lockOwner, leaseExpireAt, acquired, acquiredAt, false, null);
+    }
+
+    private JobLockHandle(String lockKey, String lockOwner, Instant leaseExpireAt, boolean acquired,
+                          Instant acquiredAt, boolean error, Throwable cause) {
         this.lockKey = lockKey;
         this.lockOwner = lockOwner;
         this.leaseExpireAt = leaseExpireAt;
         this.acquired = acquired;
         this.acquiredAt = acquiredAt;
+        this.error = error;
+        this.cause = cause;
     }
 
     /**
@@ -77,17 +96,46 @@ public class JobLockHandle {
      * @return 成功句柄
      */
     public static JobLockHandle success(String lockKey, String lockOwner, Instant leaseExpireAt, Instant acquiredAt) {
-        return new JobLockHandle(lockKey, lockOwner, leaseExpireAt, true, acquiredAt != null ? acquiredAt : Instant.now());
+        return new JobLockHandle(lockKey, lockOwner, leaseExpireAt, true, acquiredAt != null ? acquiredAt : Instant.now(), false, null);
     }
 
     /**
-     * 构建加锁失败的锁句柄
+     * 构建加锁失败的锁句柄（正常锁竞争未获锁）
      *
      * @param lockKey 锁标识
      * @return 失败句柄
      */
     public static JobLockHandle failed(String lockKey) {
-        return new JobLockHandle(lockKey, null, null, false, null);
+        return new JobLockHandle(lockKey, null, null, false, null, false, null);
+    }
+
+    /**
+     * 构建底层锁存储异常错误态句柄
+     *
+     * @param lockKey 锁标识
+     * @param cause   存储异常原因
+     * @return 错误态句柄
+     */
+    public static JobLockHandle error(String lockKey, Throwable cause) {
+        return new JobLockHandle(lockKey, null, null, false, null, true, cause);
+    }
+
+    /**
+     * 判断当前锁句柄是否处于底层存储异常错误态
+     *
+     * @return true 表示发生存储连接或执行异常
+     */
+    public boolean isError() {
+        return error;
+    }
+
+    /**
+     * 获取底层锁存储异常原因（无异常时返回 null）
+     *
+     * @return 异常对象或 null
+     */
+    public Throwable getError() {
+        return cause;
     }
 
     /**

@@ -8,19 +8,19 @@
 
 | 特性分类 | 特性名称 | 核心门面 / 注解 / SPI | 关键配置项 (`ateng.boot.*`) | 关键 API 签名 / 核心行为 | 锚定验证源头 (`*Test` / `Sample`) |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **核心发信门面** | 统一通知协作操作门面 | `NotificationOperations`<br>`NotificationTemplate` | `ateng.boot.notification.enabled`<br>`ateng.boot.notification.default-channel`<br>`ateng.boot.notification.connect-timeout`<br>`ateng.boot.notification.read-timeout` | `send(NotificationMessage)` / `send(String, NotificationMessage)`；`sendAsync(NotificationMessage)` / `sendAsync(String, NotificationMessage)`；`sendAfterCommit(NotificationMessage)` / `sendAfterCommit(String, NotificationMessage)`；`sendTemplate(...)`（3 个重载）；`sendBroadcast(Collection<String>, NotificationMessage)` / `sendBroadcastAsync(Collection<String>, NotificationMessage)`；`resolveChannelName(String)`；`getProvider(Platform)`；`getProperties()` / `getChannelRegistry()` / `getRateLimiter()` / `getRestClient()` / `getTemplateRenderer()` / `getFailureHandler()` | `NotificationMessageController`<br>`NotificationChannelController`<br>`NotificationTemplateTest`<br>`SampleNotificationIntegrationTest` |
+| **核心发信门面** | 统一通知协作操作门面 | `NotificationOperations`<br>`NotificationTemplate` | `ateng.boot.notification.enabled`<br>`ateng.boot.notification.default-channel`<br>`ateng.boot.notification.connect-timeout`<br>`ateng.boot.notification.read-timeout` | `send(NotificationMessage)` / `send(String, NotificationMessage)` / `send(NotificationChannel, NotificationMessage)`；`sendAsync`（含 `NotificationChannel` 重载）；`sendAfterCommit`（含 `NotificationChannel` 重载）；`sendTemplate(...)`（5 个重载）；`evictChannelCache(String)` / `evictAllChannelCache()`；`sendBroadcast(...)` / `sendBroadcastAsync(...)`；`resolveChannelName(String)`；`getProvider(Platform)` | `NotificationMessageController`<br>`NotificationChannelController`<br>`NotificationTemplateTest`<br>`SampleNotificationIntegrationTest` |
 | **并发广播隔离** | 多渠道并发广播与单点故障隔离 | `NotificationTemplate` | `ateng.boot.notification.connect-timeout`<br>`ateng.boot.notification.read-timeout` | 同步 `sendBroadcast` 与异步 `sendBroadcastAsync`：Fail-Fast 校验消息与渠道集合，清理空白并按首次出现顺序去重返回 `LinkedHashMap<String, NotificationSendResult>`；通过 Core 受管线程池与 `AsyncContext.wrapSupplier` 透传四维快照并在 `finally` 清理；单渠道异常/频控/缺失/超时均隔离为 `NotificationSendResult.failure(...)` | `NotificationChannelController`<br>`NotificationTemplateTest`<br>`SampleNotificationIntegrationTest` |
 | **五阶消息模型** | 跨端统一消息领域抽象（含 `RawMessage` 逃生舱） | `NotificationMessage`<br>`TextMessage`<br>`MarkdownMessage`<br>`CardMessage`<br>`ImageMessage`<br>`LinkMessage`<br>`RawMessage`<br>`NotificationSendResult` | `ateng.boot.notification.max-image-size` | 统一基类绑定 `channel(name)` / `mention(target)` / `validate()`；`TextMessage.of(content)`；`MarkdownMessage.of(title, content)`；`CardMessage.of(title, content)`（支持 `headerColor` / `btnOrientation` / `button` / `buttons` / `singleAction` / `isSingleAction` / `mainImageUrl`）；`ImageMessage` 支持 `of` / `ofBase64` / `ofFeishuKey` / `ofUrl` / `fromBytes` / `fromFile` / `fromPath` / `fromInputStream` / `fromStream` / `computeMd5Hex`（默认上限 `DEFAULT_MAX_IMAGE_SIZE` 2MB 与 Base64 解码前预检防 OOM）；`LinkMessage.of(title, text, messageUrl, picUrl)`；`RawMessage.of(json)`；`NotificationSendResult.success(...)` / `failure(...)` | `NotificationMessageController`<br>`NotificationMessageTest`<br>`NotificationSendResultTest`<br>`SampleNotificationIntegrationTest` |
 | **统一@人抽象** | 跨平台 `@人` 与提醒领域模型 | `MentionTarget` | - | `MentionTarget.all()` 触发群 `@所有人`；`MentionTarget.ofMobiles(String...)`；`MentionTarget.ofUserIds(String...)`；内部维护有序去重 `LinkedHashSet` 并由各平台适配器自动映射 | `NotificationMessageController`<br>`NotificationMessageTest`<br>`SampleNotificationIntegrationTest` |
-| **跨端卡片转译** | 交互卡片与图文链接多端自适应 | `CardButton`<br>`CardColor`<br>`CardButtonOrientation`<br>`CardButtonType`<br>`NotificationPayloadBuilders`<br>`WeComMarkdownSanitizer` | - | `CardButton.of` / `primary` / `danger`；`CardColor` 提供 10 种官方主题色（含飞书官方 `WATHET` 浅天蓝）；`CardButtonOrientation`（`VERTICAL` / `HORIZONTAL`）；`WeComMarkdownSanitizer.sanitize(markdown)` 将 GFM 表格转译为企微安全引用块；企微卡片强制输出必填 `card_action`，钉钉无按钮时补齐 `singleTitle` 与非空 `singleURL` | `NotificationMessageController`<br>`DingTalkPayloadBuilderTest`<br>`WeComPayloadBuilderTest`<br>`FeishuPayloadBuilderTest`<br>`WeComMarkdownSanitizerTest`<br>`SampleNotificationIntegrationTest` |
-| **渠道管理中心** | 多命名渠道注册与热更新驱逐 | `NotificationChannel`<br>`NotificationChannelRegistry`<br>`NotificationChannelEvictEvent` | `ateng.boot.notification.channels.*.platform`<br>`ateng.boot.notification.channels.*.webhook`<br>`ateng.boot.notification.channels.*.secret`<br>`ateng.boot.notification.channels.*.connect-timeout`<br>`ateng.boot.notification.channels.*.read-timeout`<br>`ateng.boot.notification.channels.*.permits-per-minute`<br>`ateng.boot.notification.channels.*.burst-permits-per-second`<br>`ateng.boot.notification.channels.*.backup-channels` | `NotificationChannel.fromProperties(name, props)`；`NotificationChannelRegistry` 提供 `register` / `unregister` / `get` / `has` / `getAll` / `clear` / `size` / `addProvider` / `removeProvider` / `addResolver` / `removeResolver` / `resolveDynamicChannel`；同名覆盖、注销或清空（`clear`）均发布 `NotificationChannelEvictEvent`，联动驱逐驱动内 `LinkedHashMap` 定制超时 `RestClient` LRU 缓存（容量 256） | `NotificationChannelRegistryTest`<br>`AtengNotificationAutoConfigurationTest` |
+| **跨端卡片转译** | 交互卡片与图文链接多端自适应及防注入清洗 | `CardButton`<br>`CardColor`<br>`CardButtonOrientation`<br>`CardButtonType`<br>`CardActionFallbackStrategy`<br>`NotificationPayloadBuilders`<br>`NotificationPayloadOptions`<br>`WeComMarkdownSanitizer`<br>`FeishuPayloadBuilder` | `ateng.boot.notification.card-action-fallback-strategy`<br>`ateng.boot.notification.sanitize-untrusted-mentions` | `CardButton.of` / `primary` / `danger`；`CardColor`（10 种官方主题色含 `WATHET`）；`CardButtonOrientation`（`VERTICAL` / `HORIZONTAL`）；无按钮卡片默认按 `CardActionFallbackStrategy.DOWNGRADE_TO_MARKDOWN` 降级为原生 Markdown（消除伪造官网 URL），可选 `FALLBACK_DEFAULT_URL` / `OMIT_ACTION`；`WeComMarkdownSanitizer.sanitize(md[, boolean])` 与 `sanitizeMentions` 清洗表格/外链并中和未授权 `<@all>`；`FeishuPayloadBuilder.neutralizeUntrustedAtTags` 中和未授权 `<at>` | `NotificationMessageController`<br>`DingTalkPayloadBuilderTest`<br>`WeComPayloadBuilderTest`<br>`FeishuPayloadBuilderTest`<br>`WeComMarkdownSanitizerTest`<br>`SampleNotificationIntegrationTest` |
+| **渠道管理中心** | 动静隔离、有界 LRU+TTL 与集群热驱逐 | `NotificationChannel`<br>`NotificationChannelRegistry`<br>`NotificationChannelEvictBroadcaster`<br>`RedisNotificationChannelEvictBroadcaster`<br>`NotificationChannelEvictListener`<br>`NotificationChannelEvictEvent` | `ateng.boot.notification.registry.dynamic-cache-enabled`<br>`ateng.boot.notification.registry.dynamic-cache-max-size`<br>`ateng.boot.notification.registry.dynamic-cache-ttl`<br>`ateng.boot.notification.registry.evict-pub-sub-enabled`<br>`ateng.boot.notification.registry.evict-topic`<br>`ateng.boot.notification.channels.*` | `NotificationChannel.fromProperties(name, props)`；`NotificationChannelRegistry` 静态池（`register` / `unregister` / `getAll` / `size`）与有界 LRU+TTL 动态缓存（`evictDynamic` / `evictAllDynamic` / `dynamicSize`）物理隔离；`RedisNotificationChannelEvictBroadcaster` 基于 Redis Pub/Sub（`nodeId` 防回环 + `fromCluster`）跨节点同步驱逐动态缓存并联动清理驱动 `RestClient` 缓存（容量 256，支持 `clearAll`） | `NotificationChannelController`<br>`NotificationChannelRegistryTest`<br>`RedisNotificationChannelEvictBroadcasterTest`<br>`AtengNotificationAutoConfigurationTest` |
 | **主备故障转移** | 多级主备渠道顺延降级容灾 | `NotificationTemplate` | `ateng.boot.notification.channels.*.backup-channels` | 识别瞬态异常（网络超时、`SocketException`、HTTP 429 / 5xx、频控异常）按 `backup-channels` 有序链表顺延降级；遇 4xx 业务鉴权失败、参数错误立即熔断；耗尽后聚合完整渠道链路抛出 `NotificationSendException` | `NotificationChannelController`<br>`NotificationTemplateTest`<br>`SampleNotificationIntegrationTest` |
 | **动态切源上下文** | 线程级通知渠道动态路由上下文 | `NotificationContextHolder` | - | `setChannel(name)` / `getChannel()` / `clear()`；`runWithChannel(name, runnable)` 与 `callWithChannel(name, callable)` 支持多层嵌套并在 `finally` 恢复前驱上下文 | `NotificationChannelController`<br>`NotificationContextHolderTest`<br>`SampleNotificationIntegrationTest` |
 | **双模滑动频控** | 单机与 Redis Lua 分布式双窗口限流 | `NotificationRateLimiter`<br>`AbstractNotificationRateLimiter`<br>`InMemoryNotificationRateLimiter`<br>`RedisNotificationRateLimiter` | `ateng.boot.notification.rate-limit.enabled`<br>`ateng.boot.notification.rate-limit.distributed`<br>`ateng.boot.notification.rate-limit.redis-key-prefix`<br>`ateng.boot.notification.rate-limit.fail-open-on-redis-error`<br>`ateng.boot.notification.rate-limit.max-wait-duration`<br>`ateng.boot.notification.rate-limit.default-ding-talk-permits`<br>`ateng.boot.notification.rate-limit.default-we-com-permits`<br>`ateng.boot.notification.rate-limit.default-feishu-permits`<br>`ateng.boot.notification.rate-limit.default-feishu-burst-permits`<br>`ateng.boot.notification.rate-limit.default-generic-permits` | 契约：`tryAcquire` / `acquire` / `resolvePermitsPerMinute` / `resolveBurstPermitsPerSecond` / `getDefaultMaxWaitDuration` / `reset` / `resetAll`；`RedisNotificationRateLimiter` 通过单次原子 Lua 脚本同时校验分钟窗与秒级突发窗，`NoneNestedConditions` 保证缺 Redis 依赖或未启用时平滑回退 `InMemoryNotificationRateLimiter`；支持 `failOpenOnRedisError` 降级开关与虚拟线程友好微退避 | `InMemoryNotificationRateLimiterTest`<br>`RedisNotificationRateLimiterTest`<br>`AtengNotificationAutoConfigurationTest` |
-| **声明式告警** | `@NotifyAlert` 切面与三阶防风暴 | `@NotifyAlert`<br>`NotifyAlertAspect`<br>`AlertStormSuppressor`<br>`AlertContext` | `ateng.boot.notification.alert.enabled`<br>`ateng.boot.notification.alert.default-channel`<br>`ateng.boot.notification.alert.suppress-window`<br>`ateng.boot.notification.alert.include-args`<br>`ateng.boot.notification.alert.detail-url`<br>`ateng.boot.notification.alert.desensitize-keys` | 注解属性：`channel`、`title`、`suppressWindow`、`ignoreExceptions`、`includeExceptions`、`includeArgs`、`detailUrl`；`AlertStormSuppressor` 公开 `computeFingerprint` / `findRootCause` / `findFirstBusinessLineNumber` / `resolveDetailUrl` / `getActiveWindowsCount` / `getRecord` / `reset`；基于 `MD5` 指纹实现“首发红色卡片 + 窗口期原子计数拦截 + 期末橙色汇总”，`detailUrl` 支持 `${traceId}` 插值（注解优先于全局配置），由受管调度器 `notificationAlertTaskScheduler` 驱动并在期满后还原四维 `AsyncContext` 快照 | `NotificationAlertController`<br>`NotifyAlertAspectTest`<br>`AlertStormSuppressorTest`<br>`SampleNotificationIntegrationTest` |
+| **声明式告警** | `@NotifyAlert` 切面与单机/分布式防风暴 | `@NotifyAlert`<br>`NotifyAlertAspect`<br>`AlertStormSuppressor`<br>`AlertStormWindowStore`<br>`RedisAlertStormWindowStore`<br>`AlertContext` | `ateng.boot.notification.alert.enabled`<br>`ateng.boot.notification.alert.distributed`<br>`ateng.boot.notification.alert.redis-key-prefix`<br>`ateng.boot.notification.alert.fail-open-on-redis-error`<br>`ateng.boot.notification.alert.default-channel`<br>`ateng.boot.notification.alert.suppress-window`<br>`ateng.boot.notification.alert.include-args`<br>`ateng.boot.notification.alert.detail-url`<br>`ateng.boot.notification.alert.desensitize-keys` | 注解属性：`channel`、`title`、`suppressWindow`、`ignoreExceptions`、`includeExceptions`、`includeArgs`、`detailUrl`；`AlertStormSuppressor` 支持单机与 Redis Leader-Pod 双键原子协同（Hash Tag `{fingerprint}:active` + `:counts`），实现“首发红色卡片 + 窗口期原子计数 + 期末橙色汇总”（`failOpenOnRedisError` 平滑降级单机），`detailUrl` 支持 `${traceId}` 插值 | `NotificationAlertController`<br>`NotifyAlertAspectTest`<br>`AlertStormSuppressorTest`<br>`RedisAlertStormWindowStoreTest`<br>`SampleNotificationIntegrationTest` |
 | **受管异步事务** | Core 受管线程池与事务提交后发信 | `NotificationTemplate`<br>`AtengNotificationAutoConfiguration` | `ateng.boot.async.*`（复用 Core 受管 `taskExecutor`） | `sendAsync` 接入 Core 受管 `@Qualifier("taskExecutor")` 执行器（缺省回退 `AsyncUtil.getExecutor()`），经 `AsyncContext` 透传四维快照并在 `finally` 清理；`sendAfterCommit` 挂载 `TransactionUtil.executeAfterCommit`，回滚自动取消，失败回调 `NotificationSendFailureHandler` | `NotificationTransactionController`<br>`NotificationTemplateTest`<br>`SampleNotificationIntegrationTest` |
 | **加签与防重放** | 全平台出站加签、验签与日志脱敏 | `NotificationSignUtil`<br>`NotificationDesensitizeUtil`<br>`NotificationValidationUtil`（内部校验工具） | `ateng.boot.notification.max-image-size` | `signDingTalk`（RFC 3986 编码且通过 `URI.create` 严防二次编码）；`signFeishu`；`signHmacSha256Hex` / `verifyHmacSha256Hex`；`signGenericWebhook` / `verifyGenericWebhook`（常量时间比对防侧信道，配合 `X-Webhook-Timestamp` 与 `X-Signature-SHA256` 淘汰明文头）；`signHmacSha256Base64`；`maskWebhook` / `maskSecret`；内部跨包统一防爆校验 `validateHttpUrl` / `resolvePositiveMaxBytes` / `decodeBase64` / `decodeBase64WithinLimit` | `NotificationSignUtilTest`<br>`NotificationDesensitizeUtilTest`<br>`DingTalkNotificationProviderIntegrationTest`<br>`GenericWebhookNotificationProviderIntegrationTest` |
-| **扩展 SPI 与事件** | 渠道供给、路由解析、模板、驱动与事件 | `NotificationChannelProvider`<br>`NotificationChannelResolver`<br>`NotificationSendFailureHandler`<br>`NotificationTemplateRenderer`<br>`NotificationProvider`<br>`NotificationSendEvent` | - | `NotificationChannelProvider.loadChannel(name)`；`NotificationChannelResolver.resolveChannel()`；`NotificationSendFailureHandler.onFailure(channel, msg, ex)`；`NotificationTemplateRenderer.render(content, vars)`；`NotificationProvider.supports` / `send`；事件：`NotificationSendingEvent`、`NotificationSentEvent`、`NotificationSendFailedEvent`、`NotificationChannelEvictEvent` | `SampleCustomNotificationChannelProvider`<br>`SampleNotificationSendFailureHandler`<br>`NotificationTemplateTest` |
+| **扩展 SPI 与事件** | 渠道供给、路由解析、模板、驱动与事件 | `NotificationChannelProvider`<br>`NotificationChannelResolver`<br>`NotificationSendFailureHandler`<br>`NotificationTemplateRenderer`<br>`SimpleNotificationTemplateRenderer`<br>`NotificationProvider`<br>`NotificationSendEvent` | - | `NotificationChannelProvider.loadChannel(name)`；`NotificationChannelResolver.resolveChannel()`；`NotificationSendFailureHandler.onFailure(channel, msg, ex)`；`NotificationTemplateRenderer.render(content, vars[, ChannelEscapeMode])`（默认由 `SimpleNotificationTemplateRenderer` 收敛 Core `TemplateRenderUtil`）；`NotificationProvider.supports` / `send`；事件：`NotificationSendingEvent`、`NotificationSentEvent`、`NotificationSendFailedEvent`、`NotificationChannelEvictEvent`（含 `fromCluster`/`clearAll`） | `SampleCustomNotificationChannelProvider`<br>`SampleNotificationSendFailureHandler`<br>`NotificationTemplateTest` |
 | **因果异常体系** | 语义化异常与统一状态码 | `NotificationException`<br>`NotificationSendException`<br>`NotificationRateLimitException`<br>`NotificationResultCode` | - | `NOTIFICATION_SEND_ERROR(5701)` ~ `NOTIFICATION_CIRCUIT_BROKEN(5710)`，转译底层 HTTP / 网络 / 官方错误码并 100% 保留原始 `cause` 链 | `NotificationExceptionTest`<br>`DingTalkNotificationProviderIntegrationTest`<br>`FeishuNotificationProviderIntegrationTest` |
 
 ---
@@ -57,7 +57,7 @@
 **按需可选扩展依赖（均为 `<optional>true</optional>`，按需开启）**：
 - 声明式 `@NotifyAlert` 切面拦截：引入 `org.springframework.boot:spring-boot-starter-aop`；
 - 本地事务感知发信 `sendAfterCommit`：引入 `org.springframework:spring-tx`；
-- 分布式多节点滑动窗口限流 `RedisNotificationRateLimiter`：引入 `org.springframework.boot:spring-boot-starter-data-redis` 并配置 `ateng.boot.notification.rate-limit.distributed=true`。
+- 分布式多节点滑动窗口限流 `RedisNotificationRateLimiter`、跨节点渠道热驱逐广播 `RedisNotificationChannelEvictBroadcaster` 与分布式防告警风暴 `RedisAlertStormWindowStore`：引入 `org.springframework.boot:spring-boot-starter-data-redis` 并按需配置 `distributed=true` / `registry.evict-pub-sub-enabled=true`。
 
 ### 1.3 极简可用配置 (`application.yml`)
 
@@ -182,7 +182,7 @@ public NotificationSendResult sendMarkdown(MarkdownMessageRequest request) {
 
 #### 核心机制与边界说明
 - 企业微信群机器人原生 `markdown` 不支持 GFM 管道表格语法与外链图片语法；`WeComMarkdownSanitizer` 在构建载荷前自动将 `![alt](url)` 转换为 `[图片: alt](url)` 文本链接、剥离除 `<font>`/`</font>` 之外的不安全 HTML 标签，并将 GFM 表格拆解重构为 `> **列名**: 值` 引用块；
-- 钉钉与飞书平台保持原生 Markdown 渲染，抹平多端格式差异。
+- **未授权提及防注入（`sanitize-untrusted-mentions=true`）**：在显式 `MentionTarget` 标签拼接之前，默认将企微正文中伪造的 `<@all>`/`<@userId>` 中和为 `@\u200Ball`/`@\u200BuserId`，将飞书正文中未授权的 `<at ...>...</at>` 去标签中和为文本，同时 100% 保留显式 `MentionTarget` 触发能力。
 
 ---
 
@@ -193,6 +193,8 @@ public NotificationSendResult sendMarkdown(MarkdownMessageRequest request) {
 ateng:
   boot:
     notification:
+      # 无按钮且无跳转 URL 卡片降级策略: DOWNGRADE_TO_MARKDOWN(默认) | FALLBACK_DEFAULT_URL | OMIT_ACTION
+      card-action-fallback-strategy: DOWNGRADE_TO_MARKDOWN
       channels:
         dingtalk-dev:
           platform: dingtalk
@@ -231,7 +233,7 @@ public NotificationSendResult sendCard(CardMessageRequest request) {
 ```
 
 #### 核心机制与边界说明
-- **官方协议强制字段对齐**：企业微信 `template_card` 在无按钮时自动按“单跳 URL -> 首按钮 URL -> 官方兜底地址”生成必填 `card_action`（`jump_list` 超出 3 项自动安全截断）；钉钉 `actionCard` 在无按钮时自动填充 `singleTitle` 与非空 `singleURL`；
+- **无按钮卡片降级与官方协议对齐**：当 `CardMessage` 既无有效 `singleActionUrl` 又无有效按钮 URL 时，企微与钉钉默认按 `CardActionFallbackStrategy.DOWNGRADE_TO_MARKDOWN` 降级渲染为原生 `markdown` 消息（企微保留 `<font color>` 主题色标题与 `@`，钉钉保留标题/主图与 `@`），彻底消除向用户静默填充 `https://work.weixin.qq.com` / `https://open.dingtalk.com` 假链接的痛点；也可按需切换为 `FALLBACK_DEFAULT_URL` 或 `OMIT_ACTION`；企微 `jump_list` 超出 3 项自动安全截断；
 - `CardColor` 提供 10 种官方对齐主题色（含飞书官方 `WATHET` 浅天蓝），`CardButtonOrientation` 控制钉钉 `btnOrientation` 纵向（`0`）与横向（`1`）排布。
 
 ---
@@ -243,6 +245,8 @@ public NotificationSendResult sendCard(CardMessageRequest request) {
 ateng:
   boot:
     notification:
+      # 无按钮且无跳转 URL 卡片降级策略: DOWNGRADE_TO_MARKDOWN(默认) | FALLBACK_DEFAULT_URL | OMIT_ACTION
+      card-action-fallback-strategy: DOWNGRADE_TO_MARKDOWN
       channels:
         dingtalk-dev:
           platform: dingtalk
@@ -339,7 +343,7 @@ public NotificationSendResult sendRaw(RawMessageRequest request) {
 
 ## 4. 渠道拓扑治理、并发广播与高可用容灾套件 (Topology, Broadcast & Failover)
 
-### 4.1 动态切源与渠道热更新驱逐 (`NotificationContextHolder` & `NotificationChannelRegistry`)
+### 4.1 动态切源、有界 LRU+TTL 与集群热更新驱逐 (`NotificationContextHolder` & `NotificationChannelRegistry`)
 
 #### 专属 YAML 配置片段
 ```yaml
@@ -347,6 +351,12 @@ ateng:
   boot:
     notification:
       default-channel: ops-alert
+      registry:
+        dynamic-cache-enabled: true
+        dynamic-cache-max-size: 1024
+        dynamic-cache-ttl: 30m
+        evict-pub-sub-enabled: true
+        evict-topic: ateng:notification:channel:evict
       channels:
         ops-alert:
           platform: wecom
@@ -371,11 +381,21 @@ public NotificationSendResult sendWithSwitchedChannel(ChannelSwitchRequest reque
                 "切换通知渠道发信失败: " + e.getMessage(), e);
     }
 }
+
+public int evictDynamicChannelCache(String channelName) {
+    if (StringUtils.hasText(channelName)) {
+        notificationTemplate.evictChannelCache(channelName.trim());
+    } else {
+        notificationTemplate.evictAllChannelCache();
+    }
+    return channelRegistry.dynamicSize();
+}
 ```
 
 #### 核心机制与边界说明
 - `NotificationContextHolder` 支持多层嵌套切源并在 `finally` 块严格恢复前驱状态；
-- 当运行期通过 `NotificationChannelRegistry.register(channel)` 覆盖同名渠道或 `unregister(name)` 注销渠道时，自动发布 `NotificationChannelEvictEvent` 事件，触发各驱动按渠道名实时驱逐其定制超时 `RestClient` LRU 缓存，消除热更新配置残留。
+- **动静物理隔离与防内存泄漏**：`NotificationChannelRegistry` 将静态池（`getAll()`/`size()` 仅返回静态配置，避免动态租户渠道泄露至 `NotificationSafeHealthIndicator`）与 `NotificationChannelProvider` 懒加载动态缓存物理隔离，动态缓存基于 `ReentrantLock` 有界 LRU+TTL 管理，不做负缓存；
+- **集群热驱逐与 `RestClient` 同步刷新**：调用 `evictChannelCache` / `evictAllChannelCache`（或 `registry.evictDynamic` / `evictAllDynamic`）不仅清理本节点动态缓存与各驱动定制 `RestClient` 缓存（支持 `clearAll`），当容器存在 `StringRedisTemplate` 且开启 `registry.evict-pub-sub-enabled=true` 时还会通过 `RedisNotificationChannelEvictBroadcaster`（附带唯一 `nodeId` 防回环）同步广播至全集群 Pod，无 Redis 时零报错平滑降级为单机本地驱逐。
 
 ---
 
@@ -466,6 +486,8 @@ public NotificationSendResult sendWithFailover(FailoverDemoRequest request) {
 ateng:
   boot:
     notification:
+      # 无按钮且无跳转 URL 卡片降级策略: DOWNGRADE_TO_MARKDOWN(默认) | FALLBACK_DEFAULT_URL | OMIT_ACTION
+      card-action-fallback-strategy: DOWNGRADE_TO_MARKDOWN
       channels:
         dingtalk-dev:
           platform: dingtalk
@@ -481,7 +503,44 @@ public NotificationSendResult sendTemplate(TemplateMessageRequest request) {
 ```
 
 #### 核心机制与边界说明
-- 内置 `SimpleNotificationTemplateRenderer` 原生 `${variable}` 占位符安全替换，支持字符串模板与领域消息对象（`TextMessage`/`MarkdownMessage`/`CardMessage`/`LinkMessage`）递归渲染。
+- 内置 `SimpleNotificationTemplateRenderer` 底层收敛复用 `ateng-boot-core` 的 `TemplateRenderUtil`，严格禁止路径反射访问（如 `${user.class}`）与裸输出指令 `$!{}`，并免疫二次模板注入；默认采用 `MissingVariableStrategy.KEEP` 保持未命中占位符向后兼容，发送 `MarkdownMessage` / `CardMessage` 模板时自动按 `ChannelEscapeMode.MARKDOWN` 转义变量值防止提及与协议注入。
+
+---
+
+### 4.5 临时渠道直传与保存前试发 (`send(NotificationChannel, ...)`)
+
+#### 专属 YAML 配置片段
+```yaml
+ateng:
+  boot:
+    notification:
+      enabled: true
+      connect-timeout: 3s
+      read-timeout: 5s
+```
+
+#### 实战 Java 代码（1:1 逆向提取自 Sample 源码 `NotificationScenarioService`）
+```java
+public NotificationSendResult sendDirectTest(DirectChannelSendRequest request) {
+    String effectiveName = StringUtils.hasText(request.getChannelName())
+            ? request.getChannelName().trim()
+            : "preview-channel";
+    NotificationChannel temporaryChannel = NotificationChannel.builder()
+            .name(effectiveName)
+            .platform(request.getPlatform())
+            .webhook(request.getWebhook())
+            .secret(request.getSecret())
+            .build();
+    TextMessage message = TextMessage.of(request.getContent());
+    return request.isAsync()
+            ? notificationTemplate.sendAsync(temporaryChannel, message).join()
+            : notificationTemplate.send(temporaryChannel, message);
+}
+```
+
+#### 核心机制与边界说明
+- 全面覆盖 `send`、`sendAsync`、`sendAfterCommit` 与 `sendTemplate` 的 `NotificationChannel` 直传重载，临时渠道对象绝不写入 `NotificationChannelRegistry`，适合管理台表单保存前连通性测试与多租户旁路直发；
+- 直传模式自动跳过 `backupChannels` 顺延故障转移以真实暴露当前通道错误，同时保留 `NotificationRateLimiter` 频控与 `NotificationSendEvent` 生命周期事件发布。
 
 ---
 
@@ -665,7 +724,7 @@ public String processOrder(AlertTriggerRequest request) {
 
 ---
 
-### 6.4 三阶防风暴聚合抗洪引擎 (`AlertStormSuppressor`)
+### 6.4 单机与分布式 Redis 防风暴聚合抗洪引擎 (`AlertStormSuppressor`)
 
 #### 专属 YAML 配置片段
 ```yaml
@@ -674,6 +733,10 @@ ateng:
     notification:
       alert:
         enabled: true
+        # 多 Pod 集群部署且容器存在 StringRedisTemplate 时建议开启 distributed=true
+        distributed: false
+        redis-key-prefix: "ateng:notification:alert:storm:"
+        fail-open-on-redis-error: true
         suppress-window: 2s
 ```
 
@@ -735,8 +798,8 @@ public AlertStormSummaryVO simulateStorm(AlertStormSuppressRequest request) {
 ```
 
 #### 核心机制与边界说明
-- **指纹归因**：以 $\text{MD5}(\text{Exception} + ":" + \text{RootCause} + ":" + \text{Method} + ":" + \text{Line})$ 实现无碰撞异常归因；
-- **受管调度器与快照延续**：由 `AtengNotificationAutoConfiguration` 统一注册 Spring 受管 `ThreadPoolTaskScheduler`（Bean 名 `notificationAlertTaskScheduler`，前缀 `ateng-notif-alert-`），支持容器优雅停机排空任务；周期末异步补发橙色汇总卡片前严格恢复首发异常的四维 `AsyncContext` 快照并在 `finally` 清理。
+- **指纹归因与受管调度**：以 $\text{MD5}(\text{Exception} + ":" + \text{RootCause} + ":" + \text{Method} + ":" + \text{Line})$ 实现无碰撞异常归因；由 `AtengNotificationAutoConfiguration` 注册 Spring 受管 `notificationAlertTaskScheduler`，并在周期末还原首发四维 `AsyncContext` 快照异步推送汇总卡片；
+- **分布式 Leader-Pod 协同与降级**：开启 `alert.distributed=true` 且存在 `StringRedisTemplate` 时，基于 `RedisAlertStormWindowStore` 使用 Cluster Hash Tag 双键（`{fingerprint}:active` 与 `{fingerprint}:counts` 附带 60s 宽限期）通过单次 Lua 脚本完成跨 Pod Leader 抢窗与计数累加；遇 Redis 异常按 `fail-open-on-redis-error=true` 自动平滑降级至单机内存抑制。
 
 ---
 
@@ -834,11 +897,27 @@ ateng:
       read-timeout: 5s
       # 单张图片消息最大允许体积上限，防 Base64 解码 OOM (默认: 2MB)
       max-image-size: 2MB
+      # 无按钮且无跳转 URL 的 CardMessage 在企微/钉钉降级策略: DOWNGRADE_TO_MARKDOWN(默认) | FALLBACK_DEFAULT_URL | OMIT_ACTION
+      card-action-fallback-strategy: DOWNGRADE_TO_MARKDOWN
+      # 是否默认中和正文内未授权 <@all> / <@userId> / <at> 提及标签 (默认: true)
+      sanitize-untrusted-mentions: true
+      # 动态渠道注册中心有界 LRU+TTL 与 Redis 集群热驱逐配置
+      registry:
+        # 是否启用动态渠道有界 LRU 缓存 (默认: true)
+        dynamic-cache-enabled: true
+        # 动态渠道 LRU 缓存最大条目数 (默认: 1024)
+        dynamic-cache-max-size: 1024
+        # 动态渠道缓存过期时间，0 或 null 仅按容量 LRU 淘汰 (默认: 30m)
+        dynamic-cache-ttl: 30m
+        # 存在 StringRedisTemplate 时是否启用 Redis Pub/Sub 集群热驱逐广播 (默认: true)
+        evict-pub-sub-enabled: true
+        # Redis Pub/Sub 集群渠道驱逐广播频道名 (默认: ateng:notification:channel:evict)
+        evict-topic: "ateng:notification:channel:evict"
       # 客户端滑动窗口频控配置
       rate-limit:
         # 是否开启客户端主动频控拦截 (默认: true)
         enabled: true
-        # 是否启用基于 Redis Lua 脚本的分布式双窗口限流 (需引入 spring-boot-starter-data-redis 且存在 StringRedisTemplate Bean，默认: false)
+        # 是否启用基于 Redis Lua 脚本的分布式双窗口限流 (默认: false；多 Pod 集群强烈建议开启以防击穿企微/钉钉 20条/分 限额)
         distributed: false
         # 分布式 Redis 限流 Key 统一前缀 (默认: ateng:notification:ratelimit:)
         redis-key-prefix: "ateng:notification:ratelimit:"
@@ -860,6 +939,12 @@ ateng:
       alert:
         # 是否开启声明式 @NotifyAlert 异常告警拦截 (默认: true)
         enabled: true
+        # 是否启用基于 Redis Lua 的分布式防风暴协同 (默认: false；多 Pod 集群强烈建议开启)
+        distributed: false
+        # 分布式防告警风暴 Redis 键统一前缀 (默认: ateng:notification:alert:storm:)
+        redis-key-prefix: "ateng:notification:alert:storm:"
+        # 分布式防风暴遇 Redis 异常时是否 fail-open 平滑降级单机内存窗口 (默认: true)
+        fail-open-on-redis-error: true
         # 告警推送缺省渠道 (未配置时回退全局 default-channel)
         default-channel: ops-alert
         # 防告警风暴抑制聚合时间窗口 (默认: 60s)

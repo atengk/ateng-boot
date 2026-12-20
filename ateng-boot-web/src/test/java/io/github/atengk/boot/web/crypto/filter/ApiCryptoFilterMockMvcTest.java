@@ -876,6 +876,180 @@ class ApiCryptoFilterMockMvcTest {
         assertThat(conflictCounter.get()).isZero();
     }
 
+    @AfterEach
+    void cleanupContextHolders() {
+        io.github.atengk.boot.core.context.TenantContextHolder.clear();
+        io.github.atengk.boot.core.context.UserContextHolder.clear();
+    }
+
+    @Test
+    @DisplayName("10. Encrypt-then-Sign 结合 SignAppPrincipal 单次透传租户/用户上下文并在 decryption 前拦截 Scope 403")
+    void shouldPropagateVerifiedPrincipalContextOnceInEncryptThenSignFlow() throws Exception {
+        WebProperties props = new WebProperties();
+        props.getCrypto().setEnabled(true);
+        props.getCrypto().setActiveKeyId("v1");
+        props.getCrypto().setAppId(APP_ID);
+        props.getCrypto().setClientPublicKey(encodePublicKey(RSA_CLIENT_KP));
+        WebProperties.CryptoKeyVersionProperties v1Props = new WebProperties.CryptoKeyVersionProperties();
+        v1Props.setEnabled(true);
+        v1Props.setRsaServerPrivateKey(encodePrivateKey(RSA_SERVER_KP));
+        props.getCrypto().getKeys().put("v1", v1Props);
+
+        props.getSign().setEnabled(true);
+        props.getSign().setAppId(APP_ID);
+        props.getSign().setSecretKey(SIGN_SECRET);
+
+        var principalWithScope = io.github.atengk.boot.web.sign.model.SignAppPrincipal.builder()
+                .appId(APP_ID)
+                .enabled(true)
+                .secretKey(SIGN_SECRET)
+                .scopes(java.util.Set.of("crypto:order"))
+                .tenantId("ext-tenant-1")
+                .userId("ext-user-1")
+                .build();
+        var principalNoScope = io.github.atengk.boot.web.sign.model.SignAppPrincipal.builder()
+                .appId("app-no-scope")
+                .enabled(true)
+                .secretKey(SIGN_SECRET)
+                .scopes(java.util.Set.of("other:read"))
+                .tenantId("ext-tenant-2")
+                .build();
+
+        io.github.atengk.boot.web.sign.spi.SignKeyProvider spiProvider = new io.github.atengk.boot.web.sign.spi.SignKeyProvider() {
+            @Override
+            public String getSecretKey(String appId) {
+                return SIGN_SECRET;
+            }
+
+            @Override
+            public String getPublicKey(String appId) {
+                return null;
+            }
+
+            @Override
+            public String getPrivateKey(String appId) {
+                return null;
+            }
+
+            @Override
+            public io.github.atengk.boot.web.sign.model.SignAppPrincipal getPrincipal(String appId) {
+                if (APP_ID.equals(appId)) {
+                    return principalWithScope;
+                }
+                if ("app-no-scope".equals(appId)) {
+                    return principalNoScope;
+                }
+                return null;
+            }
+        };
+
+        var nonceStore = new io.github.atengk.boot.web.idempotent.store.InMemoryIdempotentKeyStore();
+        StaticListableBeanFactory nonceBf = new StaticListableBeanFactory();
+        nonceBf.addBean("idempotentKeyStore", nonceStore);
+        ApiSignAspect spiSignAspect = new ApiSignAspect(
+                hmacSigner,
+                spiProvider,
+                nonceBf.getBeanProvider(io.github.atengk.boot.web.idempotent.store.IdempotentKeyStore.class),
+                objectMapper,
+                props
+        );
+
+        StaticListableBeanFactory filterBf = new StaticListableBeanFactory();
+        filterBf.addBean("apiSignAspect", spiSignAspect);
+        ObjectProvider<ApiSignAspect> signAspectProvider = filterBf.getBeanProvider(ApiSignAspect.class);
+
+        TestPrincipalCryptoController rawController = new TestPrincipalCryptoController();
+        org.springframework.web.context.support.GenericWebApplicationContext wac =
+                new org.springframework.web.context.support.GenericWebApplicationContext();
+        wac.registerBean(TestPrincipalCryptoController.class, () -> rawController);
+        wac.registerBean(GlobalExceptionHandler.class, () -> new GlobalExceptionHandler());
+        wac.registerBean(RequestMappingHandlerMapping.class, RequestMappingHandlerMapping::new);
+        wac.refresh();
+        RequestMappingHandlerMapping realMapping = wac.getBean(RequestMappingHandlerMapping.class);
+
+        org.springframework.aop.aspectj.annotation.AspectJProxyFactory proxyFactory =
+                new org.springframework.aop.aspectj.annotation.AspectJProxyFactory(rawController);
+        proxyFactory.addAspect(spiSignAspect);
+        Object proxiedController = proxyFactory.getProxy();
+
+        ApiCryptoFilter customFilter = new ApiCryptoFilter(
+                props,
+                new DefaultApiCryptoKeyProvider(props.getCrypto()),
+                List.of(rsaCipher, sm2Cipher),
+                objectMapper,
+                List.of(realMapping),
+                signAspectProvider
+        );
+        MockMvc mvc = MockMvcBuilders.standaloneSetup(proxiedController)
+                .setControllerAdvice(new GlobalExceptionHandler())
+                .setMessageConverters(new MappingJackson2HttpMessageConverter(objectMapper))
+                .addFilters(
+                        new io.github.atengk.boot.web.filter.ContentCachingFilter(DataSize.ofMegabytes(2)),
+                        customFilter
+                )
+                .build();
+
+        try {
+            String plainJson = "{\"orderNo\":\"ORD-CTX-1\",\"amount\":100}";
+            PreparedEnvelope reqEnv = encryptEnvelope(
+                    CryptoAlgorithm.RSA_AES_GCM, encodePublicKey(RSA_SERVER_KP), "v1", null, plainJson.getBytes(StandardCharsets.UTF_8));
+
+            // 10.1 已有 session-user 与 outer-t：强制覆盖租户、保留现有用户、标明 Filter 已单次绑定并正确恢复
+            io.github.atengk.boot.core.context.TenantContextHolder.setTenantId("outer-t");
+            io.github.atengk.boot.core.context.UserContextHolder.setUserId("session-u");
+            String ts1 = String.valueOf(System.currentTimeMillis());
+            String nonce1 = UUID.randomUUID().toString().replace("-", "");
+            MvcResult res1 = mvc.perform(signedPost("/test/principal-crypto/echo", reqEnv, ts1, nonce1))
+                    .andExpect(status().isOk())
+                    .andReturn();
+            verifyResponseSignature(res1);
+            JsonNode dec1 = decryptResponseEnvelope(res1, CryptoAlgorithm.RSA_AES_GCM, encodePrivateKey(RSA_CLIENT_KP), null);
+            assertThat(dec1.get("code").asInt()).isEqualTo(200);
+            assertThat(dec1.get("data").get("tenantId").asText()).isEqualTo("ext-tenant-1");
+            assertThat(dec1.get("data").get("userId").asText()).isEqualTo("session-u");
+            assertThat(dec1.get("data").get("filterContextBound").asBoolean()).isTrue();
+            assertThat(dec1.get("data").get("principalAppId").asText()).isEqualTo(APP_ID);
+            assertThat(io.github.atengk.boot.core.context.TenantContextHolder.getTenantId()).isEqualTo("outer-t");
+            assertThat(io.github.atengk.boot.core.context.UserContextHolder.get()).isEqualTo("session-u");
+
+            // 10.2 空白用户上下文自动补全为 principal.userId，退出请求后归零
+            io.github.atengk.boot.core.context.TenantContextHolder.clear();
+            io.github.atengk.boot.core.context.UserContextHolder.clear();
+            String ts2 = String.valueOf(System.currentTimeMillis());
+            String nonce2 = UUID.randomUUID().toString().replace("-", "");
+            MvcResult res2 = mvc.perform(signedPost("/test/principal-crypto/echo", reqEnv, ts2, nonce2))
+                    .andExpect(status().isOk())
+                    .andReturn();
+            JsonNode dec2 = decryptResponseEnvelope(res2, CryptoAlgorithm.RSA_AES_GCM, encodePrivateKey(RSA_CLIENT_KP), null);
+            assertThat(dec2.get("data").get("tenantId").asText()).isEqualTo("ext-tenant-1");
+            assertThat(dec2.get("data").get("userId").asText()).isEqualTo("ext-user-1");
+            assertThat(io.github.atengk.boot.core.context.TenantContextHolder.getTenantId()).isNull();
+            assertThat(io.github.atengk.boot.core.context.UserContextHolder.get()).isNull();
+
+            // 10.3 缺少所需 Scope 的已签名请求即使携带畸形 X-Encrypt-Key，也应在 RSA 解密前先被拦截返回 403
+            String ts3 = String.valueOf(System.currentTimeMillis());
+            String nonce3 = UUID.randomUUID().toString().replace("-", "");
+            byte[] garbageBody = "{\"data\":\"broken\"}".getBytes(StandardCharsets.UTF_8);
+            String canonical3 = SignCanonicalUtil.buildRequestCanonicalString(
+                    "POST", "/test/principal-crypto/echo", ts3, nonce3, Collections.emptyMap(), DigestUtil.sha256Hex(garbageBody));
+            String sig3 = hmacSigner.sign(canonical3, SIGN_SECRET);
+            mvc.perform(post("/test/principal-crypto/echo")
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .header(ApiSignAspect.HEADER_APP_ID, "app-no-scope")
+                            .header(ApiSignAspect.HEADER_TIMESTAMP, ts3)
+                            .header(ApiSignAspect.HEADER_NONCE, nonce3)
+                            .header(ApiSignAspect.HEADER_SIGNATURE, sig3)
+                            .header(ApiCryptoFilter.HEADER_ENCRYPT_KEY, "NOT_BASE64_AT_ALL!!!")
+                            .header(ApiCryptoFilter.HEADER_ENCRYPT_IV, "BAD_IV")
+                            .content(garbageBody))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.code").value(CommonResultCode.FORBIDDEN.getCode()));
+        } finally {
+            nonceStore.destroy();
+            wac.close();
+        }
+    }
+
     private MockHttpServletRequestBuilder signedPost(String uri, PreparedEnvelope env, String ts, String nonce) {
         String bodySha256 = DigestUtil.sha256Hex(env.envelopeBytes());
         String canonical = SignCanonicalUtil.buildRequestCanonicalString("POST", uri, ts, nonce, Collections.emptyMap(), bodySha256);
@@ -1214,6 +1388,26 @@ class ApiCryptoFilterMockMvcTest {
             } catch (Exception ignored) {
             }
             return emitter;
+        }
+    }
+
+    @RestController
+    @RequestMapping("/test/principal-crypto")
+    static class TestPrincipalCryptoController {
+
+        @ApiSign(scopes = {"crypto:order"})
+        @ApiDecrypt
+        @ApiEncrypt
+        @PostMapping("/echo")
+        public Result<Map<String, Object>> echo(@RequestBody @Valid CryptoOrderDTO dto, HttpServletRequest request) {
+            Map<String, Object> data = new LinkedHashMap<>();
+            data.put("orderNo", dto.getOrderNo());
+            data.put("tenantId", io.github.atengk.boot.core.context.TenantContextHolder.getTenantId());
+            data.put("userId", io.github.atengk.boot.core.context.UserContextHolder.get());
+            data.put("filterContextBound", Boolean.TRUE.equals(request.getAttribute(ApiSignAspect.FILTER_CONTEXT_BOUND_ATTRIBUTE)));
+            Object principal = request.getAttribute(ApiSignAspect.VERIFIED_PRINCIPAL_ATTRIBUTE);
+            data.put("principalAppId", principal instanceof io.github.atengk.boot.web.sign.model.SignAppPrincipal p ? p.getAppId() : null);
+            return Result.success(data);
         }
     }
 }

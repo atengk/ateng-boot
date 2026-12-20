@@ -858,7 +858,7 @@ public final class DynamicQueryHelper {
 
         // 2. 扫描逻辑删除字段与物理列名映射
         if (tableInfo != null) {
-            if (tableInfo.isLogicDelete() && tableInfo.getLogicDeleteFieldInfo() != null) {
+            if (tableInfo.isWithLogicDelete() && tableInfo.getLogicDeleteFieldInfo() != null) {
                 ignoredProperties.add(tableInfo.getLogicDeleteFieldInfo().getProperty().toLowerCase(Locale.ROOT));
                 ignoredProperties.add(tableInfo.getLogicDeleteFieldInfo().getColumn().toLowerCase(Locale.ROOT));
             }

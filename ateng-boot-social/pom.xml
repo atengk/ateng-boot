@@ -14,49 +14,13 @@
     <packaging>jar</packaging>
 
     <name>${project.groupId}:${project.artifactId}</name>
-    <description>ateng-boot 企业级第三方社会化登录与 OAuth2 底座（支持微信扫码/公众号/小程序、QQ、GitHub、Gitee、钉钉、飞书等统一授权认证、Spring 6 RestClient 驱动、两阶段绑定、阅后即焚防重放、Sa-Token 深度会话打通与防孤儿死号治理）</description>
+    <description>ateng-boot 企业级第三方社会化登录与 OAuth2/OIDC 基础设施底座（纯 Spring 6 RestClient 驱动、深 SPI 扩展、256-bit CSPRNG 防伪与默认非直签多 loginType 模式）</description>
 
     <dependencies>
         <!-- 核心底座依赖 -->
         <dependency>
             <groupId>io.github.atengk</groupId>
             <artifactId>ateng-boot-core</artifactId>
-        </dependency>
-
-        <!-- Dromara Anduin 第三方 OAuth2 授权核心协议引擎 -->
-        <dependency>
-            <groupId>org.dromara.anduin</groupId>
-            <artifactId>dromara-anduin</artifactId>
-        </dependency>
-        <!-- Dromara Anduin 运行时所需基础支持组件 (原库声明为 provided，在此提供生产就绪运行时依赖) -->
-        <!-- commons-lang3 与 jackson-annotations 须覆写 Spring Boot 默认基线，已统一收敛于根 POM 与 ateng-boot-bom 纳管，子模块免配版本 -->
-        <dependency>
-            <groupId>org.apache.commons</groupId>
-            <artifactId>commons-lang3</artifactId>
-        </dependency>
-        <dependency>
-            <groupId>com.fasterxml.jackson.core</groupId>
-            <artifactId>jackson-annotations</artifactId>
-        </dependency>
-        <!-- 以下三项未纳入 Spring Boot 基线，由直属模块收敛管理版本，严禁暴露至 ateng-boot-bom -->
-        <dependency>
-            <groupId>org.apache.commons</groupId>
-            <artifactId>commons-collections4</artifactId>
-            <version>${commons-collections4.version}</version>
-        </dependency>
-        <dependency>
-            <groupId>com.google.guava</groupId>
-            <artifactId>guava</artifactId>
-            <version>${guava.version}</version>
-        </dependency>
-        <dependency>
-            <groupId>tools.jackson.core</groupId>
-            <artifactId>jackson-databind</artifactId>
-            <version>${tools-jackson.version}</version>
-        </dependency>
-        <dependency>
-            <groupId>com.github.ben-manes.caffeine</groupId>
-            <artifactId>caffeine</artifactId>
         </dependency>
 
         <!-- Spring Boot 自动装配支持 -->

@@ -32,7 +32,12 @@ import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Condition;
+import org.springframework.context.annotation.ConditionContext;
+import org.springframework.context.annotation.Conditional;
 import org.springframework.context.annotation.Configuration;
+import org.springframework.core.env.Environment;
+import org.springframework.core.type.AnnotatedTypeMetadata;
 import org.springframework.util.StringUtils;
 
 import java.nio.charset.StandardCharsets;
@@ -52,6 +57,7 @@ import java.util.function.Function;
 @ConditionalOnClass(MilvusClientV2.class)
 @EnableConfigurationProperties(AtengMilvusProperties.class)
 @ConditionalOnProperty(prefix = "ateng.boot.milvus", name = "enabled", havingValue = "true", matchIfMissing = true)
+@Conditional(AtengMilvusAutoConfiguration.MilvusEndpointCondition.class)
 public class AtengMilvusAutoConfiguration {
 
     @Bean(destroyMethod = "close")
@@ -251,6 +257,33 @@ public class AtengMilvusAutoConfiguration {
         @ConditionalOnMissingBean
         public MilvusHealthIndicator milvusHealthIndicator(MilvusTemplate milvusTemplate) {
             return new MilvusHealthIndicator(milvusTemplate);
+        }
+    }
+
+    /**
+     * 按需装配端点守卫：当开启 {@code ateng.boot.milvus.only-when-configured=true} 且未显式配置连接地址/凭据时自动跳过装配
+     */
+    static class MilvusEndpointCondition implements Condition {
+        @Override
+        public boolean matches(ConditionContext context, AnnotatedTypeMetadata metadata) {
+            Environment env = context.getEnvironment();
+            boolean onlyWhenConfigured = Boolean.parseBoolean(
+                    env.getProperty("ateng.boot.milvus.only-when-configured", "false"));
+            if (!onlyWhenConfigured) {
+                return true;
+            }
+            if (StringUtils.hasText(env.getProperty("ateng.boot.milvus.uri"))) {
+                return true;
+            }
+            String host = env.getProperty("ateng.boot.milvus.host");
+            if (StringUtils.hasText(host)) {
+                String trimmedHost = host.trim();
+                if (!"127.0.0.1".equals(trimmedHost) && !"localhost".equalsIgnoreCase(trimmedHost)) {
+                    return true;
+                }
+            }
+            return StringUtils.hasText(env.getProperty("ateng.boot.milvus.token"))
+                    || StringUtils.hasText(env.getProperty("ateng.boot.milvus.username"));
         }
     }
 

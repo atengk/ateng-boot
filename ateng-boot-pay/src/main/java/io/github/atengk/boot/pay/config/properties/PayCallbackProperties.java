@@ -30,4 +30,10 @@ public class PayCallbackProperties implements Serializable {
      * 回调并发防重锁过期超时时间，默认为 10 秒
      */
     private Duration idempotentTimeout = Duration.ofSeconds(10);
+
+    /**
+     * 是否允许无商户路由参数（/{channel}、/{channel}/refund）回退到默认商户，默认为 true 向后兼容。
+     * 多租户严格隔离或防枚举场景可设为 false，强制要求显式携带 {merchantId} 路径参数。
+     */
+    private boolean allowDefaultRoute = true;
 }

@@ -22,6 +22,9 @@ import io.github.atengk.boot.core.util.SpelUtil;
 import io.github.atengk.boot.core.util.StopWatch;
 import io.github.atengk.boot.core.util.StringUtil;
 import io.github.atengk.boot.core.util.SpringUtil;
+import io.github.atengk.boot.core.util.TemplateRenderUtil;
+import io.github.atengk.boot.core.util.TemplateRenderUtil.ChannelEscapeMode;
+import io.github.atengk.boot.core.util.TemplateRenderUtil.MissingVariableStrategy;
 import io.github.atengk.boot.core.util.TreeUtil;
 import io.github.atengk.boot.core.util.ValidatorUtil;
 import io.github.atengk.boot.core.validation.ValidList;
@@ -30,6 +33,7 @@ import io.github.atengk.boot.sample.core.dto.BatchAndCacheRequest;
 import io.github.atengk.boot.sample.core.dto.CustomerOnboardingRequest;
 import io.github.atengk.boot.sample.core.dto.JsonAndBeanRequest;
 import io.github.atengk.boot.sample.core.dto.SpelAndPrimitivesRequest;
+import io.github.atengk.boot.sample.core.dto.TemplateRenderRequest;
 import io.github.atengk.boot.sample.core.model.SampleMenuNodeDTO;
 import io.github.atengk.boot.sample.core.model.SampleUserDTO;
 import io.github.atengk.boot.sample.core.vo.BatchAndCacheVO;
@@ -39,6 +43,7 @@ import io.github.atengk.boot.sample.core.vo.CustomerPrivacyVO;
 import io.github.atengk.boot.sample.core.vo.JsonAndBeanVO;
 import io.github.atengk.boot.sample.core.vo.SpelAndPrimitivesVO;
 import io.github.atengk.boot.sample.core.vo.StringTransformVO;
+import io.github.atengk.boot.sample.core.vo.TemplateRenderVO;
 import io.github.atengk.boot.sample.core.vo.TenantCacheStatusVO;
 import io.github.atengk.boot.sample.core.vo.TenantQuotaVO;
 import io.github.atengk.boot.sample.core.vo.WorkdayCalcVO;
@@ -56,6 +61,7 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.stream.Collectors;
 
 /**
@@ -778,6 +784,78 @@ public class CoreDataProcessingScenarioService {
                 .parsedTypedMap(parsedTypedMap)
                 .parsedGenericMap(parsedGenericMap)
                 .deepClonedFirstUser(clonedFirst)
+                .build();
+    }
+
+    /**
+     * 25. 验证零依赖防注入 TemplateRenderUtil 模板渲染、变量提取、缺失策略及多通道转义防线
+     *
+     * @param request 模板渲染请求对象
+     * @return 提取变量、渲染内容及各安全通道演示响应视图
+     */
+    public TemplateRenderVO processTemplateRenderScenario(TemplateRenderRequest request) {
+        BusinessAssert.notNull(request, "模板渲染请求体不能为空");
+        BusinessAssert.hasText(request.getTemplate(), "模板内容不能为空");
+        BusinessAssert.notNull(request.getVariables(), "模板变量映射不能为空");
+
+        ChannelEscapeMode mode = request.getChannelMode() != null
+                ? request.getChannelMode() : ChannelEscapeMode.PLAIN_TEXT;
+        MissingVariableStrategy strategy = request.getMissingStrategy() != null
+                ? request.getMissingStrategy() : MissingVariableStrategy.STRICT;
+
+        Set<String> extractedVariables = TemplateRenderUtil.extractVariables(request.getTemplate());
+        String renderedContent = TemplateRenderUtil.render(
+                request.getTemplate(), request.getVariables(), mode, strategy);
+
+        String htmlSafeDemo = TemplateRenderUtil.render(
+                "<p>用户：${nick}</p>",
+                Map.of("nick", "<script>alert('xss')</script>"),
+                ChannelEscapeMode.HTML);
+        String markdownSafeDemo = TemplateRenderUtil.render(
+                "工单告警：${msg}",
+                Map.of("msg", "通知 @all 查看 [链接](javascript:alert(1)) *高危*"),
+                ChannelEscapeMode.MARKDOWN);
+        String smsSafeDemo = TemplateRenderUtil.render(
+                "【阿腾科技】${content}",
+                Map.of("content", "验证码【123456】\r\n请勿泄露"),
+                ChannelEscapeMode.SMS);
+
+        boolean crlfInjectionBlocked = false;
+        try {
+            TemplateRenderUtil.render(
+                    "主题：${subject}",
+                    Map.of("subject", "通知\r\nBcc: evil@attacker.com"),
+                    ChannelEscapeMode.EMAIL_HEADER);
+        } catch (IllegalArgumentException ex) {
+            crlfInjectionBlocked = true;
+        }
+
+        boolean dotReflectionBlocked = false;
+        try {
+            TemplateRenderUtil.render("你好 ${user.name}", Map.of("user", "Alice"));
+        } catch (IllegalArgumentException ex) {
+            dotReflectionBlocked = true;
+        }
+
+        boolean rawOutputDirectiveBlocked = false;
+        try {
+            TemplateRenderUtil.render("内容 $!{body}", Map.of("body", "<b>bold</b>"));
+        } catch (IllegalArgumentException ex) {
+            rawOutputDirectiveBlocked = true;
+        }
+
+        log.info("防注入模板渲染完成: mode={}, strategy={}, vars={}, crlfBlocked={}, dotBlocked={}, rawBlocked={}",
+                mode, strategy, extractedVariables, crlfInjectionBlocked, dotReflectionBlocked, rawOutputDirectiveBlocked);
+
+        return TemplateRenderVO.builder()
+                .extractedVariables(extractedVariables)
+                .renderedContent(renderedContent)
+                .htmlSafeDemo(htmlSafeDemo)
+                .markdownSafeDemo(markdownSafeDemo)
+                .smsSafeDemo(smsSafeDemo)
+                .crlfInjectionBlocked(crlfInjectionBlocked)
+                .dotReflectionBlocked(dotReflectionBlocked)
+                .rawOutputDirectiveBlocked(rawOutputDirectiveBlocked)
                 .build();
     }
 }

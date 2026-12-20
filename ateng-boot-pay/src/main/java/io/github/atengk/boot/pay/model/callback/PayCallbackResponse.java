@@ -45,6 +45,11 @@ public class PayCallbackResponse implements Serializable {
     private final PayCallbackResult result;
 
     /**
+     * 实际命中的规范商户或应用路由键（透传自回调验签与注册表解析结果）
+     */
+    private final String merchantKey;
+
+    /**
      * 标准化解析后的支付成功事件数据 (若为退款通知、验签失败或未达到分发阶段可能为 null)
      */
     private final PaymentSuccessCallback callback;

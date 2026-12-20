@@ -1044,4 +1044,61 @@ class SampleStorageIntegrationTest {
 
         assertThat(storageTemplate.downloadString(targetPath)).isEqualTo("2026 Q1 Finance Budget");
     }
+
+    @Test
+    @DisplayName("端到端测试 28：单文件预签名直传精确 contentLength 锁定闭环（等长 200 / 偏大 413 / 偏小 400 / 篡改 403）")
+    void testPresignedDirectUploadExactContentLength() throws Exception {
+        String targetPath = "contracts/2026/exact-signed-order.txt";
+        byte[] exactPayload = "Signed-Contract-Order-2026".getBytes(StandardCharsets.UTF_8);
+
+        MvcResult presignResult = mockMvc.perform(get("/sample/storage/presigned/upload-url")
+                        .param("path", targetPath)
+                        .param("durationSeconds", "300")
+                        .param("contentType", "text/plain")
+                        .param("contentLength", String.valueOf(exactPayload.length)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code").value(200))
+                .andExpect(jsonPath("$.data.httpMethod").value("PUT"))
+                .andReturn();
+
+        JsonNode dataNode = objectMapper.readTree(presignResult.getResponse().getContentAsString()).path("data");
+        String fullUrl = dataNode.path("url").asText();
+        JsonNode headersNode = dataNode.path("headers");
+        assertThat(fullUrl).contains("contentLength=" + exactPayload.length);
+        headersNode.fieldNames().forEachRemaining(name ->
+                assertThat(name.trim()).isNotEqualToIgnoringCase("Content-Length"));
+
+        java.net.URI uri = java.net.URI.create(fullUrl);
+
+        // 1. 偏大负载 -> 413 且不落盘
+        mockMvc.perform(put(uri)
+                        .content("Signed-Contract-Order-2026-TAMPERED".getBytes(StandardCharsets.UTF_8))
+                        .contentType(MediaType.TEXT_PLAIN))
+                .andExpect(status().isPayloadTooLarge());
+        assertThat(storageTemplate.exists(targetPath)).isFalse();
+
+        // 2. 偏小负载 -> 400 且不落盘
+        mockMvc.perform(put(uri)
+                        .content("Short".getBytes(StandardCharsets.UTF_8))
+                        .contentType(MediaType.TEXT_PLAIN))
+                .andExpect(status().isBadRequest());
+        assertThat(storageTemplate.exists(targetPath)).isFalse();
+
+        // 3. 篡改 query 中的 contentLength -> 403 且不落盘
+        java.net.URI tamperedUri = java.net.URI.create(fullUrl.replace(
+                "contentLength=" + exactPayload.length,
+                "contentLength=" + (exactPayload.length + 10)));
+        mockMvc.perform(put(tamperedUri)
+                        .content(exactPayload)
+                        .contentType(MediaType.TEXT_PLAIN))
+                .andExpect(status().isForbidden());
+        assertThat(storageTemplate.exists(targetPath)).isFalse();
+
+        // 4. 精确等长负载 -> 200 且内容一致
+        mockMvc.perform(put(uri)
+                        .content(exactPayload)
+                        .contentType(MediaType.TEXT_PLAIN))
+                .andExpect(status().isOk());
+        assertThat(storageTemplate.downloadBytes(targetPath)).isEqualTo(exactPayload);
+    }
 }

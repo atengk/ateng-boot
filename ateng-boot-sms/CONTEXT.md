@@ -5,7 +5,7 @@
 ## Language
 
 **SmsTemplate**:
-短信操作核心门面具体类，提供命令式纯净 API（`send`、`sendBatch`、`sendAsync`、`sendAfterCommit`、`sendDelayed`/`sendAt`/`cancelScheduled`、`querySendStatus`、`queryBalance`、`evictChannelCache`）、动态渠道路由、四维与渠道上下文透传及本地事务感知发信。
+短信操作核心门面具体类，提供命令式纯净 API（`send`、`sendWithChannel`、`sendWithChannelAsync`、`sendBatch`、`sendBatchWithChannel`、`sendBatchWithChannelAsync`、`sendAsync`、`sendAfterCommit`、`sendDelayed`/`sendAt`/`cancelScheduled`、`querySendStatus`、`queryBalance`、`evictChannelCache`）、临时渠道无污染直发测试、动态渠道路由、四维与渠道上下文透传及本地事务感知发信。
 _Avoid_: SmsUtil, SmsHelper, SmsClient, SmsService
 
 **SmsVerifyCodeTemplate**:
@@ -77,7 +77,7 @@ _Avoid_: RateLimitUtil, SmsThrottle, SmsFlowController
 _Avoid_: BlacklistFilter, BlockedNumberChecker, SmsShield
 
 **DailyBudgetBreaker**:
-短信单日成本预算熔断器，监控全天累计发信总量并在达到配额上限时触发硬熔断。
+短信单日成本预算熔断器，支持全系统全局配额及按 `scope`（租户 ID 或渠道名）维度独立隔离累加、覆盖配额与非抛异常 `tryAcquire` / `reset` 熔断控制。
 _Avoid_: CostGuard, QuotaBreaker, BudgetLimiter
 
 **SmsDeliveryReportEvent**:
@@ -199,3 +199,11 @@ _Avoid_: SmsFilter, OutboundHook, SendPlugin
 **SmsCallbackVerifier**:
 短信 Webhook 入站回调安全校验器 SPI（默认实现为 `DefaultSmsCallbackVerifier`），串联来源 CIDR、恒定时间令牌与厂商签名核验。
 _Avoid_: CallbackAuthFilter, WebhookSignatureGuard
+
+**SmsVerifyCodeNamespaceResolver**:
+验证码与滑动窗口频控隔离命名空间解析器 SPI（`@FunctionalInterface`），用于在未显式传入 `namespace` 时动态解析租户或业务隔离前缀。
+_Avoid_: TenantCodeResolver, VerifyNamespaceProvider
+
+**SmsRateLimitPermit**:
+短信滑动窗口频控预扣凭证，记录当次 `acquireWithPermit` 写入的手机号与 IP 维度存储键及成员标识，用于发送失败时精准回滚配额。
+_Avoid_: RateLimitTicket, QuotaToken

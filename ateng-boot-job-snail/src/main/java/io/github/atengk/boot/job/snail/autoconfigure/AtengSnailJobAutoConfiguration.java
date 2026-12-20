@@ -30,6 +30,7 @@ import io.github.atengk.boot.job.snail.retry.generator.SpelIdempotentIdGenerator
 import io.github.atengk.boot.job.snail.retry.scanner.AtengSnailRetryScanner;
 import io.github.atengk.boot.job.snail.retry.template.SnailRetryTemplate;
 import io.github.atengk.boot.job.snail.scanner.AtengSnailJobScanner;
+import io.github.atengk.boot.job.snail.support.SnailJobInternalSupport;
 import io.github.atengk.boot.job.snail.template.BatchFailureHandler;
 import io.github.atengk.boot.job.snail.template.SnailJobAdminTemplate;
 import io.github.atengk.boot.job.snail.template.SnailMyBatisStreamingTemplate;
@@ -55,6 +56,7 @@ import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Conditional;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.context.annotation.Lazy;
 import org.springframework.context.annotation.Role;
@@ -64,6 +66,8 @@ import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.core.env.Environment;
 import org.springframework.util.StringUtils;
 
+import java.util.Collections;
+import java.util.List;
 import java.util.concurrent.Executor;
 
 /**
@@ -83,6 +87,7 @@ import java.util.concurrent.Executor;
         afterName = "org.springframework.boot.autoconfigure.data.redis.RedisAutoConfiguration"
 )
 @ConditionalOnClass(com.aizuda.snailjob.client.common.config.SnailJobProperties.class)
+@Conditional(SnailJobConfiguredCondition.class)
 @ConditionalOnProperty(prefix = "ateng.boot.job.snail", name = "enabled", havingValue = "true", matchIfMissing = true)
 @EnableConfigurationProperties(SnailJobProperties.class)
 public class AtengSnailJobAutoConfiguration {
@@ -107,23 +112,32 @@ public class AtengSnailJobAutoConfiguration {
             ObjectProvider<com.aizuda.snailjob.client.common.config.SnailJobProperties> nativePropertiesProvider,
             Environment environment) {
 
-        if (!StringUtils.hasText(properties.getServer())) {
-            log.warn("SnailJob 自动装配已激活，但未检测到有效服务端地址 ('ateng.boot.job.snail.server' 为空)，已平滑旁路跳过。");
-            return new SnailJobPropertiesBridge(properties, false);
+        String effectiveServer = SnailJobInternalSupport.resolveEffectiveServer(properties, environment);
+        List<SnailJobInternalSupport.ServerNode> serverNodes = SnailJobInternalSupport.parseServerNodes(effectiveServer);
+        if (serverNodes.isEmpty()) {
+            log.debug("SnailJob 未配置有效服务端地址 ('ateng.boot.job.snail.server' 或原生 'snail-job.server.host' 为空)，远程客户端属性桥接已平滑旁路。");
+            return new SnailJobPropertiesBridge(properties, false, Collections.emptyList());
+        }
+
+        if (serverNodes.size() > 1) {
+            log.warn("检测到 SnailJob 配置了多个服务端节点 {}，官方 1.10.0 gRPC/OpenAPI 客户端仅支持单一入口地址，已选用首节点 [{}] 建立通信；"
+                            + "其余节点将仅参与健康探针多活检测，生产集群高可用建议在 server 中配置负载均衡或 K8s Service 域名。",
+                    serverNodes.stream().map(SnailJobInternalSupport.ServerNode::raw).toList(),
+                    serverNodes.get(0).raw());
         }
 
         com.aizuda.snailjob.client.common.config.SnailJobProperties nativeProps = nativePropertiesProvider.getIfAvailable();
         if (nativeProps != null) {
-            syncNativeProperties(properties, nativeProps, environment);
+            syncNativeProperties(properties, nativeProps, environment, serverNodes);
         }
 
         log.info("SnailJob 双擎加固底座初始化就绪 [Server: {}, Namespace: {}, Group: {}, Port: {}]",
-                properties.getServer(),
-                properties.getNamespace(),
+                effectiveServer,
+                StringUtils.hasText(properties.getNamespace()) ? properties.getNamespace() : "<官方默认/原生配置>",
                 StringUtils.hasText(properties.getGroup()) ? properties.getGroup() : "<默认应用名>",
                 properties.getPort());
 
-        return new SnailJobPropertiesBridge(properties, true);
+        return new SnailJobPropertiesBridge(properties, true, serverNodes);
     }
 
     /**
@@ -224,15 +238,18 @@ public class AtengSnailJobAutoConfiguration {
      */
     @Bean
     @ConditionalOnClass(HealthIndicator.class)
+    @Conditional(SnailJobServerConfiguredCondition.class)
     @ConditionalOnMissingBean(name = "snailJobHealthIndicator")
     public SnailJobHealthIndicator snailJobHealthIndicator(
             SnailJobProperties properties,
             ObjectProvider<GracefulDrainStateMachine> drainStateMachineProvider,
-            @Qualifier("taskExecutor") ObjectProvider<Executor> taskExecutorProvider) {
+            @Qualifier("taskExecutor") ObjectProvider<Executor> taskExecutorProvider,
+            Environment environment) {
         return new SnailJobHealthIndicator(
                 properties,
                 drainStateMachineProvider.getIfAvailable(),
-                resolveManagedExecutor(properties, taskExecutorProvider)
+                resolveManagedExecutor(properties, taskExecutorProvider),
+                environment
         );
     }
 
@@ -266,6 +283,7 @@ public class AtengSnailJobAutoConfiguration {
      */
     @Bean
     @ConditionalOnClass(name = "ch.qos.logback.classic.LoggerContext")
+    @Conditional(SnailJobServerConfiguredCondition.class)
     @ConditionalOnMissingBean
     @ConditionalOnProperty(prefix = "ateng.boot.job.snail", name = "log-mirror-enabled", havingValue = "true", matchIfMissing = true)
     public SnailJobLogbackAppenderRegistrar snailJobLogbackAppenderRegistrar(SnailJobProperties properties) {
@@ -513,59 +531,58 @@ public class AtengSnailJobAutoConfiguration {
     }
 
     /**
-     * 将 ateng 统一配置同步填充至 SnailJob 官方原生配置对象
+     * 将 ateng 统一配置同步填充至 SnailJob 官方原生配置对象（严格保留显式声明的原生 {@code snail-job.*} 与官方默认值）
      */
     private void syncNativeProperties(
             SnailJobProperties source,
             com.aizuda.snailjob.client.common.config.SnailJobProperties target,
-            Environment environment) {
+            Environment environment,
+            List<SnailJobInternalSupport.ServerNode> serverNodes) {
 
-        // 1. 同步服务端地址解析 (支持逗号分隔集群地址，解析主首选节点)
-        String server = source.getServer();
-        if (StringUtils.hasText(server)) {
-            String primaryNode = server.contains(",") ? server.split(",")[0].trim() : server.trim();
-            String[] parts = primaryNode.split(":");
+        // 1. 同步服务端地址解析 (仅当未显式配置 snail-job.server.host / port 时回填首节点)
+        SnailJobInternalSupport.ServerNode primaryNode = !serverNodes.isEmpty() ? serverNodes.get(0) : null;
+        if (primaryNode != null) {
             ServerConfig serverConfig = target.getServer();
             if (serverConfig == null) {
                 serverConfig = new ServerConfig();
                 target.setServer(serverConfig);
             }
-            if (parts.length >= 2) {
-                serverConfig.setHost(parts[0].trim());
-                try {
-                    serverConfig.setPort(Integer.parseInt(parts[1].trim()));
-                } catch (NumberFormatException ignored) {
-                    // 保底默认端口
-                    serverConfig.setPort(17888);
-                }
-            } else {
-                serverConfig.setHost(primaryNode);
+            if (!SnailJobInternalSupport.hasExplicitNativeProperty(environment, "snail-job.server.host")) {
+                serverConfig.setHost(primaryNode.host());
+            }
+            if (!SnailJobInternalSupport.hasExplicitNativeProperty(environment, "snail-job.server.port")) {
+                serverConfig.setPort(primaryNode.port());
             }
         }
 
-        // 2. 同步命名空间与令牌
-        if (StringUtils.hasText(source.getNamespace())) {
-            target.setNamespace(source.getNamespace());
+        // 2. 同步命名空间与令牌 (留空时不注入，绝不强行覆盖原生配置或官方默认常量)
+        if (StringUtils.hasText(source.getNamespace())
+                && !SnailJobInternalSupport.hasExplicitNativeProperty(environment, "snail-job.namespace")) {
+            target.setNamespace(source.getNamespace().trim());
         }
-        if (StringUtils.hasText(source.getToken())) {
-            target.setToken(source.getToken());
+        if (StringUtils.hasText(source.getToken())
+                && !SnailJobInternalSupport.hasExplicitNativeProperty(environment, "snail-job.token")) {
+            target.setToken(source.getToken().trim());
         }
 
         // 3. 同步本地客户端端口
-        if (source.getPort() != null) {
+        if (source.getPort() != null && source.getPort() > 0
+                && !SnailJobInternalSupport.hasExplicitNativeProperty(environment, "snail-job.port")) {
             target.setPort(source.getPort());
         }
 
         // 4. 同步应用组名称 (未显式指定 group 则从 spring.application.name 获取)
-        String group = source.getGroup();
-        if (!StringUtils.hasText(group)) {
-            group = environment.getProperty("spring.application.name");
-        }
-        if (StringUtils.hasText(group)) {
-            target.setGroup(group);
+        if (!SnailJobInternalSupport.hasExplicitNativeProperty(environment, "snail-job.group")) {
+            String group = source.getGroup();
+            if (!StringUtils.hasText(group) && environment != null) {
+                group = environment.getProperty("spring.application.name");
+            }
+            if (StringUtils.hasText(group)) {
+                target.setGroup(group.trim());
+            }
         }
 
-        // 5. 同步 OpenAPI 连接配置 (host 留空时默认沿用主 server host)
+        // 5. 同步 OpenAPI 连接配置 (host 留空时默认沿用主 server host，且不覆盖显式原生 snail-job.openapi.*)
         if (source.getOpenapi() != null) {
             SnailJobProperties.OpenApiProperties openApi = source.getOpenapi();
             com.aizuda.snailjob.client.common.config.SnailJobProperties.SnailOpenApiConfig nativeOpenApi = target.getOpenapi();
@@ -573,31 +590,50 @@ public class AtengSnailJobAutoConfiguration {
                 nativeOpenApi = new com.aizuda.snailjob.client.common.config.SnailJobProperties.SnailOpenApiConfig();
                 target.setOpenapi(nativeOpenApi);
             }
-            String resolvedHost = StringUtils.hasText(openApi.getHost())
-                    ? openApi.getHost().trim()
-                    : (target.getServer() != null ? target.getServer().getHost() : null);
-            if (StringUtils.hasText(resolvedHost)) {
-                nativeOpenApi.setHost(resolvedHost);
+            if (!SnailJobInternalSupport.hasExplicitNativeProperty(environment, "snail-job.openapi.host")) {
+                String resolvedHost = StringUtils.hasText(openApi.getHost())
+                        ? SnailJobInternalSupport.formatHostForUri(openApi.getHost())
+                        : (primaryNode != null ? SnailJobInternalSupport.formatHostForUri(primaryNode.host()) : null);
+                if (StringUtils.hasText(resolvedHost)) {
+                    nativeOpenApi.setHost(resolvedHost);
+                }
             }
-            nativeOpenApi.setPort(openApi.getPort());
-            nativeOpenApi.setHttps(openApi.isHttps());
-            if (StringUtils.hasText(openApi.getPrefix())) {
+            if (!SnailJobInternalSupport.hasExplicitNativeProperty(environment, "snail-job.openapi.port")) {
+                nativeOpenApi.setPort(openApi.getPort());
+            }
+            if (!SnailJobInternalSupport.hasExplicitNativeProperty(environment, "snail-job.openapi.https")) {
+                nativeOpenApi.setHttps(openApi.isHttps());
+            }
+            if (StringUtils.hasText(openApi.getPrefix())
+                    && !SnailJobInternalSupport.hasExplicitNativeProperty(environment, "snail-job.openapi.prefix")) {
                 nativeOpenApi.setPrefix(openApi.getPrefix().trim());
             }
         }
     }
 
     /**
-     * SnailJob 属性桥接指示器（封装配置激活与服务端有效性状态）
+     * SnailJob 属性桥接指示器（封装配置激活、服务端有效性状态与规范化节点清单）
      */
     public static class SnailJobPropertiesBridge {
 
         private final SnailJobProperties properties;
         private final boolean serverConfigured;
+        private final List<SnailJobInternalSupport.ServerNode> serverNodes;
 
         public SnailJobPropertiesBridge(SnailJobProperties properties, boolean serverConfigured) {
+            this(properties, serverConfigured,
+                    serverConfigured && properties != null
+                            ? SnailJobInternalSupport.parseServerNodes(properties.getServer())
+                            : Collections.emptyList());
+        }
+
+        public SnailJobPropertiesBridge(
+                SnailJobProperties properties,
+                boolean serverConfigured,
+                List<SnailJobInternalSupport.ServerNode> serverNodes) {
             this.properties = properties;
             this.serverConfigured = serverConfigured;
+            this.serverNodes = serverNodes != null ? List.copyOf(serverNodes) : Collections.emptyList();
         }
 
         public SnailJobProperties getProperties() {
@@ -606,6 +642,14 @@ public class AtengSnailJobAutoConfiguration {
 
         public boolean isServerConfigured() {
             return serverConfigured;
+        }
+
+        public List<SnailJobInternalSupport.ServerNode> getServerNodes() {
+            return serverNodes;
+        }
+
+        public SnailJobInternalSupport.ServerNode getPrimaryServer() {
+            return serverNodes.isEmpty() ? null : serverNodes.get(0);
         }
     }
 }

@@ -56,6 +56,7 @@ public class SmsSafeHealthIndicator extends AbstractSafeHealthIndicator {
     private final ObjectProvider<SmsChannelCircuitBreaker> circuitBreakerProvider;
     private final ObjectProvider<SmsTemplate> smsTemplateProvider;
     private final boolean probeBalance;
+    private final boolean ignoreWhenEmpty;
 
     public SmsSafeHealthIndicator(ObjectProvider<SmsChannelRegistry> registryProvider,
                                   ObjectProvider<SmsChannelCircuitBreaker> circuitBreakerProvider,
@@ -88,6 +89,10 @@ public class SmsSafeHealthIndicator extends AbstractSafeHealthIndicator {
                 && properties.getHealth() != null
                 && properties.getHealth().getSms() != null
                 && properties.getHealth().getSms().isProbeBalance();
+        this.ignoreWhenEmpty = properties != null
+                && properties.getHealth() != null
+                && properties.getHealth().getSms() != null
+                && properties.getHealth().getSms().isIgnoreWhenEmpty();
     }
 
     public SmsSafeHealthIndicator(ObjectProvider<SmsChannelRegistry> registryProvider,
@@ -97,11 +102,23 @@ public class SmsSafeHealthIndicator extends AbstractSafeHealthIndicator {
                                   Duration cacheTtl,
                                   boolean probeBalance,
                                   Executor executor) {
+        this(registryProvider, circuitBreakerProvider, smsTemplateProvider, timeout, cacheTtl, probeBalance, false, executor);
+    }
+
+    public SmsSafeHealthIndicator(ObjectProvider<SmsChannelRegistry> registryProvider,
+                                  ObjectProvider<SmsChannelCircuitBreaker> circuitBreakerProvider,
+                                  ObjectProvider<SmsTemplate> smsTemplateProvider,
+                                  Duration timeout,
+                                  Duration cacheTtl,
+                                  boolean probeBalance,
+                                  boolean ignoreWhenEmpty,
+                                  Executor executor) {
         super(timeout, executor, cacheTtl != null ? cacheTtl : DEFAULT_CACHE_TTL, Duration.ZERO);
         this.registryProvider = registryProvider;
         this.circuitBreakerProvider = circuitBreakerProvider;
         this.smsTemplateProvider = smsTemplateProvider;
         this.probeBalance = probeBalance;
+        this.ignoreWhenEmpty = ignoreWhenEmpty;
     }
 
     @Override
@@ -120,10 +137,7 @@ public class SmsSafeHealthIndicator extends AbstractSafeHealthIndicator {
         Collection<SmsChannel> rawStaticChannels = registry.getAll();
         int dynamicCount = safeDynamicSize(registry);
         if (rawStaticChannels == null || rawStaticChannels.isEmpty()) {
-            builder.unknown()
-                    .withDetail("message", "未配置静态短信渠道，跳过健康探测")
-                    .withDetail("staticChannelCount", 0)
-                    .withDetail("dynamicChannelCount", dynamicCount);
+            applyEmptyStaticChannelsStatus(builder, dynamicCount, "未配置静态短信渠道，跳过健康探测");
             return;
         }
 
@@ -132,10 +146,7 @@ public class SmsSafeHealthIndicator extends AbstractSafeHealthIndicator {
                 .sorted(Comparator.comparing(SmsChannel::getName))
                 .toList();
         if (staticChannels.isEmpty()) {
-            builder.unknown()
-                    .withDetail("message", "未配置有效的静态短信渠道，跳过健康探测")
-                    .withDetail("staticChannelCount", 0)
-                    .withDetail("dynamicChannelCount", dynamicCount);
+            applyEmptyStaticChannelsStatus(builder, dynamicCount, "未配置有效的静态短信渠道，跳过健康探测");
             return;
         }
 
@@ -182,6 +193,21 @@ public class SmsSafeHealthIndicator extends AbstractSafeHealthIndicator {
         } else {
             builder.up().withDetails(details);
         }
+    }
+
+    private void applyEmptyStaticChannelsStatus(Health.Builder builder, int dynamicCount, String unknownMessage) {
+        if (ignoreWhenEmpty) {
+            builder.up()
+                    .withDetail("mode", "dynamic-only")
+                    .withDetail("message", "未配置静态短信渠道，已按 ignore-when-empty 忽略健康探测（纯动态供给模式）")
+                    .withDetail("staticChannelCount", 0)
+                    .withDetail("dynamicChannelCount", dynamicCount);
+            return;
+        }
+        builder.unknown()
+                .withDetail("message", unknownMessage)
+                .withDetail("staticChannelCount", 0)
+                .withDetail("dynamicChannelCount", dynamicCount);
     }
 
     private SmsChannelCircuitBreaker resolveCircuitBreaker() {

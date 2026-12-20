@@ -165,6 +165,7 @@ class JobRuntimeGovernorAspectIntegrationTest {
         public XxlJobEndpoint xxlJobEndpoint(JobRuntimeGovernor governor) {
             XxlJobProperties properties = new XxlJobProperties();
             properties.setAppname("demo-executor");
+            properties.setEndpointWriteEnabled(true);
             return new XxlJobEndpoint(properties, governor);
         }
 

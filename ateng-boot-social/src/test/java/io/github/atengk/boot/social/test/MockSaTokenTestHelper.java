@@ -8,7 +8,8 @@ import cn.dev33.satoken.context.model.SaRequest;
 import cn.dev33.satoken.context.model.SaResponse;
 import cn.dev33.satoken.context.model.SaStorage;
 import cn.dev33.satoken.context.model.SaTokenContextModelBox;
-import cn.dev33.satoken.stp.StpUtil;
+import cn.dev33.satoken.stp.StpLogic;
+import io.github.atengk.boot.satoken.util.LoginHelper;
 
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
@@ -20,7 +21,7 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
 /**
- * 离线单测环境 Sa-Token 上下文装配与清理辅助工具
+ * 离线单测环境 Sa-Token 上下文装配与多 loginType 清理辅助工具
  *
  * @author Ateng
  * @since 2026-11-03
@@ -117,10 +118,12 @@ public final class MockSaTokenTestHelper {
         SaManager.setSaTokenContext(testContext);
     }
 
-    public static void tearDown() {
-        try {
-            StpUtil.logout();
-        } catch (Exception ignored) {
+    public static void tearDown(String... loginTypes) {
+        logoutLoginType(LoginHelper.getPrimaryLoginType());
+        if (loginTypes != null) {
+            for (String loginType : loginTypes) {
+                logoutLoginType(loginType);
+            }
         }
         if (originalContext != null) {
             SaManager.setSaTokenContext(originalContext);
@@ -128,5 +131,18 @@ public final class MockSaTokenTestHelper {
         STORAGE_MAP.clear();
         HEADER_MAP.clear();
         COOKIE_MAP.clear();
+    }
+
+    private static void logoutLoginType(String loginType) {
+        if (loginType == null || loginType.isBlank()) {
+            return;
+        }
+        try {
+            StpLogic stpLogic = LoginHelper.getStpLogic(loginType);
+            if (stpLogic != null && stpLogic.isLogin()) {
+                stpLogic.logout();
+            }
+        } catch (Exception ignored) {
+        }
     }
 }

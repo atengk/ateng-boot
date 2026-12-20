@@ -63,9 +63,11 @@ import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
+import java.io.FilterInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.io.SequenceInputStream;
 import java.lang.reflect.Field;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -75,6 +77,8 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Objects;
 import java.util.Set;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipInputStream;
 
 /**
  * 企业级 Word (.docx) 模板渲染统一操作门面
@@ -91,6 +95,7 @@ public class WordTemplate {
     private static final Logger log = LoggerFactory.getLogger(WordTemplate.class);
 
     private static final String CLASSPATH_PREFIX = "classpath:";
+    private static final long ZIP_RATIO_GRACE_BYTES = 102400L;
 
     private final DocumentWordProperties wordProperties;
     private final DocumentProperties documentProperties;
@@ -611,13 +616,16 @@ public class WordTemplate {
         long maxBytes = resolveMaxDocumentSizeBytes();
 
         if (source instanceof InputStream is) {
-            return wrapBoundedInputStream(is, maxBytes);
+            byte[] bytes = readStreamBoundedForZipCheck(is, maxBytes);
+            validateZipPackageIfApplicable(bytes);
+            return new ByteArrayInputStream(bytes);
         }
         if (source instanceof byte[] bytes) {
             if (bytes.length > maxBytes) {
                 throw new WordRenderException(DocumentResultCode.DOCUMENT_SIZE_EXCEEDED,
                         "Word 字节数组大小超出安全上限 (" + maxBytes + " bytes): " + bytes.length);
             }
+            validateZipPackageIfApplicable(bytes);
             return new ByteArrayInputStream(bytes);
         }
         if (source instanceof File file) {
@@ -629,6 +637,7 @@ public class WordTemplate {
                 throw new WordRenderException(DocumentResultCode.DOCUMENT_SIZE_EXCEEDED,
                         "Word 模板物理文件大小超出安全上限 (" + maxBytes + " bytes): " + file.length());
             }
+            validateZipPackageForPath(file.toPath(), file.getAbsolutePath());
             try {
                 return wrapBoundedInputStream(new FileInputStream(file), maxBytes);
             } catch (IOException e) {
@@ -647,6 +656,7 @@ public class WordTemplate {
                     throw new WordRenderException(DocumentResultCode.DOCUMENT_SIZE_EXCEEDED,
                             "Word 模板 Path 文件大小超出安全上限 (" + maxBytes + " bytes): " + size);
                 }
+                validateZipPackageForPath(path, path.toAbsolutePath().toString());
                 return wrapBoundedInputStream(Files.newInputStream(path), maxBytes);
             } catch (WordRenderException e) {
                 throw e;
@@ -660,8 +670,12 @@ public class WordTemplate {
                 throw new WordRenderException(DocumentResultCode.TEMPLATE_NOT_FOUND,
                         "Word 模板 Spring Resource 资源不存在: " + resource.getDescription());
             }
-            try {
-                return wrapBoundedInputStream(resource.getInputStream(), maxBytes);
+            try (InputStream resIs = resource.getInputStream()) {
+                byte[] bytes = readStreamBoundedForZipCheck(resIs, maxBytes);
+                validateZipPackageIfApplicable(bytes);
+                return new ByteArrayInputStream(bytes);
+            } catch (WordRenderException e) {
+                throw e;
             } catch (IOException e) {
                 throw new WordRenderException(DocumentResultCode.TEMPLATE_NOT_FOUND,
                         "无法读取 Word 模板 Spring Resource: " + resource.getDescription(), e);
@@ -677,7 +691,16 @@ public class WordTemplate {
                 String cleanSub = FileUtil.cleanPath(rawPath.substring(CLASSPATH_PREFIX.length()));
                 InputStream is = loadClasspathStream(cleanSub);
                 if (is != null) {
-                    return wrapBoundedInputStream(is, maxBytes);
+                    try (is) {
+                        byte[] bytes = readStreamBoundedForZipCheck(is, maxBytes);
+                        validateZipPackageIfApplicable(bytes);
+                        return new ByteArrayInputStream(bytes);
+                    } catch (WordRenderException e) {
+                        throw e;
+                    } catch (IOException e) {
+                        throw new WordRenderException(DocumentResultCode.TEMPLATE_NOT_FOUND,
+                                "读取类路径 Word 模板失败: " + rawPath, e);
+                    }
                 }
                 throw new WordRenderException(DocumentResultCode.TEMPLATE_NOT_FOUND,
                         "未找到指定的类路径 Word 模板: " + rawPath);
@@ -693,6 +716,7 @@ public class WordTemplate {
                     throw new WordRenderException(DocumentResultCode.DOCUMENT_SIZE_EXCEEDED,
                             "Word 模板物理文件大小超出安全上限 (" + maxBytes + " bytes): " + file.length());
                 }
+                validateZipPackageForPath(file.toPath(), file.getAbsolutePath());
                 try {
                     return wrapBoundedInputStream(new FileInputStream(file), maxBytes);
                 } catch (IOException e) {
@@ -712,7 +736,16 @@ public class WordTemplate {
                     String cleanCombinedSub = FileUtil.cleanPath(combinedSub);
                     InputStream is = loadClasspathStream(cleanCombinedSub);
                     if (is != null) {
-                        return wrapBoundedInputStream(is, maxBytes);
+                        try (is) {
+                            byte[] bytes = readStreamBoundedForZipCheck(is, maxBytes);
+                            validateZipPackageIfApplicable(bytes);
+                            return new ByteArrayInputStream(bytes);
+                        } catch (WordRenderException e) {
+                            throw e;
+                        } catch (IOException e) {
+                            throw new WordRenderException(DocumentResultCode.TEMPLATE_NOT_FOUND,
+                                    "读取类路径 Word 模板失败: " + cleanCombinedSub, e);
+                        }
                     }
                 } else {
                     String cleanBase = FileUtil.cleanPath(normalizedBase);
@@ -723,6 +756,7 @@ public class WordTemplate {
                             throw new WordRenderException(DocumentResultCode.DOCUMENT_SIZE_EXCEEDED,
                                     "Word 模板物理文件大小超出安全上限 (" + maxBytes + " bytes): " + combinedFile.length());
                         }
+                        validateZipPackageForPath(combinedFile.toPath(), combinedFile.getAbsolutePath());
                         try {
                             return wrapBoundedInputStream(new FileInputStream(combinedFile), maxBytes);
                         } catch (IOException e) {
@@ -736,7 +770,16 @@ public class WordTemplate {
             // 4. 兜底直接尝试作为 classpath 相对路径读取
             InputStream fallbackIs = loadClasspathStream(path);
             if (fallbackIs != null) {
-                return wrapBoundedInputStream(fallbackIs, maxBytes);
+                try (fallbackIs) {
+                    byte[] bytes = readStreamBoundedForZipCheck(fallbackIs, maxBytes);
+                    validateZipPackageIfApplicable(bytes);
+                    return new ByteArrayInputStream(bytes);
+                } catch (WordRenderException e) {
+                    throw e;
+                } catch (IOException e) {
+                    throw new WordRenderException(DocumentResultCode.TEMPLATE_NOT_FOUND,
+                            "读取兜底类路径 Word 模板失败: " + path, e);
+                }
             }
 
             throw new WordRenderException(DocumentResultCode.TEMPLATE_NOT_FOUND,
@@ -757,6 +800,161 @@ public class WordTemplate {
     private InputStream wrapBoundedInputStream(InputStream delegate, long maxBytes) {
         return DocumentWebHelper.wrapBoundedInputStream(delegate, maxBytes,
                 msg -> new WordRenderException(DocumentResultCode.DOCUMENT_SIZE_EXCEEDED, msg));
+    }
+
+    private byte[] readStreamBoundedForZipCheck(InputStream is, long maxBytes) {
+        try {
+            return DocumentWebHelper.readBytesBounded(wrapBoundedInputStream(is, maxBytes), maxBytes);
+        } catch (WordRenderException e) {
+            throw e;
+        } catch (DocumentException e) {
+            throw new WordRenderException(e.getResultCode(), e.getMessage(), e);
+        } catch (IOException e) {
+            throw new WordRenderException(DocumentResultCode.DOCUMENT_OPERATION_FAILED,
+                    "读取 Word 输入流失败: " + e.getMessage(), e);
+        }
+    }
+
+    private void validateZipPackageForPath(Path path, String displayPath) {
+        if (!isZipBombGuardEnabled()) {
+            return;
+        }
+        try (InputStream probe = Files.newInputStream(path)) {
+            validateZipPackageIfApplicable(probe);
+        } catch (WordRenderException e) {
+            throw e;
+        } catch (IOException e) {
+            throw new WordRenderException(DocumentResultCode.TEMPLATE_NOT_FOUND,
+                    "无法读取 Word 模板物理文件: " + displayPath, e);
+        }
+    }
+
+    private void validateZipPackageIfApplicable(byte[] bytes) {
+        if (bytes == null || !isZipBombGuardEnabled()) {
+            return;
+        }
+        validateZipPackageIfApplicable(new ByteArrayInputStream(bytes));
+    }
+
+    private boolean isZipBombGuardEnabled() {
+        double minRatio = wordProperties.getMinInflateRatio();
+        long maxEntrySize = resolveMaxEntrySizeBytes();
+        int maxEntryCount = wordProperties.getMaxEntryCount();
+        return minRatio > 0.0d || maxEntrySize > 0L || maxEntryCount > 0;
+    }
+
+    private long resolveMaxEntrySizeBytes() {
+        if (wordProperties.getMaxEntrySize() == null) {
+            return 0L;
+        }
+        return wordProperties.getMaxEntrySize().toBytes();
+    }
+
+    /**
+     * 无状态流式 OOXML ZIP 炸弹前置预检（规避 POI 全局静态 ZipSecureFile 在高并发下的线程竞争与状态污染）
+     */
+    private void validateZipPackageIfApplicable(InputStream rawStream) {
+        if (!isZipBombGuardEnabled()) {
+            return;
+        }
+        double minRatio = wordProperties.getMinInflateRatio();
+        long maxEntrySize = resolveMaxEntrySizeBytes();
+        int maxEntryCount = wordProperties.getMaxEntryCount();
+
+        try {
+            byte[] header = rawStream.readNBytes(4);
+            // 仅针对 PK ZIP 包执行条目预检，保留 OLE2 加密信封及非法头由后续解析器按既有契约精准报错
+            if (header.length < 2 || header[0] != 0x50 || header[1] != 0x4B) {
+                return;
+            }
+            CountingInputStream countingIn = new CountingInputStream(
+                    new SequenceInputStream(new ByteArrayInputStream(header), rawStream));
+            try (ZipInputStream zin = new ZipInputStream(countingIn)) {
+                byte[] buffer = new byte[8192];
+                int entryCount = 0;
+                ZipEntry entry;
+                while ((entry = zin.getNextEntry()) != null) {
+                    entryCount++;
+                    if (maxEntryCount > 0 && entryCount > maxEntryCount) {
+                        throw new WordRenderException(DocumentResultCode.DOCUMENT_SIZE_EXCEEDED,
+                                String.format("Word 压缩包条目数量超出安全上限 (%d): 当前已达 %d", maxEntryCount, entryCount));
+                    }
+                    long entryStartRaw = countingIn.getBytesRead();
+                    long entryUncompressed = 0L;
+                    int read;
+                    while ((read = zin.read(buffer)) != -1) {
+                        entryUncompressed += read;
+                        if (maxEntrySize > 0 && entryUncompressed > maxEntrySize) {
+                            throw new WordRenderException(DocumentResultCode.DOCUMENT_SIZE_EXCEEDED,
+                                    String.format("Word 压缩包条目 [%s] 解压体积超出安全上限 (%d bytes)",
+                                            entry.getName(), maxEntrySize));
+                        }
+                        if (minRatio > 0.0d && entryUncompressed > ZIP_RATIO_GRACE_BYTES) {
+                            long compressedSoFar = resolveApproxCompressedSize(entry, countingIn.getBytesRead() - entryStartRaw);
+                            double ratio = (double) compressedSoFar / entryUncompressed;
+                            if (ratio < minRatio) {
+                                throw new WordRenderException(DocumentResultCode.DOCUMENT_SIZE_EXCEEDED,
+                                        String.format("检测到疑似 Zip 炸弹: 条目 [%s] 解压膨胀比异常 (ratio=%.6f < min=%.4f)",
+                                                entry.getName(), ratio, minRatio));
+                            }
+                        }
+                    }
+                    zin.closeEntry();
+                    if (minRatio > 0.0d && entryUncompressed > ZIP_RATIO_GRACE_BYTES) {
+                        long compressedFinal = resolveApproxCompressedSize(entry, countingIn.getBytesRead() - entryStartRaw);
+                        double ratio = (double) compressedFinal / entryUncompressed;
+                        if (ratio < minRatio) {
+                            throw new WordRenderException(DocumentResultCode.DOCUMENT_SIZE_EXCEEDED,
+                                    String.format("检测到疑似 Zip 炸弹: 条目 [%s] 解压膨胀比异常 (ratio=%.6f < min=%.4f)",
+                                            entry.getName(), ratio, minRatio));
+                        }
+                    }
+                }
+            }
+        } catch (WordRenderException e) {
+            throw e;
+        } catch (IOException ignored) {
+            // 畸形/截断 ZIP 交由下游 POI/poi-tl 解析器按既有 WORD_RENDER_FAILED / DOCUMENT_OPERATION_FAILED 语义抛出
+        }
+    }
+
+    private static long resolveApproxCompressedSize(ZipEntry entry, long streamDelta) {
+        long entryCompressed = entry.getCompressedSize();
+        if (entryCompressed > 0) {
+            return entryCompressed;
+        }
+        return Math.max(512L, streamDelta);
+    }
+
+    private static final class CountingInputStream extends FilterInputStream {
+
+        private long bytesRead;
+
+        private CountingInputStream(InputStream in) {
+            super(in);
+        }
+
+        @Override
+        public int read() throws IOException {
+            int b = super.read();
+            if (b != -1) {
+                bytesRead++;
+            }
+            return b;
+        }
+
+        @Override
+        public int read(byte[] b, int off, int len) throws IOException {
+            int n = super.read(b, off, len);
+            if (n > 0) {
+                bytesRead += n;
+            }
+            return n;
+        }
+
+        private long getBytesRead() {
+            return bytesRead;
+        }
     }
 
     /**
@@ -1697,7 +1895,9 @@ public class WordTemplate {
                     throw new WordRenderException(DocumentResultCode.PASSWORD_ERROR, "Word 文档打开密码错误");
                 }
                 try (InputStream decIs = decryptor.getDataStream(fs)) {
-                    return DocumentWebHelper.readBytesBounded(decIs, resolveMaxDocumentSizeBytes());
+                    byte[] plainBytes = DocumentWebHelper.readBytesBounded(decIs, resolveMaxDocumentSizeBytes());
+                    validateZipPackageIfApplicable(plainBytes);
+                    return plainBytes;
                 }
             }
         } catch (WordRenderException e) {

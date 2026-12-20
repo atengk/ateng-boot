@@ -314,4 +314,109 @@ class OperationGovernanceCustomizerTest {
                 .extracting(Parameter::getDescription)
                 .isEqualTo("手写商户签名");
     }
+
+    @Test
+    @DisplayName("基于 Environment 注入自定义 @ApiSign 请求头并展示 @RateLimiter(HEADER) 目标请求头名称")
+    @SuppressWarnings("unchecked")
+    void shouldUseCustomSignHeadersFromEnvironmentAndRenderHeaderNameForRateLimiter() throws Exception {
+        net.bytebuddy.ByteBuddy byteBuddy = new net.bytebuddy.ByteBuddy();
+        ClassLoader parentCl = Thread.currentThread().getContextClassLoader();
+
+        AnnotationDescription runtimeRetention = AnnotationDescription.Builder.ofType(java.lang.annotation.Retention.class)
+                .define("value", java.lang.annotation.RetentionPolicy.RUNTIME)
+                .build();
+        AnnotationDescription methodAndTypeTarget = AnnotationDescription.Builder.ofType(java.lang.annotation.Target.class)
+                .defineEnumerationArray("value", java.lang.annotation.ElementType.class,
+                        java.lang.annotation.ElementType.METHOD, java.lang.annotation.ElementType.TYPE)
+                .build();
+
+        Class<? extends Annotation> rateLimiterAnn = (Class<? extends Annotation>) byteBuddy
+                .makeAnnotation()
+                .name("io.github.atengk.boot.web.ratelimit.annotation.RateLimiter")
+                .annotateType(runtimeRetention, methodAndTypeTarget)
+                .defineMethod("count", long.class, Visibility.PUBLIC).defaultValue(15L, long.class)
+                .defineMethod("time", long.class, Visibility.PUBLIC).defaultValue(30L, long.class)
+                .defineMethod("timeUnit", TimeUnit.class, Visibility.PUBLIC).defaultValue(TimeUnit.SECONDS, TimeUnit.class)
+                .defineMethod("limitType", String.class, Visibility.PUBLIC).defaultValue("HEADER", String.class)
+                .defineMethod("headerName", String.class, Visibility.PUBLIC).defaultValue("", String.class)
+                .make()
+                .load(parentCl, net.bytebuddy.dynamic.loading.ClassLoadingStrategy.Default.CHILD_FIRST)
+                .getLoaded();
+
+        ClassLoader dynamicCl = rateLimiterAnn.getClassLoader();
+        Class<? extends Annotation> apiSignAnn = (Class<? extends Annotation>) byteBuddy
+                .makeAnnotation()
+                .name("io.github.atengk.boot.web.sign.annotation.ApiSign")
+                .annotateType(runtimeRetention, methodAndTypeTarget)
+                .defineMethod("verifyRequest", boolean.class, Visibility.PUBLIC).defaultValue(true, boolean.class)
+                .defineMethod("signResponse", boolean.class, Visibility.PUBLIC).defaultValue(false, boolean.class)
+                .defineMethod("expireSeconds", long.class, Visibility.PUBLIC).defaultValue(120L, long.class)
+                .defineMethod("algorithm", String.class, Visibility.PUBLIC).defaultValue("HMAC_SHA256", String.class)
+                .defineMethod("scopes", String[].class, Visibility.PUBLIC).defaultValue(new String[0], String[].class)
+                .defineMethod("scopeMode", String.class, Visibility.PUBLIC).defaultValue("ALL", String.class)
+                .make()
+                .load(dynamicCl, net.bytebuddy.dynamic.loading.ClassLoadingStrategy.Default.INJECTION)
+                .getLoaded();
+
+        Class<?> controllerType = byteBuddy
+                .subclass(Object.class)
+                .name("io.github.atengk.boot.openapi.customizer.DynamicHeaderGovController")
+                .defineMethod("openOrder", void.class, Visibility.PUBLIC)
+                .intercept(net.bytebuddy.implementation.StubMethod.INSTANCE)
+                .annotateMethod(
+                        AnnotationDescription.Builder.ofType(rateLimiterAnn)
+                                .define("count", 15L)
+                                .define("time", 30L)
+                                .define("timeUnit", TimeUnit.SECONDS)
+                                .define("limitType", "HEADER")
+                                .define("headerName", "X-Partner-Key")
+                                .build(),
+                        AnnotationDescription.Builder.ofType(apiSignAnn)
+                                .define("verifyRequest", true)
+                                .define("signResponse", false)
+                                .define("expireSeconds", 120L)
+                                .define("algorithm", "HMAC_SHA256")
+                                .defineArray("scopes", "order:read", "order:write")
+                                .define("scopeMode", "ANY")
+                                .build()
+                )
+                .make()
+                .load(dynamicCl, net.bytebuddy.dynamic.loading.ClassLoadingStrategy.Default.INJECTION)
+                .getLoaded();
+
+        Object controller = controllerType.getDeclaredConstructor().newInstance();
+        HandlerMethod handlerMethod = new HandlerMethod(controller, controllerType.getMethod("openOrder"));
+
+        org.springframework.mock.env.MockEnvironment env = new org.springframework.mock.env.MockEnvironment()
+                .withProperty("ateng.boot.web.sign.appIdHeader", "X-Open-App")
+                .withProperty("ateng.boot.web.sign.header-timestamp", "X-Open-Ts")
+                .withProperty("ateng.boot.web.sign.nonceHeader", "X-Open-Nonce")
+                .withProperty("ateng.boot.web.sign.header-signature", "X-Open-Sig")
+                .withProperty("ateng.boot.web.sign.allowDefaultFallback", "false");
+
+        Operation operation = new Operation().description("开放平台查单");
+
+        ClassLoader originalCl = Thread.currentThread().getContextClassLoader();
+        try {
+            Thread.currentThread().setContextClassLoader(dynamicCl);
+            OperationGovernanceCustomizer customizer = new OperationGovernanceCustomizer(new OpenApiProperties(), env);
+            customizer.customize(operation, handlerMethod);
+        } finally {
+            Thread.currentThread().setContextClassLoader(originalCl);
+        }
+
+        assertThat(operation.getDescription())
+                .contains("HEADER")
+                .contains("X-Partner-Key")
+                .contains("Scope(ANY)=`[order:read, order:write]`");
+
+        assertThat(operation.getParameters())
+                .extracting(Parameter::getName)
+                .containsExactlyInAnyOrder("X-Open-App", "X-Open-Ts", "X-Open-Nonce", "X-Open-Sig");
+        assertThat(operation.getParameters())
+                .filteredOn(p -> "X-Open-App".equals(p.getName()))
+                .singleElement()
+                .extracting(Parameter::getRequired)
+                .isEqualTo(Boolean.TRUE);
+    }
 }

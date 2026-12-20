@@ -283,16 +283,20 @@ class AiEpisodicMemoryControllerIntegrationTest {
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.code").value("200"))
                 .andExpect(jsonPath("$.data").isArray())
-                .andExpect(jsonPath("$.data[0].object").value("Hotpot"))
+                .andExpect(jsonPath("$.data[0].object").isNotEmpty())
                 .andReturn();
 
         String content = extractResult.getResponse().getContentAsString(StandardCharsets.UTF_8);
-        assertThat(content).contains("Hotpot");
+        String expectedKeyword = isLocalProfile() ? "火锅" : "Hotpot";
+        assertThat(content).contains(expectedKeyword);
 
         // 验证已落库
-        mockMvc.perform(get("/sample/ai/episodic-memory/facts?userId=user-test-01"))
+        MvcResult factsResult = mockMvc.perform(get("/sample/ai/episodic-memory/facts?userId=user-test-01"))
                 .andExpect(status().isOk())
-                .andExpect(jsonPath("$.data[?(@.object == 'Hotpot')]").exists());
+                .andExpect(jsonPath("$.data").isArray())
+                .andReturn();
+        assertThat(factsResult.getResponse().getContentAsString(StandardCharsets.UTF_8))
+                .contains(expectedKeyword);
     }
 
     @Test

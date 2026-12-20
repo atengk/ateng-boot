@@ -382,4 +382,44 @@ class CoreSecurityControllerTest {
                 .andExpect(jsonPath("$.code", is(400)))
                 .andExpect(jsonPath("$.success", is(false)));
     }
+
+    @Test
+    @DisplayName("POST /sample/core/security/base32 - RFC 4648 Base32 编解码与容错校验")
+    void testVerifyBase32Codec_Success() throws Exception {
+        String jsonBody = """
+                {
+                  "secretText": "12345678901234567890",
+                  "formattedBase32": "gezd-gnbv gy3t-qojq gezd-gnbv gy3t-qojq"
+                }
+                """;
+
+        mockMvc.perform(post("/sample/core/security/base32")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(jsonBody))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code", is(200)))
+                .andExpect(jsonPath("$.success", is(true)))
+                .andExpect(jsonPath("$.data.standardEncoded", is("GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ")))
+                .andExpect(jsonPath("$.data.unpaddedEncoded", is("GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ")))
+                .andExpect(jsonPath("$.data.decodedText", is("12345678901234567890")))
+                .andExpect(jsonPath("$.data.formattedDecodedText", is("12345678901234567890")))
+                .andExpect(jsonPath("$.data.invalidCharBlocked", is(true)));
+    }
+
+    @Test
+    @DisplayName("POST /sample/core/security/base32 - 空原始密钥触发 JSR-303 校验拦截")
+    void testVerifyBase32Codec_ValidationFail() throws Exception {
+        String invalidJson = """
+                {
+                  "secretText": ""
+                }
+                """;
+
+        mockMvc.perform(post("/sample/core/security/base32")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(invalidJson))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code", is(400)))
+                .andExpect(jsonPath("$.success", is(false)));
+    }
 }

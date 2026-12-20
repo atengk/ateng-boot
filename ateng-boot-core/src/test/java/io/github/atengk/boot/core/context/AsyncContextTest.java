@@ -5,7 +5,11 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.slf4j.MDC;
+import org.springframework.context.i18n.LocaleContextHolder;
+import org.springframework.context.i18n.SimpleTimeZoneAwareLocaleContext;
 
+import java.util.Locale;
+import java.util.TimeZone;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -29,6 +33,7 @@ class AsyncContextTest {
         UserContextHolder.setUserProvider(null);
         TenantContextHolder.clear();
         TenantContextHolder.setTenantProvider(null);
+        LocaleContextHolder.resetLocaleContext();
         executor = Executors.newSingleThreadExecutor();
     }
 
@@ -39,6 +44,7 @@ class AsyncContextTest {
         UserContextHolder.setUserProvider(null);
         TenantContextHolder.clear();
         TenantContextHolder.setTenantProvider(null);
+        LocaleContextHolder.resetLocaleContext();
         executor.shutdownNow();
     }
 
@@ -316,5 +322,51 @@ class AsyncContextTest {
         assertEquals("trace-worker-old", MDC.get("traceId"));
         assertEquals("user-worker-old", UserContextHolder.get());
         assertEquals("tenant-worker-old", TenantContextHolder.getTenantId());
+    }
+
+    @Test
+    @DisplayName("自动发现 LocaleAsyncContextSnapshotProvider 并在异步任务透传与精准还原 LocaleContext")
+    void shouldPropagateAndRestoreLocaleContextAcrossAsyncTasks() throws Exception {
+        TimeZone parentTimeZone = TimeZone.getTimeZone("Asia/Tokyo");
+        LocaleContextHolder.setLocaleContext(new SimpleTimeZoneAwareLocaleContext(Locale.JAPAN, parentTimeZone));
+
+        AtomicReference<Locale> runnableLocale = new AtomicReference<>();
+        AtomicReference<TimeZone> runnableTimeZone = new AtomicReference<>();
+        Runnable runnableTask = AsyncContext.wrap(() -> {
+            runnableLocale.set(LocaleContextHolder.getLocale());
+            runnableTimeZone.set(LocaleContextHolder.getTimeZone());
+        });
+
+        // 父线程立即切换为另一语种，验证快照独立捕获
+        LocaleContextHolder.setLocale(Locale.US);
+
+        executor.submit(runnableTask).get(2, TimeUnit.SECONDS);
+        assertEquals(Locale.JAPAN, runnableLocale.get());
+        assertEquals(parentTimeZone, runnableTimeZone.get());
+
+        // 校验工作线程执行后语种上下文被清理无残留
+        assertNull(executor.submit(LocaleContextHolder::getLocaleContext).get(2, TimeUnit.SECONDS));
+
+        // 模拟工作线程原本已存在独立 LocaleContext，异步任务执行及抛异常后均应精确还原为工作线程原有现场
+        executor.submit(() -> LocaleContextHolder.setLocale(Locale.GERMANY)).get(2, TimeUnit.SECONDS);
+
+        LocaleContextHolder.setLocale(Locale.FRANCE);
+        Callable<Locale> callableTask = AsyncContext.wrap((Callable<Locale>) LocaleContextHolder::getLocale);
+        assertEquals(Locale.FRANCE, executor.submit(callableTask).get(2, TimeUnit.SECONDS));
+        assertEquals(Locale.GERMANY,
+                executor.submit(() -> LocaleContextHolder.getLocaleContext().getLocale()).get(2, TimeUnit.SECONDS));
+
+        CompletableFuture<Locale> supplierFuture = CompletableFuture.supplyAsync(
+                AsyncContext.wrapSupplier(() -> {
+                    if (Boolean.TRUE.equals(Boolean.FALSE)) {
+                        return null;
+                    }
+                    throw new IllegalStateException("模拟异步任务异常");
+                }),
+                executor
+        );
+        assertThrows(ExecutionException.class, () -> supplierFuture.get(2, TimeUnit.SECONDS));
+        assertEquals(Locale.GERMANY,
+                executor.submit(() -> LocaleContextHolder.getLocaleContext().getLocale()).get(2, TimeUnit.SECONDS));
     }
 }

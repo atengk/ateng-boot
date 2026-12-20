@@ -279,4 +279,72 @@ class PromptRegistryTest {
                 && sm.text().contains("[用户画像]: 偏好架构设计方案")
                 && sm.text().contains("极速响应技术架构师（V2热更新）"));
     }
+
+    @Test
+    @DisplayName("多作用域隔离与全局回退、单参全局纯语义及跨节点 Redis 广播同步防回环")
+    void shouldSupportMultiScopeFallbackAndClusterInvalidationSync() {
+        PromptRegistry registry = new PromptRegistry();
+        registry.register(PromptDefinition.of("welcome", "1.0", "prod", "【全局基线】欢迎 {{name}}"));
+        registry.register(PromptDefinition.ofScoped("tenant-vip", "welcome", "1.0", "prod", "【VIP专享】尊贵的 {{name}} 您好"));
+
+        // 1. 作用域优先 + 缺失作用域自动回退全局
+        assertThat(registry.getScoped("tenant-vip", "welcome").getContent()).contains("VIP专享");
+        assertThat(registry.getScoped("tenant-vip", "welcome").getScope()).isEqualTo("tenant-vip");
+        assertThat(registry.getScoped("tenant-other", "welcome").getContent()).contains("全局基线");
+        assertThat(registry.renderScoped("tenant-vip", "welcome", null, Map.of("name", "Ateng")))
+                .isEqualTo("【VIP专享】尊贵的 Ateng 您好");
+
+        // 2. 单参 find(code)/get(code) 严守纯全局语义，不受 TenantContextHolder 隐式影响；findForCurrentTenant 显式生效
+        TenantContextHolder.setTenantId("tenant-vip");
+        assertThat(registry.get("welcome").getContent()).contains("全局基线");
+        assertThat(registry.getForCurrentTenant("welcome").getContent()).contains("VIP专享");
+        assertThat(registry.renderStrictForCurrentTenant("welcome", Map.of("name", "Ateng")))
+                .isEqualTo("【VIP专享】尊贵的 Ateng 您好");
+
+        // 3. PromptInvalidationListener 与跨节点 RedisPub/Sub 同步（含 nodeId 防回环）
+        List<PromptRefreshedEvent> node1Events = new ArrayList<>();
+        registry.addInvalidationListener(node1Events::add);
+
+        org.springframework.data.redis.core.StringRedisTemplate mockRedis = mock(org.springframework.data.redis.core.StringRedisTemplate.class);
+        RedisPromptInvalidationBroadcaster broadcaster1 = new RedisPromptInvalidationBroadcaster(
+                mockRedis, registry, "ateng:ai:prompt:invalidate");
+        registry.setBroadcaster(broadcaster1);
+
+        registry.invalidate("tenant-vip", "welcome");
+        // tenant-vip 被失效后回退全局基线
+        assertThat(registry.getScoped("tenant-vip", "welcome").getContent()).contains("全局基线");
+        assertThat(node1Events).hasSize(1);
+        assertThat(node1Events.get(0).getAction()).isEqualTo(PromptRefreshedEvent.Action.INVALIDATE);
+        assertThat(node1Events.get(0).isFromCluster()).isFalse();
+
+        ArgumentCaptor<String> payloadCaptor = ArgumentCaptor.forClass(String.class);
+        verify(mockRedis).convertAndSend(eq("ateng:ai:prompt:invalidate"), payloadCaptor.capture());
+        String sentJson = payloadCaptor.getValue();
+
+        // 本节点收到自己的广播必须忽略防回环
+        broadcaster1.onMessage(new org.springframework.data.redis.connection.DefaultMessage(
+                "ateng:ai:prompt:invalidate".getBytes(StandardCharsets.UTF_8),
+                sentJson.getBytes(StandardCharsets.UTF_8)), null);
+        assertThat(node1Events).hasSize(1);
+
+        // 模拟远端节点 2 收到广播并自动从 PromptProvider 重载刷新
+        AtomicReference<String> remoteText = new AtomicReference<>("【远端同步新版】VIP {{name}}");
+        PromptRegistry node2Registry = new PromptRegistry(new AtengAiPromptProperties(), List.of(() -> List.of(
+                PromptDefinition.of("welcome", "1.0", "prod", "【全局基线】欢迎 {{name}}"),
+                PromptDefinition.ofScoped("tenant-vip", "welcome", "2.0", "prod", remoteText.get())
+        )), true);
+        List<PromptRefreshedEvent> node2Events = new ArrayList<>();
+        node2Registry.addInvalidationListener(node2Events::add);
+        RedisPromptInvalidationBroadcaster broadcaster2 = new RedisPromptInvalidationBroadcaster(
+                mockRedis, node2Registry, "ateng:ai:prompt:invalidate");
+
+        remoteText.set("【远端二次热更新】VIP {{name}}");
+        broadcaster2.onMessage(new org.springframework.data.redis.connection.DefaultMessage(
+                "ateng:ai:prompt:invalidate".getBytes(StandardCharsets.UTF_8),
+                sentJson.getBytes(StandardCharsets.UTF_8)), null);
+
+        assertThat(node2Events).hasSize(1);
+        assertThat(node2Events.get(0).isFromCluster()).isTrue();
+        assertThat(node2Registry.getScoped("tenant-vip", "welcome").getContent()).contains("远端二次热更新");
+    }
 }

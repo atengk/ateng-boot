@@ -4,7 +4,9 @@ import io.github.atengk.boot.core.model.Result;
 import io.github.atengk.boot.job.local.model.JobResult;
 import io.github.atengk.boot.job.local.template.LocalJobTemplate;
 import io.github.atengk.boot.sample.job.local.dto.ArchivingJobParam;
+import io.github.atengk.boot.sample.job.local.dto.ManualBackfillRequest;
 import io.github.atengk.boot.sample.job.local.vo.JobResultVO;
+import io.github.atengk.boot.sample.job.local.vo.JobTriggerAcceptedVO;
 import jakarta.validation.Valid;
 import jakarta.validation.constraints.NotBlank;
 import lombok.RequiredArgsConstructor;
@@ -17,6 +19,7 @@ import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 
+import java.util.LinkedHashMap;
 import java.util.Map;
 
 /**
@@ -120,6 +123,47 @@ public class LocalJobScheduleController {
         log.info("[LocalJobScheduleController] 触发全局 LocalJobTimeoutFallbackHandler SPI 超时降级演示");
         JobResult result = localJobTemplate.trigger("orderTimeoutCancelJob",
                 Map.of("simulateTimeout", true, "enableGlobalFallback", true));
+        return Result.success(JobResultVO.from(result));
+    }
+
+    /**
+     * 异步立即触发指定受管定时任务（投递至受管 Worker 执行池并立刻返回受理回执）
+     *
+     * @param jobName 任务唯一标识名称
+     * @return 异步触发回执视图对象
+     */
+    @PostMapping("/trigger-async/{jobName}")
+    public Result<JobTriggerAcceptedVO> triggerJobAsync(
+            @PathVariable @NotBlank(message = "任务标识不能为空") String jobName) {
+        if (!localJobTemplate.exists(jobName)) {
+            return Result.failure("任务 [" + jobName + "] 不存在");
+        }
+        log.info("[LocalJobScheduleController] 异步触发任务: jobName={}", jobName);
+        localJobTemplate.triggerAsync(jobName);
+        return Result.success(JobTriggerAcceptedVO.builder()
+                .accepted(true)
+                .jobName(jobName)
+                .status("ACCEPTED")
+                .message("任务已异步提交至受管 Worker 执行池")
+                .build());
+    }
+
+    /**
+     * 触发纯手动历史订单补单重跑任务（演示 manual=true 与 YAML 默认参数浅合并）
+     *
+     * @param request 补单重跑请求参数
+     * @return 任务执行结果视图对象
+     */
+    @PostMapping("/trigger/manual-backfill")
+    public Result<JobResultVO> triggerManualBackfill(@Valid @RequestBody ManualBackfillRequest request) {
+        log.info("[LocalJobScheduleController] 触发手动补单重跑任务: bizDate={}, batchSize={}",
+                request.getBizDate(), request.getBatchSize());
+        Map<String, Object> runtimeParams = new LinkedHashMap<>();
+        runtimeParams.put("bizDate", request.getBizDate());
+        if (request.getBatchSize() != null) {
+            runtimeParams.put("batchSize", request.getBatchSize());
+        }
+        JobResult result = localJobTemplate.trigger("manualOrderBackfillJob", runtimeParams);
         return Result.success(JobResultVO.from(result));
     }
 }

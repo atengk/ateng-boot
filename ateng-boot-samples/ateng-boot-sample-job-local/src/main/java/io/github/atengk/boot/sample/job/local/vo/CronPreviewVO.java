@@ -32,6 +32,11 @@ public class CronPreviewVO implements Serializable {
     private boolean valid;
 
     /**
+     * 预演采用的时区标识
+     */
+    private String zone;
+
+    /**
      * 未来预期触发的时钟点列表
      */
     private List<Instant> nextExecutionTimes;

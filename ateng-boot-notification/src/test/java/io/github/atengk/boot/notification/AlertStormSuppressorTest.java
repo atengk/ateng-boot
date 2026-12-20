@@ -60,12 +60,12 @@ class AlertStormSuppressorTest {
         alertProperties.setDefaultChannel("ops-alert");
 
         sentMessages = new CopyOnWriteArrayList<>();
-        when(mockTemplate.send(any(), any(NotificationMessage.class))).thenAnswer(invocation -> {
+        when(mockTemplate.send(nullable(String.class), any(NotificationMessage.class))).thenAnswer(invocation -> {
             NotificationMessage msg = invocation.getArgument(1);
             sentMessages.add(msg);
             return NotificationSendResult.success("msg-1", "ops-alert", Platform.DINGTALK, Duration.ofMillis(5), "ok");
         });
-        when(mockTemplate.sendAsync(any(), any(NotificationMessage.class))).thenAnswer(invocation -> {
+        when(mockTemplate.sendAsync(nullable(String.class), any(NotificationMessage.class))).thenAnswer(invocation -> {
             NotificationMessage msg = invocation.getArgument(1);
             sentMessages.add(msg);
             return CompletableFuture.completedFuture(
@@ -170,7 +170,7 @@ class AlertStormSuppressorTest {
     @Test
     @DisplayName("验证窗口期满后触发阶段三：补发橙色汇总聚合卡片")
     void testWindowExpirationDispatchesAggregationSummary() throws InterruptedException {
-        AlertContext alert = buildTestAlert("fp-003", "OrderService#pay");
+        AlertContext alert = buildTestAlert("fp-003", "OrderService#pay", Duration.ofMillis(200));
 
         // 1 次首发 + 5 次窗口期抑制
         suppressor.processAlert(alert);
@@ -180,8 +180,9 @@ class AlertStormSuppressorTest {
 
         assertEquals(1, sentMessages.size());
 
-        // 等待 100ms 窗口到期执行
-        TimeUnit.MILLISECONDS.sleep(180);
+        // 轮询等待 200ms 窗口到期完成清理与阶段三汇总发送（抗 CI 并发负载抖动）
+        assertTrue(awaitCondition(() -> sentMessages.size() >= 2 && suppressor.getActiveWindowsCount() == 0, 3000),
+                "窗口到期后应在超时上限内触发汇总通报并清理活跃窗口");
 
         // 验证已补发汇总通报卡片
         assertEquals(2, sentMessages.size());
@@ -204,13 +205,15 @@ class AlertStormSuppressorTest {
     @Test
     @DisplayName("验证窗口期内无重复异常时（count=0），到期后不发送冗余汇总")
     void testWindowExpirationWithoutDuplicatesDoesNotDispatchSummary() throws InterruptedException {
-        AlertContext alert = buildTestAlert("fp-004", "OrderService#pay");
+        AlertContext alert = buildTestAlert("fp-004", "OrderService#pay", Duration.ofMillis(150));
 
         // 仅首发 1 次，无重复
         suppressor.processAlert(alert);
         assertEquals(1, sentMessages.size());
 
-        TimeUnit.MILLISECONDS.sleep(180);
+        assertTrue(awaitCondition(() -> suppressor.getActiveWindowsCount() == 0, 3000),
+                "单次触发窗口到期后应自动关闭移除");
+        TimeUnit.MILLISECONDS.sleep(50);
 
         // 到期后不应有第 2 条汇总消息
         assertEquals(1, sentMessages.size());
@@ -246,7 +249,8 @@ class AlertStormSuppressorTest {
     void testHighConcurrencyAntiStorm500Requests() throws InterruptedException {
         int totalRequests = 500;
         String fingerprint = "fp-storm-500";
-        AlertContext alert = buildTestAlert(fingerprint, "StormService#process");
+        // 采用 3s 窗口确保即使在重负载并行 CI 环境下，500 次并发请求也能完整落入同一窗口
+        AlertContext alert = buildTestAlert(fingerprint, "StormService#process", Duration.ofSeconds(3));
 
         ExecutorService executor = Executors.newFixedThreadPool(20);
         CountDownLatch startGate = new CountDownLatch(1);
@@ -255,41 +259,56 @@ class AlertStormSuppressorTest {
         AtomicInteger initialSentCount = new AtomicInteger();
         AtomicInteger suppressedCount = new AtomicInteger();
 
-        for (int i = 0; i < totalRequests; i++) {
-            executor.submit(() -> {
-                try {
-                    startGate.await();
-                    boolean sent = suppressor.processAlert(alert);
-                    if (sent) {
-                        initialSentCount.incrementAndGet();
-                    } else {
-                        suppressedCount.incrementAndGet();
+        try {
+            for (int i = 0; i < totalRequests; i++) {
+                executor.submit(() -> {
+                    try {
+                        startGate.await();
+                        boolean sent = suppressor.processAlert(alert);
+                        if (sent) {
+                            initialSentCount.incrementAndGet();
+                        } else {
+                            suppressedCount.incrementAndGet();
+                        }
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                    } finally {
+                        endGate.countDown();
                     }
-                } catch (InterruptedException e) {
-                    Thread.currentThread().interrupt();
-                } finally {
-                    endGate.countDown();
-                }
-            });
-        }
+                });
+            }
 
-        // 瞬间并发倾泻 500 个请求
-        startGate.countDown();
-        assertTrue(endGate.await(5, TimeUnit.SECONDS));
-        executor.shutdown();
+            // 瞬间并发倾泻 500 个请求
+            startGate.countDown();
+            assertTrue(endGate.await(5, TimeUnit.SECONDS));
+        } finally {
+            executor.shutdownNow();
+        }
 
         // 阶段一与阶段二强断言：500 个瞬时并发下，首发紧急告警严格只有 1 次，被抑制静默拦截严格为 499 次！
         assertEquals(1, initialSentCount.get());
         assertEquals(totalRequests - 1, suppressedCount.get());
         assertEquals(1, sentMessages.size());
 
-        // 等待 180ms 窗口到期触发阶段三汇总通报
-        TimeUnit.MILLISECONDS.sleep(180);
+        // 轮询等待窗口到期触发阶段三汇总通报
+        assertTrue(awaitCondition(() -> sentMessages.size() >= 2 && suppressor.getActiveWindowsCount() == 0, 6000),
+                "高并发抗洪窗口到期后应在超时上限内触发唯一一次汇总通报");
 
         // 强断言：消息总量严格为 2（首发 1 次 + 汇总 1 次）
         assertEquals(2, sentMessages.size());
         CardMessage summaryCard = (CardMessage) sentMessages.get(1);
         assertThat(summaryCard.getContent()).contains("累计重复触发了 **499** 次");
+    }
+
+    private boolean awaitCondition(java.util.function.BooleanSupplier condition, long timeoutMs) throws InterruptedException {
+        long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs);
+        while (System.nanoTime() < deadline) {
+            if (condition.getAsBoolean()) {
+                return true;
+            }
+            TimeUnit.MILLISECONDS.sleep(20);
+        }
+        return condition.getAsBoolean();
     }
 
     @Test
@@ -320,7 +339,7 @@ class AlertStormSuppressorTest {
         ctxProps.setDefaultChannel("ops-alert");
 
         NotificationTemplate templateMock = mock(NotificationTemplate.class);
-        when(templateMock.send(any(), any(NotificationMessage.class)))
+        when(templateMock.send(nullable(String.class), any(NotificationMessage.class)))
                 .thenReturn(NotificationSendResult.success("m1", "ops-alert", Platform.DINGTALK, Duration.ofMillis(1), "ok"));
 
         CountDownLatch summaryLatch = new CountDownLatch(1);
@@ -330,7 +349,7 @@ class AlertStormSuppressorTest {
         AtomicReference<String> capturedTenantId = new AtomicReference<>();
         AtomicBoolean capturedIgnoreTenant = new AtomicBoolean(false);
 
-        when(templateMock.sendAsync(any(), any(NotificationMessage.class))).thenAnswer(inv -> {
+        when(templateMock.sendAsync(nullable(String.class), any(NotificationMessage.class))).thenAnswer(inv -> {
             capturedThreadName.set(Thread.currentThread().getName());
             capturedTraceId.set(MDC.get("traceId"));
             capturedUserId.set(UserContextHolder.get());
@@ -394,7 +413,7 @@ class AlertStormSuppressorTest {
         alertProperties.setDetailUrl("https://trace.example.com/global/${traceId}");
 
         CountDownLatch summaryLatch = new CountDownLatch(1);
-        when(mockTemplate.sendAsync(any(), any(NotificationMessage.class))).thenAnswer(invocation -> {
+        when(mockTemplate.sendAsync(nullable(String.class), any(NotificationMessage.class))).thenAnswer(invocation -> {
             NotificationMessage msg = invocation.getArgument(1);
             sentMessages.add(msg);
             summaryLatch.countDown();

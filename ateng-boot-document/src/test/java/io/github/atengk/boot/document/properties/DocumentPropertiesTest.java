@@ -35,15 +35,20 @@ class DocumentPropertiesTest {
         assertThat(properties.getWord().getTemplateBaseDir()).isEqualTo("classpath:/templates/word/");
         assertThat(properties.getWord().isSpringElEnabled()).isFalse();
         assertThat(properties.getWord().isSpringElStrict()).isFalse();
+        assertThat(properties.getWord().getMinInflateRatio()).isEqualTo(0.01d);
+        assertThat(properties.getWord().getMaxEntrySize()).isEqualTo(DataSize.ofMegabytes(50));
+        assertThat(properties.getWord().getMaxEntryCount()).isEqualTo(10000);
 
         // PDF 属性
         assertThat(properties.getPdf()).isNotNull();
         assertThat(properties.getPdf().getFontPath()).isEmpty();
+        assertThat(properties.getPdf().isFontSubsetEnabled()).isTrue();
         assertThat(properties.getPdf().getPreferredFontNames())
                 .containsExactly("SimSun", "Microsoft YaHei", "Source Han Sans CN", "WenQuanYi Micro Hei", "PingFang SC");
         assertThat(properties.getPdf().getDefaultRenderDpi()).isEqualTo(150.0f);
         assertThat(properties.getPdf().getMaxRenderDpi()).isEqualTo(600.0f);
         assertThat(properties.getPdf().getDefaultMaxRenderPages()).isEqualTo(50);
+        assertThat(properties.getPdf().getMaxOperationPages()).isEqualTo(500);
         assertThat(properties.getPdf().getRedactionDpi()).isEqualTo(200.0f);
 
         // Converter 属性
@@ -79,10 +84,20 @@ class DocumentPropertiesTest {
         assertThat(properties.resolveEffectiveTempDir()).isEqualTo("/data/custom/tmp");
 
         properties.getWord().setTemplateBaseDir("file:/opt/templates/");
+        properties.getWord().setMinInflateRatio(0.02d);
+        properties.getWord().setMaxEntrySize(DataSize.ofMegabytes(20));
+        properties.getWord().setMaxEntryCount(500);
         assertThat(properties.getWord().getTemplateBaseDir()).isEqualTo("file:/opt/templates/");
+        assertThat(properties.getWord().getMinInflateRatio()).isEqualTo(0.02d);
+        assertThat(properties.getWord().getMaxEntrySize()).isEqualTo(DataSize.ofMegabytes(20));
+        assertThat(properties.getWord().getMaxEntryCount()).isEqualTo(500);
 
         properties.getPdf().setFontPath("/fonts/custom.ttf");
+        properties.getPdf().setFontSubsetEnabled(false);
+        properties.getPdf().setMaxOperationPages(200);
         assertThat(properties.getPdf().getFontPath()).isEqualTo("/fonts/custom.ttf");
+        assertThat(properties.getPdf().isFontSubsetEnabled()).isFalse();
+        assertThat(properties.getPdf().getMaxOperationPages()).isEqualTo(200);
 
         properties.getWatermark().setLayer(WatermarkLayer.UNDERLAY);
         properties.getWatermark().setColor("#000000");

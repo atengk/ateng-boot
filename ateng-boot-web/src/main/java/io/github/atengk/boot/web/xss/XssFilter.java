@@ -8,10 +8,14 @@ import jakarta.servlet.ServletException;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 import org.springframework.core.Ordered;
+import org.springframework.util.StringUtils;
 import org.springframework.web.filter.OncePerRequestFilter;
 
 import java.io.IOException;
-import java.util.List;
+import java.util.Collection;
+import java.util.Collections;
+import java.util.Set;
+import java.util.TreeSet;
 
 /**
  * XSS 跨站脚本安全清洗过滤器
@@ -34,10 +38,35 @@ public class XssFilter extends OncePerRequestFilter implements Ordered {
 
     private final WebProperties.XssProperties properties;
     private final XssCleaner cleaner;
+    private final Set<String> extraExcludeHeaders;
 
     public XssFilter(WebProperties.XssProperties properties, XssCleaner cleaner) {
+        this(properties, cleaner, Collections.emptyList());
+    }
+
+    /**
+     * 构造 XSS 清洗过滤器并附加框架自动推导的额外豁免请求头（如启用签名校验的动态签名请求头），不修改原 {@link WebProperties.XssProperties}
+     *
+     * @param properties          XSS 配置属性
+     * @param cleaner             XSS 清洗器
+     * @param extraExcludeHeaders 额外需要跳过清洗的请求头名称集合
+     */
+    public XssFilter(WebProperties.XssProperties properties,
+                     XssCleaner cleaner,
+                     Collection<String> extraExcludeHeaders) {
         this.properties = properties != null ? properties : new WebProperties.XssProperties();
         this.cleaner = cleaner != null ? cleaner : new XssCleaner(this.properties.getMode());
+        if (extraExcludeHeaders == null || extraExcludeHeaders.isEmpty()) {
+            this.extraExcludeHeaders = Collections.emptySet();
+        } else {
+            Set<String> extra = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
+            for (String header : extraExcludeHeaders) {
+                if (StringUtils.hasText(header)) {
+                    extra.add(header.trim());
+                }
+            }
+            this.extraExcludeHeaders = Collections.unmodifiableSet(extra);
+        }
     }
 
     @Override
@@ -51,7 +80,8 @@ public class XssFilter extends OncePerRequestFilter implements Ordered {
             return;
         }
 
-        XssHttpServletRequestWrapper wrappedRequest = new XssHttpServletRequestWrapper(request, cleaner, properties);
+        XssHttpServletRequestWrapper wrappedRequest =
+                new XssHttpServletRequestWrapper(request, cleaner, properties, extraExcludeHeaders);
         filterChain.doFilter(wrappedRequest, response);
     }
 

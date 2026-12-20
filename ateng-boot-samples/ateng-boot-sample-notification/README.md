@@ -44,6 +44,8 @@
 | **渠道治理** | `NotificationChannelController` | `POST /sample/notification/channel/template` | **动态占位符模板渲染发信**（变量插值解耦业务消息组装）：<br>`curl -X POST "http://localhost:8080/sample/notification/channel/template" -H "Content-Type: application/json" -d '{"channel":"dingtalk-dev","templateContent":"服务 ${appName} 瞬时 QPS 达到 ${qps}","variables":{"appName":"ateng-pay","qps":12500}}'` |
 | **渠道治理** | `NotificationChannelController` | `POST /sample/notification/channel/failover` | **顺延故障转移 Failover**（主渠道异常自动无缝切换备用渠道重试）：<br>`curl -X POST "http://localhost:8080/sample/notification/channel/failover" -H "Content-Type: application/json" -d '{"primaryChannel":"sample-failover-primary","content":"主渠道模拟故障触发级联重试"}'` |
 | **渠道治理** | `NotificationChannelController` | `POST /sample/notification/channel/broadcast` | **多渠道并发广播与单点隔离**（`sendBroadcast`/`sendBroadcastAsync` 向多平台并发推送并保序返回各渠道结果）：<br>`curl -X POST "http://localhost:8080/sample/notification/channel/broadcast" -H "Content-Type: application/json" -d '{"channels":["ops-alert","dingtalk-dev","feishu-ops","generic-monitor"],"content":"【全网广播】核心支付网关已完成灰度切流","async":false}'` |
+| **渠道治理** | `NotificationChannelController` | `POST /sample/notification/channel/direct-test` | **临时渠道直传连通性试发**（保存入库前直传 `NotificationChannel` 同步/异步试发，零注册表污染）：<br>`curl -X POST "http://localhost:8080/sample/notification/channel/direct-test" -H "Content-Type: application/json" -d '{"channelName":"preview-bot","platform":"DINGTALK","webhook":"http://localhost:8080/sample/notification/mock-gateway/dingtalk","secret":"SEC_DINGTALK_SECRET_SAMPLE","content":"保存前直传试发验证","async":false}'` |
+| **渠道治理** | `NotificationChannelController` | `POST /sample/notification/channel/evict` | **动态渠道缓存热驱逐**（精确驱逐指定动态渠道或全量清空，联动清理定制客户端与集群节点，不影响静态池）：<br>`curl -X POST "http://localhost:8080/sample/notification/channel/evict?channelName=dynamic-security-bot"` |
 | **可靠事务** | `NotificationTransactionController` | `POST /sample/notification/transaction/send-after-commit` | **本地事务感知发信**（严格在数据库事务物理提交后外呼，防止幽灵通知）：<br>`curl -X POST "http://localhost:8080/sample/notification/transaction/send-after-commit" -H "Content-Type: application/json" -d '{"channel":"ops-alert","content":"【事务通知】订单 ORD-9988 结算完成，已成功入库"}'` |
 | **可靠事务** | `NotificationTransactionController` | `POST /sample/notification/transaction/send-async` | **受管异步非阻塞发信**（托管于 Core 受管线程池并无损透传四维上下文快照）：<br>`curl -X POST "http://localhost:8080/sample/notification/transaction/send-async" -H "Content-Type: application/json" -d '{"channel":"ops-alert","content":"【异步通知】批量对账任务已后台派发"}'` |
 | **异常告警** | `NotificationAlertController` | `POST /sample/notification/alert/trigger` | **声明式 `@NotifyAlert` 拦截与 `detailUrl` 跳转**（自动提取堆栈、敏感密码脱敏为 `******` 并插值 `${traceId}`）：<br>`curl -X POST "http://localhost:8080/sample/notification/alert/trigger" -H "Content-Type: application/json" -d '{"orderId":"ORD-ALERT-9999","password":"SUPER_SECRET_PASSWORD_123","errorType":"npe"}'` |
@@ -101,9 +103,9 @@
           "msgtype": "actionCard",
           "actionCard": {
             "title": "钉钉网关卡片",
-            "text": "### 钉钉网关卡片\n\n验证非空 singleURL 与无二次编码加签",
-            "singleTitle": "查看详情",
-            "singleURL": "https://open.dingtalk.com"
+            "text": "验证非空 singleURL 与无二次编码加签",
+            "singleTitle": "查看工单",
+            "singleURL": "https://ops.example.com/ding/1"
           }
         },
         "signatureVerified": true,

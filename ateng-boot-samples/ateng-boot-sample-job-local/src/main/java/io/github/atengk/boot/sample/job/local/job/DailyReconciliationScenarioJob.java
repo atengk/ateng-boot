@@ -31,7 +31,13 @@ public class DailyReconciliationScenarioJob {
      * @param context 任务上下文
      * @return 强类型任务执行结果
      */
-    @LocalJob(name = "dailyReconciliationJob", description = "每日定时财务对账 Cron 任务", cron = "0 0 2 * * ?")
+    @LocalJob(
+            name = "dailyReconciliationJob",
+            description = "每日定时财务对账 Cron 任务",
+            cron = "${sample.job.daily-reconcile-cron:0 0 2 * * ?}",
+            zone = "Asia/Shanghai",
+            clusterLockAutoRenew = "true"
+    )
     public JobResult executeDailyReconciliation(JobContext context) {
         int count = executionCount.incrementAndGet();
         context.log("开始执行第 [" + count + "] 次对账数据巡检...");

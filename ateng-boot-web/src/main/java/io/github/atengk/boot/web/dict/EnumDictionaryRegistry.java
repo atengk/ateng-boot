@@ -12,8 +12,11 @@ import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.BeanClassLoaderAware;
 import org.springframework.beans.factory.InitializingBean;
 import org.springframework.beans.factory.annotation.AnnotatedBeanDefinition;
+import org.springframework.context.ApplicationEvent;
+import org.springframework.context.ApplicationListener;
 import org.springframework.context.MessageSource;
 import org.springframework.context.MessageSourceAware;
+import org.springframework.context.PayloadApplicationEvent;
 import org.springframework.context.ResourceLoaderAware;
 import org.springframework.context.annotation.ClassPathScanningCandidateComponentProvider;
 import org.springframework.context.i18n.LocaleContextHolder;
@@ -26,6 +29,7 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -40,7 +44,7 @@ import java.util.concurrent.locks.ReentrantLock;
  * @author Ateng
  * @since 2026-10-28
  */
-public class EnumDictionaryRegistry implements InitializingBean, BeanClassLoaderAware, ResourceLoaderAware, MessageSourceAware {
+public class EnumDictionaryRegistry implements InitializingBean, BeanClassLoaderAware, ResourceLoaderAware, MessageSourceAware, ApplicationListener<ApplicationEvent> {
 
     private static final Logger log = LoggerFactory.getLogger(EnumDictionaryRegistry.class);
     private static final int MAX_LOCALIZED_CACHE_SIZE = 64;
@@ -53,6 +57,7 @@ public class EnumDictionaryRegistry implements InitializingBean, BeanClassLoader
 
     private volatile Map<String, List<OptionItem<Object>>> dictMap = Collections.emptyMap();
     private volatile Map<String, Class<?>> aliasToClassMap = Collections.emptyMap();
+    private final Set<Class<?>> manualEnumClasses = new LinkedHashSet<>();
 
     // 多语言选项模型本地化缓存，按 Locale 隔离
     private final Map<Locale, Map<String, List<OptionItem<Object>>>> localizedDictCache = new ConcurrentHashMap<>(8);
@@ -78,13 +83,80 @@ public class EnumDictionaryRegistry implements InitializingBean, BeanClassLoader
 
     @Override
     public void setMessageSource(MessageSource messageSource) {
-        this.messageSource = messageSource;
-        this.localizedDictCache.clear();
+        if (this.messageSource == null && messageSource != null) {
+            this.messageSource = messageSource;
+            this.localizedDictCache.clear();
+        }
     }
 
     @Override
     public void afterPropertiesSet() {
         scanAndRegister();
+    }
+
+    /**
+     * 清空全部语种的枚举字典本地化缓存
+     */
+    public void clearLocalizedCache() {
+        this.localizedDictCache.clear();
+    }
+
+    /**
+     * 按指定语种清空枚举字典本地化缓存（当 locale 为 null 时清空全部语种缓存）
+     *
+     * @param locale 待失效的目标语种；为 null 时执行全量清理
+     */
+    public void clearLocalizedCache(Locale locale) {
+        if (locale == null) {
+            this.localizedDictCache.clear();
+            return;
+        }
+        this.localizedDictCache.remove(locale);
+    }
+
+    /**
+     * 监听 Spring 应用事件并在接收到枚举字典刷新或外部多语言词条刷新事件时自动失效受影响语种缓存
+     *
+     * @param event Spring 应用事件
+     */
+    @Override
+    public void onApplicationEvent(ApplicationEvent event) {
+        if (event == null) {
+            return;
+        }
+        if (event instanceof EnumDictionaryRefreshEvent refreshEvent) {
+            clearLocalizedCache(refreshEvent.getLocale());
+            return;
+        }
+        Object payload = (event instanceof PayloadApplicationEvent<?> payloadEvent) ? payloadEvent.getPayload() : event;
+        if (payload instanceof EnumDictionaryRefreshEvent refreshEvent) {
+            clearLocalizedCache(refreshEvent.getLocale());
+            return;
+        }
+        if (isDecoupledI18nRefreshEvent(payload)) {
+            clearLocalizedCache(extractOptionalLocale(payload));
+        }
+    }
+
+    private boolean isDecoupledI18nRefreshEvent(Object eventOrPayload) {
+        if (eventOrPayload == null) {
+            return false;
+        }
+        String simpleName = eventOrPayload.getClass().getSimpleName();
+        return simpleName.endsWith("MessageRefreshEvent")
+                || simpleName.endsWith("MessagesRefreshedEvent")
+                || simpleName.endsWith("I18nRefreshEvent")
+                || simpleName.endsWith("LocaleRefreshEvent");
+    }
+
+    private Locale extractOptionalLocale(Object eventOrPayload) {
+        try {
+            var method = eventOrPayload.getClass().getMethod("getLocale");
+            Object value = method.invoke(eventOrPayload);
+            return (value instanceof Locale locale) ? locale : null;
+        } catch (Exception ignored) {
+            return null;
+        }
     }
 
     /**
@@ -94,7 +166,7 @@ public class EnumDictionaryRegistry implements InitializingBean, BeanClassLoader
         lock.lock();
         try {
             List<String> scanPackages = properties.getScanPackages();
-            if (scanPackages == null || scanPackages.isEmpty()) {
+            if ((scanPackages == null || scanPackages.isEmpty()) && manualEnumClasses.isEmpty()) {
                 log.info("ateng-boot: 未配置枚举扫描包路径 [ateng.boot.web.enum.scan-packages]，枚举字典注册表保持为空");
                 this.dictMap = Collections.emptyMap();
                 this.aliasToClassMap = Collections.emptyMap();
@@ -110,22 +182,27 @@ public class EnumDictionaryRegistry implements InitializingBean, BeanClassLoader
                     ? properties.getNamingStrategy()
                     : EnumNamingStrategy.LOWER_CAMEL_CASE;
 
-            for (String scanPackage : scanPackages) {
-                if (!StringUtil.hasText(scanPackage)) {
-                    continue;
-                }
-                String trimmedPackage = scanPackage.trim();
-                for (var candidate : scanner.findCandidateComponents(trimmedPackage)) {
-                    if (candidate instanceof AnnotatedBeanDefinition annotatedBeanDefinition) {
-                        AnnotationMetadata metadata = annotatedBeanDefinition.getMetadata();
-                        try {
-                            Class<?> clazz = ClassUtils.forName(metadata.getClassName(), targetClassLoader);
-                            registerEnum(clazz, strategy, tempAliasMap, tempDictMap);
-                        } catch (ClassNotFoundException | LinkageError e) {
-                            log.error("ateng-boot: 加载待注册枚举类失败: {}", metadata.getClassName(), e);
+            if (scanPackages != null) {
+                for (String scanPackage : scanPackages) {
+                    if (!StringUtil.hasText(scanPackage)) {
+                        continue;
+                    }
+                    String trimmedPackage = scanPackage.trim();
+                    for (var candidate : scanner.findCandidateComponents(trimmedPackage)) {
+                        if (candidate instanceof AnnotatedBeanDefinition annotatedBeanDefinition) {
+                            AnnotationMetadata metadata = annotatedBeanDefinition.getMetadata();
+                            try {
+                                Class<?> clazz = ClassUtils.forName(metadata.getClassName(), targetClassLoader);
+                                registerEnum(clazz, strategy, tempAliasMap, tempDictMap);
+                            } catch (ClassNotFoundException | LinkageError e) {
+                                log.error("ateng-boot: 加载待注册枚举类失败: {}", metadata.getClassName(), e);
+                            }
                         }
                     }
                 }
+            }
+            for (Class<?> manualClass : manualEnumClasses) {
+                registerEnum(manualClass, strategy, tempAliasMap, tempDictMap);
             }
 
             this.aliasToClassMap = Collections.unmodifiableMap(tempAliasMap);
@@ -152,6 +229,7 @@ public class EnumDictionaryRegistry implements InitializingBean, BeanClassLoader
                     : EnumNamingStrategy.LOWER_CAMEL_CASE;
             Map<String, Class<?>> tempAliasMap = new LinkedHashMap<>(this.aliasToClassMap);
             Map<String, List<OptionItem<Object>>> tempDictMap = new LinkedHashMap<>(this.dictMap);
+            manualEnumClasses.add(clazz);
             registerEnum(clazz, strategy, tempAliasMap, tempDictMap);
             this.aliasToClassMap = Collections.unmodifiableMap(tempAliasMap);
             this.dictMap = Collections.unmodifiableMap(tempDictMap);

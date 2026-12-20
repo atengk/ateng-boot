@@ -203,6 +203,10 @@ flowchart TB
    - 将分批大小、重试次数与初始退避延迟收敛至强类型配置（`batch-size: 1000`、`max-retries: 3`、`retry-delay: 200ms` 及 `Duration rpcDeadline: 30s`）。
 6. **多向量与稀疏向量强类型检索闭环（`search` / `searchSparse`）**：
    - 补齐指定向量列名 `annsField` 的强类型实体检索重载 `search(Class<T>, String annsField, List<Float>, ...)` 与稀疏检索重载 `searchSparse(Class<T>, String annsField, Map<Long, Float>, ...)`，全面贯通 `SampleMultimodalEntity` 与 `ateng-boot-sample-milvus` 9 大领域控制器双模全真回归沙箱。
+7. **按需无抢占隔离、动态多集合工厂与静态 `tenant_id` `PartitionKey`（`#1270` 增量演进）**：
+   - 支持 `ateng.boot.milvus.only-when-configured=true` 与 `enabled=false` 时自动跳过客户端、`MilvusHealthIndicator` 与 `@Primary MilvusEmbeddingStore` 装配（停用或按需未配置时探针安全返回 `UNKNOWN` 而非 `DOWN`），避免在无 Milvus 环境下劫持主 `EmbeddingStore`；
+   - 新增 `MilvusEmbeddingStoreFactory` 按 `(collectionName, dimension, metricType, indexType)` 缓存与按需建立多集合多维度实例（提供 `evict`/`clear` 对称清理）；
+   - 新增 `enable-tenant-partition-key`（默认 `false` 保向后兼容），开启后在 `MilvusTemplate#createCollectionAndIndex` 中显式构建包含 `tenant_id VARCHAR(128)` `isPartitionKey(true)` 的静态 `CollectionSchema` 提升多租户分区剪枝性能。
 
 ---
 

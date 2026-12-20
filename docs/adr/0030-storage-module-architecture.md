@@ -199,6 +199,11 @@ flowchart TD
 - **端点装配拆分**：在总开关 `ateng.boot.storage.local.endpoint-enabled` 下增设 `download-endpoint-enabled` 与 `upload-endpoint-enabled`（均默认 `true`），允许上层关闭内置上传端点后自建带细粒度权限控制的上传 API，并在 `StorageSecurityUtil` 对称暴露 `buildPresignedUploadSignaturePayload` 与 `buildPresignedUploadPartSignaturePayload` 供上层复用验签契约；
 - **可选白名单协同**：通过类加载隔离的 `LocalStorageSaTokenWhitelistConfiguration` 与 `ateng-boot-satoken` 的 `SaTokenWhitelistProvider` SPI 协同，提供 `whitelist-presigned-download` 与 `whitelist-presigned-upload`（均默认 `false`，避免静默放宽安全边界），同时拦截一开一关条件下的同路径冲突穿透。
 
+### 22. 演进注记：Local 预签名直传对称支持精确字节长度锁定（`contentLength`） (2026-12-02)
+- **双驱动行为平替**：同步升级 `LocalDriver`、`StorageSecurityUtil` 与 `LocalStorageUploadController` 对称支持 `PresignedUploadRequest.contentLength` 精确字节长度锁定（关联 `atengk/ateng-boot#1200`）。
+- **防碰撞与 100% 兼容 HMAC 载荷**：`StorageSecurityUtil.buildPresignedUploadSignaturePayload` 新增 6 参重载；`contentLength == null` 时不追加任何后缀，与既有 4/5 参签名串逐字节兼容；`contentLength != null` 时固定占位 `source` 槽位再追加 `:cl=<len>`，杜绝与任意 `source` 名称发生拼接碰撞。
+- **精确校验、状态码语义与确定性清理**：`LocalStorageUploadController` 校验上传请求声明长度与实际写入字节数必须与签名中的 `contentLength` 严格相等——超出返回 `413 Payload Too Large`（与既有 `maxBytes` 超限一致），不足返回 `400 Bad Request`；携带不匹配 `Content-Length` 请求头时前置拒收免落盘，分块流（`Transfer-Encoding: chunked`）越界中断或 EOF 短缺时确定性删除残留文件。
+
 ---
 
 ## 后果与权衡 (Consequences & Trade-offs)

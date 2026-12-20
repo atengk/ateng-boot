@@ -196,4 +196,33 @@ class Bm25KeywordRetrieverTest {
             executor.shutdown();
         }
     }
+
+    @Test
+    @DisplayName("支持按知识库 kb_id 分片通过 loadAll 装入与 clearByFilter 精准清理并防误删")
+    void testShardLoadAllAndClearByFilter() {
+        Bm25KeywordRetriever retriever = new Bm25KeywordRetriever(10);
+
+        Metadata kb1Meta = Metadata.from("doc_id", "shared-doc");
+        kb1Meta.put("tenant_id", "tenant-1");
+        kb1Meta.put("kb_id", "kb-finance");
+
+        Metadata kb2Meta = Metadata.from("doc_id", "shared-doc");
+        kb2Meta.put("tenant_id", "tenant-1");
+        kb2Meta.put("kb_id", "kb-hr");
+
+        retriever.loadAll(List.of(
+                TextSegment.from("财务报销季度规范分片内容", kb1Meta),
+                TextSegment.from("人事考勤休假制度分片内容", kb2Meta)
+        ));
+        assertThat(retriever.size()).isEqualTo(2);
+
+        // 仅清理 kb_id=kb-finance 分片
+        int removed = retriever.clearByFilter(meta -> "kb-finance".equals(meta.getString("kb_id")));
+        assertThat(removed).isEqualTo(1);
+        assertThat(retriever.size()).isEqualTo(1);
+
+        TenantContextHolder.setTenantId("tenant-1");
+        assertThat(retriever.retrieve(Query.from("财务报销"))).isEmpty();
+        assertThat(retriever.retrieve(Query.from("人事考勤"))).hasSize(1);
+    }
 }

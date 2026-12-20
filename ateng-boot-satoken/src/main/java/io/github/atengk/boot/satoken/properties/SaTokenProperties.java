@@ -109,6 +109,12 @@ public class SaTokenProperties {
     private OnlineSessionProperties onlineSession = new OnlineSessionProperties();
 
     /**
+     * Sa-Token 全局异常处理器豁免与扩展配置
+     */
+    @NestedConfigurationProperty
+    private ExceptionHandlerProperties exceptionHandler = new ExceptionHandlerProperties();
+
+    /**
      * 路由拦截器详细配置属性
      */
     @Data
@@ -472,5 +478,22 @@ public class SaTokenProperties {
          * 超大基数集群可设为 {@code false} 回退至“仅组装当前页”的快速分页路径。
          */
         private boolean defaultSortByLoginTimeDesc = true;
+    }
+
+    /**
+     * Sa-Token 全局鉴权异常处理器配置属性
+     */
+    @Data
+    public static class ExceptionHandlerProperties {
+
+        /**
+         * 异常拦截豁免的 AntPath 路径模式列表（默认空集合，100% 向后兼容）。
+         * <p>
+         * 适用于遵循 RFC 6749/6750/7009 等标准 HTTP 协议的端点（如 {@code /oauth2/**}、{@code /protocol/**}）：
+         * 命中该列表的请求抛出 {@code SaTokenException} 及其子类时，{@code SaTokenExceptionHandler} 不再将其吞并改写为
+         * HTTP 200 {@code Result.fail(...)}，而是向上透传交由协议专属异常处理器或容器机制输出原生 HTTP 400/401 协议响应。
+         * </p>
+         */
+        private List<String> excludePaths = new ArrayList<>();
     }
 }

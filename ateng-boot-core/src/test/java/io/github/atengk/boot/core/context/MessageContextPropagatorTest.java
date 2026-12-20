@@ -223,4 +223,10 @@ class MessageContextPropagatorTest {
             customTl.remove();
         }
     }
+
+    @Test
+    @DisplayName("MessageHeaderConstants 暴露标准 Accept-Language 常量")
+    void shouldExposeStandardAcceptLanguageHeaderConstant() {
+        assertEquals("Accept-Language", MessageHeaderConstants.ACCEPT_LANGUAGE);
+    }
 }

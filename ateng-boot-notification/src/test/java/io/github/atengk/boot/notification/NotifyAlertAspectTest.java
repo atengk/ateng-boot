@@ -190,12 +190,12 @@ class NotifyAlertAspectTest {
         java.util.concurrent.atomic.AtomicReference<String> summaryUserId = new java.util.concurrent.atomic.AtomicReference<>();
         java.util.concurrent.CountDownLatch summaryLatch = new java.util.concurrent.CountDownLatch(1);
 
-        when(mockTemplate.send(any(), any())).thenAnswer(inv -> {
+        when(mockTemplate.send(nullable(String.class), any(io.github.atengk.boot.notification.model.NotificationMessage.class))).thenAnswer(inv -> {
             dispatchedCards.add((io.github.atengk.boot.notification.model.CardMessage) inv.getArgument(1));
             return io.github.atengk.boot.notification.model.NotificationSendResult.success(
                     "m1", "order-channel", io.github.atengk.boot.notification.model.Platform.DINGTALK, Duration.ofMillis(1), "ok");
         });
-        when(mockTemplate.sendAsync(any(), any())).thenAnswer(inv -> {
+        when(mockTemplate.sendAsync(nullable(String.class), any(io.github.atengk.boot.notification.model.NotificationMessage.class))).thenAnswer(inv -> {
             summaryMdcTrace.set(MDC.get("traceId"));
             summaryUserId.set(UserContextHolder.get());
             dispatchedCards.add((io.github.atengk.boot.notification.model.CardMessage) inv.getArgument(1));

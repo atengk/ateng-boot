@@ -2,6 +2,7 @@ package io.github.atengk.boot.sample.core.controller;
 
 import io.github.atengk.boot.core.model.Result;
 import io.github.atengk.boot.sample.core.dto.AsymmetricCryptoRequest;
+import io.github.atengk.boot.sample.core.dto.Base32CodecRequest;
 import io.github.atengk.boot.sample.core.dto.KdfAndStreamRequest;
 import io.github.atengk.boot.sample.core.dto.PasswordCheckRequest;
 import io.github.atengk.boot.sample.core.dto.PaymentCryptoRequest;
@@ -9,6 +10,7 @@ import io.github.atengk.boot.sample.core.dto.SecurityCryptoRequest;
 import io.github.atengk.boot.sample.core.dto.SignAndVerifyRequest;
 import io.github.atengk.boot.sample.core.service.CoreSecurityScenarioService;
 import io.github.atengk.boot.sample.core.vo.AsymmetricCryptoVO;
+import io.github.atengk.boot.sample.core.vo.Base32CodecVO;
 import io.github.atengk.boot.sample.core.vo.CustomerPrivacyVO;
 import io.github.atengk.boot.sample.core.vo.IdGenerateVO;
 import io.github.atengk.boot.sample.core.vo.KdfAndStreamVO;
@@ -129,5 +131,16 @@ public class CoreSecurityController {
     @PostMapping("/kdf-and-stream")
     public Result<KdfAndStreamVO> verifyKdfAndStream(@RequestBody @Valid KdfAndStreamRequest request) {
         return Result.success(securityScenarioService.verifyKdfAndStream(request));
+    }
+
+    /**
+     * 9. 纯 JDK 原生 RFC 4648 Base32 编解码与容错校验端点
+     *
+     * @param request Base32 编解码请求对象
+     * @return 标准填充、无填充、容错解码及非法字符拦截结果视图
+     */
+    @PostMapping("/base32")
+    public Result<Base32CodecVO> verifyBase32Codec(@RequestBody @Valid Base32CodecRequest request) {
+        return Result.success(securityScenarioService.verifyBase32Codec(request));
     }
 }

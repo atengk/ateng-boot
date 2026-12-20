@@ -1,6 +1,6 @@
 # ateng-boot-flyway 数据库版本化迁移与多数据源协同底座
 
-> 基于 Flyway 10.10.0 与 Spring Boot 3.3.13 构建的生产就绪 Schema 版本化迁移基础设施：统一覆盖 L1 单库/主从锁主库迁移、L2 静态多业务库隔离迁移、L3 SaaS 物理多租户有界并发与动态挂载自愈、破坏性 `clean`/DDL SQL 双重硬守卫、SM4/AES 加密隔离式 DDL 瞬态连接治理、对称泛型批处理门面、MyBatis-Plus 启动顺序屏障及多目标低基数可观测闭环。
+> 基于 Flyway 10.10.0 与 Spring Boot 3.3.13 构建的生产就绪 Schema 版本化迁移基础设施：统一覆盖 L1 单库/主从锁主库迁移、L2 静态多业务库隔离迁移、同库多可插拔模块独立迁移注册与历史表多租户自动豁免、L3 SaaS 物理多租户有界并发与动态挂载自愈、破坏性 `clean`/DDL SQL 双重硬守卫、SM4/AES 加密隔离式 DDL 瞬态连接治理、对称泛型批处理门面、MyBatis-Plus 启动顺序屏障及多目标低基数可观测闭环。
 
 ---
 
@@ -11,16 +11,17 @@
 | **启动治理** | 增强开关与三态运行模式 | `FlywayExecutionMode` (`IBaseEnum<String>`) | `ateng.boot.flyway.enabled`<br>`ateng.boot.flyway.mode`<br>`ateng.boot.flyway.primary-target-key` | `MIGRATE`（自动执行版本迁移）、`VALIDATE_ONLY`（仅只读校验 Checksum 与版本一致性，严禁变更表结构）、`DISABLED`（跳过启动迁移并记录全局跳过摘要，保留 `FlywayTemplate`）；`enabled=false` 或 `spring.flyway.enabled=false` 时完整退让 | `AtengFlywayAutoConfigurationTest`<br>`FlywayTemplateTest` |
 | **启动治理** | Spring Bean 扩展透传与防重复抑制 | `AtengFlywayAutoConfiguration`<br>`AtengFlywayAutoConfigurationImportFilter` | `spring.flyway.*` | 优先于 Spring Boot `FlywayAutoConfiguration` 装配，100% 透传容器 `FlywayConfigurationCustomizer`、`JavaMigration`、`Callback` 与 `FlywayMigrationStrategy`；启用隔离 DDL 凭据时自动屏蔽原生 `FlywayAutoConfiguration` 与 `FlywayEndpointAutoConfiguration` | `AtengFlywayAutoConfigurationTest`<br>`V2__SeedPlatformPresetTenantMigration` |
 | **顺序屏障** | MyBatis-Plus 启动初始化顺序屏障 | `AtengFlywayDatabaseInitializerDetector`<br>`AtengMybatisPlusDependsOnDatabaseInitializationDetector` | - | 通过 Spring Boot `DatabaseInitializationDependencyConfigurer` 声明 Flyway 迁移初始化器严格早于 `SqlSessionFactory`、`SqlSessionTemplate`、动态 SQL 预热与业务 Service Bean 初始化 | `FlywayMybatisPlusBarrierTest`<br>`FlywayMigrationController` |
-| **对称门面** | 单目标迁移 / 校验 / 预检 / 探查 / 运维 | `FlywayTemplate` (`DisposableBean`) | `ateng.boot.flyway.primary-target-key` | `MigrationOutcome migrate()` / `migrate(String)`；`MigrationValidationResult validate()` / `validate(String)`；`List<MigrationScriptInfo> pending()` / `pending(String)`（Dry-Run）；`MigrationTargetInfo info()` / `info(String)`；`MigrationBaselineResult baseline()` / `baseline(String)` / `baseline(String, String, String)`；`MigrationRepairResult repair()` / `repair(String)`；`MigrationCleanResult clean()` / `clean(String)`；执行 `baseline`/`repair`/`clean` 后同步刷新 `getLastMigrationSummary()` 并递增 `getSummaryVersion()`；`destroy()` 停机协同取消并有限等待异步租户任务 | `FlywayTemplateTest`<br>`FlywayMigrationController`<br>`FlywayGovernanceController` |
-| **对称门面** | 多目标批量迁移 / 校验 / 泛型批处理与兼容聚合 | `FlywayTemplate`<br>`BatchExecutionPolicy` (`IBaseEnum<String>`)<br>`BatchMigrationResult`<br>`BatchOperationResult<T>` | `ateng.boot.flyway.static-failure-policy` | `BatchMigrationResult migrateTargets(...)` / `validateTargets(...)`；泛型批处理 `BatchOperationResult<List<MigrationScriptInfo>> pendingTargets(...)`、`BatchOperationResult<MigrationRepairResult> repairTargets(...)`、`BatchOperationResult<MigrationBaselineResult> baselineTargets(...)`（含可选 `version`/`description` 重载）、`BatchOperationResult<MigrationTargetInfo> infoTargets(...)`；容错重载 `BatchOperationResult<MigrationTargetInfo> infoAll(BatchExecutionPolicy)` / `infoAll(Collection<String>, BatchExecutionPolicy)`；100% 保留兼容 `List<MigrationTargetInfo> infoAll()` / `infoAll(Collection<String>)`；显式集合入参空集/空白前置 Fail-Fast | `FlywayTemplateTest`<br>`DynamicDatasourceMultiTargetTest`<br>`FlywayMigrationController`<br>`FlywayGovernanceController` |
-| **生产守卫** | 破坏性清理、Customizer 后置校验与 DDL 静态预检 | `ProductionSafetyGuard`<br>`PendingSqlScanner` | `ateng.boot.flyway.guard.enabled`<br>`ateng.boot.flyway.guard.protected-profiles`<br>`ateng.boot.flyway.guard.forbid-clean-in-protected-profiles`<br>`ateng.boot.flyway.guard.forbid-clean-always`<br>`ateng.boot.flyway.guard.forbid-clean-on-validation-error`<br>`ateng.boot.flyway.guard.forbid-destructive-ddl-in-protected-profiles`<br>`ateng.boot.flyway.guard.forbid-destructive-ddl-always`<br>`ateng.boot.flyway.guard.allow-destructive-ddl-annotation` | 受保护 Profile（`prod`/`production`/`prd`）物理锁定 `cleanDisabled=true`、拦截 `clean()`（无视 `spring.flyway.clean-disabled=false`）并在 `FlywayConfigurationCustomizer` 后置重验 `clean-on-validation-error`，抛出 `CLEAN_FORBIDDEN(62003)`；待执行 SQL 静态扫描未授权 `DROP TABLE`/`DROP DATABASE`/`DROP SCHEMA`/`TRUNCATE` 语句，无显式 `-- @ateng-allow-destructive-ddl` 豁免即抛出 `DESTRUCTIVE_DDL_FORBIDDEN(62010)` | `ProductionSafetyGuardTest`<br>`FlywayProtectedProfileGuardIntegrationTest`<br>`FlywayGovernanceController` |
+| **对称门面** | 单目标与同库模块迁移 / 校验 / 预检 / 运维 | `FlywayTemplate` (`DisposableBean`)<br>`FlywayHistoryTableRegistry` | `ateng.boot.flyway.primary-target-key`<br>`ateng.boot.flyway.auto-ignore-tenant-history-tables` | `migrate()` / `migrate(String)` / `migrateModule(String)`；`validate()` / `validate(String)` / `validateModule(String)`；`pending()` / `pending(String)` / `pendingModule(String)`；`info()` / `info(String)` / `infoModule(String)`；`baseline()` / `baselineModule(...)`；`repair()` / `repairModule(String)`；`clean()` / `clean(String)`（同库 `MODULE` 无条件抛出 `CLEAN_FORBIDDEN(62003)`）；`getManagedHistoryTables()` / `getEnabledHistoryTables()` | `FlywayTemplateTest`<br>`FlywayModuleRegistrationTest`<br>`FlywayMigrationController`<br>`FlywayModuleController` |
+| **对称门面** | 多目标 / 全模块批量迁移、校验与泛型批处理 | `FlywayTemplate`<br>`BatchExecutionPolicy` (`IBaseEnum<String>`)<br>`BatchMigrationResult`<br>`BatchOperationResult<T>` | `ateng.boot.flyway.static-failure-policy` | `BatchMigrationResult migrateTargets(...)` / `validateTargets(...)` / `migrateAllModules(...)` / `validateAllModules(...)`；泛型批处理 `pendingTargets(...)` / `pendingAllModules(...)`、`repairTargets(...)` / `repairAllModules(...)`、`baselineTargets(...)` / `baselineAllModules(...)`、`infoTargets(...)` / `infoAllModules(...)`；兼容保留 `List<MigrationTargetInfo> infoAll(...)` | `FlywayTemplateTest`<br>`DynamicDatasourceMultiTargetTest`<br>`FlywayModuleRegistrationTest`<br>`FlywayModuleController` |
+| **生产守卫** | 破坏性清理、Customizer 后置校验与 DDL 静态预检 | `ProductionSafetyGuard`<br>`PendingSqlScanner` | `ateng.boot.flyway.guard.enabled`<br>`ateng.boot.flyway.guard.protected-profiles`<br>`ateng.boot.flyway.guard.forbid-clean-in-protected-profiles`<br>`ateng.boot.flyway.guard.forbid-clean-always`<br>`ateng.boot.flyway.guard.forbid-clean-on-validation-error`<br>`ateng.boot.flyway.guard.forbid-destructive-ddl-in-protected-profiles`<br>`ateng.boot.flyway.guard.forbid-destructive-ddl-always`<br>`ateng.boot.flyway.guard.allow-destructive-ddl-annotation` | 受保护 Profile（`prod`/`production`/`prd`）物理锁定 `cleanDisabled=true`、拦截 `clean()`（无视 `spring.flyway.clean-disabled=false`）并在 `FlywayConfigurationCustomizer` 后置重验 `clean-on-validation-error`（共享库 `MODULE` 目标无论环境全时无条件锁定并拦截 `clean`），抛出 `CLEAN_FORBIDDEN(62003)`；待执行 SQL 静态扫描未授权 `DROP TABLE`/`DROP DATABASE`/`DROP SCHEMA`/`TRUNCATE` 语句，无显式 `-- @ateng-allow-destructive-ddl` 豁免即抛出 `DESTRUCTIVE_DDL_FORBIDDEN(62010)` | `ProductionSafetyGuardTest`<br>`FlywayModuleRegistrationTest`<br>`FlywayProtectedProfileGuardIntegrationTest`<br>`FlywayModuleController` |
 | **凭据隔离** | SM4/AES 加密隔离 DDL 凭据与瞬态连接池 | `FlywayPasswordDecryptor`<br>`TransientFlywayExecutor`<br>`FlywayTemplate` | `ateng.boot.flyway.credential.*` (`enabled`, `url`, `driver-class-name`, `username`, `password`, `secret-key`, `iv`, `connect-timeout`) | `CryptoUtil` 内存瞬态解密 `enc:sm4:` / `enc:aes:` 口令，以原子递增池名构造短生命周期连接池并在 `finally` 确定性关池（零容器 `DataSource`/`Flyway` Bean 污染）；暴露 `executeTransient(MigrationTarget, Function<Flyway, T>)`、`getActiveTransientPoolCount()` / `getClosedTransientPoolCount()` | `IsolatedCredentialTest`<br>`FlywayGovernanceController`<br>`FlywayGovernanceService` |
-| **多源协同** | 主从锁主库与静态业务库高阶参数隔离治理 | `DynamicDatasourceFlywayTargetResolver`<br>`SingleDataSourceFlywayTargetResolver`<br>`MigrationTargetKind` (`IBaseEnum<String>`)<br>`MigrationTarget` | `ateng.boot.flyway.routing.*` (`skip-slave`, `skip-read-only-group`, `excluded-data-sources`)<br>`ateng.boot.flyway.datasources.<dsKey>.*` (`enabled`, `locations`, `vendor`, `table`, `schemas`, `default-schema`, `baseline-*`, `validate-on-migrate`, `out-of-order`, `encoding`, `target`, `ignore-migration-patterns`, `installed-by`, `execute-in-transaction`, `group`, `mixed`, `placeholders`, `credential`) | 解包底层物理主库并永久排除 `slave`/`*_slave`/`slave_*` 与只读 `GroupDataSource`；`MigrationTargetKind` 包含 `PRIMARY`、`STATIC_DATASOURCE`、`TENANT`、`CUSTOM`；支持按 `<dsKey>` 独立覆写方言 `vendor`、目标版本 `target`、校验忽略 `ignore-migration-patterns`、操作人 `installed-by`、单/批/混用事务参数（`execute-in-transaction`、`group`、`mixed`）及目标级 `credential` | `AtengFlywayAutoConfigurationTest`<br>`DynamicDatasourceMultiTargetTest`<br>`FlywaySampleControllersMockMvcTest` |
+| **多源协同** | 主从锁主库与静态业务库高阶参数隔离治理 | `DynamicDatasourceFlywayTargetResolver`<br>`SingleDataSourceFlywayTargetResolver`<br>`MigrationTargetKind` (`IBaseEnum<String>`)<br>`MigrationTarget` | `ateng.boot.flyway.routing.*` (`skip-slave`, `skip-read-only-group`, `excluded-data-sources`)<br>`ateng.boot.flyway.datasources.<dsKey>.*` (`enabled`, `locations`, `vendor`, `table`, `schemas`, `default-schema`, `baseline-*`, `validate-on-migrate`, `out-of-order`, `encoding`, `target`, `ignore-migration-patterns`, `installed-by`, `execute-in-transaction`, `group`, `mixed`, `placeholders`, `credential`) | 解包底层物理主库并永久排除 `slave`/`*_slave`/`slave_*` 与只读 `GroupDataSource`；`MigrationTargetKind` 包含 `PRIMARY`、`STATIC_DATASOURCE`、`MODULE`、`TENANT`、`CUSTOM`；`MigrationTarget.moduleTargetKey(String)`；支持按 `<dsKey>` 独立覆写方言 `vendor`、目标版本 `target`、校验忽略 `ignore-migration-patterns`、操作人 `installed-by`、单/批/混用事务参数及目标级 `credential` | `AtengFlywayAutoConfigurationTest`<br>`DynamicDatasourceMultiTargetTest`<br>`FlywaySampleControllersMockMvcTest` |
+| **同库模块** | 同库多可插拔模块独立注册、孤儿跳过与历史表自动豁免 | `FlywayModuleRegistration`<br>`FlywayModuleRegistration.Builder`<br>`FlywayHistoryTableRegistry`<br>`TenantIgnoreTableProvider` | `ateng.boot.flyway.modules.<name>.*` (`enabled`, `order`, `data-source-key`, `locations`, `vendor`, `table`, `baseline-*`, `validate-on-migrate`, `out-of-order`, `placeholders`, `credential`)<br>`ateng.boot.flyway.auto-ignore-tenant-history-tables` | 声明同库独立目录与独立历史表（默认 `flyway_schema_history_<sanitizedName>`、非空 Schema 缺省 `baseline-on-migrate=true` & `baseline-version="0"`），按 `order`+`name` 排在主库与静态库之后迁移；合并 SPI 与 YAML 并隔离容器全局 `JavaMigration`/`Callback`/`Customizer`/`MigrationStrategy` 广播；插件裁剪残留孤儿 YAML（无 SPI 且无 `locations`）安全跳过且不扰动 `validate-on-migrate`；`FlywayTargetResolver#resolveModuleTargets()` 解析模块视图；自动向 MyBatis-Plus 贡献全部受管历史表防租户误改写 | `FlywayModuleRegistrationTest`<br>`FlywayMybatisPlusBarrierTest`<br>`SampleFlywayModuleConfig`<br>`FlywayModuleControllerMockMvcTest` |
 | **SaaS 租户** | L3 物理租户有界并发全量批处理与摘要合并 | `FlywayTemplate` | `ateng.boot.flyway.tenant.*` (`enabled`, `migrate-on-startup`, `async-startup`, `concurrency`, `batch-timeout`, `failure-policy`, `data-source-prefix`, `locations`, `vendor` 及与 `DataSourceMigrationProperties` 同构的全量目标级覆写字段) | `BatchMigrationResult migrateAllTenants(...)` / `validateAllTenants(...)`；`BatchOperationResult` 重载 `pendingAllTenants(...)`、`repairAllTenants(...)`、`baselineAllTenants(...)`、`infoAllTenants(...)`；`CompletableFuture<BatchMigrationResult> getStartupTenantMigrationFuture()`；依托 Core 受管线程池与 `AsyncContext` 四维上下文透传 | `TenantMultiTenancyLifecycleTest`<br>`FlywayTenantController` |
 | **SaaS 租户** | 运行期动态挂载迁移与摘除摘要自愈 | `FlywayTenantLifecycleListener`<br>`DynamicMountFailurePolicy` (`IBaseEnum<String>`) | `ateng.boot.flyway.tenant.migrate-on-dynamic-add`<br>`ateng.boot.flyway.tenant.dynamic-mount-failure-policy` | 监听 `onDataSourceAdded` 对命中租户/纳管库自动建表（失败按 `KEEP_AND_REPORT` 或 `ROLLBACK_DATASOURCE` 处置）；覆写 `onDataSourceRemoved(String)` 调用 `FlywayTemplate.removeTargetFromSummary(String, boolean)`（兼容重载 `removeTargetFromSummary(String)`）清理已下线故障租户滞留记录并递增 `summaryVersion` 即时失效观测缓存 | `TenantMultiTenancyLifecycleTest`<br>`FlywayObservabilityAndEventsTest`<br>`FlywayTenantController` |
 | **方言解析** | `{vendor}` 多数据库方言解析与别名映射 | `FlywayConfigurationSupport`<br>`AtengFlywayProperties.VendorProperties` | `ateng.boot.flyway.vendor.override`<br>`ateng.boot.flyway.vendor.resolve-h2-compatibility-mode`<br>`ateng.boot.flyway.vendor.aliases`<br>`ateng.boot.flyway.datasources.<dsKey>.vendor`<br>`ateng.boot.flyway.tenant.vendor` | 按“目标/租户级 `vendor` ➔ 全局 `vendor.override` ➔ H2 `MODE=` 兼容模式推导（开启时穿透 `BasicDataSource` 代理）➔ `DatabaseDriver` 与国产库 URL 前缀（`dm`/`kingbase`/`opengauss`/`oceanbase`/`highgo`/`oscar`）➔ 大小写不敏感 `aliases` 映射”优先级解析 `{vendor}`；动态租户合并继承 `tenant.vendor` 并支持单租户覆写 | `FlywayVendorResolutionTest`<br>`AtengFlywayAutoConfigurationTest`<br>`TenantMultiTenancyLifecycleTest` |
-| **脚本上下文** | 只读上下文迁移占位符注入 | `FlywayConfigurationSupport` | `ateng.boot.flyway.placeholder.enabled`<br>`ateng.boot.flyway.placeholder.ds-key-name`<br>`ateng.boot.flyway.placeholder.tenant-id-name` | 自动注入 `${ateng_ds_key}` 与 `${ateng_tenant_id}`，绝不覆盖用户显式声明的同名占位符 | `DynamicDatasourceMultiTargetTest` |
-| **SPI 扩展** | 目标路由 / 虚拟线程互斥锁 / 生命周期监听 | `FlywayTargetResolver`<br>`FlywayLockProvider`<br>`DefaultFlywayLockProvider`<br>`FlywayMigrationListener` | `ateng.boot.flyway.lock-wait-timeout` | `FlywayTargetResolver` 定制发现逻辑；`DefaultFlywayLockProvider` 内置按 `targetKey` 隔离的进程内 `ReentrantLock.tryLock(timeout)` 互斥锁（零 `synchronized`，零持有原子回收）；`FlywayMigrationListener` 隔离回调 `onBeforeMigrate`/`onMigrationSucceeded`/`onMigrationFailed`（支持编程式 `addMigrationListener`/`removeMigrationListener`） | `FlywayObservabilityAndEventsTest`<br>`FlywayTemplateTest` |
+| **脚本上下文** | 只读上下文迁移占位符注入 | `FlywayConfigurationSupport` | `ateng.boot.flyway.placeholder.enabled`<br>`ateng.boot.flyway.placeholder.ds-key-name`<br>`ateng.boot.flyway.placeholder.tenant-id-name`<br>`ateng.boot.flyway.placeholder.module-name` | 自动注入 `${ateng_ds_key}`、`${ateng_tenant_id}` 与模块专属 `${ateng_module_name}`，绝不覆盖用户显式声明的同名占位符 | `DynamicDatasourceMultiTargetTest`<br>`FlywayModuleRegistrationTest`<br>`FlywayModuleControllerMockMvcTest` |
+| **SPI 扩展** | 目标路由 / 模块注册 / 互斥锁 / 监听与历史表豁免 | `FlywayTargetResolver`<br>`FlywayModuleRegistration`<br>`FlywayLockProvider`<br>`FlywayMigrationListener`<br>`TenantIgnoreTableProvider` | `ateng.boot.flyway.lock-wait-timeout`<br>`ateng.boot.flyway.auto-ignore-tenant-history-tables` | `FlywayTargetResolver` 定制发现逻辑；`FlywayModuleRegistration` 申报同库隔离模块迁移；`DefaultFlywayLockProvider` 内置按 `targetKey` 隔离的进程内 `ReentrantLock.tryLock(timeout)` 互斥锁（零 `synchronized`，零持有原子回收）；`FlywayMigrationListener` 隔离回调；`FlywayHistoryTableRegistry` 向 `TenantIgnoreTableProvider` 贡献受管历史表 | `FlywayObservabilityAndEventsTest`<br>`FlywayTemplateTest`<br>`FlywayModuleRegistrationTest`<br>`FlywayMybatisPlusBarrierTest` |
 | **事件与回执** | 领域事件与泛型/迁移聚合回执 | `FlywayMigrationCompletedEvent`<br>`FlywayMigrationFailedEvent`<br>`MigrationOutcome`<br>`MigrationSummary`<br>`BatchMigrationResult`<br>`BatchOperationResult<T>`<br>`TargetFailure` | - | 成功广播 `FlywayMigrationCompletedEvent`，失败广播脱敏 `FlywayMigrationFailedEvent`；`BatchMigrationResult` 与 `BatchOperationResult<T>` 统一提供 `isAllSuccess()` / `hasFailures()` / `getFailedTargets()` / `getTargetDurations()` | `FlywayTemplateTest`<br>`FlywayObservabilityAndEventsTest` |
 | **可观测性** | 多目标健康探针与 Prometheus 低基数防线 | `FlywayHealthIndicator`<br>`FlywayMetricsBinder`<br>`ObservabilityTargetScope` (`IBaseEnum<String>`) | `ateng.boot.flyway.observability.health-enabled`<br>`ateng.boot.flyway.observability.health-cache-ttl`<br>`ateng.boot.flyway.observability.metrics-enabled`<br>`ateng.boot.flyway.observability.target-scope`<br>`ateng.boot.flyway.observability.fail-on-pending`<br>`ateng.boot.flyway.observability.aggregate-tenant-metrics` | `FlywayHealthIndicator` 按 `target-scope`（`PRIMARY`/`PRIMARY_AND_STATIC`/`ALL`）汇总目标状态与 `pendingCount`（单库失败隔离上报不掩盖其余库），`fail-on-pending=true`（含 `DISABLED` 模式）有待执行脚本即转 `DOWN`；`FlywayMetricsBinder` 绑定制约 `summaryVersion` 的 `pending` 缓存并在 `aggregate-tenant-metrics=true` 时将租户 `Counter`/`Timer` `target` 归一化为 `"tenant"` + `kind` 标签；内部路由辅助 `resolveObservableTargetKeys(ObservabilityTargetScope)` / `resolveTargetKind(String)` | `FlywayObservabilityAndEventsTest`<br>`FlywayGovernanceController`<br>`FlywaySampleControllersMockMvcTest` |
 | **异常契约** | 脱敏因果异常与 `62001 ~ 62020` 号段错误码 | `FlywayException`<br>`FlywayResultCode` | - | 保留 `cause` 链并对 URL/口令全量脱敏：`62001` (`MIGRATION_FAILED`)、`62002` (`VALIDATION_FAILED`)、`62003` (`CLEAN_FORBIDDEN`)、`62004` (`TARGET_NOT_FOUND`)、`62005` (`BASELINE_FAILED`)、`62006` (`REPAIR_FAILED`)、`62007` (`CREDENTIAL_DECRYPT_FAILED`)、`62008` (`LOCK_TIMEOUT`)、`62009` (`CONFIG_INVALID`)、`62010` (`DESTRUCTIVE_DDL_FORBIDDEN`) | `FlywayTemplateTest`<br>`ProductionSafetyGuardTest`<br>`FlywaySampleControllersMockMvcTest` |
@@ -42,14 +43,15 @@ flowchart TD
     Boot["应用启动 / FlywayTemplate 调用"] --> Resolver["FlywayTargetResolver 解析目标<br/>(剔除 slave 与只读 GroupDataSource)"]
     Resolver --> L1["L1 主库 (master/default)<br/>spring.flyway.locations"]
     Resolver --> L2["L2 静态业务库 (如 log_db)<br/>ateng.boot.flyway.datasources.*"]
+    Resolver --> Mod["同库可插拔模块 (module:{name})<br/>FlywayModuleRegistration + modules.*"]
     Resolver --> L3["L3 SaaS 物理租户库 (tenant_*)<br/>ateng.boot.flyway.tenant.*"]
-    L1 & L2 & L3 --> Guard["ProductionSafetyGuard 安全校验<br/>(clean熔断 + PendingSqlScanner DDL预检)"]
+    L1 & L2 & Mod & L3 --> Guard["ProductionSafetyGuard 安全校验<br/>(clean熔断 + PendingSqlScanner DDL预检)"]
     Guard --> Lock["FlywayLockProvider<br/>(进程内 ReentrantLock 超时互斥)"]
     Lock --> Mode{"FlywayExecutionMode"}
-    Mode -->|MIGRATE| Exec["执行 SQL + JavaMigration + Callback<br/>(支持 SM4/AES 瞬态 DDL 凭据)"]
+    Mode -->|MIGRATE| Exec["执行 SQL + JavaMigration + Callback<br/>(MODULE 隔离全局扩展; 支持瞬态凭据)"]
     Mode -->|VALIDATE_ONLY| Val["仅校验版本与 Checksum<br/>严禁变更任何表结构"]
     Mode -->|DISABLED| Skip["记录跳过摘要并放行"]
-    Exec & Val & Skip --> Barrier["DatabaseInitializationBarrier<br/>放行 MyBatis-Plus SqlSessionFactory"]
+    Exec & Val & Skip --> Barrier["DatabaseInitializationBarrier<br/>放行 MyBatis-Plus & 贡献历史表豁免 SPI"]
 ```
 
 ### 1.1 Maven 坐标引入
@@ -440,9 +442,11 @@ ValidateResult result = flywayTemplate.executeTransient(credTarget, org.flywaydb
 
 ---
 
-## 4. 多数据源主从隔离与 L2 静态业务库治理
+## 4. 多数据源主从隔离、L2 静态业务库与同库可插拔模块治理
 
-当工程同时引入 [`ateng-boot-datasource`](../ateng-boot-datasource/README.md) 时，`DynamicDatasourceFlywayTargetResolver` 自动解析所有已注册的数据源，按 `MigrationTargetKind`（实现 `IBaseEnum<String>`）归类为 **L1 主库（`PRIMARY`）**、**L2 静态业务库（`STATIC_DATASOURCE`）**、**L3 物理租户库（`TENANT`）** 及自定义扩展目标（`CUSTOM`）。
+当工程同时引入 [`ateng-boot-datasource`](../ateng-boot-datasource/README.md) 时，`DynamicDatasourceFlywayTargetResolver` 自动解析所有已注册的数据源，按 `MigrationTargetKind`（实现 `IBaseEnum<String>`）归类为 **L1 主库（`PRIMARY`）**、**L2 静态业务库（`STATIC_DATASOURCE`）**、**同库可插拔模块（`MODULE`）**、**L3 物理租户库（`TENANT`）** 及自定义扩展目标（`CUSTOM`）。单库模式下同样支持通过 `SingleDataSourceFlywayTargetResolver` 注册并运行 `MODULE` 同库多模块独立迁移。
+
+### 4.1 L1 主从防穿透与 L2 静态业务库治理
 
 #### 专属配置（YAML，提取自 `ateng-boot-sample-flyway/src/main/resources/application.yml`；其中 H2 `sa` 与空密码仅限离线演示）
 
@@ -509,6 +513,116 @@ public Result<BatchMigrationResult> executeStaticTargets() {
 - **物理拆包（Zero-Routing-Pollution）**：解析目标时直接从 `DynamicRoutingDataSource.getDataSources()` 读取底层物理 `DataSource` 并递归拆包 `ItemDataSource`，规避向读写代理发 DDL 错落从库风险。
 - **高阶参数全量继承覆盖与 `{vendor}` 多方言优先级**：`datasources.<dsKey>.*`（及单库模式下的 `datasources.default.*`）未配置字段自动继承 `spring.flyway.*`，包括 `vendor`、`target`、`ignore-migration-patterns`、`installed-by`、`execute-in-transaction`、`group` 与 `mixed`；物理租户与动态挂载合并继承 `tenant.vendor` 并支持单租户独立覆写（解析顺序：`目标/租户级 vendor` ➔ `全局 vendor.override` ➔ `H2 MODE=` 兼容模式推导 ➔ `DatabaseDriver` 与国产库 URL 前缀识别 ➔ `aliases` 映射）。
 - **只读从库与第三方源零入侵**：`slave`/`*_slave`/`slave_*` 与只读 `GroupDataSource` 永久被排除；未在 `ateng.boot.flyway.datasources` 声明且非主/租户的辅助源亦零入侵跳过。
+
+### 4.2 同库多可插拔模块独立迁移注册与多租户历史表联动（`FlywayModuleRegistration` SPI）
+
+在模块化单体与可插拔套件场景中，平台主库与各功能插件（如工作流 `workflow`、计费 `billing`）往往共享同一个主物理数据库，且彼此需要独立演进各自的 `V1__*.sql` 版本号而不互相阻断。`ateng-boot-flyway` 通过 `FlywayModuleRegistration` SPI（或纯 YAML `ateng.boot.flyway.modules.<name>.*`）将每个插件抽象为 `MigrationTargetKind.MODULE`（`targetKey="module:<name>"`），实现隔离历史表、非空 Schema 安全基线、全局扩展零广播隔离、插件裁剪保护及与 MyBatis-Plus 行级多租户的历史表零耦合自动豁免。
+
+#### 专属配置（YAML，提取自 `ateng-boot-sample-flyway/src/main/resources/application.yml`）
+
+```yaml
+ateng:
+  boot:
+    flyway:
+      placeholder:
+        enabled: true
+        ds-key-name: ateng_ds_key
+        tenant-id-name: ateng_tenant_id
+        module-name: ateng_module_name     # 自动向模块 SQL 注入模块名占位符（不覆盖显式配置）
+      auto-ignore-tenant-history-tables: true # 自动向 Core/MP 贡献全部受管历史表防多租户拦截器误改写
+      modules:
+        billing:                           # 纯 YAML 声明的同库模块（含独立目录、历史表与自定义占位符）
+          enabled: true
+          order: 200
+          locations:
+            - classpath:db/migration/modules/billing
+          table: flyway_schema_history_billing
+          placeholders:
+            currency: CNY
+        legacy_report:                     # 孤儿 YAML 演示（无 SPI 且无 locations）：安全跳过迁移，仅保留历史表豁免名录
+          order: 300
+          table: flyway_schema_history_legacy_report
+```
+
+#### 真实 Sample SPI 注册与控制器代码（1:1 提取自 `SampleFlywayModuleConfig` 与 `FlywayModuleController`）
+
+```java
+// 1. 模块插件向 Spring 容器声明独立 FlywayModuleRegistration（order 较小者优先执行）
+@Configuration(proxyBeanMethods = false)
+public class SampleFlywayModuleConfig {
+
+    @Bean
+    public FlywayModuleRegistration workflowFlywayModuleRegistration(SampleModuleCallbackTracker tracker) {
+        return FlywayModuleRegistration.builder("workflow")
+                .locations("classpath:db/migration/modules/workflow/{vendor}")
+                .table("flyway_schema_history_workflow")
+                .order(100)
+                .callback(new Callback() {
+                    @Override
+                    public boolean supports(Event event, Context context) {
+                        return event == Event.AFTER_MIGRATE;
+                    }
+
+                    @Override
+                    public boolean canHandleInTransaction(Event event, Context context) {
+                        return true;
+                    }
+
+                    @Override
+                    public void handle(Event event, Context context) {
+                        tracker.recordTable(context.getConfiguration().getTable());
+                    }
+
+                    @Override
+                    public String getCallbackName() {
+                        return "workflowLocalAfterMigrateCallback";
+                    }
+                })
+                .build();
+    }
+}
+
+// 2. 通过 FlywayTemplate 对称模块门面进行运维操作与安全演练（提取自 FlywayModuleController）
+@Validated
+@RestController
+@RequestMapping("/sample/flyway/module")
+@RequiredArgsConstructor
+public class FlywayModuleController {
+
+    private final FlywayTemplate flywayTemplate;
+    private final FlywayModuleService flywayModuleService;
+
+    @GetMapping("/info")
+    public Result<MigrationTargetInfo> infoModule(
+            @RequestParam @NotBlank(message = "模块名称 (moduleName) 不能为空") String moduleName) {
+        return Result.success(flywayTemplate.infoModule(moduleName));
+    }
+
+    @PostMapping("/migrate-all")
+    public Result<BatchMigrationResult> migrateAllModules(
+            @Valid @RequestBody(required = false) BatchPolicyRequest request) {
+        return Result.success(flywayTemplate.migrateAllModules(request != null ? request.getPolicy() : null));
+    }
+
+    @PostMapping("/clean-guard")
+    public Result<ModuleCleanGuardResponse> cleanGuard(@Valid @RequestBody ModuleOperationRequest request) {
+        return Result.success(flywayModuleService.demonstrateModuleCleanGuard(request.getModuleName()));
+    }
+
+    @GetMapping("/history-tables")
+    public Result<ModuleHistoryTablesResponse> historyTables() {
+        return Result.success(flywayModuleService.queryHistoryTables());
+    }
+}
+```
+
+#### 原理与边界约束
+
+- **非空 Schema 安全默认值与独立约定目录**：由于主库迁移已在同库创建业务表，模块未显式覆盖时默认启用 `baseline-on-migrate=true` 与 `baseline-version="0"`，使各模块自己的 `V1__*.sql` 在非空 Schema 上安全基线后顺利执行（主库仍坚守默认 `false`）；未指定 `table` 时推导为 `flyway_schema_history_<sanitizedName>`，SPI 未指定 `locations` 时推导为 `classpath:db/migration/<name>`（支持 `{vendor}`）。
+- **启动执行序与失败策略继承**：严格按 `PRIMARY ➔ STATIC_DATASOURCE ➔ MODULE（按 order 升序、同 order 按模块名忽略大小写稳定排序）➔ TENANT` 执行，并继承 `ateng.boot.flyway.static-failure-policy`（默认 `FAIL_FAST`）；模块不随 L3 物理租户扩展（可通过 `dataSourceKey` 显式绑定到 L1 主库或 L2 静态业务库，且严禁绑定只读从库或已排除源）。
+- **SPI/YAML 精细合并与插件裁剪孤儿防卫**：YAML 非空字段精准覆写 SPI 默认值，局部配置如仅改 `order` 绝不误激活 `enabled=false` 的 SPI；当插件 JAR 被裁剪移除但配置仍残留无 `locations` 的 `modules.<name>` 局部覆写时，底座记录 `WARN` 并安全跳过迁移，既避免 `validate-on-migrate=true` 启动崩溃，又可将显式配置的 `table` 留在全量受管历史表中。
+- **全局扩展零广播隔离与同库撞表/清库硬防卫**：`MODULE` 目标完全隔离宿主全局 `JavaMigration`、`Callback`、`FlywayConfigurationCustomizer` 与 `FlywayMigrationStrategy`，仅执行模块自身通过 `Builder` 注册的局部扩展（仍须接受 `ProductionSafetyGuard` 后置清库与 SQL DDL 预检）；重复注册同名 SPI 或同物理库下与主库/其他模块历史表大小写撞名（含 `primary` 已禁用占位场景）在启动期 Fail-Fast 抛出 `CONFIG_INVALID(62009)`；调用 `FlywayTemplate.clean("module:<name>")` 无论环境或 `clean-disabled` 开关一律无条件抛出 `CLEAN_FORBIDDEN(62003)`，严防误清空同库主业务表。
+- **零循环依赖多租户历史表自动豁免**：`ateng-boot-flyway` 注册纯元数据 `FlywayHistoryTableRegistry`（零 `DataSource`/`Flyway` Bean 依赖，彻底免疫启动循环依赖），默认经由 `flywayHistoryTenantIgnoreTableProvider` 向 Core `TenantIgnoreTableProvider` SPI 贡献全部受管历史表（含未启用及带显式表名的孤儿历史表），由 `ateng-boot-mybatis-plus` 的 `DefaultTenantLineHandler` 自动聚合豁免；可通过 `ateng.boot.flyway.auto-ignore-tenant-history-tables=false` 关闭自动贡献。
 
 ---
 
@@ -650,6 +764,8 @@ MigrationTargetInfo targetInfo = flywayTemplate.info(dsKey);
 | 扩展接口 / 事件 | 触发时机与职责 | 注册方式 / 缺省实现 |
 | :--- | :--- | :--- |
 | `FlywayTargetResolver` | 自定义发现和过滤受管控目标数据源 | 注册 `@Bean` 覆盖默认单源/多源路由器 |
+| `FlywayModuleRegistration` | 声明同库可插拔模块目录、独立历史表、`order` 及局部扩展 | 在插件模块内声明 `@Bean`（支持流式 `FlywayModuleRegistration.builder(name)`，零全局污染） |
+| `TenantIgnoreTableProvider` | 向 MyBatis-Plus 贡献免行级租户过滤历史表集合 | 底座默认注册 `flywayHistoryTenantIgnoreTableProvider`（包装纯元数据 `FlywayHistoryTableRegistry`） |
 | `FlywayLockProvider` | 多节点/进程内迁移互斥锁协同（`tryLock`/`unlock`/`executeWithLock`） | 注册 `@Bean` 覆盖默认 `DefaultFlywayLockProvider`（按 `targetKey` 隔离、基于虚拟线程友好的 `ReentrantLock.tryLock(timeout)` 且零持有原子清理） |
 | `FlywayMigrationListener` | 监听 `onBeforeMigrate` / `onMigrationSucceeded` / `onMigrationFailed`（异常隔离） | 注册 `@Bean` 或调用 `flywayTemplate.addMigrationListener(...)` |
 | `FlywayMigrationCompletedEvent` | 单库或任一目标迁移成功时广播（携带 `MigrationOutcome`） | `@EventListener` |
@@ -736,7 +852,7 @@ public Result<MigrationHealthResponse> queryHealth() {
 
 | 指标名称 | 指标类型 | 标签 (`Tags`) | 指标含义与低基数防护契约 |
 | :--- | :---: | :---: | :--- |
-| `ateng.flyway.migrations.total` | `Counter` | `target`, `kind`, `outcome` (`success` / `failure`) | 迁移触发总数；`kind` 取值 `PRIMARY`/`STATIC_DATASOURCE`/`TENANT`/`CUSTOM`；开启 `aggregate-tenant-metrics=true` 时租户 `target` 固定为 `"tenant"` |
+| `ateng.flyway.migrations.total` | `Counter` | `target`, `kind`, `outcome` (`success` / `failure`) | 迁移触发总数；`kind` 取值 `PRIMARY`/`STATIC_DATASOURCE`/`MODULE`/`TENANT`/`CUSTOM`（同库模块以 `target="module:<name>"`, `kind="MODULE"` 纳入 `PRIMARY_AND_STATIC` 与 `ALL` 探测作用域）；开启 `aggregate-tenant-metrics=true` 时租户 `target` 固定为 `"tenant"` |
 | `ateng.flyway.migrations.executed` | `Counter` | `target`, `kind` | 实际成功执行脚本总数；同上受低基数租户归一化防线保护 |
 | `ateng.flyway.migration.duration` | `Timer` | `target`, `kind`, `outcome` (`success` / `failure`) | 单目标单次迁移耗时分布；同上受低基数租户归一化防线保护 |
 | `ateng.flyway.migrations.pending` | `Gauge` | - | 按 `target-scope` 汇总受控目标当前待执行迁移脚本总数（缓存绑定 `summaryVersion`，执行 `migrate`/`baseline`/`repair`/`clean`/`removeTargetFromSummary` 后即时失效刷新） |
@@ -755,9 +871,9 @@ public Result<MigrationHealthResponse> queryHealth() {
 
 ### 7.1 `spring.flyway.*` 与 `ateng.boot.flyway.*` 优先级及共存规则
 
-1. **全局与底层迁移参数**：`spring.flyway.*` 继续作为脚本编码、基线、历史表名、目标版本、校验忽略模式、操作人、事务组合、占位符与校验开关的原生真源；`ateng.boot.flyway.datasources.<dsKey>.*` 与 `ateng.boot.flyway.tenant.*` 仅针对特定目标库或租户分组增量覆写。
-2. **上下文占位符不可逆越权原则**：自动注入的 `${ateng_ds_key}` 与 `${ateng_tenant_id}` 仅填充未显式声明的键，绝不会覆盖用户主动配置的同名占位符。
-3. **`{vendor}` 方言路径解析优先级与 H2 兼容推导**：`FlywayConfigurationSupport#resolveLocations` 按“目标/租户级 `vendor` ➔ 全局 `vendor.override` ➔ `resolve-h2-compatibility-mode=true` 时提取 H2 URL `MODE=` 推导 ➔ `DatabaseDriver` 与国产数据库（`dm`/`kingbase`/`opengauss`/`oceanbase`/`highgo`/`oscar`）识别 ➔ `vendor.aliases` 映射”依次解析，并穿透 `BasicDataSource` 代理读取连接池配置 URL，避免 `DatabaseMetaData.getURL()` 剥离 H2 `MODE` 参数导致方言误判。
+1. **全局与底层迁移参数**：`spring.flyway.*` 继续作为脚本编码、基线、历史表名、目标版本、校验忽略模式、操作人、事务组合、占位符与校验开关的原生真源；`ateng.boot.flyway.datasources.<dsKey>.*`、`ateng.boot.flyway.modules.<name>.*` 与 `ateng.boot.flyway.tenant.*` 仅针对特定目标库、同库功能模块或租户分组增量覆写。
+2. **上下文占位符不可逆越权原则**：自动注入的 `${ateng_ds_key}`、`${ateng_tenant_id}` 与模块专属 `${ateng_module_name}` 仅填充未显式声明的键，绝不会覆盖用户主动配置的同名占位符。
+3. **`{vendor}` 方言路径解析优先级与 H2 兼容推导**：`FlywayConfigurationSupport#resolveLocations` 按“目标/模块/租户级 `vendor` ➔ 全局 `vendor.override` ➔ `resolve-h2-compatibility-mode=true` 时提取 H2 URL `MODE=` 推导 ➔ `DatabaseDriver` 与国产数据库（`dm`/`kingbase`/`opengauss`/`oceanbase`/`highgo`/`oscar`）识别 ➔ `vendor.aliases` 映射”依次解析，并穿透 `BasicDataSource` 代理读取连接池配置 URL，避免 `DatabaseMetaData.getURL()` 剥离 H2 `MODE` 参数导致方言误判。
 4. **关闭联动**：将 `ateng.boot.flyway.enabled=false` 时自动退让给 Spring Boot 原生 `FlywayAutoConfiguration`；将 `spring.flyway.enabled=false` 时会联动停止整个自动装配，确保测试切片与极简进程零开销启动。
 
 ### 7.2 常见状态码（分配号段 `62001 ~ 62020`，当前已定义 `62001 ~ 62010`）与高频排障手册
@@ -766,13 +882,13 @@ public Result<MigrationHealthResponse> queryHealth() {
 | :---: | :--- | :--- |
 | `62001` | `MIGRATION_FAILED` | SQL 语法错误、目标库方言包缺失（如 MySQL 未引入 `flyway-mysql`）或表锁冲突；检查 `FlywayMigrationFailedEvent` 中的脱敏摘要与底层 `cause` |
 | `62002` | `VALIDATION_FAILED` | 本地 SQL 文件被篡改导致 Checksum 不一致、脚本缺失或处于 `VALIDATE_ONLY` 模式下存在未执行的 Pending 脚本；确认无历史回改风险后可在非保护链路执行 `repair` |
-| `62003` | `CLEAN_FORBIDDEN` | 受保护环境命中 `protected-profiles`（默认 `prod`/`production`/`prd`）、`forbid-clean-always=true`、`forbid-clean-on-validation-error=true`（含 Customizer 篡改拦截）或 `spring.flyway.clean-disabled=true` |
-| `62004` | `TARGET_NOT_FOUND` | 传入空值、不存在的数据源 Key，或传入了被路由规则永久屏蔽的从库（`slave`/`*_slave`）与只读分组名 |
-| `62005` | `BASELINE_FAILED` | 对已经存在迁移历史且版本大于等于目标 `baseline-version` 的目标库重复执行 `baseline` |
+| `62003` | `CLEAN_FORBIDDEN` | 受保护环境命中 `protected-profiles`（默认 `prod`/`production`/`prd`）、`forbid-clean-always=true`、`forbid-clean-on-validation-error=true`（含 Customizer 篡改拦截）、`spring.flyway.clean-disabled=true` 或对共享库同库模块目标（`module:<name>`）发起任何 `clean` 调用 |
+| `62004` | `TARGET_NOT_FOUND` | 传入空值、不存在的数据源 Key，模块 `data-source-key` 指向不存在的目标库，或传入了被路由规则永久屏蔽的从库（`slave`/`*_slave`）与只读分组名 |
+| `62005` | `BASELINE_FAILED` | 对已经存在迁移历史且版本大于等于目标 `baseline-version` 的目标库执行冲突版本 `baseline` |
 | `62006` | `REPAIR_FAILED` | 修复迁移历史表校验和或清理失败记录时底层数据库连接或权限异常 |
 | `62007` | `CREDENTIAL_DECRYPT_FAILED` | `enc:sm4:` / `enc:aes:` 密文段格式非法、Base64/Hex 编码损坏或全局 `secret-key`/`iv` 不匹配 |
 | `62008` | `LOCK_TIMEOUT` | `FlywayLockProvider` 在 `ateng.boot.flyway.lock-wait-timeout` 窗口内未能获得目标库互斥锁，检查多实例并发部署锁持有人或数据库会话阻塞 |
-| `62009` | `CONFIG_INVALID` | 非法配置组合（如含非法路径穿越字符、缺少有效路由目标或超出约束范围参数） |
+| `62009` | `CONFIG_INVALID` | 非法配置组合（含路径穿越字符、重复 `FlywayModuleRegistration` SPI、同库与主库/其他模块历史表大小写撞名、非法模块名或历史表名、将模块绑定至只读从库或已排除源） |
 | `62010` | `DESTRUCTIVE_DDL_FORBIDDEN` | `PendingSqlScanner` 在待执行 SQL 中检测到未授权 `DROP TABLE`/`DROP DATABASE`/`DROP SCHEMA`/`TRUNCATE`；受审脚本可加 `-- @ateng-allow-destructive-ddl` 并在允许豁免时放行，严苛生产建议保持拦截 |
 
 ### 7.3 工程红线与避坑清单
@@ -824,6 +940,9 @@ ateng:
         enabled: true                          # 是否自动注入只读上下文占位符（绝不覆盖用户显式配置）
         ds-key-name: ateng_ds_key              # 目标数据源标识占位符变量名
         tenant-id-name: ateng_tenant_id        # 租户标识占位符变量名
+        module-name: ateng_module_name         # 同库可插拔模块名称占位符变量名
+
+      auto-ignore-tenant-history-tables: true  # 是否默认向 Core TenantIgnoreTableProvider 贡献全部受管历史表防多租户误改写
 
       vendor:                                  # {vendor} 多数据库方言路径解析增强配置
         override:                              # 可选：全局显式方言覆写（非空白时最高优先级替代自动探测，低于目标级 vendor）
@@ -858,6 +977,40 @@ ateng:
           mixed:                               # 可选：同脚本混用事务与非事务语句允许开关覆写
           placeholders: {}                     # 可选：目标级专属占位符（优先于全局配置及自动注入占位符）
           credential:                          # 可选：目标级独立隔离高权限 DDL 凭据
+            enabled: true
+            url:
+            driver-class-name:
+            username:
+            password:
+            secret-key:
+            iv:
+            connect-timeout: 10s
+
+      modules:                                 # 同库多可插拔模块（Module）迁移与 SPI 局部覆写配置，Key 为模块逻辑名
+        billing:
+          enabled: true                        # 显式启用/禁用覆写（未在 YAML 配置时完整继承 SPI Bean 的 enabled 状态）
+          order: 200                           # 可空整型顺序权重（未设置时继承 SPI Bean 的 order，数值越小越先执行）
+          data-source-key:                     # 可选：绑定宿主数据源标识（为空时默认主库；支持绑定 L2 静态库，禁止从库）
+          locations:                           # 独立脚本目录（SPI 未指定时缺省为 classpath:db/migration/<name>；无 SPI 且无 locations 视为孤儿跳过）
+            - classpath:db/migration/modules/billing
+          vendor:                              # 可选：模块级 {vendor} 方言覆写
+          table: flyway_schema_history_billing # 可选：模块独立历史表名（缺省推导为 flyway_schema_history_<sanitizedName>）
+          schemas: []                          # 可选：模块受控 Schema 列表
+          default-schema:                      # 可选：模块默认 Schema
+          baseline-on-migrate: true            # 可选：共享非空 Schema 默认 true（allow override to false）
+          baseline-version: "0"                # 可选：共享非空 Schema 默认基线版本 "0"
+          baseline-description:                # 可选：模块级基线描述
+          validate-on-migrate:                 # 可选：模块级校验开关
+          out-of-order:                        # 可选：模块级乱序开关
+          encoding:                            # 可选：模块级脚本字符集编码
+          target:                              # 可选：模块级迁移版本锁定
+          ignore-migration-patterns: []        # 可选：模块级忽略迁移校验模式列表
+          installed-by:                        # 可选：模块级历史记录操作人标识
+          execute-in-transaction:              # 可选：模块级单脚本事务控制
+          group:                               # 可选：模块级全脚本合批提交开关
+          mixed:                               # 可选：模块级事务混用语句开关
+          placeholders: {}                     # 可选：模块级专属 SQL 占位符
+          credential:                          # 可选：模块级独立高权限 DDL 凭据（完整子项同 ateng.boot.flyway.credential.*）
             enabled: true
             url:
             driver-class-name:

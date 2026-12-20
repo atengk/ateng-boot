@@ -4,6 +4,7 @@ import io.github.atengk.boot.core.util.BatchSliceUtil;
 import io.github.atengk.boot.core.util.FileUtil;
 import io.github.atengk.boot.storage.exception.StorageException;
 import io.github.atengk.boot.storage.exception.StorageResultCode;
+import io.github.atengk.boot.storage.model.PrefixCleanupResult;
 import io.github.atengk.boot.storage.model.PresignedDownloadRequest;
 import io.github.atengk.boot.storage.model.PresignedUploadRequest;
 import io.github.atengk.boot.storage.model.PresignedUrl;
@@ -35,6 +36,7 @@ import software.amazon.awssdk.services.s3.model.CreateMultipartUploadResponse;
 import software.amazon.awssdk.services.s3.model.Delete;
 import software.amazon.awssdk.services.s3.model.DeleteObjectRequest;
 import software.amazon.awssdk.services.s3.model.DeleteObjectsRequest;
+import software.amazon.awssdk.services.s3.model.DeleteObjectsResponse;
 import software.amazon.awssdk.services.s3.model.DeleteObjectTaggingRequest;
 import software.amazon.awssdk.services.s3.model.GetObjectRequest;
 import software.amazon.awssdk.services.s3.model.GetObjectTaggingRequest;
@@ -57,6 +59,7 @@ import software.amazon.awssdk.services.s3.model.Part;
 import software.amazon.awssdk.services.s3.model.PutObjectRequest;
 import software.amazon.awssdk.services.s3.model.PutObjectResponse;
 import software.amazon.awssdk.services.s3.model.PutObjectTaggingRequest;
+import software.amazon.awssdk.services.s3.model.S3Error;
 import software.amazon.awssdk.services.s3.model.S3Exception;
 import software.amazon.awssdk.services.s3.model.S3Object;
 import software.amazon.awssdk.services.s3.model.Tag;
@@ -140,6 +143,11 @@ public class S3Driver implements StorageDriver {
      * S3 访问服务端点（可选）
      */
     private final String endpoint;
+
+    /**
+     * 独立的预签名外链服务端点（可选，非空时优先于 endpoint 签名且跳过 domain 替换）
+     */
+    private final String presignEndpoint;
 
     /**
      * 是否开启 Path-Style 路径寻址模式
@@ -266,6 +274,29 @@ public class S3Driver implements StorageDriver {
     public S3Driver(S3Client s3Client, S3Presigner s3Presigner, String bucket, String domain, String secretKey,
                     String endpoint, boolean pathStyle, boolean autoCreateBucket,
                     String defaultStorageClass, String defaultServerSideEncryption, DataSize maxChunkSize) {
+        this(s3Client, s3Presigner, bucket, domain, secretKey, endpoint, null, pathStyle, autoCreateBucket,
+                defaultStorageClass, defaultServerSideEncryption, maxChunkSize);
+    }
+
+    /**
+     * 企业级全参构造函数（含独立预签名端点与分片上传单分片上限控制）
+     *
+     * @param s3Client                    S3 客户端
+     * @param s3Presigner                 S3 预签名器
+     * @param bucket                      存储桶名称
+     * @param domain                      自定义访问域名或 CDN 加速域名
+     * @param secretKey                   HMAC 签名密钥（为空时自动生成安全随机密钥保底）
+     * @param endpoint                    S3 物理服务端点
+     * @param presignEndpoint             独立预签名服务端点（可选）
+     * @param pathStyle                   是否启用 Path-Style 寻址
+     * @param autoCreateBucket            存储桶不存在时是否自愈建桶
+     * @param defaultStorageClass         默认存储类别
+     * @param defaultServerSideEncryption 默认服务端加密算法
+     * @param maxChunkSize                单个分片允许的最大容量上限（为空时回退 100MB）
+     */
+    public S3Driver(S3Client s3Client, S3Presigner s3Presigner, String bucket, String domain, String secretKey,
+                    String endpoint, String presignEndpoint, boolean pathStyle, boolean autoCreateBucket,
+                    String defaultStorageClass, String defaultServerSideEncryption, DataSize maxChunkSize) {
         if (s3Client == null) {
             throw new StorageException(StorageResultCode.OPERATION_FAILED, "S3Client 不能为空");
         }
@@ -280,6 +311,7 @@ public class S3Driver implements StorageDriver {
                 ? secretKey.trim()
                 : StorageSecurityUtil.generateRandomSecretKey();
         this.endpoint = endpoint;
+        this.presignEndpoint = (presignEndpoint != null && !presignEndpoint.isBlank()) ? presignEndpoint.trim() : null;
         this.pathStyle = pathStyle;
         this.autoCreateBucket = autoCreateBucket;
         this.defaultStorageClass = defaultStorageClass;
@@ -353,8 +385,10 @@ public class S3Driver implements StorageDriver {
         if (properties.getRegion() != null && !properties.getRegion().isBlank()) {
             builder.region(Region.of(properties.getRegion()));
         }
-        if (properties.getEndpoint() != null && !properties.getEndpoint().isBlank()) {
-            builder.endpointOverride(URI.create(properties.getEndpoint()));
+        if (properties.getPresignEndpoint() != null && !properties.getPresignEndpoint().isBlank()) {
+            builder.endpointOverride(parsePresignEndpoint(properties.getPresignEndpoint()));
+        } else if (properties.getEndpoint() != null && !properties.getEndpoint().isBlank()) {
+            builder.endpointOverride(URI.create(properties.getEndpoint().trim()));
         }
         if (properties.getAccessKey() != null && !properties.getAccessKey().isBlank()) {
             AwsBasicCredentials credentials = AwsBasicCredentials.create(
@@ -367,6 +401,32 @@ public class S3Driver implements StorageDriver {
                 .pathStyleAccessEnabled(properties.isPathStyle())
                 .build());
         return builder.build();
+    }
+
+    /**
+     * 解析并校验独立预签名 HTTP/HTTPS 绝对端点 URI
+     *
+     * @param rawEndpoint 原始端点配置
+     * @return 校验后的绝对 URI
+     */
+    private static URI parsePresignEndpoint(String rawEndpoint) {
+        String trimmed = rawEndpoint.trim();
+        URI uri;
+        try {
+            uri = URI.create(trimmed);
+        } catch (IllegalArgumentException e) {
+            throw new StorageException(StorageResultCode.OPERATION_FAILED,
+                    "非法的 S3 presignEndpoint 地址: " + trimmed, e);
+        }
+        String scheme = uri.getScheme();
+        String host = uri.getHost();
+        if (scheme == null
+                || (!"http".equalsIgnoreCase(scheme) && !"https".equalsIgnoreCase(scheme))
+                || host == null || host.isBlank()) {
+            throw new StorageException(StorageResultCode.OPERATION_FAILED,
+                    "S3 presignEndpoint 必须是合法的 http/https 绝对 URI（含主机名）: " + trimmed);
+        }
+        return uri;
     }
 
     @Override
@@ -871,6 +931,9 @@ public class S3Driver implements StorageDriver {
         if (this.endpoint != null && !this.endpoint.isBlank()) {
             map.put("endpoint", this.endpoint);
         }
+        if (hasPresignEndpoint()) {
+            map.put("presignEndpoint", this.presignEndpoint);
+        }
         if (this.domain != null && !this.domain.isBlank()) {
             map.put("domain", this.domain);
         }
@@ -1197,7 +1260,7 @@ public class S3Driver implements StorageDriver {
                     .getObjectRequest(getRequestBuilder.build())
                     .build();
             PresignedGetObjectRequest presigned = this.s3Presigner.presignGetObject(presignRequest);
-            String finalUrl = applyDomain(presigned.url().toString(), this.domain);
+            String finalUrl = resolvePresignedUrl(presigned.url().toString());
 
             return PresignedUrl.builder()
                     .url(finalUrl)
@@ -1226,6 +1289,8 @@ public class S3Driver implements StorageDriver {
             throw new StorageException(StorageResultCode.OPERATION_FAILED, "预签名直传请求参数不能为空");
         }
         String cleanPath = StorageSecurityUtil.normalizePath(request.getPath());
+        StorageSecurityUtil.validatePresignedUploadConstraints(
+                request.getContentLength(), request.getMaxSizeBytes(), request.getHeaders());
         Duration effectiveDuration = (request.getDuration() != null && !request.getDuration().isNegative() && !request.getDuration().isZero())
                 ? request.getDuration()
                 : Duration.ofMinutes(15);
@@ -1233,6 +1298,11 @@ public class S3Driver implements StorageDriver {
             PutObjectRequest.Builder putRequestBuilder = PutObjectRequest.builder()
                     .bucket(this.bucket)
                     .key(cleanPath);
+
+            // 精确字节长度签入 SigV4 约束；因 Content-Length 属于浏览器与 JDK HttpClient 受限头，不放入 PresignedUrl.headers
+            if (request.getContentLength() != null) {
+                putRequestBuilder.contentLength(request.getContentLength());
+            }
 
             java.util.Map<String, String> signedHeaders = new java.util.LinkedHashMap<>();
             if (request.getContentType() != null && !request.getContentType().isBlank()) {
@@ -1254,7 +1324,7 @@ public class S3Driver implements StorageDriver {
                     .putObjectRequest(putRequestBuilder.build())
                     .build();
             PresignedPutObjectRequest presigned = this.s3Presigner.presignPutObject(presignRequest);
-            String finalUrl = applyDomain(presigned.url().toString(), this.domain);
+            String finalUrl = resolvePresignedUrl(presigned.url().toString());
 
             return PresignedUrl.builder()
                     .url(finalUrl)
@@ -1307,7 +1377,7 @@ public class S3Driver implements StorageDriver {
                     .build();
 
             PresignedUploadPartRequest presigned = this.s3Presigner.presignUploadPart(presignRequest);
-            String finalUrl = applyDomain(presigned.url().toString(), this.domain);
+            String finalUrl = resolvePresignedUrl(presigned.url().toString());
 
             return PresignedUrl.builder()
                     .url(finalUrl)
@@ -1394,6 +1464,14 @@ public class S3Driver implements StorageDriver {
             return trimmed.substring(1, trimmed.length() - 1);
         }
         return trimmed;
+    }
+
+    private boolean hasPresignEndpoint() {
+        return this.presignEndpoint != null;
+    }
+
+    private String resolvePresignedUrl(String rawPresignedUrl) {
+        return hasPresignEndpoint() ? rawPresignedUrl : applyDomain(rawPresignedUrl, this.domain);
     }
 
     /**
@@ -1685,5 +1763,151 @@ public class S3Driver implements StorageDriver {
             log.error("扫描与清理超时 S3 分片上传会话发生异常: cause={}", e.getMessage(), e);
         }
         return cleanedCount;
+    }
+
+    @Override
+    public PrefixCleanupResult cleanExpiredObjects(
+            String prefix,
+            Duration maxAge,
+            int batchSize,
+            int maxDeletePerRun,
+            boolean pruneEmptyDirectories,
+            Instant now) {
+        String safePrefix = StorageSecurityUtil.validateLifecyclePrefix(prefix);
+        if (maxAge == null || maxAge.isNegative() || maxAge.isZero()) {
+            throw new StorageException(StorageResultCode.OPERATION_FAILED, "生命周期清理 TTL maxAge 必须大于 0");
+        }
+        Instant effectiveNow = now != null ? now : Instant.now();
+        Instant cutoff = effectiveNow.minus(maxAge);
+        int effectiveBatchSize = batchSize > 0
+                ? Math.min(batchSize, MAX_DELETE_BATCH_SIZE)
+                : Math.min(500, MAX_DELETE_BATCH_SIZE);
+        long startNanos = System.nanoTime();
+
+        long scannedCount = 0;
+        long expiredCount = 0;
+        long deletedCount = 0;
+        long failedCount = 0;
+        boolean truncated = false;
+        List<ObjectIdentifier> batch = new ArrayList<>(effectiveBatchSize);
+        String continuationToken = null;
+
+        try {
+            do {
+                ListObjectsV2Request request = ListObjectsV2Request.builder()
+                        .bucket(this.bucket)
+                        .prefix(safePrefix)
+                        .continuationToken(continuationToken)
+                        .build();
+                ListObjectsV2Response response = this.s3Client.listObjectsV2(request);
+                if (response == null) {
+                    break;
+                }
+                if (response.hasContents() && response.contents() != null) {
+                    for (S3Object s3Obj : response.contents()) {
+                        if (s3Obj == null) {
+                            continue;
+                        }
+                        String key = s3Obj.key();
+                        if (key == null || key.endsWith("/") || key.equals(safePrefix)
+                                || isHiddenOrSystemKey(key, safePrefix)) {
+                            continue;
+                        }
+                        scannedCount++;
+                        Instant lastModified = s3Obj.lastModified();
+                        if (lastModified != null && lastModified.isBefore(cutoff)) {
+                            if (maxDeletePerRun > 0 && expiredCount >= maxDeletePerRun) {
+                                truncated = true;
+                                break;
+                            }
+                            expiredCount++;
+                            batch.add(ObjectIdentifier.builder().key(key).build());
+                            if (batch.size() >= effectiveBatchSize) {
+                                long[] res = flushExpiredDeleteBatch(batch);
+                                deletedCount += res[0];
+                                failedCount += res[1];
+                                batch.clear();
+                            }
+                        }
+                    }
+                }
+                if (truncated) {
+                    break;
+                }
+                continuationToken = Boolean.TRUE.equals(response.isTruncated())
+                        ? response.nextContinuationToken()
+                        : null;
+            } while (continuationToken != null);
+
+            if (!batch.isEmpty()) {
+                long[] res = flushExpiredDeleteBatch(batch);
+                deletedCount += res[0];
+                failedCount += res[1];
+                batch.clear();
+            }
+        } catch (StorageException e) {
+            throw e;
+        } catch (Exception e) {
+            throw translateException(e, safePrefix, "扫描清理 S3 过期对象失败");
+        }
+
+        long elapsedMillis = (System.nanoTime() - startNanos) / 1_000_000L;
+        return PrefixCleanupResult.builder()
+                .prefix(safePrefix)
+                .scannedCount(scannedCount)
+                .expiredCount(expiredCount)
+                .deletedCount(deletedCount)
+                .failedCount(failedCount)
+                .prunedDirectoryCount(0L)
+                .truncated(truncated)
+                .elapsedMillis(elapsedMillis)
+                .build();
+    }
+
+    private long[] flushExpiredDeleteBatch(List<ObjectIdentifier> identifiers) {
+        if (identifiers == null || identifiers.isEmpty()) {
+            return new long[]{0L, 0L};
+        }
+        int total = identifiers.size();
+        try {
+            DeleteObjectsRequest deleteRequest = DeleteObjectsRequest.builder()
+                    .bucket(this.bucket)
+                    .delete(Delete.builder().objects(new ArrayList<>(identifiers)).quiet(true).build())
+                    .build();
+            DeleteObjectsResponse resp = this.s3Client.deleteObjects(deleteRequest);
+            long failed = 0;
+            if (resp != null && resp.hasErrors() && resp.errors() != null) {
+                for (S3Error err : resp.errors()) {
+                    if (err == null || "NoSuchKey".equalsIgnoreCase(err.code())) {
+                        continue;
+                    }
+                    failed++;
+                    log.warn("批量删除 S3 过期对象单条失败: bucket={}, key={}, code={}, message={}",
+                            this.bucket, err.key(), err.code(), err.message());
+                }
+            }
+            long deleted = Math.max(0L, total - failed);
+            return new long[]{deleted, failed};
+        } catch (Exception batchEx) {
+            log.warn("批量删除 S3 过期对象失败，降级为逐条删除: bucket={}, count={}, cause={}",
+                    this.bucket, total, batchEx.getMessage());
+            long deleted = 0;
+            long failed = 0;
+            for (ObjectIdentifier identifier : identifiers) {
+                String key = identifier.key();
+                try {
+                    if (delete(key)) {
+                        deleted++;
+                    } else {
+                        failed++;
+                    }
+                } catch (Exception singleEx) {
+                    failed++;
+                    log.warn("降级逐条删除 S3 过期对象失败，已隔离继续后续清理: bucket={}, key={}, cause={}",
+                            this.bucket, key, singleEx.getMessage());
+                }
+            }
+            return new long[]{deleted, failed};
+        }
     }
 }

@@ -5,6 +5,7 @@ import io.github.atengk.boot.core.id.Snowflake;
 import io.github.atengk.boot.core.id.SnowflakeIdInfo;
 import io.github.atengk.boot.core.model.Pair;
 import io.github.atengk.boot.core.model.Triple;
+import io.github.atengk.boot.core.util.Base32Util;
 import io.github.atengk.boot.core.util.BusinessAssert;
 import io.github.atengk.boot.core.util.CryptoUtil;
 import io.github.atengk.boot.core.util.ChecksumUtil;
@@ -19,6 +20,7 @@ import io.github.atengk.boot.core.util.PasswordUtil;
 import io.github.atengk.boot.core.util.RsaUtil;
 import io.github.atengk.boot.core.util.Sm2Util;
 import io.github.atengk.boot.sample.core.dto.AsymmetricCryptoRequest;
+import io.github.atengk.boot.sample.core.dto.Base32CodecRequest;
 import io.github.atengk.boot.sample.core.dto.KdfAndStreamRequest;
 import io.github.atengk.boot.sample.core.dto.PasswordCheckRequest;
 import io.github.atengk.boot.sample.core.dto.PaymentCryptoRequest;
@@ -26,6 +28,7 @@ import io.github.atengk.boot.sample.core.dto.SecurityCryptoRequest;
 import io.github.atengk.boot.sample.core.dto.SignAndVerifyRequest;
 import io.github.atengk.boot.sample.core.model.SampleUserDTO;
 import io.github.atengk.boot.sample.core.vo.AsymmetricCryptoVO;
+import io.github.atengk.boot.sample.core.vo.Base32CodecVO;
 import io.github.atengk.boot.sample.core.vo.CustomerPrivacyVO;
 import io.github.atengk.boot.sample.core.vo.IdGenerateVO;
 import io.github.atengk.boot.sample.core.vo.KdfAndStreamVO;
@@ -754,5 +757,44 @@ public class CoreSecurityScenarioService {
             if (auditDomainKey != null) Arrays.fill(auditDomainKey, (byte) 0);
             if (hmacKey != null) Arrays.fill(hmacKey, (byte) 0);
         }
+    }
+
+    /**
+     * 18. 验证纯 JDK 原生 RFC 4648 Base32 编解码（带填充/无填充、空白连字符容错与非法字符拦截）
+     *
+     * @param request Base32 编解码请求对象
+     * @return 编码结果、解码还原及异常校验状态视图
+     */
+    public Base32CodecVO verifyBase32Codec(Base32CodecRequest request) {
+        BusinessAssert.notNull(request, "Base32 编解码请求体不能为空");
+        BusinessAssert.hasText(request.getSecretText(), "原始密钥文本不能为空");
+
+        String standardEncoded = Base32Util.encodeUtf8(request.getSecretText());
+        String unpaddedEncoded = Base32Util.encodeUtf8WithoutPadding(request.getSecretText());
+        String decodedText = Base32Util.decodeToUtf8(standardEncoded);
+        BusinessAssert.isTrue(request.getSecretText().equals(decodedText), "Base32 编解码往返还原失败");
+
+        String formattedInput = (request.getFormattedBase32() != null && !request.getFormattedBase32().isBlank())
+                ? request.getFormattedBase32()
+                : unpaddedEncoded.replaceAll("(.{4})(?=.)", "$1-").toLowerCase(java.util.Locale.ROOT);
+        String formattedDecodedText = Base32Util.decodeToUtf8(formattedInput);
+
+        boolean invalidCharBlocked = false;
+        try {
+            Base32Util.decode("INVALID-0189!");
+        } catch (IllegalArgumentException ex) {
+            invalidCharBlocked = true;
+        }
+
+        log.info("RFC 4648 Base32 编解码闭环完成: standardLen={}, unpaddedLen={}, invalidCharBlocked={}",
+                standardEncoded.length(), unpaddedEncoded.length(), invalidCharBlocked);
+
+        return Base32CodecVO.builder()
+                .standardEncoded(standardEncoded)
+                .unpaddedEncoded(unpaddedEncoded)
+                .decodedText(decodedText)
+                .formattedDecodedText(formattedDecodedText)
+                .invalidCharBlocked(invalidCharBlocked)
+                .build();
     }
 }

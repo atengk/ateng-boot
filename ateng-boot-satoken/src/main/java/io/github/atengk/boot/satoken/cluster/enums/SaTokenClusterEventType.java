@@ -54,4 +54,13 @@ public enum SaTokenClusterEventType {
     ALL_CACHE_CLEAR("全量缓存清空");
 
     private final String description;
+
+    /**
+     * 判断当前集群同步事件是否属于强制下线或封禁等会话终止语义。
+     *
+     * @return true 表示需联动清理实时长连接或安全会话
+     */
+    public boolean isSecurityTerminationEvent() {
+        return this == LOGOUT || this == KICKOUT || this == REPLACED || this == DISABLE;
+    }
 }

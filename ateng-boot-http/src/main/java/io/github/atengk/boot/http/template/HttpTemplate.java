@@ -61,6 +61,7 @@ public class HttpTemplate {
     private final HttpErrorHandler httpErrorHandler;
     private final Executor executor;
     private final TraceContextInterceptor traceContextInterceptor;
+    private final RequestOptions defaultOptions;
 
     /**
      * 基于已有 RestClient 实例构建 HttpTemplate
@@ -115,6 +116,23 @@ public class HttpTemplate {
                         HttpErrorHandler httpErrorHandler,
                         Executor executor,
                         TraceContextInterceptor traceContextInterceptor) {
+        this(restClientBuilder, httpErrorHandler, executor, traceContextInterceptor, null);
+    }
+
+    /**
+     * 基于 RestClient.Builder、HttpErrorHandler、受管异步执行器、链路治理拦截器与默认请求选项构建 HttpTemplate
+     *
+     * @param restClientBuilder       RestClient 构建器，不可为 null
+     * @param httpErrorHandler        HTTP 统一异常响应处理器
+     * @param executor                受管异步任务执行器（为 null 时默认采用 ForkJoinPool.commonPool()）
+     * @param traceContextInterceptor 四维上下文与非信任域头部治理拦截器（为 null 时尝试从 builder 自动探测）
+     * @param defaultOptions          模板级默认 RequestOptions（可为 null）
+     */
+    public HttpTemplate(RestClient.Builder restClientBuilder,
+                        HttpErrorHandler httpErrorHandler,
+                        Executor executor,
+                        TraceContextInterceptor traceContextInterceptor,
+                        RequestOptions defaultOptions) {
         Assert.notNull(restClientBuilder, "restClientBuilder 实例不可为 null");
         this.restClient = restClientBuilder.build();
         RestClient.Builder streamingBuilder = restClientBuilder.clone();
@@ -126,6 +144,7 @@ public class HttpTemplate {
                 .build();
         this.httpErrorHandler = httpErrorHandler != null ? httpErrorHandler : new HttpErrorHandler();
         this.executor = executor != null ? executor : ForkJoinPool.commonPool();
+        this.defaultOptions = defaultOptions;
     }
 
     /**
@@ -154,12 +173,59 @@ public class HttpTemplate {
                         HttpErrorHandler httpErrorHandler,
                         Executor executor,
                         TraceContextInterceptor traceContextInterceptor) {
+        this(restClient, streamingRestClient, httpErrorHandler, executor, traceContextInterceptor, null);
+    }
+
+    /**
+     * 基于普通 RestClient、直通流式 RestClient、HttpErrorHandler、受管异步执行器、链路治理拦截器与默认选项构建 HttpTemplate
+     *
+     * @param restClient              基础 RestClient 实例，不可为 null
+     * @param streamingRestClient     直通流式 RestClient 实例（旁路拦截器内存缓冲），若为 null 则退化使用 restClient
+     * @param httpErrorHandler        HTTP 统一异常响应处理器
+     * @param executor                受管异步任务执行器（为 null 时默认采用 ForkJoinPool.commonPool()）
+     * @param traceContextInterceptor 四维上下文与非信任域头部治理拦截器（可为 null）
+     * @param defaultOptions          模板级默认 RequestOptions（可为 null）
+     */
+    public HttpTemplate(RestClient restClient,
+                        RestClient streamingRestClient,
+                        HttpErrorHandler httpErrorHandler,
+                        Executor executor,
+                        TraceContextInterceptor traceContextInterceptor,
+                        RequestOptions defaultOptions) {
         Assert.notNull(restClient, "restClient 实例不可为 null");
         this.restClient = restClient;
         this.streamingRestClient = streamingRestClient != null ? streamingRestClient : restClient;
         this.httpErrorHandler = httpErrorHandler != null ? httpErrorHandler : new HttpErrorHandler();
         this.executor = executor != null ? executor : ForkJoinPool.commonPool();
         this.traceContextInterceptor = traceContextInterceptor;
+        this.defaultOptions = defaultOptions;
+    }
+
+    /**
+     * 基于当前模板衍生一个绑定指定默认 {@link RequestOptions} 的新无状态 {@link HttpTemplate} 实例（共享底层连接池与拦截器）
+     * 典型场景：传入 {@link RequestOptions#externalSafe()} 构建专职外部第三方安全外呼模板，默认禁用 3xx 重定向与内部头透传
+     *
+     * @param defaultOptions 默认请求配置载荷（传入 null 时恢复空默认行为）
+     * @return 绑定新默认选项的 HttpTemplate 实例
+     */
+    public HttpTemplate withDefaultOptions(RequestOptions defaultOptions) {
+        return new HttpTemplate(
+                this.restClient,
+                this.streamingRestClient,
+                this.httpErrorHandler,
+                this.executor,
+                this.traceContextInterceptor,
+                defaultOptions
+        );
+    }
+
+    /**
+     * 获取当前模板绑定的默认 {@link RequestOptions}
+     *
+     * @return 默认请求选项（未绑定时返回 {@link RequestOptions#empty()}）
+     */
+    public RequestOptions getDefaultOptions() {
+        return this.defaultOptions != null ? this.defaultOptions : RequestOptions.empty();
     }
 
     // ==========================================
@@ -897,12 +963,13 @@ public class HttpTemplate {
         Assert.hasText(url, "请求 URL 不能为空");
         Assert.notNull(method, "HttpMethod 不能为空");
         Assert.notNull(lineConsumer, "lineConsumer 不能为空");
-        executeWithOptions(options, () -> {
-            URI uri = RequestOptionsApplier.resolveUri(url, options);
+        RequestOptions effectiveOptions = resolveEffectiveOptions(options);
+        executeWithOptions(effectiveOptions, () -> {
+            URI uri = RequestOptionsApplier.resolveUri(url, effectiveOptions);
             RestClient.RequestBodySpec spec = this.restClient.method(method).uri(uri);
             spec.header(HttpConstants.HEADER_STREAM_TRANSFER, "true");
             spec.accept(MediaType.TEXT_EVENT_STREAM, MediaType.APPLICATION_NDJSON, MediaType.ALL);
-            RequestOptionsApplier.apply(spec, options);
+            RequestOptionsApplier.apply(spec, effectiveOptions);
             if (body != null) {
                 spec.body(body);
             }
@@ -952,11 +1019,12 @@ public class HttpTemplate {
     public void download(String url, RequestOptions options, OutputStream outputStream) {
         Assert.hasText(url, "请求 URL 不能为空");
         Assert.notNull(outputStream, "outputStream 不能为空");
-        executeWithOptions(options, () -> {
-            URI uri = RequestOptionsApplier.resolveUri(url, options);
+        RequestOptions effectiveOptions = resolveEffectiveOptions(options);
+        executeWithOptions(effectiveOptions, () -> {
+            URI uri = RequestOptionsApplier.resolveUri(url, effectiveOptions);
             RestClient.RequestHeadersSpec<?> spec = this.restClient.get().uri(uri);
             spec.header(HttpConstants.HEADER_STREAM_TRANSFER, "true");
-            RequestOptionsApplier.apply(spec, options);
+            RequestOptionsApplier.apply(spec, effectiveOptions);
             spec.exchange((request, response) -> {
                 if (response.getStatusCode().isError()) {
                     this.httpErrorHandler.handleError(uri, HttpMethod.GET, response);
@@ -1177,9 +1245,10 @@ public class HttpTemplate {
                                      Object responseType,
                                      Function<RestClient.RequestHeadersSpec<?>, T> extractor) {
         Assert.notNull(responseType, "responseType 不能为空");
-        return executePrepared(this.restClient, url, options, (client, uri) -> {
+        RequestOptions effectiveOptions = resolveEffectiveOptions(options);
+        return executePrepared(this.restClient, url, effectiveOptions, (client, uri) -> {
             RestClient.RequestHeadersSpec<?> spec = client.method(method).uri(uri);
-            RequestOptionsApplier.apply(spec, options);
+            RequestOptionsApplier.apply(spec, effectiveOptions);
             return extractor.apply(spec);
         });
     }
@@ -1191,9 +1260,10 @@ public class HttpTemplate {
                                   Object responseType,
                                   Function<RestClient.RequestBodySpec, T> extractor) {
         Assert.notNull(responseType, "responseType 不能为空");
-        return executePrepared(this.restClient, url, options, (client, uri) -> {
+        RequestOptions effectiveOptions = resolveEffectiveOptions(options);
+        return executePrepared(this.restClient, url, effectiveOptions, (client, uri) -> {
             RestClient.RequestBodySpec spec = client.method(method).uri(uri);
-            RequestOptionsApplier.apply(spec, options);
+            RequestOptionsApplier.apply(spec, effectiveOptions);
             if (body != null) {
                 spec.body(body);
             }
@@ -1207,9 +1277,10 @@ public class HttpTemplate {
                                   Object responseType,
                                   Function<RestClient.RequestBodySpec, T> extractor) {
         Assert.notNull(responseType, "responseType 不能为空");
-        return executePrepared(this.restClient, url, options, (client, uri) -> {
+        RequestOptions effectiveOptions = resolveEffectiveOptions(options);
+        return executePrepared(this.restClient, url, effectiveOptions, (client, uri) -> {
             RestClient.RequestBodySpec spec = client.post().uri(uri);
-            RequestOptionsApplier.apply(spec, options);
+            RequestOptionsApplier.apply(spec, effectiveOptions);
             spec.contentType(MediaType.APPLICATION_FORM_URLENCODED);
             if (formData != null) {
                 spec.body(formData);
@@ -1219,9 +1290,10 @@ public class HttpTemplate {
     }
 
     private HttpHeaders executeHeadersOnly(HttpMethod method, String url, RequestOptions options) {
-        return executePrepared(this.restClient, url, options, (client, uri) -> {
+        RequestOptions effectiveOptions = resolveEffectiveOptions(options);
+        return executePrepared(this.restClient, url, effectiveOptions, (client, uri) -> {
             RestClient.RequestHeadersSpec<?> spec = client.method(method).uri(uri);
-            RequestOptionsApplier.apply(spec, options);
+            RequestOptionsApplier.apply(spec, effectiveOptions);
             return spec.retrieve().toBodilessEntity().getHeaders();
         });
     }
@@ -1233,9 +1305,10 @@ public class HttpTemplate {
                                 Function<RestClient.RequestBodySpec, T> extractor) {
         Assert.notNull(parts, "parts 不能为空");
         Assert.notNull(responseType, "responseType 不能为空");
-        return executePrepared(this.streamingRestClient, url, options, (client, uri) -> {
+        RequestOptions effectiveOptions = resolveEffectiveOptions(options);
+        return executePrepared(this.streamingRestClient, url, effectiveOptions, (client, uri) -> {
             RestClient.RequestBodySpec spec = client.post().uri(uri);
-            RequestOptionsApplier.apply(spec, options);
+            RequestOptionsApplier.apply(spec, effectiveOptions);
             spec.httpRequest(clientRequest -> {
                 if (this.traceContextInterceptor != null) {
                     this.traceContextInterceptor.applyContextHeaders(clientRequest.getHeaders(), clientRequest.getURI());
@@ -1247,6 +1320,13 @@ public class HttpTemplate {
             spec.body(parts);
             return extractor.apply(spec);
         });
+    }
+
+    private RequestOptions resolveEffectiveOptions(RequestOptions perRequestOptions) {
+        if (this.defaultOptions == null) {
+            return perRequestOptions;
+        }
+        return RequestOptions.merge(this.defaultOptions, perRequestOptions);
     }
 
     private <T> T executePrepared(RestClient client,
@@ -1285,8 +1365,13 @@ public class HttpTemplate {
     private <T> T executeWithOptions(RequestOptions options, Supplier<T> action) {
         HttpRequestContextHolder.ContextSnapshot previous = HttpRequestContextHolder.capture();
         try {
-            if (options != null && StringUtils.hasText(options.getClientName())) {
-                HttpRequestContextHolder.setClientName(options.getClientName());
+            if (options != null) {
+                if (StringUtils.hasText(options.getClientName())) {
+                    HttpRequestContextHolder.setClientName(options.getClientName());
+                }
+                if (options.getFollowRedirects() != null) {
+                    HttpRequestContextHolder.setFollowRedirects(options.getFollowRedirects());
+                }
             }
             return action.get();
         } finally {

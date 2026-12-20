@@ -30,6 +30,39 @@ public class ReasonerTokenExtractor {
     private boolean encounteredThinking = false;
 
     /**
+     * 直接接收上游模型协议层结构化 {@code delta.reasoning_content} 思考链增量，
+     * 立即发射至 {@link TokenChannel#REASONING} 通道而不扰动正文 {@code <think>} 标签状态机。
+     *
+     * @param reasoningChunk 结构化思考内容增量片段
+     * @return 解析出的思考链 Token 列表
+     */
+    public List<StreamToken> feedReasoning(String reasoningChunk) {
+        if (!StringUtils.hasLength(reasoningChunk)) {
+            return Collections.emptyList();
+        }
+        encounteredThinking = true;
+        return Collections.singletonList(StreamToken.reasoning(reasoningChunk));
+    }
+
+    /**
+     * 协同接收同一分片中携带的结构化思考增量与正文文本增量（支持同时与 {@code <think>} 标签混用）
+     *
+     * @param reasoningChunk 结构化思考字段增量（如 {@code delta.reasoning_content}，可为 null）
+     * @param contentChunk   正文文本字段增量（如 {@code delta.content}，可为 null）
+     * @return 依次排布的分流 Token 列表
+     */
+    public List<StreamToken> feed(String reasoningChunk, String contentChunk) {
+        List<StreamToken> combined = new ArrayList<>();
+        if (StringUtils.hasLength(reasoningChunk)) {
+            combined.addAll(feedReasoning(reasoningChunk));
+        }
+        if (StringUtils.hasLength(contentChunk)) {
+            combined.addAll(feed(contentChunk));
+        }
+        return combined;
+    }
+
+    /**
      * 接收流式增量 Chunk 分片并执行状态机解耦
      *
      * @param chunk 增量字符分片
@@ -55,11 +88,9 @@ public class ReasonerTokenExtractor {
                     // 可能是 <think> 的前缀片段，等待后续分片确认
                     break;
                 }
-                // 非思考链开头，直接切入正文状态并排空当前缓冲区
+                // 非思考链开头，切入正文状态继续统一按正文逻辑扫描（保留 <think> 二次重入能力）
                 state = State.IN_TEXT;
-                tokens.add(StreamToken.text(buffer.toString()));
-                buffer.setLength(0);
-                break;
+                continue;
             }
 
             if (state == State.IN_THINKING) {
@@ -91,6 +122,27 @@ public class ReasonerTokenExtractor {
             }
 
             if (state == State.IN_TEXT) {
+                int startIdx = buffer.indexOf(START_TAG);
+                if (startIdx >= 0) {
+                    if (startIdx > 0) {
+                        tokens.add(StreamToken.text(buffer.substring(0, startIdx)));
+                    }
+                    buffer.delete(0, startIdx + START_TAG.length());
+                    state = State.IN_THINKING;
+                    encounteredThinking = true;
+                    continue;
+                }
+
+                int matchLength = findLongestSuffixMatchingPrefix(buffer.toString(), START_TAG);
+                if (matchLength > 0) {
+                    int safeLen = buffer.length() - matchLength;
+                    if (safeLen > 0) {
+                        tokens.add(StreamToken.text(buffer.substring(0, safeLen)));
+                        buffer.delete(0, safeLen);
+                    }
+                    break;
+                }
+
                 tokens.add(StreamToken.text(buffer.toString()));
                 buffer.setLength(0);
                 break;

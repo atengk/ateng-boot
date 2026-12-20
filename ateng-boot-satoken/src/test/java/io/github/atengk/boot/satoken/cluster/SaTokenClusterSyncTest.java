@@ -286,4 +286,37 @@ class SaTokenClusterSyncTest {
                 JsonUtil.toJsonString(remoteLogoutMsg).getBytes(StandardCharsets.UTF_8)), null);
         verify(cacheService).clearLocalUserCache(null, "tenant_B", "operator_88001");
     }
+
+    @Test
+    @DisplayName("onMessage: 收到异地 KICKOUT/LOGOUT/REPLACED/DISABLE 时发布 SaClusterSecuritySyncEvent 且不二次广播")
+    void testRemoteSecuritySyncEventPublishedWithoutLoopBroadcast() {
+        org.springframework.context.ApplicationEventPublisher eventPublisher =
+                mock(org.springframework.context.ApplicationEventPublisher.class);
+        SaTokenClusterSyncListener syncWithEvents =
+                new SaTokenClusterSyncListener(broadcaster, cacheService, eventPublisher);
+        var eventSubscriber =
+                new io.github.atengk.boot.satoken.cluster.listener.SaTokenClusterRedisMessageSubscriber(syncWithEvents);
+
+        SaTokenClusterMessage kickoutMsg = SaTokenClusterMessage.of(
+                "remote-node-9999", SaTokenClusterEventType.KICKOUT, "admin", "122697454499733504");
+        kickoutMsg.setTenantId("122697448455745536");
+        eventSubscriber.onMessage(new DefaultMessage("ateng:satoken:cluster-sync".getBytes(StandardCharsets.UTF_8),
+                JsonUtil.toJsonString(kickoutMsg).getBytes(StandardCharsets.UTF_8)), null);
+
+        ArgumentCaptor<SaClusterSecuritySyncEvent> captor = ArgumentCaptor.forClass(SaClusterSecuritySyncEvent.class);
+        verify(eventPublisher, times(1)).publishEvent(captor.capture());
+        SaClusterSecuritySyncEvent published = captor.getValue();
+        assertThat(published.getEventType()).isEqualTo(SaTokenClusterEventType.KICKOUT);
+        assertThat(published.getLoginType()).isEqualTo("admin");
+        assertThat(published.getTenantId()).isEqualTo("122697448455745536");
+        assertThat(published.getTargetKey()).isEqualTo("122697454499733504");
+
+        // 权限刷新事件仅清缓存，不得误发强制断连事件
+        SaTokenClusterMessage permMsg = SaTokenClusterMessage.of(
+                "remote-node-9999", SaTokenClusterEventType.USER_PERMISSION_REFRESH, "admin", "122697454499733504");
+        eventSubscriber.onMessage(new DefaultMessage("ateng:satoken:cluster-sync".getBytes(StandardCharsets.UTF_8),
+                JsonUtil.toJsonString(permMsg).getBytes(StandardCharsets.UTF_8)), null);
+        verifyNoMoreInteractions(eventPublisher);
+        verifyNoInteractions(stringRedisTemplate);
+    }
 }

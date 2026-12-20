@@ -220,6 +220,11 @@ flowchart TD
 - **纯 JDK 国密 `HmacSM3` 与对称密文 AAD 认证**：`HmacUtil` 基于 RFC 2104 与 `DigestUtil.sm3` 纯原生实现 `HMAC_SM3` 全系列对称方法（自动处理超 64 字节密钥压缩），无缝兼容 `verifyHex` / `verifyBase64` 恒定时间验签；`CryptoUtil` 新增 `generateSm4Key()` 与字符串级带附加认证数据（AAD）的 `encryptGcm` / `decryptGcm` 重载。
 - **慢调用领域事件与慢 Bean 启动诊断闭环**：新增不可变领域事件 `SlowAlertEvent`（承载 `className`、`methodName`、`elapsedMs`、`thresholdMs`、`argsSummary`、`traceId` 与 `occurredAt`），由 `SlowAlertAspect` 在触发阈值告警时通过 `ApplicationEventPublisher` 同步发布；`SlowBeanDiagnosticPostProcessor` 对外暴露 `getRecordedSlowBeans()` / `getSlowBeans()` 供运行期健康审计。
 
+### 31. 零 XML 日志引擎原生化对齐与 `logging.pattern.correlation` 关联槽位重构 (`LoggingEnvironmentPostProcessor`)
+- **全面复用 Spring Boot 3.3 原生默认格式**：停止覆写 `logging.pattern.console`、`logging.pattern.file` 与 `logging.pattern.dateformat`；内置模板 `ateng-logback-base.xml` 直接 `<include>` Spring Boot 官方 `defaults.xml` 与 `console-appender.xml`，100% 保留官方 ISO-8601 带时区时间戳、`PID`、`---`、`%applicationName`、`%clr` ANSI 配色、`%wEx` 异常栈及三方框架噪音收敛基线，仅接管双文件分流与滚动归档。
+- **`logging.pattern.correlation` 槽位与空值隐身权衡**：选用 Spring Boot 原生关联槽位注入 `%replace([%X{traceId}] ){'^\\[\\] $', ''}`，仅在 MDC 存在 `traceId` 时输出 `[<traceId>] `，缺失时彻底留空消除启动期满屏 `[NO-TRACE]` 噪声（未采用官方 `%correlationId` 默认 `traceId(32),spanId(16)`，避免当前无 `spanId` 时输出多余空白括号占位）；保留既有 `DEFAULT_*` 常量与 `LoggingProperties.ConsoleProperties`（标记 `@Deprecated`）以守住向后兼容契约。
+- **正交按需退让守卫**：仅在检测到用户自定义 `logback*.xml/groovy` 或显式 `logging.config` 时全量退让；显式配置 `logging.pattern.correlation` 时仅跳过默认关联注入而不阻断 `file.enabled` 文件归档；仅自定义 `logging.pattern.console` / `dateformat` 时由 `defaults.xml` 原生继承，实现能力正交解耦。
+
 ---
 
 ## 后果与权衡 (Consequences & Trade-offs)

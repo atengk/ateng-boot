@@ -22,8 +22,9 @@
 | **通信探针** | 实时通信 WebSocket/SSE 双通道会话探针 | `RealtimeHealthIndicator` | `health.realtime.enabled` | 弱探测 `RealtimeSessionManager` 活跃会话数、在线用户数及 `RealtimeClusterBroadcaster` 集群节点状态 | `RealtimeHealthIndicatorTest` |
 | **数据源探针** | 动态多数据源与连接池连通性探针 | `DynamicDatasourceHealthIndicator` | `health.dynamic-datasource.enabled` | 探查连接池 `isValid(1)`，联动 `DynamicDatasourceGuard` 诊断多数据源路由与连接状态 | `DynamicDatasourceHealthIndicatorTest`<br>`ObservabilityScenarioTest` |
 | **RocketMQ 探针** | RocketMQ 5.x 客户端与消费监听容器探针 | `RocketmqHealthIndicator` | `health.rocketmq.enabled` | 弱探测 `RocketmqTemplate` 的 `Producer` 实例及 `RocketmqConsumerContainer` 的消费运行状态与活跃端点数 | `RocketmqHealthIndicatorTest` |
-| **邮件探针** | 邮件静态账号防假死安全健康探针（含 60s 防刷缓存） | `MailSafeHealthIndicator` | `health.mail.enabled`<br>`health.mail.cache-ttl`（默认 `60s`） | 仅探测 `MailAccountRegistry` 静态预热账号 SMTP 握手（跳过动态租户账号），内置 `60s` 防刷缓存并强制脱敏异常详情中的邮箱与凭据 | `MailSafeHealthIndicatorTest`<br>`AtengHealthAutoConfigurationTest`<br>`SampleMailIntegrationTest` |
-| **短信探针** | 短信静态渠道安全健康探针（零计费、60s 防刷缓存） | `SmsSafeHealthIndicator` | `health.sms.enabled`<br>`health.sms.cache-ttl`（默认 `60s`）<br>`health.sms.probe-balance`（默认 `false`） | 仅评估 `SmsChannelRegistry` 静态注册渠道配置合法性与熔断态（跳过动态租户缓存、空静态池返回 `UNKNOWN`），可选只读余额探查，绝对禁止发送计费短信并强制脱敏密钥 | `SmsSafeHealthIndicatorTest`<br>`AtengHealthAutoConfigurationTest` |
+| **邮件探针** | 邮件静态账号防假死安全健康探针（含 60s 防刷缓存） | `MailSafeHealthIndicator` | `health.mail.enabled`<br>`health.mail.cache-ttl`（默认 `60s`）<br>`health.mail.ignore-when-empty`（默认 `false`） | 仅探测 `MailAccountRegistry` 静态预热账号 SMTP 握手（跳过动态租户账号；空静态池默认返回 `UNKNOWN`，开启 `ignore-when-empty=true` 返回 `UP` 与 `mode=dynamic-only`），内置 `60s` 防刷缓存并强制脱敏异常详情中的邮箱与凭据 | `MailSafeHealthIndicatorTest`<br>`AtengHealthAutoConfigurationTest`<br>`SampleMailIntegrationTest` |
+| **短信探针** | 短信静态渠道安全健康探针（零计费、60s 防刷缓存） | `SmsSafeHealthIndicator` | `health.sms.enabled`<br>`health.sms.cache-ttl`（默认 `60s`）<br>`health.sms.probe-balance`（默认 `false`）<br>`health.sms.ignore-when-empty`（默认 `false`） | 仅评估 `SmsChannelRegistry` 静态注册渠道配置合法性与熔断态（跳过动态租户缓存；空静态池默认返回 `UNKNOWN`，开启 `ignore-when-empty=true` 返回 `UP` 与 `mode=dynamic-only`），可选只读余额探查，绝对禁止发送计费短信并强制脱敏密钥 | `SmsSafeHealthIndicatorTest`<br>`AtengHealthAutoConfigurationTest` |
+| **通知探针** | 协同通知渠道安全健康探针（0 外呼、60s 防刷缓存） | `NotificationSafeHealthIndicator` | `health.notification.enabled`<br>`health.notification.cache-ttl`（默认 `60s`）<br>`health.notification.ignore-when-empty`（默认 `false`） | 纯只读校验 `NotificationChannelRegistry` 静态通知渠道平台与 Webhook 配置完整性（全程 0 次 Webhook 外呼并对 URL/密钥脱敏；空静态池默认返回 `UNKNOWN`，开启 `ignore-when-empty=true` 返回 `UP` 与 `mode=dynamic-only`） | `NotificationSafeHealthIndicatorTest`<br>`AtengHealthAutoConfigurationTest` |
 | **AI 探针** | AI 大模型基础设施安全健康探针（零扣费、60s 防刷缓存） | `AiSafeHealthIndicator` | `health.ai.enabled`<br>`health.ai.cache-ttl`（默认 `60s`）<br>`health.ai.probe-models`（默认 `false`） | 仅校验 `AiModelRegistry` 静态注册模型配置完整性（无密钥安全返回 `UNKNOWN`），开启 `probe-models=true` 时仅发零计费只读 `GET /models`，严禁触发扣费对话请求并对凭据自动 `******` 脱敏 | `AiSafeHealthIndicatorTest`<br>`AtengHealthAutoConfigurationTest` |
 | **CIDR 匹配器** | 直接复用 Core 底座零依赖 CIDR IP 匹配器 | `io.github.atengk.boot.core.util.CidrMatcher` | - | 基于 Core 底座 `CidrMatcher(Collection<String>)` 执行 IPv4/IPv6 网段与单 IP 位运算无锁匹配 | `ObservabilityScenarioTest` |
 | **双层安全守卫** | Actuator 端点防伪造、隐身与双层认证过滤器（Servlet & WebFlux） | `ActuatorSecurityEvaluator`<br>`ActuatorEndpointSecurityFilter`<br>`ReactiveActuatorEndpointSecurityFilter` | `security.lockdown-enabled`<br>`security.management-context-enabled` (Servlet)<br>`security.token`<br>`security.allowed-ip-ranges`<br>`security.trust-proxy-headers`<br>`security.trusted-proxies`<br>`security.stealth-mode`<br>`security.whitelisted-endpoints`<br>`security.basic-auth.*` | 优先级 `HIGHEST_PRECEDENCE + 20`；依托容器无关评估核 `ActuatorSecurityEvaluator` 同时覆盖 Servlet 与 WebFlux（Servlet 经 `AtengManagementContextSecurityConfiguration` 桥接至独立管理端口子容器；WebFlux 由 `WebHttpHandlerBuilder` 原生继承父上下文 `WebFilter` 单次覆盖单双端口，均兼容 `base-path=/` 与路径穿越防卫）；默认采信直连 `RemoteAddr`，白名单端点免密放行（根索引始终拦截）；未授权支持 `403` 或 `404` 隐身 JSON 响应并广播 `ActuatorAccessDeniedEvent` | `ActuatorEndpointSecurityFilterTest`<br>`ReactiveActuatorEndpointSecurityFilterTest`<br>`AtengSecurityAutoConfigurationTest`<br>`AtengReactiveSecurityAutoConfigurationTest`<br>`AtengManagementContextSecurityConfigurationTest`<br>`AtengReactiveDualPortSecurityIntegrationTest`<br>`ObservabilityScenarioTest` |
@@ -615,9 +616,24 @@ ateng:
 - **Storage (`StorageHealthIndicator`)**：校验 Local 模式目录可写性与 S3 连通性，自动对 Secret 进行脱敏掩码；
 - **Realtime (`RealtimeHealthIndicator`)**：弱探测 `RealtimeSessionManager` 活跃会话数及 `RealtimeClusterBroadcaster` 集群广播存活状态；
 - **DynamicDatasource (`DynamicDatasourceHealthIndicator`)**：基于 `isValid(1)` 探测连接池连通性，联动 `DynamicDatasourceGuard` 多数据源守护；
-- **Mail (`MailSafeHealthIndicator`)**：仅探测 `MailAccountRegistry` 静态预热账号 SMTP 物理连通性（跳过动态租户账号防单点拖垮），默认启用 `60s` `cache-ttl` 防刷公网邮件服务商限流，并对异常消息中的凭据、Token 与邮箱地址自动脱敏掩码；
-- **SMS (`SmsSafeHealthIndicator`)**：仅检查 `SmsChannelRegistry` 静态渠道凭据、熔断健康态与可选只读余额（跳过动态租户缓存、空白静态池上报 `UNKNOWN`、全熔断上报 `DOWN`），默认启用 `60s` `cache-ttl` 防刷并承诺全程触发 0 条计费短信且对异常/明细中 AK/SK/代理口令执行脱敏掩码；
+- **Mail (`MailSafeHealthIndicator`)**：仅探测 `MailAccountRegistry` 静态预热账号 SMTP 物理连通性（跳过动态租户账号防单点拖垮），默认空静态账号池返回 `UNKNOWN`；当应用 100% 依赖数据库等动态账号供给时，可开启 `ateng.boot.observability.health.mail.ignore-when-empty=true` 在零外呼前提下直接返回 `UP`（`mode=dynamic-only`）。默认启用 `60s` `cache-ttl` 防刷公网邮件服务商限流，并对异常消息中的凭据、Token 与邮箱地址自动脱敏掩码；
+- **SMS (`SmsSafeHealthIndicator`)**：仅检查 `SmsChannelRegistry` 静态渠道凭据、熔断健康态与可选只读余额（跳过动态租户缓存，空静态池默认返回 `UNKNOWN`、开启 `ignore-when-empty=true` 返回 `UP` 与 `mode=dynamic-only`，全熔断上报 `DOWN`），默认启用 `60s` `cache-ttl` 防刷并承诺全程触发 0 条计费短信且对异常/明细中 AK/SK/代理口令执行脱敏掩码；
+- **Notification (`NotificationSafeHealthIndicator`)**：对 `NotificationChannelRegistry` 静态通知渠道执行纯只读平台与 Webhook 地址校验（0 次外呼、Webhook 与 Secret 自动脱敏），空静态池默认返回 `UNKNOWN`、开启 `ignore-when-empty=true` 返回 `UP`（`mode=dynamic-only`），内置默认 `60s` `cache-ttl` 防刷；
 - **AI (`AiSafeHealthIndicator`)**：默认仅校验 `AiModelRegistry` 静态预热模型与 `AtengAiProperties` 配置完整性（未配置有效 API Key 时安全返回 `UNKNOWN`，不触发虚假告警），开启 `probe-models=true` 时也仅发起零 Token 计费的只读 `GET /models` 连通性探活（严禁触发扣费对话），默认启用 `60s` 防刷缓存并强制对错误/明细中的 API Key 与 Authorization 头执行 `******` 脱敏。
+
+```yaml
+# 纯动态租户发信/通知部署场景（无静态 YAML 账号或渠道时避免健康检查误报 UNKNOWN）
+ateng:
+  boot:
+    observability:
+      health:
+        mail:
+          ignore-when-empty: true
+        sms:
+          ignore-when-empty: true
+        notification:
+          ignore-when-empty: true
+```
 
 ---
 
@@ -825,9 +841,14 @@ public class ObservabilityAlertEventListener {
 | `ateng.boot.observability.health.search.enabled` | `boolean` | `true` | 是否启用 Elasticsearch 防假死安全健康探针 |
 | `ateng.boot.observability.health.mail.enabled` | `boolean` | `true` | 是否启用邮件静态账号防假死安全健康探针（`MailSafeHealthIndicator`） |
 | `ateng.boot.observability.health.mail.cache-ttl` | `Duration` | `60s` | 邮件探针专有防刷缓存 TTL（防止高频健康检查触发公网邮件网关认证限流，`0s` 可关闭缓存） |
+| `ateng.boot.observability.health.mail.ignore-when-empty` | `boolean` | `false` | 静态邮件账号列表为空时是否忽略物理探测直接返回 `UP`（`mode=dynamic-only`，适配纯动态供给部署） |
 | `ateng.boot.observability.health.sms.enabled` | `boolean` | `true` | 是否启用短信静态渠道安全健康探针（`SmsSafeHealthIndicator`） |
 | `ateng.boot.observability.health.sms.cache-ttl` | `Duration` | `60s` | 短信探针专有防刷缓存 TTL（防止高频健康检查冲击外部短信网关，`0s` 可关闭缓存） |
 | `ateng.boot.observability.health.sms.probe-balance` | `boolean` | `false` | 是否开启静态渠道只读余额顺带探查（绝不发送计费短信） |
+| `ateng.boot.observability.health.sms.ignore-when-empty` | `boolean` | `false` | 静态短信渠道列表为空时是否忽略探测直接返回 `UP`（`mode=dynamic-only`，适配纯动态供给部署） |
+| `ateng.boot.observability.health.notification.enabled` | `boolean` | `true` | 是否启用协同通知渠道安全健康探针（`NotificationSafeHealthIndicator`） |
+| `ateng.boot.observability.health.notification.cache-ttl` | `Duration` | `60s` | 通知探针专有防刷缓存 TTL（`0s` 可关闭缓存） |
+| `ateng.boot.observability.health.notification.ignore-when-empty` | `boolean` | `false` | 静态通知渠道列表为空时是否忽略探测直接返回 `UP`（`mode=dynamic-only`，适配纯动态供给部署） |
 | `ateng.boot.observability.health.ai.enabled` | `boolean` | `true` | 是否启用 AI 大模型安全健康探针（`AiSafeHealthIndicator`） |
 | `ateng.boot.observability.health.ai.cache-ttl` | `Duration` | `60s` | AI 探针专有防刷缓存 TTL（`0s` 可关闭缓存） |
 | `ateng.boot.observability.health.ai.probe-models` | `boolean` | `false` | 是否发起零 Token 计费只读 `GET /models` 探活（默认 `false` 仅检查静态注册配置完整性） |

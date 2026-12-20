@@ -18,6 +18,7 @@ import io.github.atengk.boot.job.local.model.JobInfo;
 import io.github.atengk.boot.job.local.model.JobResult;
 import io.github.atengk.boot.job.local.template.LocalJobTemplate;
 import io.github.atengk.boot.sample.job.local.handler.SampleCustomJobAlertHandler;
+import io.github.atengk.boot.sample.job.local.handler.SampleDynamicReportReloadHandler;
 import io.github.atengk.boot.sample.job.local.handler.SampleGlobalTimeoutFallbackHandler;
 import io.github.atengk.boot.sample.job.local.interceptor.SampleMaintenanceInterceptor;
 import io.github.atengk.boot.sample.job.local.job.ClusterDeduplicationScenarioJob;
@@ -104,6 +105,9 @@ class SampleJobLocalIntegrationTest {
     private SampleGlobalTimeoutFallbackHandler sampleGlobalTimeoutFallbackHandler;
 
     @Autowired
+    private SampleDynamicReportReloadHandler sampleDynamicReportReloadHandler;
+
+    @Autowired
     private JobClusterLockProvider jobClusterLockProvider;
 
     @Autowired
@@ -123,6 +127,10 @@ class SampleJobLocalIntegrationTest {
         orderTimeoutCancelScenarioJob.resetAttemptCount();
         multiTenantBillingScenarioJob.setSimulatedFailedTenant(null);
         multiTenantBillingScenarioJob.clearExecutedTenants();
+        sampleDynamicReportReloadHandler.resetDefaults();
+        if (localJobTemplate.exists(SampleDynamicReportReloadHandler.DYNAMIC_SALES_REPORT_JOB)) {
+            localJobTemplate.remove(SampleDynamicReportReloadHandler.DYNAMIC_SALES_REPORT_JOB);
+        }
         // 等待集群互斥锁最小持有防时钟漂移窗口自然过期，避免跨用例间抢锁相互干扰
         long deadline = System.currentTimeMillis() + 1500;
         while (localJobTemplate.isClusterLocked("clusterDeduplicationJob") && System.currentTimeMillis() < deadline) {
@@ -303,13 +311,23 @@ class SampleJobLocalIntegrationTest {
     @Test
     @DisplayName("运维端点：Actuator /actuator/localjobs 完整查询、时序预演与启停触发交互")
     void testActuatorLocalJobsEndpoints() throws Exception {
-        // 1. GET /actuator/localjobs 任务清单查询
+        // 1. GET /actuator/localjobs 任务清单查询（含 clusterSync 与 runtimeInfo 只读摘要）
         mockMvc.perform(get("/actuator/localjobs"))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.status").value("UP"))
                 .andExpect(jsonPath("$.total").isNumber())
                 .andExpect(jsonPath("$.jobs").isArray())
+                .andExpect(jsonPath("$.clusterSync.enabled").value(false))
+                .andExpect(jsonPath("$.clusterSync.provider").value("NOOP"))
+                .andExpect(jsonPath("$.clusterSync.topic").value("ateng:job:local:sync:ateng-boot-sample-job-local"))
+                .andExpect(jsonPath("$.clusterSync.nodeId").isNotEmpty())
+                .andExpect(jsonPath("$.runtimeInfo.namespace").value("ateng-boot-sample-job-local"))
+                .andExpect(jsonPath("$.runtimeInfo.nodeId").isNotEmpty())
+                .andExpect(jsonPath("$.runtimeInfo.zone").value("Asia/Shanghai"))
+                .andExpect(jsonPath("$.runtimeInfo.clusterLockProvider").value("LOCAL"))
+                .andExpect(jsonPath("$.runtimeInfo.clusterLockAutoRenew").value(true))
                 .andExpect(jsonPath("$.jobs[?(@.jobName == 'dailyReconciliationJob')]").exists())
+                .andExpect(jsonPath("$.jobs[?(@.jobName == 'manualOrderBackfillJob')]").exists())
                 .andExpect(jsonPath("$.jobs[?(@.jobName == 'multiTenantBillingJob')]").exists());
 
         // 2. GET /actuator/localjobs 带 Cron 表达式时序预演
@@ -329,12 +347,19 @@ class SampleJobLocalIntegrationTest {
                 .andExpect(jsonPath("$.job.status").exists())
                 .andExpect(jsonPath("$.recentLogs").isArray());
 
-        // 4. POST /actuator/localjobs/{jobName} (action=trigger)
+        // 4. POST /actuator/localjobs/{jobName} (action=trigger & action=triggerAsync)
         mockMvc.perform(post("/actuator/localjobs/dailyReconciliationJob")
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("{\"action\":\"trigger\"}"))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.success").value(true));
+
+        mockMvc.perform(post("/actuator/localjobs/dailyReconciliationJob")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"action\":\"triggerAsync\"}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.success").value(true))
+                .andExpect(jsonPath("$.accepted").value(true));
 
         // 5. POST /actuator/localjobs/{jobName} (action=pause)
         mockMvc.perform(post("/actuator/localjobs/dailyReconciliationJob")
@@ -447,6 +472,30 @@ class SampleJobLocalIntegrationTest {
         assertThat(sampleJobEventListener.getCapturedEvents())
                 .anyMatch(e -> e instanceof JobTimeoutEvent && "orderTimeoutCancelJob".equals(e.getJobName()));
         assertThat(localJobTemplate.getJob("orderTimeoutCancelJob").getLastStatus()).isEqualTo("TIMEOUT");
+
+        // 8. POST /sample/job-local/schedule/trigger/manual-backfill 验证 manual=true 与 YAML 默认参数浅合并
+        mockMvc.perform(post("/sample/job-local/schedule/trigger/manual-backfill")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"bizDate\":\"2026-12-16\"}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code").value(200))
+                .andExpect(jsonPath("$.data.success").value(true))
+                .andExpect(jsonPath("$.data.message").value(org.hamcrest.Matchers.containsString("batchSize=200")))
+                .andExpect(jsonPath("$.data.message").value(org.hamcrest.Matchers.containsString("source=sample-yaml")));
+
+        mockMvc.perform(post("/sample/job-local/schedule/trigger/manual-backfill")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"bizDate\":\"2026-12-16\",\"batchSize\":350}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code").value(200))
+                .andExpect(jsonPath("$.data.message").value(org.hamcrest.Matchers.containsString("batchSize=350")));
+
+        // 9. POST /sample/job-local/schedule/trigger-async/{jobName} 异步触发回执
+        mockMvc.perform(post("/sample/job-local/schedule/trigger-async/dailyReconciliationJob"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code").value(200))
+                .andExpect(jsonPath("$.data.accepted").value(true))
+                .andExpect(jsonPath("$.data.status").value("ACCEPTED"));
     }
 
     @Test
@@ -557,13 +606,22 @@ class SampleJobLocalIntegrationTest {
                 .andExpect(jsonPath("$.data").isArray())
                 .andExpect(jsonPath("$.data[?(@.jobName == 'dailyReconciliationJob')]").exists());
 
-        // 2. GET /sample/job-local/audit/jobs/{jobName} 查询单任务详情（含 nextExecutionTime 与新增扩展元数据）
+        // 2. GET /sample/job-local/audit/jobs/{jobName} 查询单任务详情（含 nextExecutionTime、时区与续期扩展元数据）
         mockMvc.perform(get("/sample/job-local/audit/jobs/dailyReconciliationJob"))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.code").value(200))
                 .andExpect(jsonPath("$.data.jobName").value("dailyReconciliationJob"))
                 .andExpect(jsonPath("$.data.status").exists())
+                .andExpect(jsonPath("$.data.zone").value("Asia/Shanghai"))
+                .andExpect(jsonPath("$.data.clusterLockAutoRenew").value(true))
                 .andExpect(jsonPath("$.data.nextExecutionTime").isNotEmpty());
+
+        mockMvc.perform(get("/sample/job-local/audit/jobs/manualOrderBackfillJob"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code").value(200))
+                .andExpect(jsonPath("$.data.triggerType").value("MANUAL"))
+                .andExpect(jsonPath("$.data.zone").value("Asia/Shanghai"))
+                .andExpect(jsonPath("$.data.nextExecutionTime").doesNotExist());
 
         mockMvc.perform(get("/sample/job-local/audit/jobs/paymentReconcileFallbackJob"))
                 .andExpect(status().isOk())
@@ -575,23 +633,35 @@ class SampleJobLocalIntegrationTest {
                 .andExpect(jsonPath("$.code").value(200))
                 .andExpect(jsonPath("$.data").value(false));
 
-        // 3. GET /sample/job-local/audit/jobs/{jobName}/logs 查询最近审计历史日志
+        // 3. GET /sample/job-local/audit/jobs/{jobName}/logs 查询最近审计历史日志（含 nodeId）
         localJobTemplate.trigger("dailyReconciliationJob");
         mockMvc.perform(get("/sample/job-local/audit/jobs/dailyReconciliationJob/logs")
                         .param("limit", "5"))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.code").value(200))
-                .andExpect(jsonPath("$.data").isArray());
+                .andExpect(jsonPath("$.data").isArray())
+                .andExpect(jsonPath("$.data[0].nodeId").isNotEmpty());
 
-        // 4. POST /sample/job-local/audit/cron/preview 校验与预演未来触发时钟点
+        // 4. POST /sample/job-local/audit/cron/preview 校验与预演未来触发时钟点（含显式时区预演）
         mockMvc.perform(post("/sample/job-local/audit/cron/preview")
                         .contentType(MediaType.APPLICATION_JSON)
-                        .content("{\"cron\":\"0 0 2 * * ?\",\"count\":3}"))
+                        .content("{\"cron\":\"0 0 2 * * ?\",\"count\":3,\"zone\":\"America/New_York\"}"))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.code").value(200))
                 .andExpect(jsonPath("$.data.valid").value(true))
+                .andExpect(jsonPath("$.data.zone").value("America/New_York"))
                 .andExpect(jsonPath("$.data.nextExecutionTimes").isArray())
                 .andExpect(jsonPath("$.data.nextExecutionTimes.length()").value(3));
+
+        // 4.5 GET /sample/job-local/audit/runtime-info 查询节点统一运行态自省快照
+        mockMvc.perform(get("/sample/job-local/audit/runtime-info"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code").value(200))
+                .andExpect(jsonPath("$.data.namespace").value("ateng-boot-sample-job-local"))
+                .andExpect(jsonPath("$.data.nodeId").isNotEmpty())
+                .andExpect(jsonPath("$.data.zone").value("Asia/Shanghai"))
+                .andExpect(jsonPath("$.data.clusterLockProvider").value("LOCAL"))
+                .andExpect(jsonPath("$.data.workerMode").isNotEmpty());
 
         // 5. DELETE /sample/job-local/audit/logs/expired 滚动清理过期历史记录
         mockMvc.perform(delete("/sample/job-local/audit/logs/expired")
@@ -599,5 +669,72 @@ class SampleJobLocalIntegrationTest {
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.code").value(200))
                 .andExpect(jsonPath("$.data").isNumber());
+    }
+
+    @Test
+    @DisplayName("集群同步状态探测与动态任务 RELOAD 生命周期闭环（HTTP Controller 与 Actuator）")
+    void testClusterSyncStatusAndDynamicReloadEndpoints() throws Exception {
+        String dynamicJobName = SampleDynamicReportReloadHandler.DYNAMIC_SALES_REPORT_JOB;
+
+        // 1. GET /sample/job-local/audit/cluster-sync 查询默认离线 Noop 集群同步运行态
+        mockMvc.perform(get("/sample/job-local/audit/cluster-sync"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code").value(200))
+                .andExpect(jsonPath("$.data.enabled").value(false))
+                .andExpect(jsonPath("$.data.provider").value("NOOP"))
+                .andExpect(jsonPath("$.data.topic").value("ateng:job:local:sync:ateng-boot-sample-job-local"))
+                .andExpect(jsonPath("$.data.nodeId").isNotEmpty());
+
+        // 2. POST /sample/job-local/manage/reload/{jobName} 首次动态重载上线并触发执行
+        mockMvc.perform(post("/sample/job-local/manage/reload/" + dynamicJobName))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code").value(200))
+                .andExpect(jsonPath("$.data").value(true));
+
+        mockMvc.perform(get("/sample/job-local/audit/jobs/" + dynamicJobName))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code").value(200))
+                .andExpect(jsonPath("$.data.jobName").value(dynamicJobName))
+                .andExpect(jsonPath("$.data.cron").value(SampleDynamicReportReloadHandler.DEFAULT_CRON));
+
+        mockMvc.perform(post("/sample/job-local/schedule/trigger/" + dynamicJobName))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code").value(200))
+                .andExpect(jsonPath("$.data.success").value(true))
+                .andExpect(jsonPath("$.data.message").value(org.hamcrest.Matchers.containsString("动态销售报表生成成功")));
+
+        // 3. 更新动态规则 Cron 后再次 reload 原子热替换
+        sampleDynamicReportReloadHandler.updateRule(dynamicJobName, "0 30 8 * * ?", true);
+        mockMvc.perform(post("/sample/job-local/manage/reload/" + dynamicJobName))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code").value(200))
+                .andExpect(jsonPath("$.data").value(true));
+
+        mockMvc.perform(get("/sample/job-local/audit/jobs/" + dynamicJobName))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.cron").value("0 30 8 * * ?"));
+
+        // 4. 下线规则（active=false -> Optional.empty()）后再调 reload 自动注销移除
+        sampleDynamicReportReloadHandler.updateRule(dynamicJobName, "0 30 8 * * ?", false);
+        mockMvc.perform(post("/sample/job-local/manage/reload/" + dynamicJobName))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code").value(200))
+                .andExpect(jsonPath("$.data").value(true));
+
+        assertThat(localJobTemplate.exists(dynamicJobName)).isFalse();
+        mockMvc.perform(get("/sample/job-local/audit/jobs/" + dynamicJobName))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.success").value(false));
+
+        // 5. 恢复默认规则后通过 Actuator action=reload 验证动态上线
+        sampleDynamicReportReloadHandler.resetDefaults();
+        mockMvc.perform(post("/actuator/localjobs/" + dynamicJobName)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"action\":\"reload\"}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.success").value(true))
+                .andExpect(jsonPath("$.action").value("reload"));
+
+        assertThat(localJobTemplate.exists(dynamicJobName)).isTrue();
     }
 }

@@ -17,6 +17,7 @@ import lombok.NoArgsConstructor;
 @AllArgsConstructor
 public class AiPromptRenderVo {
 
+    private String scope;
     private String code;
     private String version;
     private String label;

@@ -3,6 +3,7 @@ package io.github.atengk.boot.sample.sms.controller;
 import io.github.atengk.boot.core.model.Result;
 import io.github.atengk.boot.sample.sms.dto.DynamicChannelRegisterRequest;
 import io.github.atengk.boot.sample.sms.dto.SendSmsRequest;
+import io.github.atengk.boot.sample.sms.dto.TransientChannelSendRequest;
 import io.github.atengk.boot.sample.sms.service.SmsScenarioService;
 import io.github.atengk.boot.sample.sms.vo.SmsChannelQuotaVO;
 import io.github.atengk.boot.sample.sms.vo.SmsChannelVO;
@@ -148,5 +149,18 @@ public class SmsChannelController {
         log.info("[SmsChannelController] 收到渠道配额重置请求 -> 渠道: {}", channelName);
         smsScenarioService.resetChannelQuota(channelName);
         return Result.success();
+    }
+
+    /**
+     * 临时渠道直发测试（用于后台保存通道凭据前直连验证，不注册进注册中心、不触发容灾顺延）
+     *
+     * @param request 临时渠道测试请求
+     * @return 发信结果
+     */
+    @PostMapping("/test-send")
+    public Result<SmsResult> testSendWithTransientChannel(@Valid @RequestBody TransientChannelSendRequest request) {
+        log.info("[SmsChannelController] 收到临时渠道直发测试请求 -> 渠道标识: {}, 服务商: {}",
+                request.getChannelName(), request.getSupplier());
+        return Result.success(smsScenarioService.testSendWithTransientChannel(request));
     }
 }

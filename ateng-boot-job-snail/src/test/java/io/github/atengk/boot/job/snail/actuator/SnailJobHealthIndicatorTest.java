@@ -72,13 +72,13 @@ public class SnailJobHealthIndicatorTest {
     }
 
     @Test
-    @DisplayName("未配置服务端地址时返回 UNKNOWN(BYPASSED)")
+    @DisplayName("未配置服务端地址时返回 UP(BYPASSED)，避免打挂容器就绪探针")
     public void testHealthWhenBypassed() {
         properties.setServer("");
         SnailJobHealthIndicator indicator = new SnailJobHealthIndicator(properties, drainStateMachine, executor);
         Health health = indicator.health();
         assertNotNull(health);
-        assertEquals(Status.UNKNOWN, health.getStatus());
+        assertEquals(Status.UP, health.getStatus());
         assertEquals("BYPASSED", health.getDetails().get("status"));
     }
 
@@ -181,6 +181,28 @@ public class SnailJobHealthIndicatorTest {
             assertEquals(true, health.getDetails().get("draining"));
             assertEquals(1, health.getDetails().get("inFlightJobs"));
             assertEquals(1, health.getDetails().get("inFlightRetries"));
+        }
+    }
+
+    @Test
+    @DisplayName("纯原生 snail-job.server.host 配置下健康探针保持条件对称并实际探测原生端口")
+    public void testNativeServerConfigFallbackSymmetric() throws IOException {
+        try (ServerSocket liveSocket = new ServerSocket(0)) {
+            int port = liveSocket.getLocalPort();
+            SnailJobProperties emptyServerProps = new SnailJobProperties();
+            emptyServerProps.setEnabled(true);
+            emptyServerProps.setServer("");
+
+            org.springframework.mock.env.MockEnvironment env = new org.springframework.mock.env.MockEnvironment()
+                    .withProperty("snail-job.enabled", "true")
+                    .withProperty("snail-job.server.host", "127.0.0.1")
+                    .withProperty("snail-job.server.port", String.valueOf(port));
+
+            SnailJobHealthIndicator indicator = new SnailJobHealthIndicator(emptyServerProps, drainStateMachine, executor, env);
+            Health health = indicator.health();
+            assertEquals(Status.UP, health.getStatus());
+            assertEquals("127.0.0.1:" + port, health.getDetails().get("server"));
+            assertEquals(true, health.getDetails().get("serverReachable"));
         }
     }
 

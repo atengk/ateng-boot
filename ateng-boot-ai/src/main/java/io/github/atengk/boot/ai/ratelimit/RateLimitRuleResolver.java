@@ -90,4 +90,55 @@ public final class RateLimitRuleResolver {
 
         return new ResolvedRule(rps, tpm);
     }
+
+    /**
+     * 解析用户个人维度的 RPS 与 TPM 限流阈值（用户模型定制 > 用户通用 > 全局默认用户阈值）
+     *
+     * @param props     限流配置属性
+     * @param tenantId  租户标识（预留）
+     * @param userId    用户标识
+     * @param modelName 模型名称
+     * @return 解析后的用户维度 ResolvedRule
+     */
+    public static ResolvedRule resolveUserRule(
+            AtengAiRateLimitProperties props,
+            String tenantId,
+            String userId,
+            String modelName) {
+        if (props == null || !props.isEnabled() || !StringUtils.hasText(userId)) {
+            return new ResolvedRule(0, 0);
+        }
+        double rps = 0;
+        long tpm = 0;
+        String cleanUser = userId.trim();
+
+        if (props.getUsers() != null && props.getUsers().containsKey(cleanUser)) {
+            AtengAiRateLimitProperties.UserRateLimit userConfig = props.getUsers().get(cleanUser);
+            if (userConfig != null) {
+                if (StringUtils.hasText(modelName) && userConfig.getModels() != null
+                        && userConfig.getModels().containsKey(modelName.trim())) {
+                    AtengAiRateLimitProperties.ModelRateLimit modelOverride = userConfig.getModels().get(modelName.trim());
+                    if (modelOverride != null) {
+                        rps = modelOverride.getRps();
+                        tpm = modelOverride.getTpm();
+                    }
+                }
+                if (rps <= 0 && userConfig.getRps() > 0) {
+                    rps = userConfig.getRps();
+                }
+                if (tpm <= 0 && userConfig.getTpm() > 0) {
+                    tpm = userConfig.getTpm();
+                }
+            }
+        }
+
+        if (rps <= 0 && props.getDefaultUserRps() > 0) {
+            rps = props.getDefaultUserRps();
+        }
+        if (tpm <= 0 && props.getDefaultUserTpm() > 0) {
+            tpm = props.getDefaultUserTpm();
+        }
+
+        return new ResolvedRule(rps, tpm);
+    }
 }

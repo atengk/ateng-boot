@@ -6,12 +6,20 @@ import com.baomidou.mybatisplus.core.injector.ISqlInjector;
 import io.github.atengk.boot.core.id.Snowflake;
 import io.github.atengk.boot.core.util.IdUtil;
 import com.baomidou.mybatisplus.extension.plugins.MybatisPlusInterceptor;
-import io.github.atengk.boot.mybatisplus.injector.AtengSqlInjector;
+import com.baomidou.mybatisplus.extension.plugins.handler.TableNameHandler;
 import com.baomidou.mybatisplus.extension.plugins.handler.TenantLineHandler;
 import com.baomidou.mybatisplus.extension.plugins.inner.BlockAttackInnerInterceptor;
+import com.baomidou.mybatisplus.extension.plugins.inner.DynamicTableNameInnerInterceptor;
 import com.baomidou.mybatisplus.extension.plugins.inner.OptimisticLockerInnerInterceptor;
 import com.baomidou.mybatisplus.extension.plugins.inner.PaginationInnerInterceptor;
+import io.github.atengk.boot.mybatisplus.injector.AtengSqlInjector;
+import io.github.atengk.boot.mybatisplus.plugin.CompositeTableNameHandler;
+import io.github.atengk.boot.mybatisplus.plugin.MybatisPlusInterceptorCustomizer;
+import io.github.atengk.boot.core.autoconfigure.AtengAsyncAutoConfiguration;
+import io.github.atengk.boot.core.context.AsyncContextSnapshotProvider;
 import io.github.atengk.boot.core.spi.CurrentUserProvider;
+import io.github.atengk.boot.core.spi.TenantIgnoreTableProvider;
+import io.github.atengk.boot.mybatisplus.context.DataPermissionAsyncContextSnapshotProvider;
 import io.github.atengk.boot.mybatisplus.handler.DefaultMetaObjectHandler;
 import io.github.atengk.boot.mybatisplus.handler.EncryptTypeHandler;
 import io.github.atengk.boot.mybatisplus.permission.AtengDataPermissionInnerInterceptor;
@@ -59,6 +67,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import io.github.atengk.boot.core.util.JsonUtil;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import java.util.Objects;
 import java.util.concurrent.Executor;
 import java.util.List;
 
@@ -71,7 +80,10 @@ import java.util.List;
  * @since 2026-10-15
  */
 @AutoConfiguration
-@AutoConfigureBefore(name = "com.baomidou.mybatisplus.autoconfigure.MybatisPlusAutoConfiguration")
+@AutoConfigureBefore(
+        value = AtengAsyncAutoConfiguration.class,
+        name = "com.baomidou.mybatisplus.autoconfigure.MybatisPlusAutoConfiguration"
+)
 @AutoConfigureAfter(name = "org.springframework.boot.autoconfigure.jdbc.DataSourceTransactionManagerAutoConfiguration")
 @ConditionalOnClass({MybatisPlusInterceptor.class, MetaObjectHandler.class})
 @ConditionalOnProperty(prefix = "ateng.boot.mybatis-plus", name = "enabled", havingValue = "true", matchIfMissing = true)
@@ -91,8 +103,11 @@ public class AtengMybatisPlusAutoConfiguration {
      */
     @PostConstruct
     public void initGlobalConfig() {
-        if (properties.getCrypto() != null && properties.getCrypto().getSecretKey() != null) {
-            EncryptTypeHandler.setGlobalSecretKey(properties.getCrypto().getSecretKey());
+        if (properties.getCrypto() != null) {
+            if (properties.getCrypto().getSecretKey() != null) {
+                EncryptTypeHandler.setGlobalSecretKey(properties.getCrypto().getSecretKey());
+            }
+            EncryptTypeHandler.setGlobalFailOnDecryptError(properties.getCrypto().isFailOnDecryptError());
         }
         if (properties.getDynamicQuery() != null) {
             io.github.atengk.boot.mybatisplus.dynamicquery.DynamicQueryHelper.setEnabled(
@@ -188,13 +203,17 @@ public class AtengMybatisPlusAutoConfiguration {
     /**
      * 注册默认行级多租户处理器
      *
+     * @param ignoreTableProviders 可选的跨模块免租户过滤表名提供者 SPI 集合
      * @return 默认行级多租户处理器实例
      */
     @Bean
     @ConditionalOnMissingBean(TenantLineHandler.class)
     @ConditionalOnProperty(prefix = "ateng.boot.mybatis-plus.tenant", name = "enabled", havingValue = "true")
-    public TenantLineHandler tenantLineHandler() {
-        return new DefaultTenantLineHandler(properties.getTenant());
+    public TenantLineHandler tenantLineHandler(ObjectProvider<TenantIgnoreTableProvider> ignoreTableProviders) {
+        List<TenantIgnoreTableProvider> providers = ignoreTableProviders != null
+                ? ignoreTableProviders.orderedStream().toList()
+                : List.of();
+        return new DefaultTenantLineHandler(properties.getTenant(), providers);
     }
 
     /**
@@ -210,27 +229,58 @@ public class AtengMybatisPlusAutoConfiguration {
     }
 
     /**
-     * 注册 MyBatis-Plus 插件拦截器链
-     * 顺序装配：多租户拦截器 -> 细粒度数据权限拦截器 -> 分页拦截器 -> 防全表更新/删除拦截器 -> 乐观锁拦截器
+     * 注册数据权限异步上下文快照提供者 Bean
+     * 接入 Core 模块 {@link AtengAsyncAutoConfiguration}，实现异步线程中数据权限忽略与超管深度快照的透明传播与现场还原
      *
-     * @param tenantLineHandlerProvider     可选的多租户处理器提供者
-     * @param dataPermissionHandlerProvider 可选的数据权限处理器提供者
+     * @return 数据权限异步上下文快照提供者实例
+     */
+    @Bean
+    @ConditionalOnClass(AsyncContextSnapshotProvider.class)
+    @ConditionalOnMissingBean(DataPermissionAsyncContextSnapshotProvider.class)
+    public DataPermissionAsyncContextSnapshotProvider dataPermissionAsyncContextSnapshotProvider() {
+        return new DataPermissionAsyncContextSnapshotProvider();
+    }
+
+    /**
+     * 注册 MyBatis-Plus 插件拦截器链
+     * 顺序装配：多租户拦截器 -> 可选动态表名拦截器（聚合多 TableNameHandler 与宿主 Bean） -> 细粒度数据权限拦截器 -> 逻辑删除 -> 分页拦截器 -> 防全表更新/删除拦截器 -> 乐观锁拦截器 -> 外部定制扩展点
+     *
+     * @param tenantLineHandlerProvider           可选的多租户处理器提供者
+     * @param dataPermissionHandlerProvider       可选的数据权限处理器提供者
+     * @param ignoreTableProviders                可选的跨模块免租户过滤表名提供者 SPI 集合
+     * @param tableNameHandlersProvider           可选的动态表名处理器 SPI 集合
+     * @param dynamicTableNameInterceptorProvider 可选的宿主已有动态表名拦截器 Bean
+     * @param customizersProvider                 可选的拦截器链增量定制扩展点集合
      * @return 组合插件拦截器
      */
     @Bean
     @ConditionalOnMissingBean(MybatisPlusInterceptor.class)
     public MybatisPlusInterceptor mybatisPlusInterceptor(
             ObjectProvider<TenantLineHandler> tenantLineHandlerProvider,
-            ObjectProvider<DataPermissionHandler> dataPermissionHandlerProvider) {
+            ObjectProvider<DataPermissionHandler> dataPermissionHandlerProvider,
+            ObjectProvider<TenantIgnoreTableProvider> ignoreTableProviders,
+            ObjectProvider<TableNameHandler> tableNameHandlersProvider,
+            ObjectProvider<DynamicTableNameInnerInterceptor> dynamicTableNameInterceptorProvider,
+            ObjectProvider<MybatisPlusInterceptorCustomizer> customizersProvider) {
         MybatisPlusInterceptor interceptor = new MybatisPlusInterceptor();
 
         // 1. 装配多租户插件（必须置于数据权限与分页插件之前，保障全局多租户隔离最外层生效）
         MybatisPlusProperties.TenantProperties tenant = properties.getTenant();
         if (tenant.isEnabled()) {
             TenantLineHandler tenantLineHandler = tenantLineHandlerProvider.getIfAvailable(
-                    () -> new DefaultTenantLineHandler(tenant)
+                    () -> new DefaultTenantLineHandler(
+                            tenant,
+                            ignoreTableProviders != null ? ignoreTableProviders.orderedStream().toList() : List.of()
+                    )
             );
             interceptor.addInnerInterceptor(new AtengTenantLineInnerInterceptor(tenantLineHandler));
+        }
+
+        // 1.5 按需装配动态表名插件（仅当容器存在宿主 DynamicTableNameInnerInterceptor 或 TableNameHandler 时装配，缺省不改变默认插件链）
+        DynamicTableNameInnerInterceptor dynamicTableNameInterceptor = resolveDynamicTableNameInterceptor(
+                dynamicTableNameInterceptorProvider, tableNameHandlersProvider);
+        if (dynamicTableNameInterceptor != null) {
+            interceptor.addInnerInterceptor(dynamicTableNameInterceptor);
         }
 
         // 2. 装配细粒度数据权限插件（置于分页插件之前，保障分页 count SQL 与列表查询受同等权限隔离保护）
@@ -272,7 +322,41 @@ public class AtengMybatisPlusAutoConfiguration {
             interceptor.addInnerInterceptor(new OptimisticLockerInnerInterceptor());
         }
 
+        // 6. 回调外部拦截器增量定制扩展点
+        if (customizersProvider != null) {
+            customizersProvider.orderedStream()
+                    .filter(Objects::nonNull)
+                    .forEach(customizer -> customizer.customize(interceptor));
+        }
+
         return interceptor;
+    }
+
+    private DynamicTableNameInnerInterceptor resolveDynamicTableNameInterceptor(
+            ObjectProvider<DynamicTableNameInnerInterceptor> hostProvider,
+            ObjectProvider<TableNameHandler> handlersProvider) {
+        DynamicTableNameInnerInterceptor hostDynamic = hostProvider != null ? hostProvider.getIfAvailable() : null;
+        List<TableNameHandler> handlers = handlersProvider != null
+                ? handlersProvider.orderedStream().filter(Objects::nonNull).toList()
+                : List.of();
+        if (hostDynamic == null && handlers.isEmpty()) {
+            return null;
+        }
+        if (hostDynamic != null) {
+            if (handlers.isEmpty()) {
+                return hostDynamic;
+            }
+            TableNameHandler merged = CompositeTableNameHandler.merge(hostDynamic.getTableNameHandler(), handlers);
+            DynamicTableNameInnerInterceptor combined = new DynamicTableNameInnerInterceptor(merged);
+            if (hostDynamic.getHook() != null) {
+                combined.setHook(hostDynamic.getHook());
+            }
+            return combined;
+        }
+        TableNameHandler effective = handlers.size() == 1
+                ? handlers.get(0)
+                : new CompositeTableNameHandler(handlers);
+        return new DynamicTableNameInnerInterceptor(effective);
     }
 
 

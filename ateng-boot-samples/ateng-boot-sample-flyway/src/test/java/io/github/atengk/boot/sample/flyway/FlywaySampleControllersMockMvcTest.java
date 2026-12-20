@@ -454,9 +454,13 @@ class FlywaySampleControllersMockMvcTest {
                 .andExpect(jsonPath("$.code").value(200))
                 .andExpect(jsonPath("$.data.status").value("UP"))
                 .andExpect(jsonPath("$.data.details.scope").value("PRIMARY_AND_STATIC"))
-                .andExpect(jsonPath("$.data.details.targetCount").value(2))
+                .andExpect(jsonPath("$.data.details.targetCount").value(4))
                 .andExpect(jsonPath("$.data.details.targets.master.status").value("UP"))
-                .andExpect(jsonPath("$.data.details.targets.log_db.status").value("UP"));
+                .andExpect(jsonPath("$.data.details.targets.log_db.status").value("UP"))
+                .andExpect(jsonPath("$.data.details.targets['module:workflow'].kind").value("MODULE"))
+                .andExpect(jsonPath("$.data.details.targets['module:workflow'].status").value("UP"))
+                .andExpect(jsonPath("$.data.details.targets['module:billing'].kind").value("MODULE"))
+                .andExpect(jsonPath("$.data.details.targets['module:billing'].status").value("UP"));
 
         mockMvc.perform(get("/actuator/health"))
                 .andExpect(status().isOk())
@@ -464,16 +468,21 @@ class FlywaySampleControllersMockMvcTest {
                 .andExpect(jsonPath("$.components.flyway.status").value("UP"))
                 .andExpect(jsonPath("$.components.flyway.details.scope").value("PRIMARY_AND_STATIC"))
                 .andExpect(jsonPath("$.components.flyway.details.targets.master.status").value("UP"))
-                .andExpect(jsonPath("$.components.flyway.details.targets.log_db.status").value("UP"));
+                .andExpect(jsonPath("$.components.flyway.details.targets.log_db.status").value("UP"))
+                .andExpect(jsonPath("$.components.flyway.details.targets['module:workflow'].status").value("UP"))
+                .andExpect(jsonPath("$.components.flyway.details.targets['module:billing'].status").value("UP"));
 
         mockMvc.perform(get("/actuator/metrics/ateng.flyway.migrations.total"))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.availableTags[?(@.tag=='target')].values[*]").value(hasItem("master")))
                 .andExpect(jsonPath("$.availableTags[?(@.tag=='target')].values[*]").value(hasItem("log_db")))
+                .andExpect(jsonPath("$.availableTags[?(@.tag=='target')].values[*]").value(hasItem("module:workflow")))
+                .andExpect(jsonPath("$.availableTags[?(@.tag=='target')].values[*]").value(hasItem("module:billing")))
                 .andExpect(jsonPath("$.availableTags[?(@.tag=='target')].values[*]").value(hasItem("tenant")))
                 .andExpect(jsonPath("$.availableTags[?(@.tag=='target')].values[*]").value(not(hasItem("tenant_1001"))))
                 .andExpect(jsonPath("$.availableTags[?(@.tag=='kind')].values[*]").value(hasItem("PRIMARY")))
                 .andExpect(jsonPath("$.availableTags[?(@.tag=='kind')].values[*]").value(hasItem("STATIC_DATASOURCE")))
+                .andExpect(jsonPath("$.availableTags[?(@.tag=='kind')].values[*]").value(hasItem("MODULE")))
                 .andExpect(jsonPath("$.availableTags[?(@.tag=='kind')].values[*]").value(hasItem("TENANT")));
 
         mockMvc.perform(get("/actuator/metrics/ateng.flyway.migrations.pending"))

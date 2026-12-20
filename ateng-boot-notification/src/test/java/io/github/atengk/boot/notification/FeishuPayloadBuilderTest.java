@@ -1,6 +1,7 @@
 package io.github.atengk.boot.notification;
 
 import io.github.atengk.boot.notification.adapter.FeishuPayloadBuilder;
+import io.github.atengk.boot.notification.adapter.NotificationPayloadOptions;
 import io.github.atengk.boot.notification.exception.NotificationException;
 import io.github.atengk.boot.notification.exception.NotificationResultCode;
 import io.github.atengk.boot.notification.model.CardButton;
@@ -259,5 +260,25 @@ class FeishuPayloadBuilderTest {
         ImageMessage base64Only = ImageMessage.ofBase64("aGVsbG8=", "5d41402abc4b2a76b9719d911017c592");
         NotificationException ex = assertThrows(NotificationException.class, () -> builder.buildPayload(base64Only));
         assertEquals(NotificationResultCode.NOTIFICATION_UNSUPPORTED_PLATFORM, ex.getResultCode());
+    }
+
+    @Test
+    @DisplayName("验证飞书正文未授权 <at> 注入默认被中和而授权 MentionTarget 完整保留，且可通过选项关闭")
+    @SuppressWarnings("unchecked")
+    void testSanitizeUntrustedAtTagsInFeishuMessages() {
+        TextMessage untrustedText = new TextMessage("恶意内容 <at id=\"all\"></at> 与 <at user_id=\"ou_1\">管理员</at>");
+        Map<String, Object> payload = builder.buildPayload(untrustedText);
+        String text = ((Map<String, String>) payload.get("content")).get("text");
+        assertFalse(text.contains("<at "));
+        assertTrue(text.contains("@\u200Ball"));
+        assertTrue(text.contains("@\u200B管理员"));
+
+        // 显式关闭清洗时保留原始内容
+        NotificationPayloadOptions rawOpts = NotificationPayloadOptions.builder()
+                .sanitizeUntrustedMentions(false)
+                .build();
+        Map<String, Object> rawPayload = builder.buildPayload(untrustedText, rawOpts);
+        String rawText = ((Map<String, String>) rawPayload.get("content")).get("text");
+        assertTrue(rawText.contains("<at id=\"all\"></at>"));
     }
 }

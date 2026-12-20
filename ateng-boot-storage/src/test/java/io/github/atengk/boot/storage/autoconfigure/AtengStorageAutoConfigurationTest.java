@@ -8,13 +8,17 @@ import io.github.atengk.boot.satoken.interceptor.AtengSaTokenInterceptor;
 import io.github.atengk.boot.satoken.processor.AnonymousUrlProcessor;
 import io.github.atengk.boot.satoken.properties.SaTokenProperties;
 import io.github.atengk.boot.satoken.spi.SaTokenWhitelistProvider;
+import io.github.atengk.boot.storage.cleaner.StorageLifecycleCleaner;
+import io.github.atengk.boot.storage.cleaner.StorageLifecycleLockProvider;
 import io.github.atengk.boot.storage.context.StorageContextHolder;
 import io.github.atengk.boot.storage.controller.LocalStorageDownloadController;
 import io.github.atengk.boot.storage.controller.LocalStorageUploadController;
 import io.github.atengk.boot.storage.driver.LocalDriver;
 import io.github.atengk.boot.storage.driver.StorageDriver;
+import io.github.atengk.boot.storage.exception.StorageException;
 import io.github.atengk.boot.storage.guard.StorageGuard;
 import io.github.atengk.boot.storage.health.StorageHealthIndicator;
+import io.github.atengk.boot.storage.model.StorageLifecycleCleanupSummary;
 import io.github.atengk.boot.storage.properties.StorageProperties;
 import io.github.atengk.boot.storage.template.StorageOperations;
 import io.github.atengk.boot.storage.template.StorageTemplate;
@@ -37,11 +41,18 @@ import org.springframework.context.ApplicationContext;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 
+import java.io.ByteArrayInputStream;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.attribute.FileTime;
+import java.time.Duration;
+import java.time.Instant;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -621,6 +632,97 @@ class AtengStorageAutoConfigurationTest {
         @Bean
         public HealthIndicator storageHealthIndicator() {
             return () -> Health.up().withDetail("custom", true).build();
+        }
+    }
+
+    @Test
+    @DisplayName("默认情况下不自动装配 StorageLifecycleCleaner，保持 100% 向后兼容")
+    void testLifecycleCleanerDisabledByDefault(@TempDir Path tempDir) {
+        contextRunner
+                .withPropertyValues(
+                        "ateng.boot.storage.type=local",
+                        "ateng.boot.storage.local.base-path=" + tempDir
+                )
+                .run(context -> {
+                    assertThat(context).hasNotFailed();
+                    assertThat(context).doesNotHaveBean(StorageLifecycleCleaner.class);
+                });
+    }
+
+    @Test
+    @DisplayName("显式开启 lifecycle-cleaner 后正确装配属性、协同锁 SPI 并端到端清理本地过期对象")
+    void testLifecycleCleanerEnabledEndToEndWithLocalDriver(@TempDir Path tempDir) throws Exception {
+        AtomicBoolean lockUsed = new AtomicBoolean(false);
+        StorageLifecycleLockProvider lockProvider = (lockKey, leaseTime, action) -> {
+            lockUsed.set(true);
+            action.run();
+            return true;
+        };
+
+        new ApplicationContextRunner()
+                .withConfiguration(AutoConfigurations.of(AtengStorageAutoConfiguration.class))
+                .withBean(StorageLifecycleLockProvider.class, () -> lockProvider)
+                .withPropertyValues(
+                        "ateng.boot.storage.type=local",
+                        "ateng.boot.storage.local.base-path=" + tempDir,
+                        "ateng.boot.storage.lifecycle-cleaner.enabled=true",
+                        "ateng.boot.storage.lifecycle-cleaner.interval=30m",
+                        "ateng.boot.storage.lifecycle-cleaner.default-batch-size=100",
+                        "ateng.boot.storage.lifecycle-cleaner.max-delete-per-run=50",
+                        "ateng.boot.storage.lifecycle-cleaner.rules[0].name=export-temp",
+                        "ateng.boot.storage.lifecycle-cleaner.rules[0].prefix=temp/export",
+                        "ateng.boot.storage.lifecycle-cleaner.rules[0].max-age=1h"
+                )
+                .run(context -> {
+                    assertThat(context).hasNotFailed();
+                    assertThat(context).hasSingleBean(StorageLifecycleCleaner.class);
+
+                    StorageProperties props = context.getBean(StorageProperties.class);
+                    assertThat(props.getLifecycleCleaner().isEnabled()).isTrue();
+                    assertThat(props.getLifecycleCleaner().getInterval()).isEqualTo(Duration.ofMinutes(30));
+                    assertThat(props.getLifecycleCleaner().getDefaultBatchSize()).isEqualTo(100);
+                    assertThat(props.getLifecycleCleaner().getMaxDeletePerRun()).isEqualTo(50);
+                    assertThat(props.getLifecycleCleaner().getRules()).hasSize(1);
+
+                    StorageDriver driver = context.getBean(StorageDriver.class);
+                    Instant now = Instant.parse("2026-12-14T00:00:00Z");
+                    driver.upload("temp/export/old.txt",
+                            new ByteArrayInputStream("old".getBytes(StandardCharsets.UTF_8)), "text/plain", 3);
+                    driver.upload("temp/export/fresh.txt",
+                            new ByteArrayInputStream("new".getBytes(StandardCharsets.UTF_8)), "text/plain", 3);
+                    Files.setLastModifiedTime(tempDir.resolve("temp/export/old.txt"),
+                            FileTime.from(now.minus(Duration.ofHours(2))));
+                    Files.setLastModifiedTime(tempDir.resolve("temp/export/fresh.txt"),
+                            FileTime.from(now.minus(Duration.ofMinutes(10))));
+
+                    StorageLifecycleCleaner cleaner = context.getBean(StorageLifecycleCleaner.class);
+                    StorageLifecycleCleanupSummary summary = cleaner.triggerClean(now);
+
+                    assertThat(lockUsed).isTrue();
+                    assertThat(summary.isSkipped()).isFalse();
+                    assertThat(summary.getTotalDeleted()).isEqualTo(1L);
+                    assertThat(driver.exists("temp/export/old.txt")).isFalse();
+                    assertThat(driver.exists("temp/export/fresh.txt")).isTrue();
+                });
+    }
+
+    @Test
+    @DisplayName("开启 lifecycle-cleaner 且配置根路径 / 或 .. 路径穿越时启动阶段 Fail-Fast 阻断")
+    void testLifecycleCleanerFailsFastOnUnsafeRulePrefix(@TempDir Path tempDir) {
+        for (String unsafePrefix : new String[]{"/", "../escape"}) {
+            new ApplicationContextRunner()
+                    .withConfiguration(AutoConfigurations.of(AtengStorageAutoConfiguration.class))
+                    .withPropertyValues(
+                            "ateng.boot.storage.type=local",
+                            "ateng.boot.storage.local.base-path=" + tempDir,
+                            "ateng.boot.storage.lifecycle-cleaner.enabled=true",
+                            "ateng.boot.storage.lifecycle-cleaner.rules[0].prefix=" + unsafePrefix,
+                            "ateng.boot.storage.lifecycle-cleaner.rules[0].max-age=1h"
+                    )
+                    .run(context -> {
+                        assertThat(context).hasFailed();
+                        assertThat(context.getStartupFailure()).hasRootCauseInstanceOf(StorageException.class);
+                    });
         }
     }
 }

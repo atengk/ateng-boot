@@ -5,11 +5,11 @@
 ## Language
 
 **OpenApiProperties**:
-OpenAPI 3.0 / Swagger 接口契约治理与生产安全配置属性类，以 `ateng.boot.openapi` 为前缀，强类型纳管文档元数据、多环境网关 Servers、全局/自定义请求头清单、五模生产安全守卫（含 IP 白名单与 Token 凭据）、多安全方案（SecuritySchemes）、多业务分组列表及离线导出门面配置。
+OpenAPI 3.0 / Swagger 接口契约治理与生产安全配置属性类，以 `ateng.boot.openapi` 为前缀，强类型纳管文档元数据、多环境网关 Servers、全局/自定义请求头清单、顶层 Sa-Token 锁头与白名单协同配置（`satoken.enabled`、`login-type`、`token-name`、`auto-whitelist`）、五模生产安全守卫（含 IP 白名单、Token 凭据与 `guard.satoken.login-type` 守卫体系覆盖）、多安全方案（SecuritySchemes）、多业务分组列表及离线导出门面配置。
 _Avoid_: SwaggerProperties, DocProperties, SpringDocProperties
 
 **OpenApiGuardFilter**:
-最高优先级访问守卫 Servlet 过滤器，在生产环境 `enabled=false` 时执行 404 物理切断防御渗透探测，在开启状态下支持 HTTP Basic 认证挑战、Sa-Token 会话凭据与细粒度角色/权限守卫（`401`/`403` 分级拦截）、静态 Token 标头守卫及基于 Core `CidrMatcher` 的前置 CIDR / IP 白名单网络防火墙（支持 `trusted-proxies` 授信反代校验），并放行静态前端资源。
+最高优先级访问守卫 Servlet 过滤器，在生产环境 `enabled=false` 时执行 404 物理切断防御渗透探测，在开启状态下支持 HTTP Basic 认证挑战、Sa-Token 多账号体系 `StpLogic` 单一真源会话凭据与细粒度角色/权限守卫（`401`/`403` 分级拦截，未注册体系 Fail-Closed 拒绝）、静态 Token 标头守卫及基于 Core `CidrMatcher` 的前置 CIDR / IP 白名单网络防火墙（支持 `trusted-proxies` 授信反代校验），并放行静态前端资源。
 _Avoid_: SwaggerFilter, DocAuthFilter, SecurityGuardFilter, OpenApiCidrMatcher
 
 **GuardMode**:
@@ -25,7 +25,7 @@ _Avoid_: HeaderInjector, OperationHeaderFilter, CommonParamCustomizer
 _Avoid_: AuthSchemeCustomizer, SecurityConfigurator, SchemeRegistrar
 
 **SaTokenSecurityCustomizer**:
-弱依赖联动 Sa-Token 鉴权中心的 OpenAPI 定制器，自动在 `Components.securitySchemes` 注册 APIKey 认证方案并在全局 `OpenAPI.security` 挂载要求，激活 Swagger UI 右上角“Authorize / 锁头”弹窗。
+弱依赖联动 Sa-Token 鉴权中心的 OpenAPI 定制器，与 `ateng-boot-satoken` 共存时作为唯一锁头拥有者接管配置推导；支持按显式 `token-name` > 自定义 `login-type` 目标 `StpLogic` > 兼容旧配置 > 全局 `tokenName` 级联生成 `Components.securitySchemes` APIKey 认证方案并在全局 `OpenAPI.security` 幂等挂载要求，激活 Swagger UI 右上角“Authorize / 锁头”弹窗。
 _Avoid_: SecuritySchemeCustomizer, SaTokenDocCustomizer, SwaggerAuthCustomizer
 
 **OpenApiModelConverter**:
@@ -69,5 +69,13 @@ _Avoid_: GovernanceOperationInterceptor, AnnotationDocEnhancer, SecurityNoteCust
 _Avoid_: GroupRegistrar, OpenApiGroupConfig, GroupedApiFactory
 
 **OpenApiAutoConfiguration**:
-OpenAPI 3.0 接口文档自动化装配入口类，由 Spring Boot 3 规范通过 `AutoConfiguration.imports` 注册，统一协调装配基础 OpenAPI 契约、/docs 友好重定向路由、安全守卫过滤器、模型转换器及各定制器 Bean。
+OpenAPI 3.0 接口文档自动化装配入口类，由 Spring Boot 3 规范通过 `AutoConfiguration.imports` 注册并显式早于 `AtengSaTokenAutoConfiguration` 协调顺序，统一装配基础 OpenAPI 契约、/docs 友好重定向路由、安全守卫过滤器、模型转换器、Sa-Token 动态白名单协同配置及各定制器 Bean。
 _Avoid_: SwaggerAutoConfiguration, SpringDocAutoConfiguration, DocConfiguration
+
+**OpenApiEnvironmentPostProcessor**:
+注册于 `META-INF/spring.factories` 的双关防呆环境后处理器，在 `ateng.boot.openapi.enabled=false` 时以高优先级强制置 `springdoc.api-docs.enabled=false` 与 `springdoc.swagger-ui.enabled=false`，确保关闭总开关后原生 SpringDoc 零端点装配并消除生产自检告警。
+_Avoid_: SpringDocDisableProcessor, SwaggerEnvProcessor
+
+**OpenApiSaTokenWhitelistProvider**:
+按可选依赖条件装配的 OpenAPI 文档入口动态白名单提供者，在 `ateng.boot.openapi.enabled=true` 且 `auto-whitelist=true` 时按最小权限动态向 `AtengSaTokenInterceptor` 注册已启用的 Swagger UI、OpenAPI 元数据、友好重定向与导出端点路径，禁用时严格不装配并拦截危险通配或根路径误放行。
+_Avoid_: SwaggerWhitelistProvider, DocPathWhitelist

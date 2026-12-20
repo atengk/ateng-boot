@@ -1,0 +1,73 @@
+server:
+  port: 8080
+
+spring:
+  application:
+    name: ateng-boot-sample-webhook
+  config:
+    import: "optional:classpath:application-local.yml"
+
+ateng:
+  boot:
+    webhook:
+      enabled: true
+      user-agent: "ateng-boot-sample-webhook/1.2.1"
+      pool:
+        connect-timeout: 3s
+        connection-request-timeout: 2s
+        read-timeout: 5s
+        max-read-timeout: 15s
+        max-connections: 100
+        max-per-route: 20
+        idle-timeout: 30s
+        validate-after-inactivity: 5s
+      security:
+        require-secret: true
+        signature-tolerance: 5m
+        max-payload-bytes: 1MB
+        max-response-bytes: 16KB
+        require-https: true
+        block-private-addresses: true
+      retry:
+        max-attempts: 8
+        initial-delay: 15s
+        multiplier: 3.0
+        max-delay: 1h
+        max-retry-after-delay: 1h
+        jitter-mode: EQUAL
+      batch:
+        max-endpoints: 200
+        max-concurrency: 16
+      events:
+        enabled: true
+      metrics:
+        enabled: true
+
+---
+spring:
+  config:
+    activate:
+      on-profile: "!local"
+
+ateng:
+  boot:
+    webhook:
+      security:
+        # 仅放行本地嵌入式回环沙箱主机；云元数据、10.x 私网及重绑定演示域名仍受严格拦截
+        http-allowed-hosts:
+          - "127.0.0.1"
+          - "localhost"
+        private-address-allowed-hosts:
+          - "127.0.0.1"
+          - "localhost"
+
+---
+spring:
+  config:
+    activate:
+      on-profile: "local"
+
+sample:
+  webhook:
+    receiver-base-url: ${WEBHOOK_RECEIVER_BASE_URL:https://YOUR_WEBHOOK_RECEIVER_HOST/hooks}
+    default-secret: ${WEBHOOK_DEFAULT_SECRET:YOUR_WEBHOOK_SIGNING_SECRET}

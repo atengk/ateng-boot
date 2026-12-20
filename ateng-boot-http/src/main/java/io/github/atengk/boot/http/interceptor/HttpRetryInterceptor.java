@@ -3,6 +3,7 @@ package io.github.atengk.boot.http.interceptor;
 import io.github.atengk.boot.core.util.RetryUtil;
 import io.github.atengk.boot.http.constant.HttpConstants;
 import io.github.atengk.boot.http.context.HttpRequestContextHolder;
+import io.github.atengk.boot.http.dns.BlockedHostException;
 import io.github.atengk.boot.http.properties.HttpClientItemProperties;
 import io.github.atengk.boot.http.properties.HttpProperties;
 import io.github.atengk.boot.http.properties.HttpRetryProperties;
@@ -108,10 +109,18 @@ public class HttpRetryInterceptor implements ClientHttpRequestInterceptor {
                         throw new RetryableStatusCodeException(response, statusCode, retryAfter);
                     }
                     return response;
+                } catch (BlockedHostException e) {
+                    // 安全主机/内网地址拦截属于不可重试的确定性阻断，立即 0 次重试快速失败透传
+                    throw new BlockedHostFailureException(e);
                 } catch (IOException e) {
+                    if (e.getCause() instanceof BlockedHostException blocked) {
+                        throw new BlockedHostFailureException(blocked);
+                    }
                     throw new RetryableIoException(e);
                 }
             }, retryConfig);
+        } catch (BlockedHostFailureException ex) {
+            throw ex.getCause();
         } catch (RetryableStatusCodeException ex) {
             // 重试耗尽后，返回最后一次失败的响应对象，交由下游 HttpErrorHandler 转译为语义化 HttpRemoteException
             return ex.getResponse();
@@ -250,6 +259,23 @@ public class HttpRetryInterceptor implements ClientHttpRequestInterceptor {
 
         @Override
         public synchronized IOException getCause() {
+            return this.cause;
+        }
+    }
+
+    /**
+     * 内部用于阻断重试并无损透传 {@link BlockedHostException} 的非受检载体异常
+     */
+    private static class BlockedHostFailureException extends RuntimeException {
+        private final BlockedHostException cause;
+
+        public BlockedHostFailureException(BlockedHostException cause) {
+            super(cause.getMessage(), cause);
+            this.cause = cause;
+        }
+
+        @Override
+        public synchronized BlockedHostException getCause() {
             return this.cause;
         }
     }

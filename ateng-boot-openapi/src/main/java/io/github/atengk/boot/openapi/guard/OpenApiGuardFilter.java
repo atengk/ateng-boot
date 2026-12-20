@@ -3,6 +3,7 @@ package io.github.atengk.boot.openapi.guard;
 import io.github.atengk.boot.core.util.CidrMatcher;
 import io.github.atengk.boot.openapi.properties.GuardMode;
 import io.github.atengk.boot.openapi.properties.OpenApiProperties;
+import io.github.atengk.boot.openapi.satoken.OpenApiSaTokenSupport;
 import jakarta.servlet.FilterChain;
 import jakarta.servlet.ServletException;
 import jakarta.servlet.http.HttpServletRequest;
@@ -10,8 +11,8 @@ import jakarta.servlet.http.HttpServletResponse;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.InitializingBean;
+import org.springframework.beans.factory.ListableBeanFactory;
 import org.springframework.core.Ordered;
-import org.springframework.util.ClassUtils;
 import org.springframework.util.StringUtils;
 import org.springframework.web.filter.OncePerRequestFilter;
 
@@ -22,7 +23,6 @@ import java.util.ArrayList;
 import java.util.Base64;
 import java.util.Collections;
 import java.util.List;
-import java.util.function.Predicate;
 
 /**
  * OpenAPI 接口文档生产安全守卫过滤器
@@ -51,14 +51,18 @@ public class OpenApiGuardFilter extends OncePerRequestFilter implements Ordered,
      */
     public static final String BASIC_REALM_HEADER = "Basic realm=\"OpenAPI Document Guard\"";
 
-    private static final String SA_TOKEN_STP_UTIL_CLASS = "cn.dev33.satoken.stp.StpUtil";
-
     private final OpenApiProperties properties;
+    private final ListableBeanFactory beanFactory;
     private volatile CidrMatcher cidrMatcher;
     private volatile CidrMatcher trustedProxyMatcher;
 
     public OpenApiGuardFilter(OpenApiProperties properties) {
-        this.properties = properties;
+        this(properties, null);
+    }
+
+    public OpenApiGuardFilter(OpenApiProperties properties, ListableBeanFactory beanFactory) {
+        this.properties = properties != null ? properties : new OpenApiProperties();
+        this.beanFactory = beanFactory;
     }
 
     @Override
@@ -72,7 +76,7 @@ public class OpenApiGuardFilter extends OncePerRequestFilter implements Ordered,
         if (properties != null && properties.getGuard() != null) {
             GuardMode mode = properties.getGuard().getMode();
             if (mode == GuardMode.SATOKEN && properties.isEnabled()) {
-                if (!ClassUtils.isPresent(SA_TOKEN_STP_UTIL_CLASS, ClassUtils.getDefaultClassLoader())) {
+                if (!OpenApiSaTokenSupport.isStpUtilPresent()) {
                     throw new IllegalStateException("OpenAPI guard mode is set to SATOKEN, but Sa-Token (cn.dev33.satoken.stp.StpUtil) was not found on the classpath. Please add sa-token-spring-boot3-starter dependency or change ateng.boot.openapi.guard.mode.");
                 }
             } else if (mode == GuardMode.BASIC && properties.isEnabled()) {
@@ -324,111 +328,39 @@ public class OpenApiGuardFilter extends OncePerRequestFilter implements Ordered,
     }
 
     /**
-     * 处理 Sa-Token 鉴权逻辑（通过静态延迟类 {@link SaTokenSupport} 彻底隔离可选依赖类加载）
+     * 处理 Sa-Token 鉴权逻辑（经 {@link OpenApiSaTokenSupport} 弱桥接并按唯一目标 {@code StpLogic} 真源校验）
      */
     private boolean handleSaTokenAuth(HttpServletRequest request, HttpServletResponse response, String path) throws IOException {
-        if (!ClassUtils.isPresent(SA_TOKEN_STP_UTIL_CLASS, ClassUtils.getDefaultClassLoader())) {
-            log.warn("OpenAPI document access rejected: Sa-Token is unavailable on classpath for path [{}]", path);
-            writePlainError(response, HttpServletResponse.SC_UNAUTHORIZED,
-                    "401 Unauthorized: OpenAPI document access requires Sa-Token authentication.");
+        OpenApiProperties.SaTokenGuard saTokenGuard = (properties.getGuard() != null)
+                ? properties.getGuard().getSatoken()
+                : null;
+        String effectiveLoginType = resolveGuardLoginType(saTokenGuard);
+        List<String> roles = saTokenGuard != null ? saTokenGuard.getRoles() : Collections.emptyList();
+        List<String> permissions = saTokenGuard != null ? saTokenGuard.getPermissions() : Collections.emptyList();
+
+        OpenApiSaTokenSupport.AuthDecision decision = OpenApiSaTokenSupport.authenticate(
+                effectiveLoginType, roles, permissions, beanFactory, request, response, path);
+        if (decision == OpenApiSaTokenSupport.AuthDecision.AUTHORIZED) {
+            return true;
+        }
+        if (decision == OpenApiSaTokenSupport.AuthDecision.FORBIDDEN) {
+            writePlainError(response, HttpServletResponse.SC_FORBIDDEN,
+                    "403 Forbidden: OpenAPI document access requires configured Sa-Token role or permission.");
             return false;
         }
-        return SaTokenSupport.authenticate(properties, request, response, path);
+        writePlainError(response, HttpServletResponse.SC_UNAUTHORIZED,
+                "401 Unauthorized: OpenAPI document access requires Sa-Token authentication.");
+        return false;
     }
 
-    private static final class SaTokenSupport {
-
-        private SaTokenSupport() {
+    private String resolveGuardLoginType(OpenApiProperties.SaTokenGuard saTokenGuard) {
+        if (saTokenGuard != null && StringUtils.hasText(saTokenGuard.getLoginType())) {
+            return saTokenGuard.getLoginType().trim();
         }
-
-        private static boolean authenticate(OpenApiProperties properties,
-                                            HttpServletRequest request,
-                                            HttpServletResponse response,
-                                            String path) throws IOException {
-            boolean boundContextHere = bindContextIfAbsent(request, response);
-            try {
-                boolean loggedIn = false;
-                try {
-                    loggedIn = cn.dev33.satoken.stp.StpUtil.isLogin();
-                } catch (Exception | LinkageError ex) {
-                    log.warn("Sa-Token authentication check failed: {}", ex.getMessage());
-                }
-
-                if (!loggedIn) {
-                    log.warn("OpenAPI document access rejected: Sa-Token session not logged in for path [{}]", path);
-                    writePlainError(response, HttpServletResponse.SC_UNAUTHORIZED,
-                            "401 Unauthorized: OpenAPI document access requires Sa-Token authentication.");
-                    return false;
-                }
-
-                OpenApiProperties.SaTokenGuard saTokenGuard = (properties.getGuard() != null)
-                        ? properties.getGuard().getSatoken()
-                        : null;
-                List<String> roles = (saTokenGuard != null) ? saTokenGuard.getRoles() : Collections.emptyList();
-                List<String> permissions = (saTokenGuard != null) ? saTokenGuard.getPermissions() : Collections.emptyList();
-                if (!hasNonBlankElement(roles) && !hasNonBlankElement(permissions)) {
-                    return true;
-                }
-
-                boolean authorized = false;
-                try {
-                    authorized = matchesAny(roles, cn.dev33.satoken.stp.StpUtil::hasRole)
-                            || matchesAny(permissions, cn.dev33.satoken.stp.StpUtil::hasPermission);
-                } catch (Exception | LinkageError ex) {
-                    log.warn("Sa-Token authorization check failed for path [{}]: {}", path, ex.getMessage());
-                }
-
-                if (!authorized) {
-                    log.warn("OpenAPI document access forbidden: Sa-Token session lacks required roles/permissions for path [{}]", path);
-                    writePlainError(response, HttpServletResponse.SC_FORBIDDEN,
-                            "403 Forbidden: OpenAPI document access requires configured Sa-Token role or permission.");
-                    return false;
-                }
-
-                return true;
-            } finally {
-                if (boundContextHere) {
-                    clearContext();
-                }
-            }
+        if (properties.getSatoken() != null && StringUtils.hasText(properties.getSatoken().getLoginType())) {
+            return properties.getSatoken().getLoginType().trim();
         }
-
-        private static boolean bindContextIfAbsent(HttpServletRequest request, HttpServletResponse response) {
-            try {
-                cn.dev33.satoken.context.SaTokenContext context = cn.dev33.satoken.SaManager.getSaTokenContext();
-                if (context == null || context == cn.dev33.satoken.context.SaTokenContextDefaultImpl.defaultContext) {
-                    return false;
-                }
-                if (context.isValid() || cn.dev33.satoken.strategy.SaStrategy.instance.createSaRequest == null) {
-                    return false;
-                }
-                cn.dev33.satoken.servlet.util.SaTokenContextJakartaServletUtil.setContext(request, response);
-                return true;
-            } catch (Exception | LinkageError ex) {
-                log.debug("Unable to bind transient Sa-Token Servlet context: {}", ex.getMessage());
-                return false;
-            }
-        }
-
-        private static void clearContext() {
-            try {
-                cn.dev33.satoken.servlet.util.SaTokenContextJakartaServletUtil.clearContext();
-            } catch (Exception | LinkageError ex) {
-                log.debug("Failed to clear transient Sa-Token Servlet context: {}", ex.getMessage());
-            }
-        }
-
-        private static boolean matchesAny(List<String> candidates, Predicate<String> checker) {
-            if (candidates == null || candidates.isEmpty()) {
-                return false;
-            }
-            for (String candidate : candidates) {
-                if (StringUtils.hasText(candidate) && checker.test(candidate.trim())) {
-                    return true;
-                }
-            }
-            return false;
-        }
+        return OpenApiSaTokenSupport.DEFAULT_LOGIN_TYPE;
     }
 
     private static List<String> toNonBlankList(List<String> values) {

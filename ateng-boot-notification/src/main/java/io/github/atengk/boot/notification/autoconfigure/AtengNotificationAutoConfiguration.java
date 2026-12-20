@@ -2,8 +2,11 @@ package io.github.atengk.boot.notification.autoconfigure;
 
 import io.github.atengk.boot.core.autoconfigure.AtengAsyncAutoConfiguration;
 import io.github.atengk.boot.notification.alert.AlertStormSuppressor;
+import io.github.atengk.boot.notification.alert.AlertStormWindowStore;
 import io.github.atengk.boot.notification.aspect.NotifyAlertAspect;
 import io.github.atengk.boot.notification.channel.NotificationChannel;
+import io.github.atengk.boot.notification.channel.NotificationChannelEvictBroadcaster;
+import io.github.atengk.boot.notification.channel.NotificationChannelEvictListener;
 import io.github.atengk.boot.notification.channel.NotificationChannelProvider;
 import io.github.atengk.boot.notification.channel.NotificationChannelRegistry;
 import io.github.atengk.boot.notification.channel.NotificationChannelResolver;
@@ -24,6 +27,7 @@ import io.github.atengk.boot.notification.template.NotificationTemplate;
 import lombok.extern.slf4j.Slf4j;
 import org.aspectj.lang.annotation.Aspect;
 import org.springframework.beans.factory.BeanFactory;
+import org.springframework.beans.factory.ListableBeanFactory;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.boot.autoconfigure.AutoConfiguration;
@@ -44,6 +48,7 @@ import org.springframework.http.client.JdkClientHttpRequestFactory;
 import org.springframework.http.client.SimpleClientHttpRequestFactory;
 import org.springframework.scheduling.TaskScheduler;
 import org.springframework.scheduling.concurrent.ThreadPoolTaskScheduler;
+import org.springframework.util.ClassUtils;
 import org.springframework.web.client.RestClient;
 
 import java.net.http.HttpClient;
@@ -69,7 +74,9 @@ import java.util.concurrent.Executor;
 @EnableConfigurationProperties(NotificationProperties.class)
 @Import({
         AtengNotificationAutoConfiguration.RedisNotificationRateLimiterConfiguration.class,
-        AtengNotificationAutoConfiguration.InMemoryNotificationRateLimiterConfiguration.class
+        AtengNotificationAutoConfiguration.InMemoryNotificationRateLimiterConfiguration.class,
+        AtengNotificationAutoConfiguration.RedisChannelEvictConfiguration.class,
+        AtengNotificationAutoConfiguration.RedisAlertStormConfiguration.class
 })
 public class AtengNotificationAutoConfiguration {
 
@@ -139,7 +146,10 @@ public class AtengNotificationAutoConfiguration {
             ObjectProvider<NotificationChannelProvider> providersProvider,
             ObjectProvider<NotificationChannelResolver> resolversProvider,
             ObjectProvider<ApplicationEventPublisher> eventPublisherProvider) {
-        NotificationChannelRegistry registry = new NotificationChannelRegistry(properties.getDefaultChannel());
+        NotificationChannelRegistry registry = new NotificationChannelRegistry(
+                properties.getDefaultChannel(),
+                properties.getRegistry()
+        );
         eventPublisherProvider.ifAvailable(registry::setEventPublisher);
 
         if (properties.getChannels() != null) {
@@ -153,9 +163,102 @@ public class AtengNotificationAutoConfiguration {
         providersProvider.orderedStream().forEach(registry::addProvider);
         resolversProvider.orderedStream().forEach(registry::addResolver);
 
-        log.debug("Initialized NotificationChannelRegistry with {} pre-configured channels (defaultChannel={})",
-                registry.size(), properties.getDefaultChannel());
+        log.debug("Initialized NotificationChannelRegistry with {} static channels (defaultChannel={}, dynamicMaxSize={}, dynamicTtl={})",
+                registry.size(),
+                properties.getDefaultChannel(),
+                properties.getRegistry().getDynamicCacheMaxSize(),
+                properties.getRegistry().getDynamicCacheTtl());
         return registry;
+    }
+
+    /**
+     * 自动装配动态通知渠道驱逐领域事件监听器（联动清理本地动态缓存并同步至集群广播器）
+     *
+     * @param channelRegistry          多命名通知渠道注册中心
+     * @param clusterBroadcasterProvider 可选的集群驱逐广播器 SPI
+     * @return NotificationChannelEvictListener 实例
+     */
+    @Bean
+    @ConditionalOnMissingBean
+    public NotificationChannelEvictListener notificationChannelEvictListener(
+            NotificationChannelRegistry channelRegistry,
+            ObjectProvider<NotificationChannelEvictBroadcaster> clusterBroadcasterProvider) {
+        return new NotificationChannelEvictListener(channelRegistry, clusterBroadcasterProvider.getIfAvailable());
+    }
+
+    /**
+     * 基于 Redis Pub/Sub 的跨节点动态渠道热驱逐集群广播配置（检测到 StringRedisTemplate Bean 时激活）
+     */
+    @Configuration(proxyBeanMethods = false)
+    @ConditionalOnClass(name = "org.springframework.data.redis.core.StringRedisTemplate")
+    @ConditionalOnBean(type = "org.springframework.data.redis.core.StringRedisTemplate")
+    @ConditionalOnProperty(prefix = "ateng.boot.notification.registry", name = "evict-pub-sub-enabled", havingValue = "true", matchIfMissing = true)
+    @Import(RedisPubSubNotificationConfiguration.class)
+    static class RedisChannelEvictConfiguration {
+
+        @Bean
+        @ConditionalOnMissingBean
+        public io.github.atengk.boot.notification.channel.RedisNotificationChannelEvictBroadcaster redisNotificationChannelEvictBroadcaster(
+                StringRedisTemplate redisTemplate,
+                ApplicationEventPublisher eventPublisher,
+                NotificationProperties properties) {
+            String topic = properties.getRegistry() != null ? properties.getRegistry().getEvictTopic() : null;
+            return new io.github.atengk.boot.notification.channel.RedisNotificationChannelEvictBroadcaster(
+                    redisTemplate,
+                    eventPublisher,
+                    topic
+            );
+        }
+    }
+
+    /**
+     * Redis Pub/Sub 集群动态渠道驱逐监听容器配置（隔离 RedisConnectionFactory 反射扫描边界）
+     */
+    @Configuration(proxyBeanMethods = false)
+    @ConditionalOnClass(name = {
+            "org.springframework.data.redis.connection.RedisConnectionFactory",
+            "org.springframework.data.redis.listener.RedisMessageListenerContainer"
+    })
+    @ConditionalOnBean(type = {
+            "org.springframework.data.redis.connection.RedisConnectionFactory",
+            "io.github.atengk.boot.notification.channel.RedisNotificationChannelEvictBroadcaster"
+    })
+    @ConditionalOnProperty(prefix = "ateng.boot.notification.registry", name = "evict-pub-sub-enabled", havingValue = "true", matchIfMissing = true)
+    static class RedisPubSubNotificationConfiguration {
+
+        @Bean
+        @ConditionalOnMissingBean(name = "notificationChannelEvictRedisMessageListenerContainer")
+        public org.springframework.data.redis.listener.RedisMessageListenerContainer notificationChannelEvictRedisMessageListenerContainer(
+                org.springframework.data.redis.connection.RedisConnectionFactory connectionFactory,
+                io.github.atengk.boot.notification.channel.RedisNotificationChannelEvictBroadcaster broadcaster) {
+            org.springframework.data.redis.listener.RedisMessageListenerContainer container =
+                    new org.springframework.data.redis.listener.RedisMessageListenerContainer();
+            container.setConnectionFactory(connectionFactory);
+            container.addMessageListener(
+                    broadcaster,
+                    new org.springframework.data.redis.listener.ChannelTopic(broadcaster.getTopic())
+            );
+            return container;
+        }
+    }
+
+    /**
+     * 基于 Redis 原子 Lua 的分布式防告警风暴窗口协同器条件装配配置
+     */
+    @Configuration(proxyBeanMethods = false)
+    @ConditionalOnClass(name = "org.springframework.data.redis.core.StringRedisTemplate")
+    @ConditionalOnBean(type = "org.springframework.data.redis.core.StringRedisTemplate")
+    @ConditionalOnProperty(prefix = "ateng.boot.notification.alert", name = "distributed", havingValue = "true")
+    @ConditionalOnMissingBean(AlertStormWindowStore.class)
+    static class RedisAlertStormConfiguration {
+
+        @Bean
+        public AlertStormWindowStore redisAlertStormWindowStore(
+                StringRedisTemplate redisTemplate,
+                NotificationProperties properties) {
+            log.debug("Initializing RedisAlertStormWindowStore (prefix={})", properties.getAlert().getRedisKeyPrefix());
+            return new io.github.atengk.boot.notification.alert.RedisAlertStormWindowStore(redisTemplate, properties.getAlert());
+        }
     }
 
     /**
@@ -217,34 +320,37 @@ public class AtengNotificationAutoConfiguration {
     /**
      * 自动装配钉钉平台通知驱动
      *
+     * @param properties 全局通知配置属性
      * @return DingTalkNotificationProvider 实例
      */
     @Bean
     @ConditionalOnMissingBean
-    public DingTalkNotificationProvider dingTalkNotificationProvider() {
-        return new DingTalkNotificationProvider();
+    public DingTalkNotificationProvider dingTalkNotificationProvider(NotificationProperties properties) {
+        return new DingTalkNotificationProvider(properties);
     }
 
     /**
      * 自动装配企业微信平台通知驱动
      *
+     * @param properties 全局通知配置属性
      * @return WeComNotificationProvider 实例
      */
     @Bean
     @ConditionalOnMissingBean
-    public WeComNotificationProvider weComNotificationProvider() {
-        return new WeComNotificationProvider();
+    public WeComNotificationProvider weComNotificationProvider(NotificationProperties properties) {
+        return new WeComNotificationProvider(properties);
     }
 
     /**
      * 自动装配飞书平台通知驱动
      *
+     * @param properties 全局通知配置属性
      * @return FeishuNotificationProvider 实例
      */
     @Bean
     @ConditionalOnMissingBean
-    public FeishuNotificationProvider feishuNotificationProvider() {
-        return new FeishuNotificationProvider();
+    public FeishuNotificationProvider feishuNotificationProvider(NotificationProperties properties) {
+        return new FeishuNotificationProvider(properties);
     }
 
     /**
@@ -345,11 +451,12 @@ public class AtengNotificationAutoConfiguration {
 
     /**
      * 自动装配防告警风暴聚合抑制引擎
-     * 实施“首发即时通报 + 窗口期原子计数拦截 + 周期末聚合通报”三阶抗洪算法
+     * 实施“首发即时通报 + 窗口期原子计数拦截 + 周期末聚合通报”三阶抗洪算法（支持可选分布式 Redis 窗口协同与单机降级）
      *
-     * @param notificationTemplate 协同通知操作核心门面
-     * @param properties           全局通知配置属性
-     * @param beanFactory          Spring Bean 工厂（按精确 Bean 名获取专有调度器）
+     * @param notificationTemplate         协同通知操作核心门面
+     * @param properties                   全局通知配置属性
+     * @param beanFactory                  Spring Bean 工厂（按精确 Bean 名获取专有调度器）
+     * @param distributedWindowStoreProvider 可选的分布式窗口协同器 SPI
      * @return AlertStormSuppressor 实例
      */
     @Bean
@@ -357,10 +464,45 @@ public class AtengNotificationAutoConfiguration {
     public AlertStormSuppressor alertStormSuppressor(
             NotificationTemplate notificationTemplate,
             NotificationProperties properties,
-            BeanFactory beanFactory) {
+            BeanFactory beanFactory,
+            ObjectProvider<AlertStormWindowStore> distributedWindowStoreProvider) {
         TaskScheduler alertTaskScheduler = beanFactory.getBean("notificationAlertTaskScheduler", TaskScheduler.class);
-        log.debug("Initializing AlertStormSuppressor (suppressWindow={})", properties.getAlert().getSuppressWindow());
-        return new AlertStormSuppressor(notificationTemplate, properties.getAlert(), alertTaskScheduler);
+        AlertStormWindowStore distributedWindowStore = distributedWindowStoreProvider.getIfAvailable();
+        if (properties.getAlert().isDistributed() && distributedWindowStore == null) {
+            log.warn("防告警风暴配置启用了 alert.distributed=true，但未检测到可用的 StringRedisTemplate Bean 或类路径依赖，平滑回退为单机内存窗口抑制");
+        }
+        logDistributedClusterHintsIfNeeded(beanFactory, properties);
+        log.debug("Initializing AlertStormSuppressor (suppressWindow={}, distributed={})",
+                properties.getAlert().getSuppressWindow(),
+                properties.getAlert().isDistributed() && distributedWindowStore != null);
+        return new AlertStormSuppressor(notificationTemplate, properties.getAlert(), alertTaskScheduler, distributedWindowStore);
+    }
+
+    private void logDistributedClusterHintsIfNeeded(BeanFactory beanFactory, NotificationProperties properties) {
+        if (!(beanFactory instanceof ListableBeanFactory listableBeanFactory)) {
+            return;
+        }
+        ClassLoader classLoader = AtengNotificationAutoConfiguration.class.getClassLoader();
+        if (!ClassUtils.isPresent("org.springframework.data.redis.core.StringRedisTemplate", classLoader)) {
+            return;
+        }
+        try {
+            Class<?> redisTemplateClass = ClassUtils.forName(
+                    "org.springframework.data.redis.core.StringRedisTemplate", classLoader);
+            if (listableBeanFactory.getBeanNamesForType(redisTemplateClass, false, false).length == 0) {
+                return;
+            }
+            if (properties.getRateLimit().isEnabled() && !properties.getRateLimit().isDistributed()) {
+                log.warn("检测到容器中存在 StringRedisTemplate，但 ateng.boot.notification.rate-limit.distributed=false（当前为单机内存限流）；"
+                        + "多 Pod 集群共享群机器人 Webhook 时强烈建议显式开启 rate-limit.distributed=true 以防并发击穿企微/钉钉限额");
+            }
+            if (properties.getAlert().isEnabled() && !properties.getAlert().isDistributed()) {
+                log.warn("检测到容器中存在 StringRedisTemplate，但 ateng.boot.notification.alert.distributed=false（当前为单机防告警风暴）；"
+                        + "多 Pod 集群部署下强烈建议显式开启 alert.distributed=true 以实现跨实例聚合抑制");
+            }
+        } catch (Throwable ignored) {
+            // 忽略可选类加载探测异常
+        }
     }
 
     /**

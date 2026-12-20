@@ -420,5 +420,194 @@ class RateLimiterAspectTest {
         public String customPrefixMethod() {
             return "custom_ok";
         }
+
+        @RateLimiter(limitType = LimitType.HEADER, headerName = "X-App-Key", count = 2, time = 60, timeUnit = TimeUnit.SECONDS, message = "应用请求过于频繁")
+        public String headerAppKeyMethod() {
+            return "header_app_ok";
+        }
+
+        @RateLimiter(limitType = LimitType.HEADER, headerName = "X-Tenant-Key", count = 2, time = 60, timeUnit = TimeUnit.SECONDS)
+        public String headerTenantKeyMethod() {
+            return "header_tenant_ok";
+        }
+
+        @RateLimiter(limitType = LimitType.HEADER, count = 2, time = 60, timeUnit = TimeUnit.SECONDS)
+        public String headerBlankNameMethod() {
+            return "invalid";
+        }
+
+        @RateLimiter(key = "#header('X-App-Key') ?: 'anon'", count = 1, time = 60, timeUnit = TimeUnit.SECONDS)
+        public String spelHeaderFunctionMethod() {
+            return "spel_fn_ok";
+        }
+
+        @RateLimiter(key = "#headers['x-app-key']", count = 1, time = 60, timeUnit = TimeUnit.SECONDS)
+        public String spelHeadersMapMethod() {
+            return "spel_map_ok";
+        }
+
+        @RateLimiter(key = "#headers + ':' + #header('X-App-Key')", count = 1, time = 60, timeUnit = TimeUnit.SECONDS)
+        public String spelParamShadowMethod(String headers) {
+            return "spel_param_ok";
+        }
+    }
+
+    @Test
+    @DisplayName("HEADER 维度按请求头隔离限流，区分不同头名并支持缺失按 IP 兜底与空白 headerName 快速失败")
+    void shouldLimitByHeaderWithIsolationIpFallbackAndBlankNameGuard() throws Throwable {
+        RateLimiterStore spyStore = org.mockito.Mockito.spy(store);
+        RateLimiterAspect spyAspect = new RateLimiterAspect(spyStore);
+
+        ProceedingJoinPoint joinPoint = mock(ProceedingJoinPoint.class);
+        MethodSignature signature = mock(MethodSignature.class);
+        when(joinPoint.getSignature()).thenReturn(signature);
+        when(joinPoint.getArgs()).thenReturn(new Object[0]);
+        when(joinPoint.proceed()).thenReturn("ok");
+        when(signature.getDeclaringTypeName()).thenReturn(SampleService.class.getName());
+
+        Method appKeyMethod = SampleService.class.getMethod("headerAppKeyMethod");
+        RateLimiter appKeyAnn = appKeyMethod.getAnnotation(RateLimiter.class);
+        when(signature.getMethod()).thenReturn(appKeyMethod);
+        when(signature.getName()).thenReturn("headerAppKeyMethod");
+
+        // 1. X-App-Key=app_alpha 连续 2 次放行，第 3 次 429
+        for (int i = 0; i < 2; i++) {
+            MockHttpServletRequest req = new MockHttpServletRequest("GET", "/api/open");
+            req.addHeader("X-App-Key", "app_alpha");
+            RequestContextHolder.setRequestAttributes(new ServletRequestAttributes(req, new MockHttpServletResponse()));
+            assertThat(spyAspect.around(joinPoint, appKeyAnn)).isEqualTo("ok");
+        }
+        MockHttpServletRequest reqAlpha3 = new MockHttpServletRequest("GET", "/api/open");
+        reqAlpha3.addHeader("X-App-Key", "app_alpha");
+        RequestContextHolder.setRequestAttributes(new ServletRequestAttributes(reqAlpha3, new MockHttpServletResponse()));
+        assertThatThrownBy(() -> spyAspect.around(joinPoint, appKeyAnn))
+                .isInstanceOf(BusinessException.class)
+                .hasMessageContaining("应用请求过于频繁");
+
+        // 2. X-App-Key=app_beta 独立桶放行
+        MockHttpServletRequest reqBeta = new MockHttpServletRequest("GET", "/api/open");
+        reqBeta.addHeader("X-App-Key", "app_beta");
+        RequestContextHolder.setRequestAttributes(new ServletRequestAttributes(reqBeta, new MockHttpServletResponse()));
+        assertThat(spyAspect.around(joinPoint, appKeyAnn)).isEqualTo("ok");
+
+        // 3. 不同头名 X-Tenant-Key=app_alpha 不与 X-App-Key=app_alpha 碰撞
+        Method tenantKeyMethod = SampleService.class.getMethod("headerTenantKeyMethod");
+        when(signature.getMethod()).thenReturn(tenantKeyMethod);
+        when(signature.getName()).thenReturn("headerTenantKeyMethod");
+        MockHttpServletRequest reqOtherHeader = new MockHttpServletRequest("GET", "/api/open");
+        reqOtherHeader.addHeader("X-Tenant-Key", "app_alpha");
+        RequestContextHolder.setRequestAttributes(new ServletRequestAttributes(reqOtherHeader, new MockHttpServletResponse()));
+        assertThat(spyAspect.around(joinPoint, tenantKeyMethod.getAnnotation(RateLimiter.class))).isEqualTo("ok");
+
+        // 4. 缺失头值回退 anonymous_ip:<clientIp> 且按 IP 隔离
+        when(signature.getMethod()).thenReturn(appKeyMethod);
+        when(signature.getName()).thenReturn("headerAppKeyMethod");
+        for (int i = 0; i < 2; i++) {
+            MockHttpServletRequest missingReq1 = new MockHttpServletRequest("GET", "/api/open");
+            missingReq1.setRemoteAddr("198.51.100.10");
+            RequestContextHolder.setRequestAttributes(new ServletRequestAttributes(missingReq1, new MockHttpServletResponse()));
+            assertThat(spyAspect.around(joinPoint, appKeyAnn)).isEqualTo("ok");
+        }
+        MockHttpServletRequest missingReq1Blocked = new MockHttpServletRequest("GET", "/api/open");
+        missingReq1Blocked.setRemoteAddr("198.51.100.10");
+        RequestContextHolder.setRequestAttributes(new ServletRequestAttributes(missingReq1Blocked, new MockHttpServletResponse()));
+        assertThatThrownBy(() -> spyAspect.around(joinPoint, appKeyAnn))
+                .isInstanceOf(BusinessException.class);
+
+        MockHttpServletRequest missingReq2 = new MockHttpServletRequest("GET", "/api/open");
+        missingReq2.setRemoteAddr("198.51.100.11");
+        RequestContextHolder.setRequestAttributes(new ServletRequestAttributes(missingReq2, new MockHttpServletResponse()));
+        assertThat(spyAspect.around(joinPoint, appKeyAnn)).isEqualTo("ok");
+
+        // 5. HEADER 维度未指定 headerName 快速失败返回 500
+        Method blankNameMethod = SampleService.class.getMethod("headerBlankNameMethod");
+        when(signature.getMethod()).thenReturn(blankNameMethod);
+        assertThatThrownBy(() -> spyAspect.around(joinPoint, blankNameMethod.getAnnotation(RateLimiter.class)))
+                .isInstanceOf(BusinessException.class)
+                .extracting("code")
+                .isEqualTo(500);
+
+        // 6. 校验生成的键前缀携带小写头名
+        org.mockito.Mockito.verify(spyStore, org.mockito.Mockito.atLeastOnce()).tryAcquire(
+                eq("rate_limit:header:x-app-key:app_alpha"), anyLong(), anyLong(), any());
+        org.mockito.Mockito.verify(spyStore, org.mockito.Mockito.atLeastOnce()).tryAcquire(
+                eq("rate_limit:header:x-tenant-key:app_alpha"), anyLong(), anyLong(), any());
+        org.mockito.Mockito.verify(spyStore, org.mockito.Mockito.atLeastOnce()).tryAcquire(
+                eq("rate_limit:header:x-app-key:anonymous_ip:198.51.100.10"), anyLong(), anyLong(), any());
+    }
+
+    @Test
+    @DisplayName("HEADER 维度清洗特殊字符并折叠超长头值为 SHA-256 防键注入与大 Key 膨胀")
+    void shouldSanitizeAndHashOverlongHeaderValue() throws Throwable {
+        RateLimiterStore spyStore = org.mockito.Mockito.spy(store);
+        RateLimiterAspect spyAspect = new RateLimiterAspect(spyStore);
+
+        ProceedingJoinPoint joinPoint = mock(ProceedingJoinPoint.class);
+        MethodSignature signature = mock(MethodSignature.class);
+        Method appKeyMethod = SampleService.class.getMethod("headerAppKeyMethod");
+        RateLimiter appKeyAnn = appKeyMethod.getAnnotation(RateLimiter.class);
+        when(joinPoint.getSignature()).thenReturn(signature);
+        when(joinPoint.getArgs()).thenReturn(new Object[0]);
+        when(joinPoint.proceed()).thenReturn("ok");
+        when(signature.getMethod()).thenReturn(appKeyMethod);
+
+        // 带空白、冒号与换行控制符的头值应清洗规整
+        MockHttpServletRequest dirtyReq = new MockHttpServletRequest("GET", "/api/open");
+        dirtyReq.addHeader("X-App-Key", "  partner:01\r\n  ");
+        RequestContextHolder.setRequestAttributes(new ServletRequestAttributes(dirtyReq, new MockHttpServletResponse()));
+        spyAspect.around(joinPoint, appKeyAnn);
+        org.mockito.Mockito.verify(spyStore).tryAcquire(
+                eq("rate_limit:header:x-app-key:partner_01"), anyLong(), anyLong(), any());
+
+        // 超长（>64 字符）头值折叠为 sha256:<hex>
+        String longValue = "app_" + "x".repeat(100);
+        MockHttpServletRequest longReq = new MockHttpServletRequest("GET", "/api/open");
+        longReq.addHeader("X-App-Key", longValue);
+        RequestContextHolder.setRequestAttributes(new ServletRequestAttributes(longReq, new MockHttpServletResponse()));
+        spyAspect.around(joinPoint, appKeyAnn);
+        String expectedHash = io.github.atengk.boot.core.util.DigestUtil.sha256Hex(longValue);
+        org.mockito.Mockito.verify(spyStore).tryAcquire(
+                eq("rate_limit:header:x-app-key:sha256:" + expectedHash), anyLong(), anyLong(), any());
+    }
+
+    @Test
+    @DisplayName("SpEL 上下文支持 #header('...') 函数与不覆写同名参数的只读 #headers 映射")
+    void shouldSupportReadOnlyHeaderSpelWithoutShadowingMethodParameters() throws Throwable {
+        RateLimiterStore spyStore = org.mockito.Mockito.spy(store);
+        RateLimiterAspect spyAspect = new RateLimiterAspect(spyStore);
+
+        ProceedingJoinPoint joinPoint = mock(ProceedingJoinPoint.class);
+        MethodSignature signature = mock(MethodSignature.class);
+        when(joinPoint.getSignature()).thenReturn(signature);
+        when(joinPoint.proceed()).thenReturn("ok");
+
+        // 1. #header('X-App-Key') 函数（无头走 ?: 'anon'）
+        Method fnMethod = SampleService.class.getMethod("spelHeaderFunctionMethod");
+        when(signature.getMethod()).thenReturn(fnMethod);
+        when(joinPoint.getArgs()).thenReturn(new Object[0]);
+        MockHttpServletRequest req1 = new MockHttpServletRequest("GET", "/api/spel");
+        req1.addHeader("X-App-Key", "fn-app");
+        RequestContextHolder.setRequestAttributes(new ServletRequestAttributes(req1, new MockHttpServletResponse()));
+        assertThat(spyAspect.around(joinPoint, fnMethod.getAnnotation(RateLimiter.class))).isEqualTo("ok");
+        org.mockito.Mockito.verify(spyStore).tryAcquire(eq("rate_limit:default:/api/spel:fn-app"), anyLong(), anyLong(), any());
+
+        // 2. #headers['x-app-key'] 大小写不敏感只读 Map
+        Method mapMethod = SampleService.class.getMethod("spelHeadersMapMethod");
+        when(signature.getMethod()).thenReturn(mapMethod);
+        MockHttpServletRequest req2 = new MockHttpServletRequest("GET", "/api/spel-map");
+        req2.addHeader("X-App-Key", "map-app");
+        RequestContextHolder.setRequestAttributes(new ServletRequestAttributes(req2, new MockHttpServletResponse()));
+        assertThat(spyAspect.around(joinPoint, mapMethod.getAnnotation(RateLimiter.class))).isEqualTo("ok");
+        org.mockito.Mockito.verify(spyStore).tryAcquire(eq("rate_limit:default:/api/spel-map:map-app"), anyLong(), anyLong(), any());
+
+        // 3. 若方法参数本身命名为 headers，绝不被 #headers Map 覆写，且 #header(...) 仍可用
+        Method shadowMethod = SampleService.class.getMethod("spelParamShadowMethod", String.class);
+        when(signature.getMethod()).thenReturn(shadowMethod);
+        when(joinPoint.getArgs()).thenReturn(new Object[]{"bizParamValue"});
+        MockHttpServletRequest req3 = new MockHttpServletRequest("GET", "/api/spel-shadow");
+        req3.addHeader("X-App-Key", "hdrVal");
+        RequestContextHolder.setRequestAttributes(new ServletRequestAttributes(req3, new MockHttpServletResponse()));
+        assertThat(spyAspect.around(joinPoint, shadowMethod.getAnnotation(RateLimiter.class))).isEqualTo("ok");
+        org.mockito.Mockito.verify(spyStore).tryAcquire(eq("rate_limit:default:/api/spel-shadow:bizParamValue:hdrVal"), anyLong(), anyLong(), any());
     }
 }

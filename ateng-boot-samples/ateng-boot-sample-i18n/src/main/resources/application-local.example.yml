@@ -1,0 +1,12 @@
+# ------------------------------------------------------------------
+# 本地真实 Redis L2 共享缓存与集群广播联调配置模板 (请勿提交包含真实密码的 application-local.yml)
+# 复制本文件为 application-local.yml 并填入真实 Redis 连接信息，激活 local Profile 启动即可自动切换 Redis L2 与 Pub/Sub 广播
+# ------------------------------------------------------------------
+
+spring:
+  data:
+    redis:
+      host: YOUR_REDIS_HOST
+      port: 6379
+      password: YOUR_REDIS_PASSWORD
+      database: 0

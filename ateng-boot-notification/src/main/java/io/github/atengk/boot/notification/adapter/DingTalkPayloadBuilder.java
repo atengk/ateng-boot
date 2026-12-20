@@ -2,6 +2,7 @@ package io.github.atengk.boot.notification.adapter;
 
 import io.github.atengk.boot.notification.exception.NotificationException;
 import io.github.atengk.boot.notification.exception.NotificationResultCode;
+import io.github.atengk.boot.notification.model.CardActionFallbackStrategy;
 import io.github.atengk.boot.notification.model.CardButton;
 import io.github.atengk.boot.notification.model.CardButtonOrientation;
 import io.github.atengk.boot.notification.model.CardMessage;
@@ -32,17 +33,23 @@ public class DingTalkPayloadBuilder implements NotificationPayloadBuilder {
 
     @Override
     public Map<String, Object> buildPayload(NotificationMessage message) {
+        return buildPayload(message, NotificationPayloadOptions.defaults());
+    }
+
+    @Override
+    public Map<String, Object> buildPayload(NotificationMessage message, NotificationPayloadOptions options) {
         if (message == null) {
             return Map.of();
         }
         message.validate();
+        NotificationPayloadOptions effectiveOptions = options != null ? options : NotificationPayloadOptions.defaults();
 
         Map<String, Object> root = new LinkedHashMap<>();
 
         switch (message.getMessageType()) {
             case TEXT -> buildTextPayload(root, (TextMessage) message);
             case MARKDOWN -> buildMarkdownPayload(root, (MarkdownMessage) message);
-            case CARD -> buildCardPayload(root, (CardMessage) message);
+            case CARD -> buildCardPayload(root, (CardMessage) message, effectiveOptions);
             case LINK -> buildLinkPayload(root, (LinkMessage) message);
             case IMAGE -> buildImagePayload(root, (ImageMessage) message);
             case RAW -> buildRawPayload(root, (RawMessage) message);
@@ -73,53 +80,112 @@ public class DingTalkPayloadBuilder implements NotificationPayloadBuilder {
         attachAt(root, msg.getMention());
     }
 
-    private void buildCardPayload(Map<String, Object> root, CardMessage msg) {
+    private void buildCardPayload(Map<String, Object> root, CardMessage msg, NotificationPayloadOptions options) {
+        List<CardButton> validButtons = extractValidButtons(msg);
+        boolean hasSingleUrl = msg.getSingleActionUrl() != null && !msg.getSingleActionUrl().isBlank();
+        boolean hasEffectiveAction = hasSingleUrl || !validButtons.isEmpty();
+
+        if (!hasEffectiveAction) {
+            CardActionFallbackStrategy strategy = options.getCardActionFallbackStrategy() != null
+                    ? options.getCardActionFallbackStrategy()
+                    : CardActionFallbackStrategy.DOWNGRADE_TO_MARKDOWN;
+            if (strategy == CardActionFallbackStrategy.DOWNGRADE_TO_MARKDOWN) {
+                buildDowngradedMarkdownCardPayload(root, msg);
+                return;
+            }
+        }
+
         root.put("msgtype", "actionCard");
         Map<String, Object> cardNode = new LinkedHashMap<>();
-        cardNode.put("title", msg.getTitle() != null ? msg.getTitle() : "系统通知");
+        String safeTitle = msg.getTitle() != null ? msg.getTitle() : "系统通知";
+        cardNode.put("title", safeTitle);
 
         // 正文处理（主图拼装在 Markdown 头部，同步幂等注入 @ 提醒文本触发客户端高亮）
-        StringBuilder textBuilder = new StringBuilder();
-        if (msg.getMainImageUrl() != null && !msg.getMainImageUrl().isBlank()) {
-            textBuilder.append("![").append(msg.getTitle()).append("](").append(msg.getMainImageUrl()).append(")\n\n");
-        }
-        if (msg.getContent() != null) {
-            textBuilder.append(msg.getContent());
-        }
+        StringBuilder textBuilder = buildCardMarkdownBody(safeTitle, msg.getMainImageUrl(), msg.getContent(), false);
         cardNode.put("text", appendMentionText(textBuilder.toString(), msg.getMention()));
 
         // 按钮构建
-        if (msg.isSingleAction()) {
+        if (hasSingleUrl || (msg.isSingleAction() && validButtons.size() == 1)) {
             String singleTitle = msg.getSingleActionText();
             String singleUrl = msg.getSingleActionUrl();
-            if ((singleTitle == null || singleTitle.isBlank()) && !msg.getButtons().isEmpty()) {
-                CardButton firstBtn = msg.getButtons().get(0);
-                singleTitle = firstBtn.getText();
+            if ((singleUrl == null || singleUrl.isBlank()) && !validButtons.isEmpty()) {
+                CardButton firstBtn = validButtons.get(0);
+                if (singleTitle == null || singleTitle.isBlank()) {
+                    singleTitle = firstBtn.getText();
+                }
                 singleUrl = firstBtn.getUrl();
             }
             cardNode.put("singleTitle", singleTitle != null && !singleTitle.isBlank() ? singleTitle : "查看详情");
-            cardNode.put("singleURL", singleUrl != null && !singleUrl.isBlank() ? singleUrl : DEFAULT_ACTION_CARD_URL);
-        } else if (!msg.getButtons().isEmpty()) {
+            cardNode.put("singleURL", singleUrl);
+        } else if (!validButtons.isEmpty()) {
             String orientation = (msg.getBtnOrientation() != null)
                     ? msg.getBtnOrientation().getCode()
                     : CardButtonOrientation.VERTICAL.getCode();
             cardNode.put("btnOrientation", orientation);
             List<Map<String, String>> btnList = new ArrayList<>();
-            for (CardButton btn : msg.getButtons()) {
+            for (CardButton btn : validButtons) {
                 Map<String, String> b = new LinkedHashMap<>();
                 b.put("title", btn.getText());
                 b.put("actionURL", btn.getUrl());
                 btnList.add(b);
             }
             cardNode.put("btns", btnList);
-        } else {
-            // 无按钮时钉钉官方 actionCard 要求 singleTitle 与非空 singleURL 均必填
+        } else if (options.getCardActionFallbackStrategy() == CardActionFallbackStrategy.FALLBACK_DEFAULT_URL) {
             cardNode.put("singleTitle", "查看详情");
             cardNode.put("singleURL", DEFAULT_ACTION_CARD_URL);
         }
 
         root.put("actionCard", cardNode);
         attachAt(root, msg.getMention());
+    }
+
+    private void buildDowngradedMarkdownCardPayload(Map<String, Object> root, CardMessage msg) {
+        root.put("msgtype", "markdown");
+        Map<String, Object> mdNode = new LinkedHashMap<>();
+        String title = (msg.getTitle() != null && !msg.getTitle().isBlank()) ? msg.getTitle().trim() : "系统通知";
+        mdNode.put("title", title);
+
+        StringBuilder body = buildCardMarkdownBody(title, msg.getMainImageUrl(), msg.getContent(), true);
+        mdNode.put("text", appendMentionText(body.toString(), msg.getMention()));
+        root.put("markdown", mdNode);
+
+        attachAt(root, msg.getMention());
+    }
+
+    private StringBuilder buildCardMarkdownBody(String title,
+                                                String mainImageUrl,
+                                                String content,
+                                                boolean includeTitleHeader) {
+        StringBuilder textBuilder = new StringBuilder();
+        if (includeTitleHeader) {
+            textBuilder.append("### ").append(title);
+        }
+        if (mainImageUrl != null && !mainImageUrl.isBlank()) {
+            if (!textBuilder.isEmpty()) {
+                textBuilder.append("\n\n");
+            }
+            textBuilder.append("![").append(title).append("](").append(mainImageUrl.trim()).append(")");
+        }
+        if (content != null && !content.isEmpty()) {
+            if (!textBuilder.isEmpty()) {
+                textBuilder.append("\n\n");
+            }
+            textBuilder.append(content);
+        }
+        return textBuilder;
+    }
+
+    private List<CardButton> extractValidButtons(CardMessage msg) {
+        if (msg.getButtons().isEmpty()) {
+            return List.of();
+        }
+        List<CardButton> valid = new ArrayList<>();
+        for (CardButton btn : msg.getButtons()) {
+            if (btn != null && btn.getUrl() != null && !btn.getUrl().isBlank()) {
+                valid.add(btn);
+            }
+        }
+        return valid;
     }
 
     private String appendMentionText(String rawText, MentionTarget mention) {

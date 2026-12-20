@@ -232,6 +232,12 @@ public class ObservabilityProperties {
         private SmsHealthProperties sms = new SmsHealthProperties();
 
         /**
+         * 协同通知基础设施（ateng-boot-notification）健康探针配置
+         */
+        @NestedConfigurationProperty
+        private NotificationHealthProperties notification = new NotificationHealthProperties();
+
+        /**
          * AI 大模型基础设施（ateng-boot-ai）健康探针配置
          */
         @NestedConfigurationProperty
@@ -358,6 +364,12 @@ public class ObservabilityProperties {
          * 邮件健康探针防刷缓存有效期（强类型 Duration，默认 60s 以防高频探活触发公网邮件服务商认证限流；设为 0s 可关闭缓存）
          */
         private Duration cacheTtl = Duration.ofSeconds(60);
+
+        /**
+         * 静态发信账号列表为空时是否忽略物理 SMTP 探活并直接返回 UP（默认 false，保持返回 UNKNOWN）。
+         * 适用于 100% 依赖动态账号供给（如数据库租户配置）而未配置静态 YAML 账号的纯动态部署场景。
+         */
+        private boolean ignoreWhenEmpty = false;
     }
 
     /**
@@ -381,6 +393,36 @@ public class ObservabilityProperties {
          * 是否对支持只读余额查询接口的静态短信渠道顺带探查账户余额（默认关闭，开启后也绝不发送计费短信）
          */
         private boolean probeBalance = false;
+
+        /**
+         * 静态短信渠道列表为空时是否忽略健康探测并直接返回 UP（默认 false，保持返回 UNKNOWN）。
+         * 适用于 100% 依赖动态渠道供给而未配置静态 YAML 渠道的纯动态部署场景。
+         */
+        private boolean ignoreWhenEmpty = false;
+    }
+
+    /**
+     * 协同通知基础设施（ateng-boot-notification）探针配置
+     */
+    @Getter
+    @Setter
+    public static class NotificationHealthProperties {
+
+        /**
+         * 是否启用通知渠道安全健康探针（默认开启）
+         */
+        private boolean enabled = true;
+
+        /**
+         * 通知健康探针防刷缓存有效期（强类型 Duration，默认 60s；设为 0s 可关闭缓存）
+         */
+        private Duration cacheTtl = Duration.ofSeconds(60);
+
+        /**
+         * 静态通知渠道列表为空时是否忽略健康探测并直接返回 UP（默认 false，保持返回 UNKNOWN）。
+         * 适用于 100% 依赖动态渠道供给（NotificationChannelProvider）的纯动态部署场景。
+         */
+        private boolean ignoreWhenEmpty = false;
     }
 
     /**

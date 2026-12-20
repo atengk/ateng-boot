@@ -44,10 +44,15 @@ public class InMemorySmsVerifyCodeRepository implements SmsVerifyCodeRepository 
 
     @Override
     public void checkCooldown(String phone, String bizType) {
+        checkCooldown(null, phone, bizType);
+    }
+
+    @Override
+    public void checkCooldown(String namespace, String phone, String bizType) {
         if (!org.springframework.util.StringUtils.hasText(phone)) {
             return;
         }
-        String key = buildKey(phone, bizType);
+        String key = buildKey(namespace, phone, bizType);
         long now = clock.millis();
         storage.withLock(view -> {
             checkCooldownLocked(view, key, now);
@@ -57,10 +62,16 @@ public class InMemorySmsVerifyCodeRepository implements SmsVerifyCodeRepository 
 
     @Override
     public void save(String phone, String bizType, String code, Duration ttl, Duration resendInterval, int maxRetryAttempts) {
+        save(null, phone, bizType, code, ttl, resendInterval, maxRetryAttempts);
+    }
+
+    @Override
+    public void save(String namespace, String phone, String bizType, String code,
+                     Duration ttl, Duration resendInterval, int maxRetryAttempts) {
         BusinessAssert.hasText(phone, "目标手机号不能为空");
         BusinessAssert.hasText(code, "验证码内容不能为空");
 
-        String key = buildKey(phone, bizType);
+        String key = buildKey(namespace, phone, bizType);
         long now = clock.millis();
         long expireAt = now + (ttl != null ? ttl.toMillis() : Duration.ofMinutes(5).toMillis());
         long resendAfter = now + (resendInterval != null ? resendInterval.toMillis() : Duration.ofSeconds(60).toMillis());
@@ -76,10 +87,15 @@ public class InMemorySmsVerifyCodeRepository implements SmsVerifyCodeRepository 
 
     @Override
     public boolean verify(String phone, String code, String bizType) {
+        return verify(null, phone, code, bizType);
+    }
+
+    @Override
+    public boolean verify(String namespace, String phone, String code, String bizType) {
         BusinessAssert.hasText(phone, "目标手机号不能为空");
         BusinessAssert.hasText(code, "待核验验证码不能为空");
 
-        String key = buildKey(phone, bizType);
+        String key = buildKey(namespace, phone, bizType);
         long now = clock.millis();
         String maskedPhone = DesensitizeUtil.mobilePhone(phone);
 
@@ -116,10 +132,15 @@ public class InMemorySmsVerifyCodeRepository implements SmsVerifyCodeRepository 
 
     @Override
     public boolean check(String phone, String code, String bizType) {
+        return check(null, phone, code, bizType);
+    }
+
+    @Override
+    public boolean check(String namespace, String phone, String code, String bizType) {
         if (!org.springframework.util.StringUtils.hasText(phone) || !org.springframework.util.StringUtils.hasText(code)) {
             return false;
         }
-        String key = buildKey(phone, bizType);
+        String key = buildKey(namespace, phone, bizType);
         long now = clock.millis();
 
         return storage.withLock(view -> {
@@ -133,8 +154,13 @@ public class InMemorySmsVerifyCodeRepository implements SmsVerifyCodeRepository 
 
     @Override
     public void remove(String phone, String bizType) {
+        remove(null, phone, bizType);
+    }
+
+    @Override
+    public void remove(String namespace, String phone, String bizType) {
         if (phone != null) {
-            storage.remove(buildKey(phone, bizType));
+            storage.remove(buildKey(namespace, phone, bizType));
         }
     }
 
@@ -164,8 +190,12 @@ public class InMemorySmsVerifyCodeRepository implements SmsVerifyCodeRepository 
         }
     }
 
-    private String buildKey(String phone, String bizType) {
-        return phone + ":" + (bizType != null ? bizType.trim() : "default");
+    private String buildKey(String namespace, String phone, String bizType) {
+        String normalizedBizType = bizType != null ? bizType.trim() : "default";
+        if (namespace != null && !namespace.isBlank()) {
+            return namespace.trim() + ":" + phone + ":" + normalizedBizType;
+        }
+        return phone + ":" + normalizedBizType;
     }
 
     @Data

@@ -24,6 +24,21 @@ public class NotificationAlertProperties {
     private String defaultChannel;
 
     /**
+     * 是否启用基于 Redis 的分布式多节点防告警风暴窗口协同（需引入 spring-boot-starter-data-redis 且存在 StringRedisTemplate Bean），默认关闭（多 Pod 生产集群强烈建议开启）
+     */
+    private boolean distributed = false;
+
+    /**
+     * 分布式 Redis 防告警风暴键统一前缀，默认 ateng:notification:alert:storm:
+     */
+    private String redisKeyPrefix = "ateng:notification:alert:storm:";
+
+    /**
+     * 分布式防风暴遇 Redis 异常时的容灾策略：true 为 fail-open（记录警告日志并平滑降级至单机内存窗口抑制），false 为快速失败；默认 true
+     */
+    private boolean failOpenOnRedisError = true;
+
+    /**
      * 防告警风暴抑制聚合时间窗口，默认 60 秒
      */
     private Duration suppressWindow = Duration.ofSeconds(60);

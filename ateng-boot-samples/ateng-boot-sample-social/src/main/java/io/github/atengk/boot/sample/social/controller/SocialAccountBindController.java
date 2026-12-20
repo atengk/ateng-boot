@@ -1,20 +1,19 @@
 package io.github.atengk.boot.sample.social.controller;
 
-import cn.dev33.satoken.stp.StpUtil;
+import cn.dev33.satoken.stp.StpLogic;
 import io.github.atengk.boot.core.context.UserContextHolder;
 import io.github.atengk.boot.core.model.Result;
+import io.github.atengk.boot.satoken.util.LoginHelper;
 import io.github.atengk.boot.sample.social.service.SampleSocialScenarioService;
 import io.github.atengk.boot.social.model.SocialAuthResult;
 import io.github.atengk.boot.social.model.SocialBindRequest;
 import io.github.atengk.boot.social.model.SocialBoundAccount;
+import io.github.atengk.boot.social.model.SocialCallback;
 import io.github.atengk.boot.social.model.SocialDirectBindRequest;
 import io.github.atengk.boot.social.model.SocialUnbindRequest;
 import io.github.atengk.boot.social.model.SocialUser;
-import io.github.atengk.boot.social.template.SocialAuthTemplate;
 import jakarta.validation.Valid;
 import lombok.RequiredArgsConstructor;
-import lombok.extern.slf4j.Slf4j;
-import org.dromara.anduin.model.AuthCallback;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
@@ -26,54 +25,48 @@ import org.springframework.web.bind.annotation.RestController;
 import java.util.List;
 
 /**
- * 社交账号绑定、跨号抢占防卫与解绑 Controller
- * <p>
- * 提供未登录两阶段 BindTicket 绑定、个人中心已登录态直接绑定、跨号抢占冲突拦截演示、
- * 孤儿账号防卫解绑以及已绑定账号列表查询等功能。
- * </p>
+ * 领域三：两阶段 BindTicket 绑定、个人中心直绑、跨号冲突与孤儿账号防卫控制器
  *
  * @author Ateng
  * @since 2026-11-07
  */
-@Slf4j
 @RestController
 @RequestMapping("/sample/social/bind")
 @RequiredArgsConstructor
 public class SocialAccountBindController {
 
     private final SampleSocialScenarioService scenarioService;
-    private final SocialAuthTemplate socialAuthTemplate;
 
     /**
-     * 消费两阶段绑定票据 BindTicket 完成本地用户与第三方账号绑定
+     * 消费一次性高熵 BindTicket 完成两阶段安全绑定（重复使用抛出 7005）
      *
-     * @param appKey  社交应用唯一标识
-     * @param request 绑定请求对象（包含 bindTicket, userId, deviceType 等）
-     * @return 绑定并登录成功结果
+     * @param appKey  社交应用标识
+     * @param request 绑定请求 DTO
+     * @return 编排认证结果
      */
-    @PostMapping("/two-phase-bind/{appKey}")
+    @PostMapping("/two-phase/{appKey}")
     public Result<SocialAuthResult> twoPhaseBind(
             @PathVariable("appKey") String appKey,
             @Valid @RequestBody SocialBindRequest request) {
-        SocialAuthResult result = scenarioService.bindUser(
-                appKey, request.getBindTicket(), request.getUserId(), request.getDeviceType());
-        return Result.success(result);
+        return Result.success(scenarioService.bindUser(
+                appKey, request.getBindTicket(), request.getUserId(),
+                request.getLoginType(), request.getDeviceType()));
     }
 
     /**
-     * 个人中心已登录态直接绑定第三方社交账号
+     * 个人中心已登录态直接绑定第三方账号（被他人占用时抛出 7007 冲突防卫）
      *
-     * @param appKey  社交应用唯一标识
-     * @param request 直接绑定请求对象（包含当前登录 userId, 第三方 code 与可选 state）
-     * @return 绑定的第三方标准化画像
+     * @param appKey  社交应用标识
+     * @param request 直接绑定请求 DTO
+     * @return 标准化第三方用户画像
      */
-    @PostMapping("/direct-bind/{appKey}")
+    @PostMapping("/direct/{appKey}")
     public Result<SocialUser> directBind(
             @PathVariable("appKey") String appKey,
             @Valid @RequestBody SocialDirectBindRequest request) {
         SocialUser socialUser;
         if (request.getState() != null && !request.getState().isBlank()) {
-            AuthCallback callback = AuthCallback.builder()
+            SocialCallback callback = SocialCallback.builder()
                     .code(request.getCode())
                     .state(request.getState())
                     .build();
@@ -85,30 +78,10 @@ public class SocialAccountBindController {
     }
 
     /**
-     * 演示跨号抢占冲突防卫拦截 (Conflict Check)
-     * <p>
-     * 当尝试绑定的第三方账号已经被其他本地用户绑定时，底层将刚性抛出 {@link io.github.atengk.boot.social.exception.SocialAlreadyBoundException}
-     * （错误码 7007），彻底防御跨号越权覆盖风险。
-     * </p>
+     * 安全解绑第三方账号（无密码且无手机号的孤儿账号触发 canUnbind 拦截抛出 7002）
      *
-     * @param appKey  社交应用唯一标识
-     * @param request 直接绑定请求对象
-     * @return 绑定结果
-     */
-    @PostMapping("/conflict-check/{appKey}")
-    public Result<SocialUser> conflictCheck(
-            @PathVariable("appKey") String appKey,
-            @Valid @RequestBody SocialDirectBindRequest request) {
-        // 调用直接绑定，触发冲突检测防线
-        SocialUser socialUser = socialAuthTemplate.bindDirect(request.getUserId(), appKey, request.getCode());
-        return Result.success(socialUser);
-    }
-
-    /**
-     * 解除本地用户与第三方账号绑定关系（带孤儿死号前置安全防卫）
-     *
-     * @param appKey  社交应用唯一标识
-     * @param request 解绑请求对象
+     * @param appKey  社交应用标识
+     * @param request 解绑请求 DTO
      * @return 空成功响应
      */
     @PostMapping("/unbind/{appKey}")
@@ -120,26 +93,24 @@ public class SocialAccountBindController {
     }
 
     /**
-     * 查询本地用户已绑定的第三方社交账号列表
-     * <p>
-     * 优先从当前 Sa-Token 登录态中获取 userId，若未登录且未传 userId 则提示参数缺失。
-     * </p>
+     * 查询已绑定第三方社交账号清单（支持按指定 loginType 路由 Sa-Token 会话读取当前登录人）
      *
-     * @param userId 本地用户标识（可选，若未指定则自动从当前登录态获取）
-     * @return 已绑定的第三方社交账号视图列表
+     * @param userId    可选显式用户标识
+     * @param loginType 可选 Sa-Token 多账号体系标识
+     * @return 已绑定社交账号标准化视图列表
      */
     @GetMapping("/bindings")
     public Result<List<SocialBoundAccount>> listBindings(
-            @RequestParam(value = "userId", required = false) String userId) {
-        String targetUserId = resolveUserId(userId);
+            @RequestParam(value = "userId", required = false) String userId,
+            @RequestParam(value = "loginType", required = false) String loginType) {
+        String targetUserId = resolveTargetUserId(userId, loginType);
         if (targetUserId == null || targetUserId.isBlank()) {
             throw new IllegalArgumentException("本地用户标识 [userId] 不能为空");
         }
-        List<SocialBoundAccount> accounts = scenarioService.listBoundAccounts(targetUserId);
-        return Result.success(accounts);
+        return Result.success(scenarioService.listBoundAccounts(targetUserId));
     }
 
-    private String resolveUserId(String userId) {
+    private String resolveTargetUserId(String userId, String loginType) {
         if (userId != null && !userId.isBlank()) {
             return userId;
         }
@@ -147,8 +118,10 @@ public class SocialAccountBindController {
         if (currentUserId != null && !currentUserId.isBlank()) {
             return currentUserId;
         }
-        if (StpUtil.isLogin()) {
-            return StpUtil.getLoginIdAsString();
+        String effectiveLoginType = scenarioService.resolveEffectiveLoginType(null, loginType);
+        StpLogic stpLogic = LoginHelper.getStpLogic(effectiveLoginType);
+        if (stpLogic != null && stpLogic.isLogin()) {
+            return stpLogic.getLoginIdAsString();
         }
         return null;
     }

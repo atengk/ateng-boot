@@ -1,5 +1,8 @@
 package io.github.atengk.boot.satoken.util;
 
+import cn.dev33.satoken.SaManager;
+import cn.dev33.satoken.dao.SaTokenDao;
+import cn.dev33.satoken.dao.SaTokenDaoDefaultImpl;
 import cn.dev33.satoken.temp.SaTempUtil;
 import io.github.atengk.boot.core.code.CommonResultCode;
 import io.github.atengk.boot.core.exception.BusinessException;
@@ -7,6 +10,8 @@ import io.github.atengk.boot.core.util.JsonUtil;
 import lombok.extern.slf4j.Slf4j;
 
 import java.time.Duration;
+import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.UnaryOperator;
 
 /**
  * 强类型临时业务令牌静态门面
@@ -19,7 +24,36 @@ import java.time.Duration;
 @Slf4j
 public final class TempTokenHelper {
 
+    private static final int CONSUME_LOCK_STRIPES = 64;
+    private static final ReentrantLock[] CONSUME_LOCKS = new ReentrantLock[CONSUME_LOCK_STRIPES];
+    private static final boolean REDIS_SUPPORT_PRESENT = isClassPresent("org.springframework.data.redis.core.StringRedisTemplate");
+
+    private static volatile UnaryOperator<String> redisConsumeAdapter;
+
+    static {
+        for (int i = 0; i < CONSUME_LOCK_STRIPES; i++) {
+            CONSUME_LOCKS[i] = new ReentrantLock();
+        }
+    }
+
     private TempTokenHelper() {
+    }
+
+    private static boolean isClassPresent(String className) {
+        try {
+            Class.forName(className, false, TempTokenHelper.class.getClassLoader());
+            return true;
+        } catch (Throwable ex) {
+            return false;
+        }
+    }
+
+    static void setRedisConsumeAdapter(UnaryOperator<String> adapter) {
+        redisConsumeAdapter = adapter;
+    }
+
+    static void resetRedisConsumeAdapter() {
+        redisConsumeAdapter = null;
     }
 
     /**
@@ -127,6 +161,108 @@ public final class TempTokenHelper {
             SaTempUtil.deleteToken(normalizedToken);
         } catch (Exception ex) {
             throw new BusinessException(CommonResultCode.INTERNAL_SERVER_ERROR, "销毁临时业务令牌失败: " + ex.getMessage(), ex);
+        }
+    }
+
+    /**
+     * 单次原子消费临时业务令牌并还原为原始字符串载荷（读取与删除在同一原子操作内完成，并发仅首次成功）
+     * <p>当底层装配 {@code SaTokenRedisDao} 或注入 Redis 消费适配器时，通过 Redis Lua {@code GET + DEL} 原子执行；
+     * 非 Redis 内存 DAO 环境下采用 64 分段 {@link ReentrantLock} 保证进程内并发安全且零虚拟线程 Pinning。</p>
+     *
+     * @param token 临时业务令牌凭据
+     * @return 原始字符串载荷；若令牌不存在、已过期或已被并发消费则返回 {@code null}
+     */
+    public static String consumeTempToken(String token) {
+        String normalizedToken = validateToken(token, "原子消费临时令牌");
+        Object raw = consumeRaw(normalizedToken);
+        if (raw == null) {
+            return null;
+        }
+        return (raw instanceof String str) ? str : String.valueOf(raw);
+    }
+
+    /**
+     * 单次原子消费临时业务令牌并还原为目标强类型对象（支持 {@link String} 直返与 POJO 反序列化，并发仅首次成功）
+     * <p>入参校验失败（如 {@code clazz == null}）将在消费前立即 Fail-Fast 抛出异常，绝不误销毁合法令牌。</p>
+     *
+     * @param token 临时业务令牌凭据
+     * @param clazz 目标反序列化类型 Class，不能为 {@code null}
+     * @param <T>   目标返回类型泛型
+     * @return 强类型对象实例；若令牌不存在、已过期或已被其他请求消费则返回 {@code null}
+     */
+    public static <T> T consumeTempToken(String token, Class<T> clazz) {
+        String normalizedToken = validateToken(token, "原子消费临时令牌");
+        if (clazz == null) {
+            throw new IllegalArgumentException("原子消费临时令牌失败：目标类型 (clazz) 不能为 null");
+        }
+        Object raw = consumeRaw(normalizedToken);
+        if (raw == null) {
+            return null;
+        }
+        if (String.class.equals(clazz) || CharSequence.class.equals(clazz)) {
+            return clazz.cast(raw instanceof String str ? str : String.valueOf(raw));
+        }
+        if (clazz.isInstance(raw)) {
+            return clazz.cast(raw);
+        }
+        String rawJson = String.valueOf(raw);
+        try {
+            return JsonUtil.parseObject(rawJson, clazz);
+        } catch (Exception ex) {
+            throw new BusinessException(CommonResultCode.BAD_REQUEST,
+                    "临时令牌载荷反序列化为 " + clazz.getSimpleName() + " 失败: " + ex.getMessage(), ex);
+        }
+    }
+
+    private static Object consumeRaw(String normalizedToken) {
+        try {
+            SaTokenDao dao = SaManager.getSaTokenDao();
+            String saveKey = SaManager.getSaTempTemplate().splicingTempTokenSaveKey(normalizedToken);
+
+            // 1. 分布式 Redis 模式：通过 Lua 脚本原子执行 GET + DEL
+            if (REDIS_SUPPORT_PRESENT && TempTokenRedisSupport.isSaTokenRedisDao(dao)) {
+                String serialized = TempTokenRedisSupport.getAndDeleteFromDao(dao, saveKey);
+                return serialized == null ? null : deserializeSaTokenValue(serialized);
+            }
+            UnaryOperator<String> adapter = redisConsumeAdapter;
+            if (adapter != null && !(dao instanceof SaTokenDaoDefaultImpl)) {
+                String serialized = adapter.apply(saveKey);
+                return serialized == null ? null : deserializeSaTokenValue(serialized);
+            }
+
+            // 2. 非 Redis 内存 DAO 模式：64 分段 ReentrantLock 原子读取并删除（防并发双花与虚拟线程 Pinning）
+            ReentrantLock lock = CONSUME_LOCKS[Math.floorMod(normalizedToken.hashCode(), CONSUME_LOCK_STRIPES)];
+            lock.lock();
+            try {
+                Object raw = SaTempUtil.parseToken(normalizedToken);
+                if (raw == null) {
+                    return null;
+                }
+                SaTempUtil.deleteToken(normalizedToken);
+                return raw;
+            } finally {
+                if (lock.isHeldByCurrentThread()) {
+                    lock.unlock();
+                }
+            }
+        } catch (BusinessException ex) {
+            throw ex;
+        } catch (Exception ex) {
+            throw new BusinessException(CommonResultCode.INTERNAL_SERVER_ERROR,
+                    "原子消费临时业务令牌失败: " + ex.getMessage(), ex);
+        }
+    }
+
+    private static Object deserializeSaTokenValue(String rawStored) {
+        if (rawStored == null) {
+            return null;
+        }
+        try {
+            Object deserialized = SaManager.getSaSerializerTemplate().stringToObject(rawStored);
+            return deserialized != null ? deserialized : rawStored;
+        } catch (Exception ignored) {
+            // 测试桩或直接写入的纯字符串/JSON 场景兼容回退
+            return rawStored;
         }
     }
 

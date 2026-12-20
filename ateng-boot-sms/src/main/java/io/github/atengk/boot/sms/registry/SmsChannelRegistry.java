@@ -36,25 +36,33 @@ public class SmsChannelRegistry {
     private final Clock clock;
     private final BoundedLruMap<String, CachedDynamicChannel> dynamicCache;
     private final List<Consumer<String>> evictListeners = new CopyOnWriteArrayList<>();
+    @Getter
+    private final boolean mockFallbackAllowed;
 
     public SmsChannelRegistry() {
-        this((SmsProperties) null, null, Clock.systemDefaultZone());
+        this((SmsProperties) null, null, Clock.systemDefaultZone(), true);
     }
 
     public SmsChannelRegistry(SmsProperties properties) {
-        this(properties, null, Clock.systemDefaultZone());
+        this(properties, null, Clock.systemDefaultZone(), true);
     }
 
     public SmsChannelRegistry(SmsProperties properties, SmsChannelProvider channelProvider) {
-        this(properties, channelProvider, Clock.systemDefaultZone());
+        this(properties, channelProvider, Clock.systemDefaultZone(), true);
     }
 
     public SmsChannelRegistry(SmsProperties properties, SmsChannelProvider channelProvider, Clock clock) {
+        this(properties, channelProvider, clock, true);
+    }
+
+    public SmsChannelRegistry(SmsProperties properties, SmsChannelProvider channelProvider,
+                              Clock clock, boolean mockFallbackAllowed) {
         this.registryProperties = (properties != null && properties.getRegistry() != null)
                 ? properties.getRegistry()
                 : new SmsRegistryProperties();
         this.channelProvider = channelProvider;
         this.clock = clock != null ? clock : Clock.systemDefaultZone();
+        this.mockFallbackAllowed = mockFallbackAllowed;
         int maxSize = this.registryProperties.getDynamicCacheMaxSize() > 0
                 ? this.registryProperties.getDynamicCacheMaxSize()
                 : 1024;
@@ -182,8 +190,8 @@ public class SmsChannelRegistry {
         if (channel != null) {
             return channel;
         }
-        // 若名称为 mock 且未显式配置，保底构造内存 Mock 渠道
-        if ("mock".equalsIgnoreCase(name)) {
+        // 若名称为 mock 且未显式配置，仅在允许 Mock 兜底时构造内存 Mock 渠道
+        if ("mock".equalsIgnoreCase(name) && mockFallbackAllowed) {
             return SmsChannel.builder()
                     .name("mock")
                     .supplier(SmsSupplier.MOCK)
@@ -204,7 +212,7 @@ public class SmsChannelRegistry {
             return false;
         }
         String name = channelName.trim();
-        if (channelMap.containsKey(name) || "mock".equalsIgnoreCase(name)) {
+        if (channelMap.containsKey(name) || (mockFallbackAllowed && "mock".equalsIgnoreCase(name))) {
             return true;
         }
         return resolveDynamicChannel(name) != null;

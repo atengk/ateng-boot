@@ -12,6 +12,7 @@ import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 import org.springframework.web.socket.PingMessage;
 import org.springframework.web.socket.WebSocketSession;
 
+import java.io.IOException;
 import java.time.Duration;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -106,5 +107,52 @@ class GhostConnectionDetectorTest {
         detector.stop();
         assertThat(detector.isRunning()).isFalse();
         assertThat(detector.getPhase()).isEqualTo(Integer.MAX_VALUE - 1100);
+    }
+
+    @Test
+    @DisplayName("单向 SSE 连接超过 idleTimeout 不被误杀，仅发送 keepalive 保活且不污染活跃时间戳")
+    void testSseNotKilledByIdleTimeoutAndReceivesKeepalive() throws Exception {
+        RealtimeProperties properties = new RealtimeProperties();
+        properties.getHeartbeat().setInterval(Duration.ofMillis(50));
+        properties.getHeartbeat().setIdleTimeout(Duration.ofMillis(200));
+
+        RealtimeSessionManager sessionManager = new RealtimeSessionManager(properties);
+        SessionKey sseKey = SessionKey.of("user-sse-long", "client-sse-long");
+        SseEmitter sse = mock(SseEmitter.class);
+        RealtimeSession sseSession = RealtimeSession.ofSse(sseKey, sse);
+        sessionManager.registerSession(sseSession);
+
+        long staleTime = System.currentTimeMillis() - 10_000L;
+        ReflectionTestUtils.setField(sseSession, "lastActiveTime", staleTime);
+
+        GhostConnectionDetector detector = new GhostConnectionDetector(properties, sessionManager);
+        detector.detectAndHeartbeat();
+
+        verify(sse, times(1)).send(any(SseEmitter.SseEventBuilder.class));
+        verify(sse, never()).complete();
+        assertThat(sessionManager.containsSession(sseKey)).isTrue();
+        assertThat(sseSession.getLastActiveTime()).isEqualTo(staleTime);
+    }
+
+    @Test
+    @DisplayName("SSE keepalive 保活探测写失败时立即回收死链并注销会话")
+    void testSseDeadLinkRemovedImmediatelyWhenKeepaliveFails() throws Exception {
+        RealtimeProperties properties = new RealtimeProperties();
+        properties.getHeartbeat().setInterval(Duration.ofMillis(50));
+        properties.getHeartbeat().setIdleTimeout(Duration.ofSeconds(60));
+
+        RealtimeSessionManager sessionManager = new RealtimeSessionManager(properties);
+        SessionKey deadSseKey = SessionKey.of("user-sse-dead", "client-sse-dead");
+        SseEmitter sse = mock(SseEmitter.class);
+        doThrow(new IOException("Broken pipe")).when(sse).send(any(SseEmitter.SseEventBuilder.class));
+        RealtimeSession sseSession = RealtimeSession.ofSse(deadSseKey, sse);
+        sessionManager.registerSession(sseSession);
+
+        GhostConnectionDetector detector = new GhostConnectionDetector(properties, sessionManager);
+        detector.detectAndHeartbeat();
+
+        verify(sse, times(1)).send(any(SseEmitter.SseEventBuilder.class));
+        assertThat(sessionManager.containsSession(deadSseKey)).isFalse();
+        assertThat(sessionManager.getOnlineCount()).isZero();
     }
 }

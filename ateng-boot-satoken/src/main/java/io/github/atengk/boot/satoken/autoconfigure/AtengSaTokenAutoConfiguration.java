@@ -23,6 +23,7 @@ import io.github.atengk.boot.satoken.config.SaTokenWebMvcConfigurer;
 import io.github.atengk.boot.satoken.dao.SaTokenRedisDao;
 import io.github.atengk.boot.satoken.defense.LoginFailureLockService;
 import io.github.atengk.boot.satoken.event.SaTokenEventPublisher;
+import io.github.atengk.boot.satoken.handler.SaTokenExcludedExceptionResolver;
 import io.github.atengk.boot.satoken.handler.SaTokenExceptionHandler;
 import io.github.atengk.boot.satoken.interceptor.AtengSaTokenInterceptor;
 import io.github.atengk.boot.satoken.interceptor.SameTokenClientHttpRequestInterceptor;
@@ -34,10 +35,12 @@ import io.github.atengk.boot.satoken.provider.SaTokenCurrentUserProvider;
 import io.github.atengk.boot.satoken.spi.DataPermissionBridge;
 import io.github.atengk.boot.satoken.spi.DynamicPathPermissionProvider;
 import io.github.atengk.boot.satoken.spi.MyBatisPlusDataPermissionBridge;
+import io.github.atengk.boot.satoken.spi.SaTokenExceptionExclusionMatcher;
 import io.github.atengk.boot.satoken.spi.SaTokenWhitelistProvider;
 import io.github.atengk.boot.satoken.spi.TenantHeaderSwitchValidator;
 import io.github.atengk.boot.satoken.stp.DefaultStpInterface;
 import io.github.atengk.boot.satoken.strategy.SaTokenAnnotationAutoRouteRegistrar;
+import io.github.atengk.boot.satoken.util.ChallengeTokenHelper;
 import io.github.atengk.boot.satoken.util.LoginHelper;
 import java.time.Duration;
 import java.util.List;
@@ -469,12 +472,18 @@ public class AtengSaTokenAutoConfiguration implements SmartInitializingSingleton
     /**
      * 注册 Sa-Token 全局统一异常处理器
      *
+     * @param exclusionMatchersProvider 协议路径异常豁免匹配器 SPI 提供者
      * @return 异常处理器实例
      */
     @Bean
+    @ConditionalOnClass(name = "org.springframework.web.bind.annotation.RestControllerAdvice")
     @ConditionalOnMissingBean
-    public SaTokenExceptionHandler saTokenExceptionHandler() {
-        return new SaTokenExceptionHandler();
+    public SaTokenExceptionHandler saTokenExceptionHandler(
+            ObjectProvider<SaTokenExceptionExclusionMatcher> exclusionMatchersProvider) {
+        List<SaTokenExceptionExclusionMatcher> matchers = exclusionMatchersProvider != null
+                ? exclusionMatchersProvider.orderedStream().toList()
+                : List.of();
+        return new SaTokenExceptionHandler(properties, matchers);
     }
 
     /**
@@ -560,6 +569,7 @@ public class AtengSaTokenAutoConfiguration implements SmartInitializingSingleton
      *
      * @param broadcaster    集群广播器
      * @param cacheService   缓存管理服务
+     * @param eventPublisher Spring 事件发布器（用于在接收异地安全下线广播后向可选实时组件传递本地同步事件）
      * @return SaTokenClusterSyncListener 实例
      */
     @Bean
@@ -567,8 +577,9 @@ public class AtengSaTokenAutoConfiguration implements SmartInitializingSingleton
     @ConditionalOnProperty(prefix = "ateng.boot.satoken.cluster-sync", name = "enabled", havingValue = "true", matchIfMissing = true)
     public SaTokenClusterSyncListener saTokenClusterSyncListener(
             SaTokenClusterBroadcaster broadcaster,
-            PermissionCacheService cacheService) {
-        return new SaTokenClusterSyncListener(broadcaster, cacheService);
+            PermissionCacheService cacheService,
+            ApplicationEventPublisher eventPublisher) {
+        return new SaTokenClusterSyncListener(broadcaster, cacheService, eventPublisher);
     }
 
     /**
@@ -587,6 +598,24 @@ public class AtengSaTokenAutoConfiguration implements SmartInitializingSingleton
             return new LoginFailureLockService(null, properties);
         }
         return new LoginFailureLockService(redisTemplateProvider, properties);
+    }
+
+    /**
+     * 注册通用带试错上限的挑战令牌原语门面
+     *
+     * @param environment           Spring 环境配置
+     * @param redisTemplateProvider RedisTemplate 可选提供者
+     * @return ChallengeTokenHelper 实例
+     */
+    @Bean
+    @ConditionalOnMissingBean
+    public ChallengeTokenHelper challengeTokenHelper(
+            Environment environment,
+            ObjectProvider<StringRedisTemplate> redisTemplateProvider) {
+        if (!isRedisEnabled(environment)) {
+            return new ChallengeTokenHelper();
+        }
+        return new ChallengeTokenHelper(redisTemplateProvider);
     }
 
     /**
@@ -877,10 +906,11 @@ public class AtengSaTokenAutoConfiguration implements SmartInitializingSingleton
     }
 
     /**
-     * OpenAPI / Knife4j 鉴权组件嵌套配置（防 Missing Class 类加载异常）
+     * OpenAPI / Knife4j 鉴权组件嵌套配置（防 Missing Class 类加载异常；与 ateng-boot-openapi 共存时自动退让）
      */
     @Configuration(proxyBeanMethods = false)
     @ConditionalOnClass(GlobalOpenApiCustomizer.class)
+    @ConditionalOnMissingClass("io.github.atengk.boot.openapi.autoconfigure.OpenApiAutoConfiguration")
     public static class OpenApiConfiguration {
 
         /**
@@ -955,6 +985,33 @@ public class AtengSaTokenAutoConfiguration implements SmartInitializingSingleton
             container.addMessageListener(subscriber, new ChannelTopic(channel));
             log.info("Sa-Token 检测到 Redis 连接工厂，已激活分布式集群即时同步 Pub/Sub 订阅: channel={}", channel);
             return container;
+        }
+    }
+
+    /**
+     * Sa-Token 协议路径异常豁免 WebMVC 解析器协同配置（独立于拦截器开关，确保协议专属 {@code @RestControllerAdvice} 顺位接管）
+     */
+    @Configuration(proxyBeanMethods = false)
+    @ConditionalOnClass({
+            WebMvcConfigurer.class,
+            org.springframework.web.servlet.mvc.method.annotation.ExceptionHandlerExceptionResolver.class
+    })
+    static class SaTokenExceptionHandlerWebMvcConfiguration {
+
+        @Bean
+        @ConditionalOnMissingBean(name = "saTokenExceptionHandlerWebMvcConfigurer")
+        public WebMvcConfigurer saTokenExceptionHandlerWebMvcConfigurer(
+                ObjectProvider<SaTokenExceptionHandler> exceptionHandlerProvider) {
+            return new WebMvcConfigurer() {
+                @Override
+                public void extendHandlerExceptionResolvers(
+                        List<org.springframework.web.servlet.HandlerExceptionResolver> resolvers) {
+                    SaTokenExceptionHandler handler = exceptionHandlerProvider != null
+                            ? exceptionHandlerProvider.getIfAvailable()
+                            : null;
+                    SaTokenExcludedExceptionResolver.registerAfterPrimaryResolver(resolvers, handler);
+                }
+            };
         }
     }
 }

@@ -107,6 +107,18 @@ public class AtengAiProperties {
     private Map<String, AiModelConfig> models = new LinkedHashMap<>();
 
     /**
+     * 动态大模型注册表容量与过期淘汰配置
+     */
+    @NestedConfigurationProperty
+    private AiRegistryProperties registry = new AiRegistryProperties();
+
+    /**
+     * 流式 SSE 响应防缓冲与超时治理配置
+     */
+    @NestedConfigurationProperty
+    private AtengAiStreamingProperties streaming = new AtengAiStreamingProperties();
+
+    /**
      * 获取不可变多租户模型绑定映射
      *
      * @return 只读多租户模型映射 Map

@@ -14,7 +14,7 @@
 | **自动填充** | 防御性审计元数据填充 | `DefaultMetaObjectHandler` | `ateng.boot.mybatis-plus.audit.enabled`<br>`ateng.boot.mybatis-plus.audit.default-operator` | 插入/更新自动提取操作人并填充审计字段，若已显式赋值则绝不覆盖 | `DefaultMetaObjectHandlerTest` / `UserDomainIntegrationTest` / `MpLifecycleAndSecurityControllerTest` |
 | **审计贯通** | 当前操作人上下文提供者 | `CurrentUserProvider` | - | Core 统一操作人 SPI，驱动 `DefaultMetaObjectHandler` 解析操作人字符串/ID | `DefaultMetaObjectHandlerTest` / `UserDomainIntegrationTest` |
 | **多租户隔离** | AST 动态行级多租户拦截器 | `AtengTenantLineInnerInterceptor` | `ateng.boot.mybatis-plus.tenant.enabled`<br>`ateng.boot.mybatis-plus.tenant.column`<br>`ateng.boot.mybatis-plus.tenant.ignore-tables` | 基于 JSqlParser 在 AST 语法树层级改写 SQL，自动拼接 `tenant_id = ?` 条件，支持多表 JOIN 与子查询精准注入 | `AtengTenantLineInnerInterceptorTest` / `TenantOrderDomainIntegrationTest` / `MpGovernanceAndQueryControllerTest` |
-| **多租户解析** | 默认租户上下文处理器 | `DefaultTenantLineHandler` | `ateng.boot.mybatis-plus.tenant.column` | 桥接 `TenantContextHolder` 获取租户 ID，支持动态与静态表忽略过滤 | `DefaultTenantLineHandlerTest` / `TenantOrderDomainIntegrationTest` / `MpGovernanceAndQueryControllerTest` |
+| **多租户解析** | 默认租户上下文处理器 | `DefaultTenantLineHandler` | `ateng.boot.mybatis-plus.tenant.column`<br>`ateng.boot.mybatis-plus.tenant.ignore-tables` | 桥接 `TenantContextHolder` 获取租户 ID，合并静态 `ignore-tables` 与容器内全部 `TenantIgnoreTableProvider` SPI 贡献表清单（自动豁免 `ateng-boot-flyway` 受管历史表），提供 `getIgnoreTables()` | `DefaultTenantLineHandlerTest` / `FlywayMybatisPlusBarrierTest` / `TenantOrderDomainIntegrationTest` / `MpGovernanceAndQueryControllerTest` |
 | **多租户绕过** | 声明式租户忽略注解 | `@IgnoreTenant` | - | 声明于 Mapper 方法或类上，自动绕过多租户行级过滤；支持与 `TenantContextHolder.runWithoutTenant(...)` 协同 | `AtengTenantLineInnerInterceptorTest` / `TenantOrderDomainIntegrationTest` / `MpGovernanceAndQueryControllerTest` |
 | **数据权限** | AST 细粒度数据权限拦截器 | `AtengDataPermissionInnerInterceptor`<br>`DataPermissionFailureStrategy` | `ateng.boot.mybatis-plus.data-permission.enabled`<br>`ateng.boot.mybatis-plus.data-permission.failure-strategy` | 基于 JSqlParser 在 AST 层级拦截改写 SQL，提供 `getFailureStrategy()` 观察失效策略，自动包裹裸 `OrExpression` 括号防 `AND`/`OR` 优先级穿透；支持 `DENY_ALL`（默认 `1 = 0`）/ `THROW` / `FAIL_OPEN` 失败策略且透传显式 `BusinessException` | `AtengDataPermissionInnerInterceptorTest` / `UserDomainIntegrationTest` / `MpGovernanceAndQueryControllerTest` |
 | **数据权限** | 动态数据权限处理器 | `DataPermissionHandler` / `DefaultDataPermissionHandler` | - | 数据权限 SPI 与默认处理器，结合上下文提取注入数据过滤 SQL 片段 | `AtengDataPermissionInnerInterceptorTest` / `UserDomainIntegrationTest` / `MpGovernanceAndQueryControllerTest` |
@@ -24,9 +24,9 @@
 | **原生批量操作** | 双方言批量 Upsert 注入器 | `UpsertBatchSomeColumn` / `@ConflictKeys` | - | 预编译 MySQL 与 PostgreSQL 双路 `SqlSource`，运行期通过 `DialectRoutingSqlSource` 读取 `PessimisticLockUtil.getDbType()` 动态路由（默认 MySQL），支持 `@ConflictKeys` 复合唯一键 | `BatchUpsertTest` / `AtengBaseServiceBatchTest` / `TenantOrderDomainIntegrationTest` / `MpBatchLockAndObservabilityControllerTest` |
 | **原生批量操作** | 原生单条批量更新注入器 | `UpdateBatchSomeColumn` | - | 原生 ANSI CASE WHEN 多值更新 SQL 注入器，内置 `AntiDeadlockSqlSource` 强制按主键 ID 升序防死锁，动态回退保护未提供字段 | `BatchUpdateTest` / `TenantOrderDomainIntegrationTest` / `MpBatchLockAndObservabilityControllerTest` |
 | **原生批量操作** | 全局增强 SQL 注入器 | `AtengSqlInjector` | - | 自动向 MyBatis-Plus 注入 `InsertBatchSomeColumn`、`UpsertBatchSomeColumn` 与 `UpdateBatchSomeColumn` 原生批量操作方法 | `AtengSqlInjectorTest` / `TenantOrderDomainIntegrationTest` |
-| **存储加解密** | 字段级透明存储加密注解 | `@FieldEncrypt` | `ateng.boot.mybatis-plus.crypto.secret-key` | 标注于实体属性上，声明该字段由 `EncryptTypeHandler` 或 `DeterministicEncryptTypeHandler` 执行持久化透明加解密；支持声明 `deterministic = true` 开启确定性等值加密检索 | `EncryptTypeHandlerTest` / `UserDomainIntegrationTest` / `MpLifecycleAndSecurityControllerTest` / `DynamicQueryHelperDeterministicEncryptTest` |
-| **存储加解密** | 存储透明加解密类型转换器 (随机 IV) | `EncryptTypeHandler` | `ateng.boot.mybatis-plus.crypto.secret-key` | 持久化时入库 `v1:` 版本化 AES-CBC 随机 IV 密文，查询出库解密为真实明文，具备语义安全性，严格坚守“内存真明文”铁律 | `EncryptTypeHandlerTest` / `UserDomainIntegrationTest` / `MpLifecycleAndSecurityControllerTest` |
-| **存储加解密** | 确定性透明加密类型转换器 (固定 IV) | `DeterministicEncryptTypeHandler` | `ateng.boot.mybatis-plus.crypto.secret-key` | 继承 `EncryptTypeHandler`，采用 HMAC-SHA256 SIV 合成固定 IV + AES-CBC，同明文生成同一密文，支持数据库精确等值（`=` / `IN`）密文检索，解密完全双向兼容 | `DeterministicEncryptTypeHandlerTest` / `DynamicQueryHelperDeterministicEncryptTest` / `MpGovernanceAndQueryControllerTest` |
+| **存储加解密** | 字段级透明存储加密注解 | `@FieldEncrypt` | `ateng.boot.mybatis-plus.crypto.secret-key`<br>`ateng.boot.mybatis-plus.crypto.fail-on-decrypt-error` | 标注于实体属性上，声明该字段由 `EncryptTypeHandler` 系列执行持久化透明加解密；支持 `deterministic = true` 确定性等值检索与 `failOnDecryptError = true` 严格快速报错声明 | `EncryptTypeHandlerTest` / `UserDomainIntegrationTest` / `MpLifecycleAndSecurityControllerTest` / `DynamicQueryHelperDeterministicEncryptTest` |
+| **存储加解密** | 存储透明加解密类型转换器 (随机 IV) | `EncryptTypeHandler`<br>`StrictEncryptTypeHandler` | `ateng.boot.mybatis-plus.crypto.secret-key`<br>`ateng.boot.mybatis-plus.crypto.fail-on-decrypt-error` | 持久化入库 `v1:` 版本化 AES-CBC 随机 IV 密文，查询出库解密为明文；`fail-on-decrypt-error=true` 或列级 `StrictEncryptTypeHandler` 在 `v1:` 密文解密失败时快速抛出 `IllegalStateException`，同时兼容无前缀历史明文 | `EncryptTypeHandlerTest` / `UserDomainIntegrationTest` / `MpLifecycleAndSecurityControllerTest` |
+| **存储加解密** | 确定性透明加密类型转换器 (固定 IV) | `DeterministicEncryptTypeHandler`<br>`StrictDeterministicEncryptTypeHandler` | `ateng.boot.mybatis-plus.crypto.secret-key`<br>`ateng.boot.mybatis-plus.crypto.fail-on-decrypt-error` | 继承 `EncryptTypeHandler`，采用 HMAC-SHA256 SIV 合成固定 IV + AES-CBC 支持数据库精确等值（`=` / `IN`）检索；`StrictDeterministicEncryptTypeHandler` 支持单列强制 `v1:` 密文解密失败快速报错 | `DeterministicEncryptTypeHandlerTest` / `EncryptTypeHandlerTest` / `DynamicQueryHelperDeterministicEncryptTest` / `MpGovernanceAndQueryControllerTest` |
 | **乐观锁重试** | 乐观锁防冲突重试模板 | `OptimisticLockTemplate` | `ateng.boot.mybatis-plus.optimistic-locker.enabled` | `executeWithRetry(Supplier<Boolean>)` / `executeWithRetry(Supplier<Boolean>, int, Duration)`，高并发更新冲突自动退避重试 | `OptimisticLockTemplateTest` / `TenantOrderDomainIntegrationTest` / `MpBatchLockAndObservabilityControllerTest` |
 | **分页契约** | 分页对象流式解耦与安全转译 | `PageUtil` | `ateng.boot.mybatis-plus.pagination.max-limit`<br>`ateng.boot.mybatis-plus.pagination.overflow` | `toPage(PageQuery)` / `toPage(PageQuery, Class<T>)` / `toUnsortedPage(PageQuery)` / `setDefaultMaxLimit(long)` / `toPageResult(IPage<S>, Function<S, T>)`，实体白名单安全排序过滤与零实体泄露 | `PageUtilTest` / `MpGovernanceAndQueryControllerTest` |
 | **分页拦截** | 原生分页拦截与防刷守护 | `PaginationInnerInterceptor` | `ateng.boot.mybatis-plus.pagination.enabled`<br>`ateng.boot.mybatis-plus.pagination.max-limit`<br>`ateng.boot.mybatis-plus.pagination.overflow`<br>`ateng.boot.mybatis-plus.pagination.db-type` | 原生分页拦截，注入单页最大条数限制（默认 500）与防刷超限防御，自动识别数据库方言 | `AtengMybatisPlusAutoConfigurationTest` / `MpGovernanceAndQueryControllerTest` |
@@ -79,7 +79,7 @@
 
 ## 1. 模块定位与 Maven 坐标
 
-`ateng-boot-mybatis-plus` 深度融合 MyBatis-Plus `3.5.17` 官方生态与 `ateng-boot-core` 原生底座，面向企业级 SaaS、高并发分布式系统与金融合规持久层提供零反射侵入、零实体泄露、全链路可观测的工业级 ORM 基础设施。
+`ateng-boot-mybatis-plus` 深度融合 MyBatis-Plus `3.5.19` 官方生态与 `ateng-boot-core` 原生底座，面向企业级 SaaS、高并发分布式系统与金融合规持久层提供零反射侵入、零实体泄露、全链路可观测的工业级 ORM 基础设施。
 
 ```xml
 <!-- 方式一：已引入 ateng-boot-bom 时由 BOM 统一纳管版本 -->
@@ -409,6 +409,8 @@ ateng:
       crypto:
         # AES 存储透明加密主密钥（生产环境强烈建议通过环境变量 ${MP_CRYPTO_SECRET_KEY} 注入）
         secret-key: "${MP_CRYPTO_SECRET_KEY:AtengBootDefaultSecretKey2026!}"
+        # 检测到 v1: 密文前缀解密失败时是否快速抛出 IllegalStateException（默认 false，WARN 降级返回原值以兼容存量过渡）
+        fail-on-decrypt-error: false
 ```
 
 #### 双模加密架构对比：随机 IV vs 确定性加密 (SIV)
@@ -468,6 +470,7 @@ PageResult<UserVO> page = userService.pageDynamic(queryRequest, UserVO.class);
 
 #### 核心生产边界与非功能语义
 - **必须显式开启 `autoResultMap = true`**：MyBatis-Plus 仅在 `@TableName(value = "...", autoResultMap = true)` 开启时才会在查询结果集映射阶段自动触发字段上的 `typeHandler`；若漏配会导致写入加密但查询原样返回密文；
+- **可选解密失败快速报错与列级严格防卫（`failOnDecryptError`）**：默认 `fail-on-decrypt-error=false` 时遵循存量兼容约定——解密失败仅记 WARN 日志并回退原值；当开启全局 `ateng.boot.mybatis-plus.crypto.fail-on-decrypt-error=true`，或在单列启用 `@FieldEncrypt(failOnDecryptError = true)` 并配合 `StrictEncryptTypeHandler` / `StrictDeterministicEncryptTypeHandler` 时，一旦检测到携带 `"v1:"` 前缀的密文出现多节点密钥不一致、Base64 格式破坏或载荷截断，立即抛出保留底层因果链的 `IllegalStateException`（严禁将未解密密文当作业务明文继续流转或覆写），而无 `"v1:"` 前缀的历史未加密纯明文仍保持平滑放行兼容；
 - **密文列排序与模糊查询硬阻断**：
   - 默认随机 IV 字段（`EncryptTypeHandler`）：动态查询与 `PageUtil` 会在白名单过滤阶段静默忽略针对该字段的排序与过滤探测；
   - 确定性加密字段（`DeterministicEncryptTypeHandler`）：`DynamicQueryHelper` 仅放行 `EQ`, `NE`, `IN`, `NOT_IN`, `IS_NULL`, `IS_NOT_NULL` 等值条件；一旦尝试使用 `LIKE`, `LIKE_LEFT`, `LIKE_RIGHT`, `BETWEEN`, `GT`, `GE`, `LT`, `LE` 或 `ORDER BY` 排序，**立即抛出 `IllegalArgumentException` 快速失败阻断**，杜绝密文被作为字典序排序或无效模糊匹配引发逻辑错误。
@@ -615,7 +618,7 @@ public class TenantOrderServiceImpl extends AtengServiceImpl<TenantOrderMapper, 
 #### 核心机制与生产边界
 - **AST 全语句覆盖与类型自适应**：`AtengTenantLineInnerInterceptor` 自动对 `SELECT`（含 `JOIN` 关联表与子查询）、`INSERT`、`UPDATE`、`DELETE` 注入租户条件；`DefaultTenantLineHandler` 自动识别纯数字租户 ID（转为 `LongValue`）与字符串租户 ID（转为 `StringValue`）；
 - **三级放行体系**：
-  1. **静态表级放行**：通过 `ateng.boot.mybatis-plus.tenant.ignore-tables` 配置公共字典表、系统配置表（支持 `*` 前后缀通配）；
+  1. **静态表级放行与跨模块 SPI 动态聚合**：通过 `ateng.boot.mybatis-plus.tenant.ignore-tables` 配置公共字典表、系统配置表（支持 `*` 前后缀通配）；同时 `DefaultTenantLineHandler` 自动聚合容器内全部 Core `TenantIgnoreTableProvider` SPI（例如 `ateng-boot-flyway` 默认注册的 `flywayHistoryTenantIgnoreTableProvider` 自动贡献主库、静态业务库与同库可插拔模块全部迁移历史表，大小写不敏感匹配并免除人工重复维护）；
   2. **声明式方法/类级放行**：在 Mapper 接口或方法上标注 `@IgnoreTenant`，拦截器自动识别并跳过当前语句的租户拼接；
   3. **编程式可重入闭包放行**：调用 `TenantContextHolder.runWithoutTenant(() -> ...)`，底层维护线程级重入深度计数器（`IGNORE_DEPTH`），支持多层嵌套调用并在 `finally` 中精准恢复原状态；
 - **自定义接管扩展**：若需定制复杂租户值提取或动态表放行规则，只需声明自定义 `TenantLineHandler` Bean（装配类标配 `@ConditionalOnMissingBean(TenantLineHandler.class)`）。
@@ -1872,6 +1875,7 @@ ateng:
       # 7. 存储透明加解密配置 (CryptoProperties)
       crypto:
         secret-key: null                # AES 存储透明加密密钥（支持 16/24/32 字节，未配置时自适应默认内置密钥）
+        fail-on-decrypt-error: false    # 带 v1: 前缀密文解密失败（密钥错配/损坏/截断）时是否快速抛出 IllegalStateException（默认 false）
         
       # 8. 行级多租户隔离配置 (TenantProperties)
       tenant:

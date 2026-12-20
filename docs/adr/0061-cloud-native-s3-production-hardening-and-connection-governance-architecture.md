@@ -98,6 +98,20 @@ flowchart TD
   - `StorageChunkCleaner` 取缔 `Executors.newSingleThreadScheduledExecutor` 野线程，改为接入受管 `TaskScheduler` / `ThreadPoolTaskScheduler`；
   - `StorageSecurityUtil` 与 `LocalDriver` 收敛复用 Core `HmacUtil` 与 `StorageHashUtil.md5Hex`；`S3Driver.deleteBatch` 接入 Core `BatchSliceUtil` 按 1,000 条自动分批删除；新增 `ateng.boot.storage.max-chunk-size`（`DataSize`，默认 `100MB`）分片流上限防 OOM 守卫及 `StorageGuardProperties.disallowedExtensions` 自定义黑名单配置。
 
+### 7. 演进注记：独立公网预签名终结点（`presignEndpoint`）与单文件精确字节长度锁定（`contentLength`） (2026-12-02)
+关联工单：`atengk/ateng-boot#1200`。
+- **独立公网预签名终结点与 `applyDomain` 跳过规则**：
+  - `S3StorageProperties` 新增可选 `presignEndpoint`（为空时 100% 回退 `endpoint`）；`S3Driver.createS3Presigner` 对非空 `presignEndpoint` 执行 `trim()` 与严格绝对 `http`/`https` URI（非空 `scheme` 与 `host`）Fail-Fast 校验并转译为 `StorageException`，复用现有 `pathStyle`（暂不引入 `presignPathStyle`）。
+  - **共存权衡**：只要配置了非空 `presignEndpoint`，三类预签名方法（`getPresignedUrl`、`getPresignedUploadUrl`、`getPresignedUploadPartUrl`）均直接输出 `S3Presigner` 原生签出的 URL 并**跳过 `applyDomain(..., this.domain)`**，避免同时配置公开桶 CDN `domain` 时字符串替换域名破坏 SigV4 `Host` 头签名引发 `SignatureDoesNotMatch (403)`；未配置 `presignEndpoint` 时 100% 保持原行为。
+  - **职责正交与诊断**：`getUrl(path)` 永久公开直链严格保持 `domain → endpoint` 优先级，不回退使用 `presignEndpoint`；`S3Driver` 新增向后兼容全参构造重载持有 `presignEndpoint`，并在 `getDiagnostics()` 非空时仅回显该端点地址（不含凭据）。
+- **单文件精确字节长度锁定（`contentLength`）与 `maxSizeBytes` 正交解耦**：
+  - `PresignedUploadRequest` 新增独立可选包装字段 `Long contentLength`（`null` 表示不锁定），与表示上限配额（`<= N`）的 `maxSizeBytes` 严格分离，避免重演 `maxSizeBytes` 误签为精确 `Content-Length` 导致小文件 403 缺陷。
+  - 签发期 Fail-Fast：`contentLength <= 0` 立即抛出 `StorageException`；同时传入 `maxSizeBytes > 0` 且 `contentLength > maxSizeBytes` 时立即抛出 `StorageException(STORAGE_SIZE_EXCEEDED)`。
+  - `S3Driver#getPresignedUploadUrl` 在 `contentLength != null` 时写入 `PutObjectRequest.Builder#contentLength` 签入 AWS SigV4；本次范围收敛于单文件预签名直传，暂不扩展 `getPresignedUploadPartUrl` 分片签名方法签名（分片预签名自动享有 `presignEndpoint` 能力）。
+- **`PresignedUrl.headers` 刻意不回显 `Content-Length` 与单入口防卫**：
+  - 因 `Content-Length` 属于 W3C Fetch/XHR Forbidden Request-Header 且在 JDK `HttpClient` 中属于受限头，**`PresignedUrl.headers` 刻意不写入 `"Content-Length"`**，客户端按实际载荷发起 `PUT` 时由 HTTP 协议栈自动计算并发送；
+  - 无条件拦截调用方在 `PresignedUploadRequest.headers` 中手工传入任意大小写的 `Content-Length`（Fail-Fast 抛出 `StorageException(OPERATION_FAILED)`），统一收口至强类型字段 `contentLength`，防止绕过边界校验、泄漏受限头或导致 Local/S3 行为割裂。
+
 ---
 
 ## 后果与权衡 (Consequences & Trade-offs)

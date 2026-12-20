@@ -5,6 +5,9 @@ import io.github.atengk.boot.storage.exception.StorageResultCode;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
+import java.util.Map;
+
+import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
@@ -204,5 +207,50 @@ class StorageSecurityUtilTest {
                 StorageSecurityUtil.buildPresignedUploadPartSignaturePayload("uploads/big.zip", 1700000000L, "upload-001", 2));
         assertEquals("uploads/big.zip:1700000000:upload-001:2:backup",
                 StorageSecurityUtil.buildPresignedUploadPartSignaturePayload("uploads/big.zip", 1700000000L, "upload-001", 2, " backup "));
+
+        // 6 参精确长度签名载荷兼容性与防碰撞验证
+        assertEquals(
+                StorageSecurityUtil.buildPresignedUploadSignaturePayload("uploads/a.txt", 1700000000L, "text/plain", 1024L, null),
+                StorageSecurityUtil.buildPresignedUploadSignaturePayload("uploads/a.txt", 1700000000L, "text/plain", 1024L, null, null));
+        assertEquals(
+                StorageSecurityUtil.buildPresignedUploadSignaturePayload("uploads/a.txt", 1700000000L, "text/plain", 1024L, "backup"),
+                StorageSecurityUtil.buildPresignedUploadSignaturePayload("uploads/a.txt", 1700000000L, "text/plain", 1024L, "backup", null));
+        assertEquals("uploads/a.txt:1700000000:text/plain:1024::cl=1024",
+                StorageSecurityUtil.buildPresignedUploadSignaturePayload("uploads/a.txt", 1700000000L, "text/plain", 1024L, null, 1024L));
+        assertEquals("uploads/a.txt:1700000000:text/plain:1024:backup:cl=1024",
+                StorageSecurityUtil.buildPresignedUploadSignaturePayload("uploads/a.txt", 1700000000L, "text/plain", 1024L, " backup ", 1024L));
+        assertNotEquals(
+                StorageSecurityUtil.buildPresignedUploadSignaturePayload("uploads/a.txt", 1700000000L, "text/plain", 1024L, "cl=1024", null),
+                StorageSecurityUtil.buildPresignedUploadSignaturePayload("uploads/a.txt", 1700000000L, "text/plain", 1024L, null, 1024L));
+    }
+
+    @Test
+    @DisplayName("测试 validatePresignedUploadConstraints 对精确 contentLength 与冲突 Content-Length 头的快速失败防卫")
+    void testValidatePresignedUploadConstraints() {
+        assertDoesNotThrow(() -> StorageSecurityUtil.validatePresignedUploadConstraints(null, -1L, null));
+        assertDoesNotThrow(() -> StorageSecurityUtil.validatePresignedUploadConstraints(1024L, 2048L, Map.of("x-custom", "ok")));
+        assertDoesNotThrow(() -> StorageSecurityUtil.validatePresignedUploadConstraints(1024L, 1024L, Map.of()));
+
+        StorageException zeroEx = assertThrows(StorageException.class,
+                () -> StorageSecurityUtil.validatePresignedUploadConstraints(0L, -1L, null));
+        assertEquals(StorageResultCode.OPERATION_FAILED, zeroEx.getResultCode());
+
+        StorageException negativeEx = assertThrows(StorageException.class,
+                () -> StorageSecurityUtil.validatePresignedUploadConstraints(-5L, -1L, null));
+        assertEquals(StorageResultCode.OPERATION_FAILED, negativeEx.getResultCode());
+
+        StorageException exceedEx = assertThrows(StorageException.class,
+                () -> StorageSecurityUtil.validatePresignedUploadConstraints(2048L, 1024L, null));
+        assertEquals(StorageResultCode.STORAGE_SIZE_EXCEEDED, exceedEx.getResultCode());
+
+        for (String forbiddenKey : new String[]{"Content-Length", "content-length", " Content-Length "}) {
+            StorageException headerWhenNull = assertThrows(StorageException.class,
+                    () -> StorageSecurityUtil.validatePresignedUploadConstraints(null, -1L, Map.of(forbiddenKey, "100")));
+            assertEquals(StorageResultCode.OPERATION_FAILED, headerWhenNull.getResultCode());
+
+            StorageException headerWhenSet = assertThrows(StorageException.class,
+                    () -> StorageSecurityUtil.validatePresignedUploadConstraints(100L, -1L, Map.of(forbiddenKey, "100")));
+            assertEquals(StorageResultCode.OPERATION_FAILED, headerWhenSet.getResultCode());
+        }
     }
 }

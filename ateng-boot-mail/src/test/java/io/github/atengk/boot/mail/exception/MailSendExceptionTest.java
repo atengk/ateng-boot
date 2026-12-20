@@ -21,7 +21,7 @@ class MailSendExceptionTest {
         IOException cause = new IOException("网络不可达");
         MailSendException ex = new MailSendException(MailResultCode.MAIL_SEND_ERROR, "发信异常", cause);
 
-        assertEquals(50001, ex.getCode());
+        assertEquals(52001, ex.getCode());
         assertEquals("发信异常", ex.getMsg());
         assertSame(cause, ex.getCause());
         assertSame(MailResultCode.MAIL_SEND_ERROR, ex.getResultCode());
@@ -31,10 +31,10 @@ class MailSendExceptionTest {
     @DisplayName("测试缺省构造器与简易工厂方法")
     void testConvenienceConstructors() {
         MailSendException ex1 = new MailSendException(MailResultCode.MAIL_CONNECT_TIMEOUT);
-        assertEquals(50002, ex1.getCode());
+        assertEquals(52002, ex1.getCode());
 
         MailSendException ex2 = new MailSendException("直接抛出失败", new RuntimeException("root"));
-        assertEquals(50001, ex2.getCode());
+        assertEquals(52001, ex2.getCode());
         assertEquals("直接抛出失败", ex2.getMsg());
         assertNotNull(ex2.getCause());
     }

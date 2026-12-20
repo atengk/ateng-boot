@@ -265,8 +265,10 @@ public class XxlJobContextAspect {
             // A. 解析方法形参并完成强类型绑定 (ShardingContext、DTO、String)
             Object[] resolvedArgs = resolveArguments(specificMethod, pjp.getArgs(), rawParam);
 
-            // B. 若租户模式为 PARAM 且前面未提取到租户，从反序列化后的实参中二次探测
-            if (tenantMode == JobTenantMode.PARAM && !StringUtils.hasText(TenantContextHolder.getTenantId())) {
+            // B. 若租户模式为 PARAM 且允许从入参提取租户且前面未提取到租户，从反序列化后的实参中二次探测
+            if (tenantMode == JobTenantMode.PARAM
+                    && isAllowTenantIdFromParams()
+                    && !StringUtils.hasText(TenantContextHolder.getTenantId())) {
                 String tenantIdFromResolved = extractTenantIdFromArgs(resolvedArgs);
                 if (StringUtils.hasText(tenantIdFromResolved)) {
                     TenantContextHolder.setTenantId(tenantIdFromResolved);
@@ -436,14 +438,13 @@ public class XxlJobContextAspect {
         taskExecutor.execute(() -> {
             Thread workerThread = Thread.currentThread();
             workerThreadRef.set(workerThread);
+            XxlJobContext previousWorkerContext = XxlJobContext.getXxlJobContext();
+            XxlJobContext.setXxlJobContext(xxlJobContext);
             LocalWatchdog.WatchdogSession session = LocalWatchdog.WatchdogSession.NOOP;
             if (watchdog != null && timeout != null && !timeout.isZero() && !timeout.isNegative()) {
-                session = watchdog.startWatch(workerThread, timeout, metadata);
+                session = watchdog.startWatch(workerThread, timeout, metadata, xxlJobContext);
             }
             sessionRef.set(session);
-            if (xxlJobContext != null) {
-                XxlJobContext.setXxlJobContext(xxlJobContext);
-            }
             try {
                 String jobName = metadata != null ? metadata.getJobName() : "";
                 Object result = executeWithRetry(pjp, resolvedArgs, retryCount, retryInterval, sessionRef, jobName);
@@ -455,7 +456,7 @@ public class XxlJobContextAspect {
                 if (session.isTimedOut()) {
                     Thread.interrupted();
                 }
-                XxlJobContext.setXxlJobContext(null);
+                XxlJobContext.setXxlJobContext(previousWorkerContext);
             }
         });
 
@@ -793,7 +794,10 @@ public class XxlJobContextAspect {
                         Method m = arg.getClass().getMethod(getterName);
                         Object res = m.invoke(arg);
                         if (res != null) {
-                            return String.valueOf(res);
+                            String sanitized = sanitizeContextValue(String.valueOf(res));
+                            if (sanitized != null) {
+                                return sanitized;
+                            }
                         }
                     } catch (Exception ignored) {
                     }
@@ -801,6 +805,26 @@ public class XxlJobContextAspect {
             }
         }
         return null;
+    }
+
+    /**
+     * 校验并清洗上下文字符串值（拒绝 null/空白/CRLF 控制字符/字面量 "null" 与 "undefined"）
+     *
+     * @param value 待清洗原始文本
+     * @return 合法清洗后文本；非法或空值返回 null
+     */
+    public static String sanitizeContextValue(String value) {
+        if (!StringUtils.hasText(value)) {
+            return null;
+        }
+        if (value.indexOf('\r') >= 0 || value.indexOf('\n') >= 0) {
+            return null;
+        }
+        String trimmed = value.trim();
+        if ("null".equalsIgnoreCase(trimmed) || "undefined".equalsIgnoreCase(trimmed)) {
+            return null;
+        }
+        return trimmed;
     }
 
     /**
@@ -851,40 +875,39 @@ public class XxlJobContextAspect {
         }
     }
 
+    private boolean isAllowContextOverrideFromParams() {
+        return properties == null || properties.isAllowContextOverrideFromParams();
+    }
+
+    private boolean isAllowTraceIdFromParams() {
+        return isAllowContextOverrideFromParams() && (properties == null || properties.isAllowTraceIdFromParams());
+    }
+
+    private boolean isAllowUserIdFromParams() {
+        return isAllowContextOverrideFromParams() && properties != null && properties.isAllowUserIdFromParams();
+    }
+
+    private boolean isAllowTenantIdFromParams() {
+        return isAllowContextOverrideFromParams() && (properties == null || properties.isAllowTenantIdFromParams());
+    }
+
+    private boolean isAllowBareTenantParam() {
+        return isAllowTenantIdFromParams() && properties != null && properties.isAllowBareTenantParam();
+    }
+
     /**
      * 从任务参数中解析 traceId
      */
     protected String extractTraceId(String rawParam, Object[] args) {
-        if (StringUtils.hasText(rawParam)) {
-            String trimmed = rawParam.trim();
-            if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
-                try {
-                    JsonNode jsonNode = JsonUtil.readTree(trimmed);
-                    if (jsonNode != null) {
-                        if (jsonNode.hasNonNull("traceId")) {
-                            return jsonNode.get("traceId").asText();
-                        }
-                        if (jsonNode.hasNonNull("trace_id")) {
-                            return jsonNode.get("trace_id").asText();
-                        }
-                    }
-                } catch (Exception ignored) {
-                    // 忽略非严格 JSON 解析失败
-                }
-            }
-            if (trimmed.contains("traceId=") || trimmed.contains("trace_id=")) {
-                for (String pair : trimmed.split("&")) {
-                    String[] kv = pair.split("=", 2);
-                    if (kv.length == 2) {
-                        String key = kv[0].trim();
-                        if ("traceId".equalsIgnoreCase(key) || "trace_id".equalsIgnoreCase(key)) {
-                            return kv[1].trim();
-                        }
-                    }
-                }
-            }
+        if (!isAllowTraceIdFromParams()) {
+            return null;
         }
-        return extractPropertyFromArgs(args, "getTraceId");
+        return extractContextValue(
+                rawParam, args,
+                List.of("traceId", "trace_id"),
+                true, List.of("traceId", "trace_id"),
+                false,
+                "getTraceId");
     }
 
     /**
@@ -898,28 +921,15 @@ public class XxlJobContextAspect {
      * 从任务参数中解析 userId / user
      */
     protected String extractUserId(String rawParam, Object[] args) {
-        if (StringUtils.hasText(rawParam)) {
-            String trimmed = rawParam.trim();
-            if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
-                try {
-                    JsonNode jsonNode = JsonUtil.readTree(trimmed);
-                    if (jsonNode != null) {
-                        if (jsonNode.hasNonNull("userId")) {
-                            return jsonNode.get("userId").asText();
-                        }
-                        if (jsonNode.hasNonNull("user_id")) {
-                            return jsonNode.get("user_id").asText();
-                        }
-                        if (jsonNode.hasNonNull("user")) {
-                            return jsonNode.get("user").asText();
-                        }
-                    }
-                } catch (Exception ignored) {
-                    // 忽略非严格 JSON 解析失败
-                }
-            }
+        if (!isAllowUserIdFromParams()) {
+            return null;
         }
-        return extractPropertyFromArgs(args, "getUserId", "getUser");
+        return extractContextValue(
+                rawParam, args,
+                List.of("userId", "user_id", "user"),
+                false, List.of(),
+                false,
+                "getUserId", "getUser");
     }
 
     /**
@@ -933,46 +943,72 @@ public class XxlJobContextAspect {
      * 从任务参数或实参列表中解析 tenantId
      */
     protected String extractTenantId(String rawParam, Object[] args) {
+        if (!isAllowTenantIdFromParams()) {
+            return null;
+        }
+        return extractContextValue(
+                rawParam, args,
+                List.of("tenantId", "tenant_id"),
+                true, List.of("tenantId", "tenant_id"),
+                isAllowBareTenantParam(),
+                "getTenantId");
+    }
+
+    private String extractContextValue(
+            String rawParam,
+            Object[] args,
+            List<String> jsonKeys,
+            boolean supportUrlQuery,
+            List<String> queryKeys,
+            boolean allowBareFallback,
+            String... getterNames) {
+
         if (StringUtils.hasText(rawParam)) {
             String trimmed = rawParam.trim();
-            // 1. JSON 结构解析
             if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
                 try {
                     JsonNode jsonNode = JsonUtil.readTree(trimmed);
                     if (jsonNode != null) {
-                        if (jsonNode.hasNonNull("tenantId")) {
-                            return jsonNode.get("tenantId").asText();
-                        }
-                        if (jsonNode.hasNonNull("tenant_id")) {
-                            return jsonNode.get("tenant_id").asText();
+                        for (String key : jsonKeys) {
+                            JsonNode valueNode = jsonNode.get(key);
+                            if (valueNode != null && !valueNode.isNull() && valueNode.isValueNode()) {
+                                String sanitized = sanitizeContextValue(valueNode.asText());
+                                if (sanitized != null) {
+                                    return sanitized;
+                                }
+                            }
                         }
                     }
                 } catch (Exception ignored) {
-                    // 降级为键值对或纯值解析
+                    // 忽略非严格 JSON 解析失败
                 }
-            }
-
-            // 2. URL 参数键值对格式解析 (如 tenantId=1001&name=test)
-            if (trimmed.contains("tenantId=") || trimmed.contains("tenant_id=")) {
-                for (String pair : trimmed.split("&")) {
+            } else if (supportUrlQuery && rawParam.contains("=")) {
+                for (String pair : rawParam.split("&")) {
                     String[] kv = pair.split("=", 2);
                     if (kv.length == 2) {
                         String key = kv[0].trim();
-                        if ("tenantId".equalsIgnoreCase(key) || "tenant_id".equalsIgnoreCase(key)) {
-                            return kv[1].trim();
+                        for (String expected : queryKeys) {
+                            if (expected.equalsIgnoreCase(key)) {
+                                String sanitized = sanitizeContextValue(kv[1]);
+                                if (sanitized != null) {
+                                    return sanitized;
+                                }
+                            }
                         }
                     }
                 }
-            }
-
-            // 3. 纯数字或无分隔符的单一字符串 (如直接传 "10001")
-            if (!trimmed.contains(" ") && !trimmed.contains(":") && !trimmed.contains("{") && !trimmed.contains("&")) {
-                return trimmed;
+            } else if (allowBareFallback
+                    && !trimmed.contains(" ")
+                    && !trimmed.contains(":")
+                    && !trimmed.contains("{")
+                    && !trimmed.contains("&")) {
+                String sanitized = sanitizeContextValue(rawParam);
+                if (sanitized != null) {
+                    return sanitized;
+                }
             }
         }
-
-        // 4. 从非字符串方法参数对象中反射探测 (如自定义 DTO 包含 getTenantId)
-        return extractTenantIdFromArgs(args);
+        return extractPropertyFromArgs(args, getterNames);
     }
 
     /**
@@ -1062,9 +1098,7 @@ public class XxlJobContextAspect {
             if (StringUtils.hasText(user)) {
                 UserContextHolder.set(user);
             }
-            if (xxlJobContext != null) {
-                XxlJobContext.setXxlJobContext(xxlJobContext);
-            }
+            XxlJobContext.setXxlJobContext(xxlJobContext);
 
             try {
                 executeFallback(target, method, atengXxlJob, metadata, elapsed, throwable);

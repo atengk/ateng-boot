@@ -304,6 +304,88 @@ public class WebProperties {
          * 分布式 Nonce 防重放存储异常时的降级策略（默认 false 强安全阻断；设为 true 时降级至本地内存锁）
          */
         private boolean failOpen = false;
+
+        /**
+         * 请求头未携带 appId 时是否允许回退至全局默认 appId（默认 true 向后兼容；设为 false 时 verifyRequest=true 接口缺失 appId 拒绝返回 401）
+         */
+        private boolean allowDefaultFallback = true;
+
+        /**
+         * 是否强制要求注入 IdempotentKeyStore 分布式 Nonce 防重放存储（默认 false 仅打印告警跳过；设为 true 时缺失实例直接抛 500 阻断）
+         */
+        private boolean requireNonceStore = false;
+
+        /**
+         * 获取应用标识请求头名称（{@link #headerAppId} 的短名称委托别名）
+         *
+         * @return 请求头名称
+         */
+        public String getAppIdHeader() {
+            return headerAppId;
+        }
+
+        /**
+         * 设置应用标识请求头名称（{@link #headerAppId} 的短名称委托别名）
+         *
+         * @param appIdHeader 请求头名称
+         */
+        public void setAppIdHeader(String appIdHeader) {
+            this.headerAppId = appIdHeader;
+        }
+
+        /**
+         * 获取时间戳请求头名称（{@link #headerTimestamp} 的短名称委托别名）
+         *
+         * @return 请求头名称
+         */
+        public String getTimestampHeader() {
+            return headerTimestamp;
+        }
+
+        /**
+         * 设置时间戳请求头名称（{@link #headerTimestamp} 的短名称委托别名）
+         *
+         * @param timestampHeader 请求头名称
+         */
+        public void setTimestampHeader(String timestampHeader) {
+            this.headerTimestamp = timestampHeader;
+        }
+
+        /**
+         * 获取随机防重放串请求头名称（{@link #headerNonce} 的短名称委托别名）
+         *
+         * @return 请求头名称
+         */
+        public String getNonceHeader() {
+            return headerNonce;
+        }
+
+        /**
+         * 设置随机防重放串请求头名称（{@link #headerNonce} 的短名称委托别名）
+         *
+         * @param nonceHeader 请求头名称
+         */
+        public void setNonceHeader(String nonceHeader) {
+            this.headerNonce = nonceHeader;
+        }
+
+        /**
+         * 获取签名串请求头名称（{@link #headerSignature} 的短名称委托别名）
+         *
+         * @return 请求头名称
+         */
+        public String getSignatureHeader() {
+            return headerSignature;
+        }
+
+        /**
+         * 设置签名串请求头名称（{@link #headerSignature} 的短名称委托别名）
+         *
+         * @param signatureHeader 请求头名称
+         */
+        public void setSignatureHeader(String signatureHeader) {
+            this.headerSignature = signatureHeader;
+        }
     }
 
     /**

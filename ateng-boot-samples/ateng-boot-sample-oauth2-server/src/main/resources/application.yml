@@ -1,0 +1,150 @@
+server:
+  port: 8080
+
+spring:
+  application:
+    name: ateng-boot-sample-oauth2-server
+  config:
+    import: "optional:classpath:application-local.yml"
+
+ateng:
+  boot:
+    web:
+      trace:
+        enabled: true
+      long-to-string: true
+    satoken:
+      token:
+        timeout: 24h
+      interceptor:
+        enabled: true
+        check-login: true
+    oauth2:
+      server:
+        enabled: true
+        # issuer 留空时由请求来源自动推导；多实例生产环境建议显式固定（如 https://auth.example.com）
+        allow-insecure-http-redirect: true
+        allow-custom-scheme-redirect: false
+        require-pkce-for-confidential-clients: false
+        include-user-claims-in-id-token: false
+        login-page-url: http://localhost:3000/login
+        consent-page-url: http://localhost:3000/consent
+        custom-scope-claims:
+          dept:
+            - department
+            - employee_no
+        endpoints:
+          enabled: true
+          discovery-path: /.well-known/openid-configuration
+          jwks-path: /.well-known/jwks.json
+          authorize-path: /oauth2/authorize
+          token-path: /oauth2/token
+          user-info-path: /oauth2/userinfo
+          revoke-path: /oauth2/revoke
+          logout-path: /oauth2/logout
+        token:
+          authorization-request-ttl: 5m
+          authorization-code-ttl: 5m
+          access-token-ttl: 30m
+          refresh-token-ttl: 7d
+          refresh-token-max-lifetime: 30d
+          id-token-ttl: 1h
+          jwks-cache-max-age: 600s
+        store:
+          redis-enabled: true
+          redis-key-prefix: "ateng:sample:oauth2:"
+          max-local-entries: 50000
+        jwk:
+          # 仅限单机/本地演示开启；多实例生产环境请配置静态 jwk.keys 或注册自定义 OAuth2JwsSigner SPI
+          auto-generate-dev-key: true
+        logout:
+          revocation-scope: TARGET_CLIENT
+          logout-primary-session: true
+          # 从已验签 id_token_hint 提取可选租户声明的键名（置空显式禁用）
+          tenant-claim-name: tenant_id
+        satoken:
+          enabled: true
+          whitelist-enabled: true
+          exception-exclusion-enabled: true
+          subject-resolver-enabled: true
+        clients:
+          erp-spa-portal:
+            client-name: "企业工作台 SPA 门户"
+            client-type: PUBLIC
+            token-endpoint-auth-methods:
+              - NONE
+            authorized-grant-types:
+              - AUTHORIZATION_CODE
+              - REFRESH_TOKEN
+            redirect-uris:
+              - "http://localhost:3000/auth/callback"
+            post-logout-redirect-uris:
+              - "http://localhost:3000/logout-complete"
+            allowed-scopes:
+              - openid
+              - profile
+              - email
+              - phone
+              - dept
+            auto-approve: false
+          corp-social-rp:
+            client-name: "企业统一接入 OIDC 客户端"
+            client-type: CONFIDENTIAL
+            # 仅限本地离线演示使用 {noop}；生产环境请务必替换为 $pbkdf2-sha256$... / {bcrypt}... 与环境变量
+            client-secret: "{noop}DEMO_OIDC_RP_SECRET"
+            token-endpoint-auth-methods:
+              - CLIENT_SECRET_BASIC
+              - CLIENT_SECRET_POST
+            authorized-grant-types:
+              - AUTHORIZATION_CODE
+              - REFRESH_TOKEN
+            redirect-uris:
+              - "http://localhost:8080/social/oidc/callback"
+            post-logout-redirect-uris:
+              - "http://localhost:8080/social/oidc/logged-out"
+            allowed-scopes:
+              - openid
+              - profile
+              - email
+              - phone
+            require-pkce: true
+            auto-approve: false
+          billing-sync-worker:
+            client-name: "财务清结算同步服务"
+            client-type: CONFIDENTIAL
+            client-secret: "{noop}DEMO_BILLING_CLIENT_SECRET"
+            token-endpoint-auth-methods:
+              - CLIENT_SECRET_BASIC
+              - CLIENT_SECRET_POST
+            authorized-grant-types:
+              - CLIENT_CREDENTIALS
+            allowed-scopes:
+              - "billing:read"
+              - "billing:write"
+            access-token-ttl: 15m
+
+---
+# 默认与 CI 离线自洽配置（未激活 local Profile 时生效）：
+# 排除 Redis 自动装配，自动降级为纯 JDK 17 ReentrantLock 有界内存存储，无需外部 Redis 即可启动并跑通集成测试
+spring:
+  config:
+    activate:
+      on-profile: "!local"
+  autoconfigure:
+    exclude:
+      - org.springframework.boot.autoconfigure.data.redis.RedisAutoConfiguration
+      - org.springframework.boot.autoconfigure.data.redis.RedisReactiveAutoConfiguration
+      - org.springframework.boot.autoconfigure.data.redis.RedisRepositoriesAutoConfiguration
+
+---
+# Local 真实 Redis 联调配置（激活 local Profile 时生效）：
+# 复制 application-local.example.yml 为 application-local.yml 并填入真实连接信息即可切换 RedisOAuth2TokenStore
+spring:
+  config:
+    activate:
+      on-profile: "local"
+  data:
+    redis:
+      host: ${REDIS_HOST:localhost}
+      port: ${REDIS_PORT:6379}
+      password: ${REDIS_PASSWORD:}

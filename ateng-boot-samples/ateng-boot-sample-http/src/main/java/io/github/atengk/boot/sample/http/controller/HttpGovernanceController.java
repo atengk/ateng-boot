@@ -3,6 +3,7 @@ package io.github.atengk.boot.sample.http.controller;
 import io.github.atengk.boot.core.model.Result;
 import io.github.atengk.boot.sample.http.dto.ErrorTranslationVO;
 import io.github.atengk.boot.sample.http.dto.LoggingDemoVO;
+import io.github.atengk.boot.sample.http.dto.OutboundSecurityProbeVO;
 import io.github.atengk.boot.sample.http.dto.RegistryInspectVO;
 import io.github.atengk.boot.sample.http.dto.RetrySimulationVO;
 import io.github.atengk.boot.sample.http.dto.WechatNativeOrderRequest;
@@ -74,6 +75,16 @@ public class HttpGovernanceController {
     @GetMapping("/registry-inspect")
     public Result<RegistryInspectVO> inspectRegistryMetadata() {
         RegistryInspectVO response = externalPaymentScenarioService.inspectRegistryMetadata();
+        return Result.success(response);
+    }
+
+    /**
+     * 6. 外部出站安全防线演练（禁 3xx 重定向、安全 DnsResolver 与零内部头外泄）
+     */
+    @GetMapping("/security-hardening")
+    public Result<OutboundSecurityProbeVO> demonstrateOutboundSecurityHardening(
+            @RequestParam(value = "redirectStatus", defaultValue = "302") int redirectStatus) {
+        OutboundSecurityProbeVO response = externalPaymentScenarioService.demonstrateOutboundSecurityHardening(redirectStatus);
         return Result.success(response);
     }
 }

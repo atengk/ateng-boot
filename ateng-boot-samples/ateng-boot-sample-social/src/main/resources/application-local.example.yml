@@ -1,6 +1,6 @@
 # ------------------------------------------------------------------
-# 本地真实第三方社交开放平台凭据配置模板 (请勿提交包含真实机密的 application-local.yml)
-# 复制本文件为 application-local.yml 并填入真实配置即可在 local Profile 下联调
+# 本地真实第三方社交开放平台与 OIDC 凭据配置模板 (请勿提交包含真实机密的 application-local.yml)
+# 复制本文件为 application-local.yml 并填入真实配置即可在 local Profile 下直连联调
 # ------------------------------------------------------------------
 
 ateng:
@@ -10,7 +10,35 @@ ateng:
         github_app:
           client-id: YOUR_GITHUB_CLIENT_ID
           client-secret: YOUR_GITHUB_CLIENT_SECRET
-          redirect-uri: http://localhost:8080/auth/social/callback/github_app
+          redirect-uri: http://localhost:8080/sample/social/exchange/callback/github_app
+        gitee_app:
+          client-id: YOUR_GITEE_CLIENT_ID
+          client-secret: YOUR_GITEE_CLIENT_SECRET
+          redirect-uri: http://localhost:8080/sample/social/exchange/callback/gitee_app
+        wecom_app:
+          client-id: YOUR_WECOM_CORPID
+          client-secret: YOUR_WECOM_CORPSECRET
+          redirect-uri: http://localhost:8080/sample/social/exchange/callback/wecom_app
+          wecom:
+            agent-id: YOUR_WECOM_AGENT_ID
+        dingtalk_app:
+          client-id: YOUR_DINGTALK_CLIENT_ID
+          client-secret: YOUR_DINGTALK_CLIENT_SECRET
+          redirect-uri: http://localhost:8080/sample/social/login/callback/dingtalk_app
+        feishu_app:
+          client-id: YOUR_FEISHU_APP_ID
+          client-secret: YOUR_FEISHU_APP_SECRET
+          redirect-uri: http://localhost:8080/sample/social/exchange/callback/feishu_app
+        wechat_open_app:
+          client-id: YOUR_WECHAT_OPEN_APPID
+          client-secret: YOUR_WECHAT_OPEN_APPSECRET
+          redirect-uri: http://localhost:8080/sample/social/exchange/callback/wechat_open_app
+        oidc_keycloak_app:
+          client-id: YOUR_OIDC_CLIENT_ID
+          client-secret: YOUR_OIDC_CLIENT_SECRET
+          redirect-uri: http://localhost:8080/sample/social/exchange/callback/oidc_keycloak_app
+          oidc:
+            issuer-uri: https://YOUR_OIDC_ISSUER_DOMAIN/realms/YOUR_REALM
         wechat_mp_app:
           client-id: YOUR_WECHAT_MP_APPID
           client-secret: YOUR_WECHAT_MP_SECRET

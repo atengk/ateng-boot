@@ -12,6 +12,7 @@ import io.github.atengk.boot.ai.exception.AiExceptionTranslator;
 import io.github.atengk.boot.ai.exception.AiResultCode;
 import io.github.atengk.boot.ai.guardrail.AiGuardrail;
 import io.github.atengk.boot.ai.guardrail.StreamingGuardrailSession;
+import io.github.atengk.boot.ai.properties.AtengAiStreamingProperties;
 import io.github.atengk.boot.ai.rag.citation.Citation;
 import io.github.atengk.boot.ai.rag.citation.CitationExtractor;
 import io.github.atengk.boot.ai.streaming.event.AgentStreamEvent;
@@ -23,10 +24,15 @@ import io.github.atengk.boot.core.util.JsonUtil;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.slf4j.MDC;
+import org.springframework.http.HttpHeaders;
+import org.springframework.http.MediaType;
+import org.springframework.http.ResponseEntity;
+import org.springframework.http.server.ServerHttpResponse;
 import org.springframework.util.StringUtils;
 import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 
 import java.io.IOException;
+import java.time.Duration;
 import java.util.*;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -47,6 +53,11 @@ public class SseTokenStreamBridge implements StreamingResponseHandler<AiMessage>
 
     private static final Logger log = LoggerFactory.getLogger(SseTokenStreamBridge.class);
 
+    public static final String HEADER_ANTI_BUFFERING = "X-Accel-Buffering";
+    public static final String HEADER_ANTI_BUFFERING_NO = "no";
+    public static final String HEADER_CACHE_CONTROL_NO_BUFFER = "no-cache, no-transform";
+    public static final long DEFAULT_EMITTER_TIMEOUT_MILLIS = 300_000L;
+
     private final SseEmitter emitter;
     private final String streamId;
     private final ActiveStreamRegistry streamRegistry;
@@ -54,16 +65,151 @@ public class SseTokenStreamBridge implements StreamingResponseHandler<AiMessage>
     private final AtomicBoolean completed = new AtomicBoolean(false);
     private final AtomicBoolean normalCompleted = new AtomicBoolean(false);
     private final AtomicBoolean guardrailTerminated = new AtomicBoolean(false);
+    private final AtomicBoolean cancelNotified = new AtomicBoolean(false);
     private final AsyncContext.ContextSnapshot contextSnapshot;
     private final StringBuilder textAccumulator = new StringBuilder();
     private final List<AgentStreamListener> listeners = new CopyOnWriteArrayList<>();
     private final ReentrantLock sendLock = new ReentrantLock();
     private volatile StreamingGuardrailSession guardrailSession;
+    private volatile Runnable onCancelCallback;
     private List<TextSegment> citationCandidates;
     private Function<String, List<Citation>> citationExtractor;
 
     public SseTokenStreamBridge(SseEmitter emitter) {
         this(emitter, null, null);
+    }
+
+    /**
+     * 创建支持自动注入防反向代理缓冲 HTTP 响应头的 SseEmitter 实例（默认超时 5 分钟）
+     *
+     * @return SseEmitter 实例
+     */
+    public static SseEmitter createEmitter() {
+        return createEmitter(DEFAULT_EMITTER_TIMEOUT_MILLIS, new AtengAiStreamingProperties());
+    }
+
+    /**
+     * 创建支持自动注入防反向代理缓冲 HTTP 响应头的 SseEmitter 实例
+     *
+     * @param timeout 超时时长
+     * @return SseEmitter 实例
+     */
+    public static SseEmitter createEmitter(Duration timeout) {
+        AtengAiStreamingProperties props = new AtengAiStreamingProperties();
+        if (timeout != null) {
+            props.setDefaultTimeout(timeout);
+        }
+        return createEmitter(props);
+    }
+
+    /**
+     * 创建支持自动注入防反向代理缓冲 HTTP 响应头的 SseEmitter 实例
+     *
+     * @param timeoutMillis 超时毫秒数
+     * @return SseEmitter 实例
+     */
+    public static SseEmitter createEmitter(long timeoutMillis) {
+        return createEmitter(timeoutMillis, new AtengAiStreamingProperties());
+    }
+
+    /**
+     * 基于流式配置属性创建可选自动注入防缓冲响应头的 SseEmitter 实例
+     *
+     * @param streamingProperties 流式配置属性（为 null 时按默认启用防缓冲构建）
+     * @return SseEmitter 实例
+     */
+    public static SseEmitter createEmitter(AtengAiStreamingProperties streamingProperties) {
+        AtengAiStreamingProperties effective = streamingProperties != null ? streamingProperties : new AtengAiStreamingProperties();
+        long timeoutMillis = effective.getDefaultTimeout() != null && effective.getDefaultTimeout().toMillis() > 0
+                ? effective.getDefaultTimeout().toMillis()
+                : DEFAULT_EMITTER_TIMEOUT_MILLIS;
+        return createEmitter(timeoutMillis, effective);
+    }
+
+    /**
+     * 基于指定超时与流式配置属性创建可选自动注入防缓冲响应头的 SseEmitter 实例
+     *
+     * @param timeoutMillis       超时毫秒数
+     * @param streamingProperties 流式配置属性
+     * @return SseEmitter 实例
+     */
+    public static SseEmitter createEmitter(long timeoutMillis, AtengAiStreamingProperties streamingProperties) {
+        AtengAiStreamingProperties effective = streamingProperties != null ? streamingProperties : new AtengAiStreamingProperties();
+        return new AntiBufferingSseEmitter(timeoutMillis > 0 ? timeoutMillis : DEFAULT_EMITTER_TIMEOUT_MILLIS, effective);
+    }
+
+    /**
+     * 将 SseEmitter 包装为附带防缓冲 SSE 响应头的 ResponseEntity
+     *
+     * @param emitter 目标 SseEmitter 实例
+     * @return ResponseEntity 包装对象
+     */
+    public static ResponseEntity<SseEmitter> toResponseEntity(SseEmitter emitter) {
+        return toResponseEntity(emitter, new AtengAiStreamingProperties());
+    }
+
+    /**
+     * 基于配置属性将 SseEmitter 包装为附带防缓冲 SSE 响应头的 ResponseEntity
+     *
+     * @param emitter             目标 SseEmitter 实例
+     * @param streamingProperties 流式配置属性
+     * @return ResponseEntity 包装对象
+     */
+    public static ResponseEntity<SseEmitter> toResponseEntity(SseEmitter emitter,
+                                                            AtengAiStreamingProperties streamingProperties) {
+        Objects.requireNonNull(emitter, "SseEmitter 不能为空");
+        HttpHeaders headers = new HttpHeaders();
+        headers.setContentType(MediaType.TEXT_EVENT_STREAM);
+        applyAntiBufferingHeaders(headers, streamingProperties);
+        return ResponseEntity.ok().headers(headers).body(emitter);
+    }
+
+    /**
+     * 向 Spring ServerHttpResponse 注入防反向代理缓冲与禁缓存头（默认启用）
+     *
+     * @param response            HTTP 响应对象
+     * @param streamingProperties 流式配置属性
+     */
+    public static void applyAntiBufferingHeaders(ServerHttpResponse response,
+                                                 AtengAiStreamingProperties streamingProperties) {
+        if (response != null) {
+            applyAntiBufferingHeaders(response.getHeaders(), streamingProperties);
+        }
+    }
+
+    /**
+     * 向 HttpHeaders 注入默认 SSE 防反向代理缓冲响应头
+     *
+     * @param headers 目标 HTTP 响应头容器
+     */
+    public static void applyAntiBufferingHeaders(HttpHeaders headers) {
+        applyAntiBufferingHeaders(headers, new AtengAiStreamingProperties());
+    }
+
+    /**
+     * 基于配置属性按需向 HttpHeaders 注入 SSE 防反向代理缓冲响应头（例如 {@code X-Accel-Buffering: no}）
+     *
+     * @param headers             目标 HTTP 响应头容器
+     * @param streamingProperties 流式配置属性（为 null 时按默认启用防缓冲处理）
+     */
+    public static void applyAntiBufferingHeaders(HttpHeaders headers, AtengAiStreamingProperties streamingProperties) {
+        if (headers == null) {
+            return;
+        }
+        AtengAiStreamingProperties effective = streamingProperties != null ? streamingProperties : new AtengAiStreamingProperties();
+        if (!effective.isAntiBufferingEnabled()) {
+            return;
+        }
+        String headerName = StringUtils.hasText(effective.getAntiBufferingHeader())
+                ? effective.getAntiBufferingHeader().trim()
+                : HEADER_ANTI_BUFFERING;
+        String headerValue = StringUtils.hasText(effective.getAntiBufferingValue())
+                ? effective.getAntiBufferingValue().trim()
+                : HEADER_ANTI_BUFFERING_NO;
+        headers.set(headerName, headerValue);
+        if (effective.isDisableProxyCache()) {
+            headers.set(HttpHeaders.CACHE_CONTROL, HEADER_CACHE_CONTROL_NO_BUFFER);
+        }
     }
 
     public SseTokenStreamBridge(SseEmitter emitter, String streamId, ActiveStreamRegistry streamRegistry) {
@@ -171,6 +317,26 @@ public class SseTokenStreamBridge implements StreamingResponseHandler<AiMessage>
     }
 
     /**
+     * 挂载流式连接被取消、超时或异常断流时的回调钩子（仅在非正常完成时触发至多一次）
+     *
+     * @param onCancelCallback 中断回调逻辑
+     * @return 当前 SseTokenStreamBridge 实例
+     */
+    public SseTokenStreamBridge withOnCancel(Runnable onCancelCallback) {
+        this.onCancelCallback = onCancelCallback;
+        return this;
+    }
+
+    /**
+     * 获取当前已累积的正文文本快照（用于中断或兜底统计 Token 估算）
+     *
+     * @return 已输出的文本拼接结果
+     */
+    public String getAccumulatedText() {
+        return textAccumulator.toString();
+    }
+
+    /**
      * 当外部流式护栏在 REPLACE 模式下命中违规时，向前端下发安全替换控制事件并物理切断上游连接
      *
      * @param safeContent 安全替代文案
@@ -260,11 +426,13 @@ public class SseTokenStreamBridge implements StreamingResponseHandler<AiMessage>
             }
         }
         String previousStreamId = StreamContextHolder.getStreamId();
+        SseTokenStreamBridge previousBridge = StreamContextHolder.getBridge();
         boolean boundStreamId = false;
         if (StringUtils.hasText(effectiveStreamId) && !effectiveStreamId.equals(previousStreamId)) {
             StreamContextHolder.setStreamId(effectiveStreamId);
             boundStreamId = true;
         }
+        StreamContextHolder.setBridge(bridge);
         try {
             effectiveStream
                     .onNext(bridge::onNext)
@@ -274,20 +442,39 @@ public class SseTokenStreamBridge implements StreamingResponseHandler<AiMessage>
                     .onError(bridge::onError)
                     .start();
         } finally {
+            StreamContextHolder.setBridge(previousBridge);
             if (boundStreamId) {
-                if (StringUtils.hasText(previousStreamId)) {
-                    StreamContextHolder.setStreamId(previousStreamId);
-                } else {
-                    StreamContextHolder.clear();
-                }
+                StreamContextHolder.setStreamId(StringUtils.hasText(previousStreamId) ? previousStreamId : null);
             }
         }
         return bridge;
     }
 
-    @Override
-    public void onNext(String token) {
-        if (completed.get() || guardrailTerminated.get() || token == null) {
+    /**
+     * 直接推送结构化思考链增量片段（如来自 {@code delta.reasoning_content}），避免被视作正文文本。
+     *
+     * @param reasoningToken 思考内容增量
+     */
+    public void onReasoning(String reasoningToken) {
+        if (completed.get() || guardrailTerminated.get() || !StringUtils.hasLength(reasoningToken)) {
+            return;
+        }
+        onNext(reasoningToken, null);
+    }
+
+    /**
+     * 协同推送结构化思考增量与正文内容增量（同步支持 {@code delta.reasoning_content} 与 {@code <think>} 标签混排）
+     *
+     * @param reasoningToken 结构化思考内容增量（可为 null）
+     * @param contentToken   正文文本增量（可为 null）
+     */
+    public void onNext(String reasoningToken, String contentToken) {
+        if (completed.get() || guardrailTerminated.get()) {
+            return;
+        }
+        boolean hasReasoning = StringUtils.hasLength(reasoningToken);
+        boolean hasContent = StringUtils.hasLength(contentToken);
+        if (!hasReasoning && !hasContent) {
             return;
         }
 
@@ -295,45 +482,58 @@ public class SseTokenStreamBridge implements StreamingResponseHandler<AiMessage>
             if (guardrailTerminated.get() || completed.get()) {
                 return;
             }
-            StreamingGuardrailSession session = this.guardrailSession;
-            if (session != null) {
-                StreamingGuardrailSession.Decision decision = session.evaluateNext(token, this::cancelStreamPhysically);
-                if (decision.status() == StreamingGuardrailSession.DecisionStatus.BLOCK) {
-                    guardrailTerminated.set(true);
-                    onErrorInternal(new AiException(AiResultCode.AI_CONTENT_RISK_DETECTED, decision.reason()));
-                    return;
-                }
-                if (decision.status() == StreamingGuardrailSession.DecisionStatus.REPLACE) {
-                    guardrailTerminated.set(true);
-                    onGuardrailReplacedInternal(decision.safeContent(), decision.reason());
-                    return;
-                }
-                if (decision.status() == StreamingGuardrailSession.DecisionStatus.TERMINATED) {
-                    return;
+            if (hasContent) {
+                StreamingGuardrailSession session = this.guardrailSession;
+                if (session != null) {
+                    StreamingGuardrailSession.Decision decision = session.evaluateNext(contentToken, this::cancelStreamPhysically);
+                    if (decision.status() == StreamingGuardrailSession.DecisionStatus.BLOCK) {
+                        guardrailTerminated.set(true);
+                        onErrorInternal(new AiException(AiResultCode.AI_CONTENT_RISK_DETECTED, decision.reason()));
+                        return;
+                    }
+                    if (decision.status() == StreamingGuardrailSession.DecisionStatus.REPLACE) {
+                        guardrailTerminated.set(true);
+                        onGuardrailReplacedInternal(decision.safeContent(), decision.reason());
+                        return;
+                    }
+                    if (decision.status() == StreamingGuardrailSession.DecisionStatus.TERMINATED) {
+                        return;
+                    }
                 }
             }
-            List<StreamToken> tokens;
             sendLock.lock();
             try {
                 if (guardrailTerminated.get() || completed.get()) {
                     return;
                 }
-                tokens = extractor.feed(token);
-                for (StreamToken streamToken : tokens) {
-                    if (streamToken.channel() == TokenChannel.TEXT) {
-                        textAccumulator.append(streamToken.text());
-                        notifyListenersText(streamToken.text());
-                    } else if (streamToken.channel() == TokenChannel.REASONING) {
-                        notifyListenersReasoning(streamToken.text());
-                    }
-                    sendEvent(streamToken.channel().getEventName(), streamToken.text());
-                }
+                List<StreamToken> tokens = extractor.feed(reasoningToken, contentToken);
+                emitExtractedTokens(tokens);
             } finally {
                 if (sendLock.isHeldByCurrentThread()) {
                     sendLock.unlock();
                 }
             }
         });
+    }
+
+    private void emitExtractedTokens(List<StreamToken> tokens) {
+        for (StreamToken streamToken : tokens) {
+            if (streamToken.channel() == TokenChannel.TEXT) {
+                textAccumulator.append(streamToken.text());
+                notifyListenersText(streamToken.text());
+            } else if (streamToken.channel() == TokenChannel.REASONING) {
+                notifyListenersReasoning(streamToken.text());
+            }
+            sendEvent(streamToken.channel().getEventName(), streamToken.text());
+        }
+    }
+
+    @Override
+    public void onNext(String token) {
+        if (completed.get() || guardrailTerminated.get() || token == null) {
+            return;
+        }
+        onNext(null, token);
     }
 
     /**
@@ -598,11 +798,38 @@ public class SseTokenStreamBridge implements StreamingResponseHandler<AiMessage>
         if (streamRegistry != null && streamId != null) {
             streamRegistry.cancel(streamId);
         }
+        Runnable callback = this.onCancelCallback;
+        if (callback != null && !normalCompleted.get() && cancelNotified.compareAndSet(false, true)) {
+            try {
+                callback.run();
+            } catch (Throwable t) {
+                log.warn("流式中断回调执行异常: {}", t.getMessage());
+            }
+        }
     }
 
     private void cleanupStreamSafely() {
         if (streamRegistry != null && streamId != null) {
             streamRegistry.unregister(streamId);
+        }
+    }
+
+    /**
+     * 内置防反向代理缓冲 HTTP 响应头扩展的 SseEmitter 子类
+     */
+    private static final class AntiBufferingSseEmitter extends SseEmitter {
+
+        private final AtengAiStreamingProperties streamingProperties;
+
+        private AntiBufferingSseEmitter(long timeout, AtengAiStreamingProperties streamingProperties) {
+            super(timeout);
+            this.streamingProperties = streamingProperties;
+        }
+
+        @Override
+        protected void extendResponse(ServerHttpResponse outputMessage) {
+            super.extendResponse(outputMessage);
+            applyAntiBufferingHeaders(outputMessage, streamingProperties);
         }
     }
 }

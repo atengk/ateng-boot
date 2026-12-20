@@ -8,6 +8,7 @@ import io.github.atengk.boot.core.exception.BusinessException;
 import io.github.atengk.boot.core.util.AsyncUtil;
 import io.github.atengk.boot.core.util.IdUtil;
 import io.github.atengk.boot.core.util.JsonUtil;
+import io.github.atengk.boot.core.util.VersionUtil;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.DisposableBean;
@@ -64,6 +65,8 @@ public class HttpMcpClientAdapter implements McpClientAdapter, AutoCloseable, Di
     private static final Duration DEFAULT_CONNECT_TIMEOUT = Duration.ofSeconds(10);
     private static final String MCP_PROTOCOL_VERSION = "2024-11-05";
     private static final String HEADER_MCP_SESSION_ID = "Mcp-Session-Id";
+    private static final String CLIENT_VERSION = VersionUtil.getVersionOrDefault(
+            HttpMcpClientAdapter.class, "io.github.atengk", "ateng-boot-ai", VersionUtil.UNKNOWN_VERSION);
 
     private static final HttpClient SHARED_HTTP_CLIENT = HttpClient.newBuilder()
             .connectTimeout(DEFAULT_CONNECT_TIMEOUT)
@@ -414,7 +417,7 @@ public class HttpMcpClientAdapter implements McpClientAdapter, AutoCloseable, Di
             // 2. 执行标准 MCP initialize 握手
             Map<String, Object> clientInfo = new LinkedHashMap<>();
             clientInfo.put("name", "ateng-boot-ai");
-            clientInfo.put("version", "1.2.0");
+            clientInfo.put("version", CLIENT_VERSION);
 
             Map<String, Object> initParams = new LinkedHashMap<>();
             initParams.put("protocolVersion", MCP_PROTOCOL_VERSION);

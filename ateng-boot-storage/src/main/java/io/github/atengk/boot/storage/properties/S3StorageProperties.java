@@ -20,6 +20,12 @@ public class S3StorageProperties {
     private String endpoint;
 
     /**
+     * 独立的预签名外链服务端点 URL（可选，例如公网反代地址 https://s3.example.com）
+     * 用于容器内网连接 endpoint 与客户端公网直传域名分离场景；为空时默认回退使用 endpoint
+     */
+    private String presignEndpoint;
+
+    /**
      * 目标存储桶名称（Bucket）
      */
     private String bucket;

@@ -20,6 +20,7 @@ import io.github.atengk.boot.ai.registry.AiModelRegistry;
 import io.github.atengk.boot.ai.template.AiTemplate;
 import io.github.atengk.boot.ai.tenant.DefaultAiTenantModelResolver;
 import io.github.atengk.boot.core.context.TenantContextHolder;
+import io.github.atengk.boot.core.context.UserContextHolder;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
@@ -34,6 +35,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.anyList;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.*;
 
 /**
@@ -82,6 +84,7 @@ class AiTemplateTest {
     void tearDown() {
         AiContextHolder.clearAll();
         TenantContextHolder.clear();
+        UserContextHolder.clear();
     }
 
     @Test
@@ -588,5 +591,51 @@ class AiTemplateTest {
         // 开启 IgnoreTenant 后，不再归属 tenant-strict 配额桶
         TenantContextHolder.setIgnoreTenant(true);
         assertThat(governedTemplate.chat("忽略租户放行")).isEqualTo("ok");
+    }
+
+    @Test
+    @DisplayName("UserContextHolder 透传用户维度限流/配额，流式异常中断仍以 cancelled=true 触发结算")
+    void testUserContextPropagationAndStreamingCancelSettlement() {
+        io.github.atengk.boot.ai.quota.AiQuotaChecker mockQuota = Mockito.mock(io.github.atengk.boot.ai.quota.AiQuotaChecker.class);
+        io.github.atengk.boot.ai.ratelimit.AiRateLimiter mockLimiter = Mockito.mock(io.github.atengk.boot.ai.ratelimit.AiRateLimiter.class);
+        AiTemplate governedTemplate = new AiTemplate(registry, properties, null, mockQuota, null, null, mockLimiter);
+
+        TenantContextHolder.setTenantId("tenant-user-test");
+        UserContextHolder.setUserId("user-alice");
+
+        when(defaultChatModel.generate(anyList())).thenReturn(Response.from(AiMessage.from("同步响应")));
+        assertThat(governedTemplate.chat("你好")).isEqualTo("同步响应");
+
+        verify(mockLimiter).acquire(eq("tenant-user-test"), eq("user-alice"), Mockito.isNull(), Mockito.anyInt());
+        verify(mockQuota).checkQuota(eq("tenant-user-test"), eq("user-alice"), Mockito.isNull(), Mockito.anyInt());
+        verify(mockQuota).recordUsage(
+                eq("tenant-user-test"), eq("user-alice"), Mockito.isNull(),
+                Mockito.anyInt(), Mockito.anyInt(), Mockito.anyInt(), eq(false));
+
+        doAnswer(invocation -> {
+            @SuppressWarnings("unchecked")
+            StreamingResponseHandler<AiMessage> handler = invocation.getArgument(1);
+            handler.onNext("部分流式片段");
+            handler.onError(new RuntimeException("客户端中断"));
+            return null;
+        }).when(defaultStreamingModel).generate(anyList(), any());
+
+        governedTemplate.stream(List.of(UserMessage.from("流式测试")), new StreamingResponseHandler<>() {
+            @Override
+            public void onNext(String token) {
+            }
+
+            @Override
+            public void onComplete(Response<AiMessage> response) {
+            }
+
+            @Override
+            public void onError(Throwable error) {
+            }
+        });
+
+        verify(mockQuota).recordUsage(
+                eq("tenant-user-test"), eq("user-alice"), Mockito.isNull(),
+                Mockito.anyInt(), Mockito.anyInt(), Mockito.anyInt(), eq(true));
     }
 }

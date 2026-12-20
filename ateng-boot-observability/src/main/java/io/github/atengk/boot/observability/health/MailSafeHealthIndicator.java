@@ -53,6 +53,7 @@ public class MailSafeHealthIndicator extends AbstractSafeHealthIndicator {
     );
 
     private final ObjectProvider<MailAccountRegistry> registryProvider;
+    private final boolean ignoreWhenEmpty;
 
     public MailSafeHealthIndicator(ObjectProvider<MailAccountRegistry> registryProvider) {
         this(registryProvider, (ObservabilityProperties) null, null);
@@ -75,13 +76,17 @@ public class MailSafeHealthIndicator extends AbstractSafeHealthIndicator {
                 (properties != null && properties.getHealth() != null) ? properties.getHealth().getDegradedEventCooldown() : null
         );
         this.registryProvider = registryProvider;
+        this.ignoreWhenEmpty = properties != null
+                && properties.getHealth() != null
+                && properties.getHealth().getMail() != null
+                && properties.getHealth().getMail().isIgnoreWhenEmpty();
     }
 
     public MailSafeHealthIndicator(
             ObjectProvider<MailAccountRegistry> registryProvider,
             Duration timeout,
             Executor executor) {
-        this(registryProvider, timeout, DEFAULT_CACHE_TTL, executor);
+        this(registryProvider, timeout, DEFAULT_CACHE_TTL, false, executor);
     }
 
     public MailSafeHealthIndicator(
@@ -89,8 +94,18 @@ public class MailSafeHealthIndicator extends AbstractSafeHealthIndicator {
             Duration timeout,
             Duration cacheTtl,
             Executor executor) {
+        this(registryProvider, timeout, cacheTtl, false, executor);
+    }
+
+    public MailSafeHealthIndicator(
+            ObjectProvider<MailAccountRegistry> registryProvider,
+            Duration timeout,
+            Duration cacheTtl,
+            boolean ignoreWhenEmpty,
+            Executor executor) {
         super(timeout, executor, cacheTtl != null ? cacheTtl : DEFAULT_CACHE_TTL, Duration.ZERO);
         this.registryProvider = registryProvider;
+        this.ignoreWhenEmpty = ignoreWhenEmpty;
     }
 
     @Override
@@ -109,10 +124,7 @@ public class MailSafeHealthIndicator extends AbstractSafeHealthIndicator {
         Collection<MailAccount> rawStaticAccounts = registry.getAll();
         int dynamicCount = safeDynamicSize(registry);
         if (rawStaticAccounts == null || rawStaticAccounts.isEmpty()) {
-            builder.unknown()
-                    .withDetail("message", "未配置静态发信账号，跳过物理 SMTP 探活")
-                    .withDetail("staticAccountCount", 0)
-                    .withDetail("dynamicAccountCount", dynamicCount);
+            applyEmptyStaticAccountsStatus(builder, dynamicCount, "未配置静态发信账号，跳过物理 SMTP 探活");
             return;
         }
 
@@ -122,10 +134,7 @@ public class MailSafeHealthIndicator extends AbstractSafeHealthIndicator {
                 .toList();
 
         if (staticAccounts.isEmpty()) {
-            builder.unknown()
-                    .withDetail("message", "未配置有效的静态发信账号，跳过物理 SMTP 探活")
-                    .withDetail("staticAccountCount", 0)
-                    .withDetail("dynamicAccountCount", dynamicCount);
+            applyEmptyStaticAccountsStatus(builder, dynamicCount, "未配置有效的静态发信账号，跳过物理 SMTP 探活");
             return;
         }
 
@@ -160,6 +169,21 @@ public class MailSafeHealthIndicator extends AbstractSafeHealthIndicator {
                     .withDetail("reason", unhealthyCount + " 个静态发信账号连通性探测失败")
                     .withDetails(details);
         }
+    }
+
+    private void applyEmptyStaticAccountsStatus(Health.Builder builder, int dynamicCount, String unknownMessage) {
+        if (ignoreWhenEmpty) {
+            builder.up()
+                    .withDetail("mode", "dynamic-only")
+                    .withDetail("message", "未配置静态发信账号，已按 ignore-when-empty 忽略物理 SMTP 探活（纯动态供给模式）")
+                    .withDetail("staticAccountCount", 0)
+                    .withDetail("dynamicAccountCount", dynamicCount);
+            return;
+        }
+        builder.unknown()
+                .withDetail("message", unknownMessage)
+                .withDetail("staticAccountCount", 0)
+                .withDetail("dynamicAccountCount", dynamicCount);
     }
 
     private Map<String, Object> probeStaticAccount(MailAccountRegistry registry, MailAccount account)

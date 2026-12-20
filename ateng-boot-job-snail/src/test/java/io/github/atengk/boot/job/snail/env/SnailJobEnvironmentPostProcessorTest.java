@@ -87,4 +87,59 @@ class SnailJobEnvironmentPostProcessorTest {
         assertThat(env.getProperty("snail-job.group")).isEqualTo("explicit-native-group");
         assertThat(env.getProperty("snail-job.openapi.host")).isEqualTo("127.0.0.1");
     }
+
+    @Test
+    @DisplayName("未显式配置 namespace 与 token 时不写入默认值，避免覆写官方默认常量")
+    void testDoesNotInjectDefaultNamespaceAndTokenWhenUnset() {
+        MockEnvironment env = new MockEnvironment()
+                .withProperty("ateng.boot.job.snail.server", "10.0.0.10:17888, 10.0.0.10:17888, 10.0.0.11:invalid");
+
+        postProcessor.postProcessEnvironment(env, new SpringApplication());
+
+        assertThat(env.getPropertySources().contains(SnailJobEnvironmentPostProcessor.PROPERTY_SOURCE_NAME)).isTrue();
+        assertThat(env.containsProperty("snail-job.namespace")).isFalse();
+        assertThat(env.containsProperty("snail-job.token")).isFalse();
+        assertThat(env.getProperty("snail-job.server.host")).isEqualTo("10.0.0.10");
+        assertThat(env.getProperty("snail-job.server.port", Integer.class)).isEqualTo(17888);
+    }
+
+    @Test
+    @DisplayName("多节点逗号分隔包含空白或无有效节点时规范过滤与退让")
+    void testServerCsvWhitespaceAndInvalidPortFallback() {
+        MockEnvironment blankCsvEnv = new MockEnvironment()
+                .withProperty("ateng.boot.job.snail.server", " , , ");
+        postProcessor.postProcessEnvironment(blankCsvEnv, new SpringApplication());
+        assertThat(blankCsvEnv.getPropertySources().contains(SnailJobEnvironmentPostProcessor.PROPERTY_SOURCE_NAME)).isFalse();
+
+        MockEnvironment invalidPortEnv = new MockEnvironment()
+                .withProperty("ateng.boot.job.snail.server", "10.1.1.1:notaport,10.1.1.2:17888");
+        postProcessor.postProcessEnvironment(invalidPortEnv, new SpringApplication());
+        assertThat(invalidPortEnv.getProperty("snail-job.server.host")).isEqualTo("10.1.1.1");
+        assertThat(invalidPortEnv.getProperty("snail-job.server.port", Integer.class)).isEqualTo(17888);
+    }
+
+    @Test
+    @DisplayName("IPv6 多格式节点与端口越界/缺主机边缘输入解析与 OpenAPI 主机方括号适配")
+    void testIpv6AndPortBoundaryParsing() {
+        MockEnvironment ipv6Env = new MockEnvironment()
+                .withProperty("ateng.boot.job.snail.server", "[::1]:18888,[2001:db8::1]");
+        postProcessor.postProcessEnvironment(ipv6Env, new SpringApplication());
+        assertThat(ipv6Env.getProperty("snail-job.server.host")).isEqualTo("::1");
+        assertThat(ipv6Env.getProperty("snail-job.server.port", Integer.class)).isEqualTo(18888);
+        assertThat(ipv6Env.getProperty("snail-job.openapi.host")).isEqualTo("[::1]");
+
+        var parsed = io.github.atengk.boot.job.snail.support.SnailJobInternalSupport.parseServerNodes(
+                "[::1]:18888, [2001:db8::1], 2001:db8::2, [::1]abc, :17888, 10.0.0.1:0, 10.0.0.2:65536, 10.0.0.3:-1, 10.0.0.4:"
+        );
+        assertThat(parsed).extracting(io.github.atengk.boot.job.snail.support.SnailJobInternalSupport.ServerNode::raw)
+                .containsExactly(
+                        "[::1]:18888",
+                        "[2001:db8::1]:17888",
+                        "[2001:db8::2]:17888",
+                        "10.0.0.1:17888",
+                        "10.0.0.2:17888",
+                        "10.0.0.3:17888",
+                        "10.0.0.4:17888"
+                );
+    }
 }

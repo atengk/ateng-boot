@@ -35,4 +35,9 @@ public class VerifyCodeCheckRequest {
      */
     @NotBlank(message = "验证码不能为空")
     private String code;
+
+    /**
+     * 可选隔离命名空间/租户 ID
+     */
+    private String namespace;
 }

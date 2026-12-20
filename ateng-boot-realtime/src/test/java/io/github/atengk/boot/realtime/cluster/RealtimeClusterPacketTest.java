@@ -66,8 +66,26 @@ class RealtimeClusterPacketTest {
         RealtimeClusterPacket kickoutPacket = RealtimeClusterPacket.ofKickout("node-1", "user-999", 4002, "安全封禁强制下线");
         assertThat(kickoutPacket.getBroadcastType()).isEqualTo(ClusterBroadcastType.KICKOUT);
         assertThat(kickoutPacket.getTargetKey()).isEqualTo("user-999");
+        assertThat(kickoutPacket.getTenantId()).isNull();
         assertThat(kickoutPacket.getCloseStatusCode()).isEqualTo(4002);
         assertThat(kickoutPacket.getReason()).isEqualTo("安全封禁强制下线");
         assertThat(kickoutPacket.getMessage()).isNull();
+    }
+
+    @Test
+    @DisplayName("租户作用域踢人信令数据包构建与 JSON 往返保真")
+    void testTenantScopedKickoutPacket() {
+        RealtimeClusterPacket packet = RealtimeClusterPacket.ofKickout("node-1", "1001", 100L, 4002, "租户隔离强退");
+        assertThat(packet.getBroadcastType()).isEqualTo(ClusterBroadcastType.KICKOUT);
+        assertThat(packet.getTargetKey()).isEqualTo("1001");
+        assertThat(packet.getTenantId()).isEqualTo(100L);
+        assertThat(packet.getCloseStatusCode()).isEqualTo(4002);
+
+        String json = JsonUtil.toJsonString(packet);
+        RealtimeClusterPacket deserialized = JsonUtil.parseObject(json, RealtimeClusterPacket.class);
+        assertThat(deserialized).isNotNull();
+        assertThat(deserialized.getTargetKey()).isEqualTo("1001");
+        assertThat(deserialized.getTenantId()).isEqualTo(100L);
+        assertThat(deserialized.getCloseStatusCode()).isEqualTo(4002);
     }
 }

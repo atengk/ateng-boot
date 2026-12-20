@@ -439,8 +439,10 @@ public class SnailJobContextAspect {
             // B. 解析方法形参并完成强类型绑定 (JobArgs、JobContext、DTO、String)
             resolvedArgs = resolveArguments(specificMethod, pjp.getArgs(), rawParam, jobArgs, snailJobContext);
 
-            // C. 若租户模式为 PARAM 且前面未提取到租户，从反序列化后的实参中二次探测，并再构造完整执行元数据
-            if (tenantMode == JobTenantMode.PARAM && !StringUtils.hasText(TenantContextHolder.getTenantId())) {
+            // C. 若租户模式为 PARAM 且允许从入参提取租户，从反序列化后的实参中二次探测，并再构造完整执行元数据
+            if (tenantMode == JobTenantMode.PARAM
+                    && isAllowTenantIdFromParams()
+                    && !StringUtils.hasText(TenantContextHolder.getTenantId())) {
                 String tenantIdFromResolved = extractTenantIdFromArgs(resolvedArgs);
                 if (StringUtils.hasText(tenantIdFromResolved)) {
                     TenantContextHolder.setTenantId(tenantIdFromResolved);
@@ -753,7 +755,10 @@ public class SnailJobContextAspect {
                         Method m = arg.getClass().getMethod(getterName);
                         Object res = m.invoke(arg);
                         if (res != null) {
-                            return String.valueOf(res);
+                            String sanitized = sanitizeContextValue(String.valueOf(res));
+                            if (sanitized != null) {
+                                return sanitized;
+                            }
                         }
                     } catch (Exception ex) {
                         log.trace("[SnailJobContextAspect] 反射抽取属性 {} 失败: {}", getterName, ex.getMessage());
@@ -764,11 +769,15 @@ public class SnailJobContextAspect {
                     JsonNode node = JsonUtil.readTree(str);
                     if (node != null) {
                         for (String getterName : getterNames) {
-                            String prop = getterName.startsWith("get")
+                            String prop = (getterName.startsWith("get") && getterName.length() > 3)
                                     ? Character.toLowerCase(getterName.charAt(3)) + getterName.substring(4)
                                     : getterName;
-                            if (node.hasNonNull(prop)) {
-                                return node.get(prop).asText();
+                            JsonNode valueNode = node.get(prop);
+                            if (valueNode != null && !valueNode.isNull() && valueNode.isValueNode()) {
+                                String sanitized = sanitizeContextValue(valueNode.asText());
+                                if (sanitized != null) {
+                                    return sanitized;
+                                }
                             }
                         }
                     }
@@ -778,6 +787,26 @@ public class SnailJobContextAspect {
             }
         }
         return null;
+    }
+
+    /**
+     * 校验并清洗上下文字符串值（拒绝 null/空白/字面量 "null" 与 "undefined"/CRLF 控制字符）
+     *
+     * @param value 待清洗原始值
+     * @return 合法值；非法或空值返回 null
+     */
+    public static String sanitizeContextValue(String value) {
+        if (!StringUtils.hasText(value)) {
+            return null;
+        }
+        if (value.indexOf('\r') >= 0 || value.indexOf('\n') >= 0) {
+            return null;
+        }
+        String trimmed = value.trim();
+        if ("null".equalsIgnoreCase(trimmed) || "undefined".equalsIgnoreCase(trimmed)) {
+            return null;
+        }
+        return trimmed;
     }
 
     /**
@@ -832,104 +861,115 @@ public class SnailJobContextAspect {
         }
     }
 
+    private boolean isAllowContextOverrideFromParams() {
+        return properties == null || properties.getJob() == null || properties.getJob().isAllowContextOverrideFromParams();
+    }
+
+    private boolean isAllowTraceIdFromParams() {
+        return isAllowContextOverrideFromParams()
+                && (properties == null || properties.getJob() == null || properties.getJob().isAllowTraceIdFromParams());
+    }
+
+    private boolean isAllowUserIdFromParams() {
+        return isAllowContextOverrideFromParams()
+                && properties != null
+                && properties.getJob() != null
+                && properties.getJob().isAllowUserIdFromParams();
+    }
+
+    private boolean isAllowTenantIdFromParams() {
+        return isAllowContextOverrideFromParams()
+                && (properties == null || properties.getJob() == null || properties.getJob().isAllowTenantIdFromParams());
+    }
+
     /**
      * 从任务参数中解析 traceId
      */
     protected String extractTraceId(String rawParam, Object[] args) {
-        if (StringUtils.hasText(rawParam)) {
-            String trimmed = rawParam.trim();
-            if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
-                try {
-                    JsonNode jsonNode = JsonUtil.readTree(trimmed);
-                    if (jsonNode != null) {
-                        if (jsonNode.hasNonNull("traceId")) {
-                            return jsonNode.get("traceId").asText();
-                        }
-                        if (jsonNode.hasNonNull("trace_id")) {
-                            return jsonNode.get("trace_id").asText();
-                        }
-                    }
-                } catch (Exception ex) {
-                    log.trace("[SnailJobContextAspect] 解析入参 traceId JSON 失败: {}", ex.getMessage());
-                }
-            }
-            if (trimmed.contains("traceId=") || trimmed.contains("trace_id=")) {
-                for (String pair : trimmed.split("&")) {
-                    String[] kv = pair.split("=", 2);
-                    if (kv.length == 2) {
-                        String key = kv[0].trim();
-                        if ("traceId".equalsIgnoreCase(key) || "trace_id".equalsIgnoreCase(key)) {
-                            return kv[1].trim();
-                        }
-                    }
-                }
-            }
+        if (!isAllowTraceIdFromParams()) {
+            return null;
         }
-        return extractPropertyFromArgs(args, "getTraceId");
+        return extractContextValue(
+                rawParam, args, "traceId",
+                List.of("traceId", "trace_id"),
+                true, List.of("traceId", "trace_id"),
+                "getTraceId");
     }
 
     /**
      * 从任务参数中解析 userId / user
      */
     protected String extractUserId(String rawParam, Object[] args) {
-        if (StringUtils.hasText(rawParam)) {
-            String trimmed = rawParam.trim();
-            if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
-                try {
-                    JsonNode jsonNode = JsonUtil.readTree(trimmed);
-                    if (jsonNode != null) {
-                        if (jsonNode.hasNonNull("userId")) {
-                            return jsonNode.get("userId").asText();
-                        }
-                        if (jsonNode.hasNonNull("user_id")) {
-                            return jsonNode.get("user_id").asText();
-                        }
-                        if (jsonNode.hasNonNull("user")) {
-                            return jsonNode.get("user").asText();
-                        }
-                    }
-                } catch (Exception ex) {
-                    log.trace("[SnailJobContextAspect] 解析入参 traceId JSON 失败: {}", ex.getMessage());
-                }
-            }
+        if (!isAllowUserIdFromParams()) {
+            return null;
         }
-        return extractPropertyFromArgs(args, "getUserId", "getUser");
+        return extractContextValue(
+                rawParam, args, "userId",
+                List.of("userId", "user_id", "user"),
+                false, List.of(),
+                "getUserId", "getUser");
     }
 
     /**
      * 从任务参数中解析 tenantId
      */
     protected String extractTenantId(String rawParam, Object[] args) {
+        if (!isAllowTenantIdFromParams()) {
+            return null;
+        }
+        return extractContextValue(
+                rawParam, args, "tenantId",
+                List.of("tenantId", "tenant_id"),
+                true, List.of("tenantId", "tenant_id"),
+                "getTenantId");
+    }
+
+    private String extractContextValue(
+            String rawParam,
+            Object[] args,
+            String contextLabel,
+            List<String> jsonKeys,
+            boolean supportUrlQuery,
+            List<String> queryKeys,
+            String... getterNames) {
+
         if (StringUtils.hasText(rawParam)) {
             String trimmed = rawParam.trim();
             if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
                 try {
                     JsonNode jsonNode = JsonUtil.readTree(trimmed);
                     if (jsonNode != null) {
-                        if (jsonNode.hasNonNull("tenantId")) {
-                            return jsonNode.get("tenantId").asText();
-                        }
-                        if (jsonNode.hasNonNull("tenant_id")) {
-                            return jsonNode.get("tenant_id").asText();
+                        for (String key : jsonKeys) {
+                            JsonNode valueNode = jsonNode.get(key);
+                            if (valueNode != null && !valueNode.isNull() && valueNode.isValueNode()) {
+                                String sanitized = sanitizeContextValue(valueNode.asText());
+                                if (sanitized != null) {
+                                    return sanitized;
+                                }
+                            }
                         }
                     }
                 } catch (Exception ex) {
-                    log.trace("[SnailJobContextAspect] 解析入参 traceId JSON 失败: {}", ex.getMessage());
+                    log.trace("[SnailJobContextAspect] 解析入参 {} JSON 失败: {}", contextLabel, ex.getMessage());
                 }
-            }
-            if (trimmed.contains("tenantId=") || trimmed.contains("tenant_id=")) {
-                for (String pair : trimmed.split("&")) {
+            } else if (supportUrlQuery && rawParam.contains("=")) {
+                for (String pair : rawParam.split("&")) {
                     String[] kv = pair.split("=", 2);
                     if (kv.length == 2) {
                         String key = kv[0].trim();
-                        if ("tenantId".equalsIgnoreCase(key) || "tenant_id".equalsIgnoreCase(key)) {
-                            return kv[1].trim();
+                        for (String expected : queryKeys) {
+                            if (expected.equalsIgnoreCase(key)) {
+                                String sanitized = sanitizeContextValue(kv[1]);
+                                if (sanitized != null) {
+                                    return sanitized;
+                                }
+                            }
                         }
                     }
                 }
             }
         }
-        return extractPropertyFromArgs(args, "getTenantId");
+        return extractPropertyFromArgs(args, getterNames);
     }
 
     /**

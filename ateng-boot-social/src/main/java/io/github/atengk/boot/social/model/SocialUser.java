@@ -4,21 +4,18 @@ import lombok.AllArgsConstructor;
 import lombok.Builder;
 import lombok.Data;
 import lombok.NoArgsConstructor;
-import org.dromara.anduin.model.AuthToken;
-import org.dromara.anduin.model.AuthUser;
-import tools.jackson.databind.JsonNode;
 
 import java.io.Serializable;
 import java.util.Collections;
-import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.Map;
 
 /**
- * 标准化第三方社交平台用户画像领域模型
+ * 纯化后的标准化第三方社交平台用户画像领域模型
  * <p>
- * 支持微信等国内生态 openId + unionId 双维建模，满足跨端（公众号、小程序、PC 扫码）身份同一性识别，
- * 并提供原始平台授权凭证与 JSON 数据快照。
+ * 通过身份四元组（{@code provider}、{@code appKey}、{@code tenantScopeId}、{@code providerUserId}）
+ * 叠加微信/钉钉/飞书跨端 {@code unionId} 与 {@code openId}，防卫多企业与多 OIDC 发行方主键撞车；
+ * 并通过三态 {@code emailVerified}/{@code phoneVerified} 阻止未验证邮箱自动合并导致账号接管风险。
  * </p>
  *
  * @author Ateng
@@ -33,34 +30,34 @@ public class SocialUser implements Serializable {
     private static final long serialVersionUID = 1L;
 
     /**
-     * 第三方应用级用户唯一标识（如微信 openid、GitHub user id 等）
+     * 社交平台类型标识（如 GITHUB、GITEE、WECOM、DINGTALK、FEISHU、WECHAT_OPEN、OIDC）
      */
-    private String openId;
+    private String provider;
 
     /**
-     * 第三方开发者平台级用户唯一标识（如微信 unionid，支持跨公众号、小程序与 PC 扫码打通同一账号）
-     */
-    private String unionId;
-
-    /**
-     * 社交授权平台来源（如 GITHUB, GITEE, WECHAT_OPEN, WECHAT_MP, QQ 等）
-     */
-    private String source;
-
-    /**
-     * 发起授权认证的应用唯一标识（如 github-main, wechat-mp 等）
+     * 发起授权认证的应用唯一标识（如 github_app、oidc_keycloak）
      */
     private String appKey;
 
     /**
-     * 原始系统唯一标识（对应 Anduin AuthUser uuid）
+     * 平台侧租户或发行方作用域标识（如企微 corpid、钉钉 corpId、飞书 tenant_key、OIDC iss；无租户域平台为 null）
      */
-    private String uuid;
+    private String tenantScopeId;
 
     /**
-     * 第三方平台用户名 / 账号
+     * 平台侧不可变主用户标识（如 GitHub/Gitee 数字 id、OIDC sub、企微 userid/open_userid、微信 openid）
      */
-    private String username;
+    private String providerUserId;
+
+    /**
+     * 第三方开发者平台级用户唯一标识（如微信 unionid、钉钉 unionId、飞书 union_id）
+     */
+    private String unionId;
+
+    /**
+     * 第三方应用级用户唯一标识（如微信 openid、钉钉 openId、飞书 open_id）
+     */
+    private String openId;
 
     /**
      * 第三方平台用户昵称
@@ -68,24 +65,14 @@ public class SocialUser implements Serializable {
     private String nickname;
 
     /**
+     * 第三方平台登录名 / 账号
+     */
+    private String username;
+
+    /**
      * 用户头像地址
      */
     private String avatar;
-
-    /**
-     * 用户主页 / 博客地址
-     */
-    private String blog;
-
-    /**
-     * 所在公司 / 组织
-     */
-    private String company;
-
-    /**
-     * 所在地理位置
-     */
-    private String location;
 
     /**
      * 用户邮箱
@@ -93,179 +80,65 @@ public class SocialUser implements Serializable {
     private String email;
 
     /**
-     * 用户个人简介 / 备注
+     * 邮箱可信验证标记（true=明确已验证，false=明确未验证，null=平台未提供验证状态）
      */
-    private String remark;
+    private Boolean emailVerified;
 
     /**
-     * 性别描述（如 MALE, FEMALE, UNKNOWN）
+     * 用户手机号
      */
-    private String gender;
+    private String phone;
 
     /**
-     * 是否为第三方平台快照虚拟账号（如微信公众号未关注弹窗的虚拟快照页账号或钉钉访客标识）
+     * 手机号可信验证标记（true=明确已验证，false=明确未验证，null=平台未提供验证状态）
+     */
+    private Boolean phoneVerified;
+
+    /**
+     * 是否为第三方平台快照虚拟账号（如微信未关注快照页虚拟账号）
      */
     private boolean snapshotUser;
 
     /**
-     * 原始第三方授权 Token 凭证快照（可强转为 AuthToken 获取 accessToken、refreshToken 等）
+     * 强类型第三方授权令牌模型
      */
-    private Object rawToken;
+    private SocialToken token;
 
     /**
-     * 第三方平台返回的原始完整响应 JSON 字典快照
+     * 第三方平台返回的原始完整响应属性字典（不可变视图）
      */
     @Builder.Default
-    private Map<String, Object> rawUserInfo = Collections.emptyMap();
+    private Map<String, Object> rawAttributes = new LinkedHashMap<>();
 
     /**
-     * 从 Dromara Anduin 原生 AuthUser 转换为标准化 SocialUser 领域模型
+     * 获取带租户或发行方作用域前缀的防撞车用户标识
+     * <p>
+     * 当 {@code tenantScopeId} 非空时返回 {@code tenantScopeId + "#" + providerUserId}，
+     * 否则返回 {@code providerUserId}，有效避免不同企业微信或不同 OIDC {@code iss} 之间同号撞车。
+     * </p>
      *
-     * @param authUser Anduin 授权用户对象
-     * @return 标准化 SocialUser
+     * @return 作用域限定后的唯一用户标识；若 {@code providerUserId} 为空则回退 {@code openId}
      */
-    public static SocialUser fromAuthUser(AuthUser authUser) {
-        if (authUser == null) {
+    public String getScopedUserId() {
+        String baseId = (providerUserId != null && !providerUserId.isBlank()) ? providerUserId : openId;
+        if (baseId == null || baseId.isBlank()) {
             return null;
         }
-
-        AuthToken token = authUser.getToken();
-        String openId = null;
-        String unionId = null;
-
-        Map<String, Object> rawMap = convertJsonNodeToMap(authUser.getRawUserInfo());
-
-        // 1. 优先从 token 中获取 openId 与 unionId
-        if (token != null) {
-            openId = token.getOpenId();
-            unionId = token.getUnionId();
+        if (tenantScopeId != null && !tenantScopeId.isBlank()) {
+            return tenantScopeId + "#" + baseId;
         }
-
-        // 2. 探测 rawUserInfo 响应中的 openid / open_id
-        if (openId == null || openId.isBlank()) {
-            if (rawMap.get("openid") != null && !String.valueOf(rawMap.get("openid")).isBlank()) {
-                openId = String.valueOf(rawMap.get("openid"));
-            } else if (rawMap.get("open_id") != null && !String.valueOf(rawMap.get("open_id")).isBlank()) {
-                openId = String.valueOf(rawMap.get("open_id"));
-            }
-        }
-
-        // 3. 回退至 authUser.getUuid() 保底
-        if (openId == null || openId.isBlank()) {
-            openId = authUser.getUuid();
-        }
-
-        // 4. 若仍为空，探测 rawUserInfo 中的 id / user_id
-        if (openId == null || openId.isBlank()) {
-            if (rawMap.get("id") != null && !String.valueOf(rawMap.get("id")).isBlank()) {
-                openId = String.valueOf(rawMap.get("id"));
-            } else if (rawMap.get("user_id") != null && !String.valueOf(rawMap.get("user_id")).isBlank()) {
-                openId = String.valueOf(rawMap.get("user_id"));
-            }
-        }
-
-        // 5. 探测 rawUserInfo 响应中的 unionid / union_id
-        if (unionId == null || unionId.isBlank()) {
-            if (rawMap.get("unionid") != null && !String.valueOf(rawMap.get("unionid")).isBlank()) {
-                unionId = String.valueOf(rawMap.get("unionid"));
-            } else if (rawMap.get("union_id") != null && !String.valueOf(rawMap.get("union_id")).isBlank()) {
-                unionId = String.valueOf(rawMap.get("union_id"));
-            }
-        }
-
-        String uuid = authUser.getUuid() != null && !authUser.getUuid().isBlank() ? authUser.getUuid() : openId;
-        String genderDesc = authUser.getGender() != null ? authUser.getGender().name() : null;
-        boolean snapshotUser = resolveSnapshotUser(authUser, rawMap);
-
-        return SocialUser.builder()
-                .openId(openId)
-                .unionId(unionId)
-                .source(authUser.getSource())
-                .uuid(uuid)
-                .username(authUser.getUsername())
-                .nickname(authUser.getNickname())
-                .avatar(authUser.getAvatar())
-                .blog(authUser.getBlog())
-                .company(authUser.getCompany())
-                .location(authUser.getLocation())
-                .email(authUser.getEmail())
-                .remark(authUser.getRemark())
-                .gender(genderDesc)
-                .snapshotUser(snapshotUser)
-                .rawToken(token)
-                .rawUserInfo(rawMap)
-                .build();
-    }
-
-    private static boolean resolveSnapshotUser(AuthUser authUser, Map<String, Object> rawMap) {
-        if (authUser.isSnapshotUser()) {
-            return true;
-        }
-        if (rawMap != null && !rawMap.isEmpty()) {
-            Object rawSnapshot = rawMap.get("is_snapshotuser");
-            if (rawSnapshot != null && ("1".equals(String.valueOf(rawSnapshot)) || Boolean.TRUE.equals(rawSnapshot))) {
-                return true;
-            }
-            if (Boolean.TRUE.equals(rawMap.get("visitor"))) {
-                return true;
-            }
-        }
-        return false;
+        return baseId;
     }
 
     /**
-     * 从 Dromara Anduin 原生 AuthUser 转换为标准化 SocialUser 领域模型（支持指定缺省平台来源保底）
+     * 获取不可变的平台原始用户属性字典
      *
-     * @param authUser       Anduin 授权用户对象
-     * @param fallbackSource 缺省平台来源标识
-     * @return 标准化 SocialUser
+     * @return 原始用户属性字典
      */
-    public static SocialUser fromAuthUser(AuthUser authUser, String fallbackSource) {
-        SocialUser user = fromAuthUser(authUser);
-        if (user != null && (user.getSource() == null || user.getSource().isBlank()) && fallbackSource != null) {
-            user.setSource(fallbackSource);
-        }
-        return user;
-    }
-
-    /**
-     * 将 Jackson 3 JsonNode 递归转换为原生 Map 结构，保障纯净无跨版本类依赖
-     */
-    private static Map<String, Object> convertJsonNodeToMap(JsonNode node) {
-        if (node == null || !node.isObject()) {
+    public Map<String, Object> getRawAttributes() {
+        if (rawAttributes == null) {
             return Collections.emptyMap();
         }
-        Map<String, Object> map = new LinkedHashMap<>();
-        Iterator<Map.Entry<String, JsonNode>> fields = node.properties().iterator();
-        while (fields.hasNext()) {
-            Map.Entry<String, JsonNode> entry = fields.next();
-            map.put(entry.getKey(), convertNodeValue(entry.getValue()));
-        }
-        return Collections.unmodifiableMap(map);
-    }
-
-    private static Object convertNodeValue(JsonNode valueNode) {
-        if (valueNode == null || valueNode.isNull()) {
-            return null;
-        }
-        if (valueNode.isTextual()) {
-            return valueNode.asText();
-        }
-        if (valueNode.isBoolean()) {
-            return valueNode.asBoolean();
-        }
-        if (valueNode.isInt()) {
-            return valueNode.asInt();
-        }
-        if (valueNode.isLong()) {
-            return valueNode.asLong();
-        }
-        if (valueNode.isDouble()) {
-            return valueNode.asDouble();
-        }
-        if (valueNode.isObject()) {
-            return convertJsonNodeToMap(valueNode);
-        }
-        return valueNode.toString();
+        return Collections.unmodifiableMap(rawAttributes);
     }
 }

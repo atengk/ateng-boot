@@ -193,7 +193,9 @@ class PayloadLoggingMockMvcTest {
 
         // Controller 显式业务失败但 HTTP 200 时根据 HTTP 状态码为 INFO
         assertThat(appender.list).hasSize(1);
-        assertThat(appender.list.get(0).getLevel()).isEqualTo(Level.INFO);
+        ILoggingEvent event = appender.list.get(0);
+        assertThat(event.getLevel()).isEqualTo(Level.INFO);
+        assertThat(event.getFormattedMessage()).contains("\"msg\":\"参数校验不通过\"");
     }
 
     @Test

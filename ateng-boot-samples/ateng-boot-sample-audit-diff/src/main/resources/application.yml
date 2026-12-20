@@ -1,0 +1,39 @@
+server:
+  port: 8080
+
+spring:
+  application:
+    name: ateng-boot-sample-audit-diff
+  config:
+    import: "optional:classpath:application-local.yml"
+
+ateng:
+  boot:
+    audit-diff:
+      enabled: true
+      default-scan-mode: ALL_FIELDS
+      exclude-default-noise-fields: true
+      extra-ignored-fields: []
+      treat-blank-as-null: false
+      auto-nested: false
+      max-depth: 5
+      max-value-length: 2048
+      max-diff-items: 200
+      max-summary-length: 500
+      date-time-pattern: "yyyy-MM-dd HH:mm:ss"
+      date-pattern: "yyyy-MM-dd"
+      time-pattern: "HH:mm:ss"
+      time-zone: "Asia/Shanghai"
+      record-when-unchanged: false
+      security:
+        detect-sensitive-field-names: true
+        detect-mybatis-field-encrypt: true
+        extra-sensitive-keywords:
+          - "webhookKey"
+        excluded-sensitive-fields:
+          - "passwordRetryCount"
+      dispatch:
+        async: true
+        after-commit: true
+        publish-event: true
+        executor-bean-name: ""

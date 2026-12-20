@@ -1,17 +1,26 @@
 package io.github.atengk.boot.sample.openapi;
 
+import cn.dev33.satoken.SaManager;
+import cn.dev33.satoken.config.SaTokenConfig;
 import cn.dev33.satoken.stp.StpInterface;
+import cn.dev33.satoken.stp.StpLogic;
 import cn.dev33.satoken.stp.StpUtil;
 import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
+import org.springdoc.webmvc.api.MultipleOpenApiWebMvcResource;
+import org.springdoc.webmvc.api.OpenApiWebMvcResource;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.context.TestConfiguration;
+import org.springframework.context.ApplicationContext;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Import;
+import org.springframework.core.env.Environment;
+import org.springframework.http.MediaType;
 import org.springframework.test.context.TestPropertySource;
 import org.springframework.test.web.servlet.MockMvc;
 
@@ -21,8 +30,11 @@ import java.util.Base64;
 import java.util.Collections;
 import java.util.List;
 
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.hamcrest.Matchers.hasSize;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.header;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 /**
@@ -35,17 +47,31 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 class OpenApiGuardIntegrationTest {
 
     @Nested
-    @SpringBootTest
-    @AutoConfigureMockMvc
-    @TestPropertySource(properties = {
+    @SpringBootTest(properties = {
             "ateng.boot.openapi.enabled=false",
             "ateng.boot.web.shutdown.drain-timeout=0s"
     })
-    @DisplayName("场景 1：生产环境物理切断 (enabled=false)")
+    @AutoConfigureMockMvc
+    @DisplayName("场景 1：生产环境物理切断 (enabled=false) 与双关联动")
     class DisabledCutoffTest {
 
         @Autowired
         private MockMvc mockMvc;
+
+        @Autowired
+        private Environment environment;
+
+        @Autowired
+        private ApplicationContext applicationContext;
+
+        @Test
+        @DisplayName("测试禁用时双关原生 springdoc 且不装配端点资源")
+        void testSpringDocDualDisabledAndUnregistered() {
+            assertThat(environment.getProperty("springdoc.api-docs.enabled", Boolean.class)).isFalse();
+            assertThat(environment.getProperty("springdoc.swagger-ui.enabled", Boolean.class)).isFalse();
+            assertThat(applicationContext.getBeanProvider(OpenApiWebMvcResource.class).getIfAvailable()).isNull();
+            assertThat(applicationContext.getBeanProvider(MultipleOpenApiWebMvcResource.class).getIfAvailable()).isNull();
+        }
 
         @Test
         @DisplayName("测试禁用时 /swagger-ui/index.html 响应 404 物理切断")
@@ -403,6 +429,247 @@ class OpenApiGuardIntegrationTest {
                     }
                 };
             }
+        }
+    }
+
+    @Nested
+    @SpringBootTest(properties = {
+            "ateng.boot.openapi.enabled=false",
+            "springdoc.api-docs.enabled=true",
+            "springdoc.swagger-ui.enabled=true",
+            "ateng.boot.web.shutdown.drain-timeout=0s"
+    })
+    @AutoConfigureMockMvc
+    @DisplayName("场景 1B：总开关关闭时强力双关防呆覆写显式 springdoc.*=true")
+    class DualDisableOverridesExplicitSpringDocTest {
+
+        @Autowired
+        private MockMvc mockMvc;
+
+        @Autowired
+        private Environment environment;
+
+        @Autowired
+        private ApplicationContext applicationContext;
+
+        @Test
+        @DisplayName("即使配置显式开启 springdoc.*，enabled=false 仍强制双关并使端点返回 404")
+        void testForceDualDisableWhenSpringDocExplicitlyEnabled() throws Exception {
+            assertThat(environment.getProperty("springdoc.api-docs.enabled", Boolean.class)).isFalse();
+            assertThat(environment.getProperty("springdoc.swagger-ui.enabled", Boolean.class)).isFalse();
+            assertThat(applicationContext.getBeanProvider(OpenApiWebMvcResource.class).getIfAvailable()).isNull();
+            assertThat(applicationContext.getBeanProvider(MultipleOpenApiWebMvcResource.class).getIfAvailable()).isNull();
+
+            mockMvc.perform(get("/v3/api-docs")).andExpect(status().isNotFound());
+            mockMvc.perform(get("/swagger-ui/index.html")).andExpect(status().isNotFound());
+        }
+    }
+
+    @Nested
+    @SpringBootTest
+    @AutoConfigureMockMvc
+    @Import(CustomLoginTypeAndTokenNameGuardTest.AdminStpConfig.class)
+    @TestPropertySource(properties = {
+            "ateng.boot.openapi.satoken.login-type=admin",
+            "ateng.boot.openapi.satoken.token-name=X-Admin-Token",
+            "ateng.boot.openapi.guard.mode=SATOKEN",
+            "ateng.boot.openapi.guard.satoken.roles=doc-admin",
+            "ateng.boot.web.shutdown.drain-timeout=0s"
+    })
+    @DisplayName("场景 7：自定义 loginType 与 tokenName 安全方案及单一真源守卫")
+    class CustomLoginTypeAndTokenNameGuardTest {
+
+        @Autowired
+        private MockMvc mockMvc;
+
+        private StpLogic adminStpLogic;
+
+        private final List<String> defaultTokens = new ArrayList<>();
+        private final List<String> adminTokens = new ArrayList<>();
+
+        @BeforeEach
+        void setUpAdminLogic() {
+            adminStpLogic = new StpLogic("admin");
+            adminStpLogic.setConfig(new SaTokenConfig().setTokenName("X-Admin-Token"));
+            SaManager.putStpLogic(adminStpLogic);
+        }
+
+        @AfterEach
+        void cleanUp() {
+            try {
+                for (String token : defaultTokens) {
+                    logoutSafely(() -> StpUtil.logoutByTokenValue(token));
+                }
+                if (adminStpLogic != null) {
+                    for (String token : adminTokens) {
+                        logoutSafely(() -> adminStpLogic.logoutByTokenValue(token));
+                    }
+                }
+            } finally {
+                defaultTokens.clear();
+                adminTokens.clear();
+                if (SaManager.stpLogicMap != null) {
+                    SaManager.stpLogicMap.remove("admin");
+                }
+            }
+        }
+
+        @Test
+        @DisplayName("测试默认 StpUtil 401、admin 无角色 403、admin 持角色放行且 OpenAPI 锁头对齐 X-Admin-Token 无重复")
+        void testCustomAdminLoginTypeGuardAndSecurityScheme() throws Exception {
+            // 1. 默认体系 Token 无法通过 admin 体系守卫 -> 401
+            String defaultToken = StpUtil.createLoginSession("default-admin");
+            defaultTokens.add(defaultToken);
+            mockMvc.perform(get("/docs").header(StpUtil.getTokenName(), defaultToken))
+                    .andExpect(status().isUnauthorized());
+
+            // 2. admin 体系无角色账号携带 X-Admin-Token -> 403
+            String plainAdminToken = adminStpLogic.createLoginSession("plain-admin");
+            adminTokens.add(plainAdminToken);
+            mockMvc.perform(get("/docs").header("X-Admin-Token", plainAdminToken))
+                    .andExpect(status().isForbidden());
+
+            // 3. admin 体系持 doc-admin 角色账号携带 X-Admin-Token -> 302 放行与 200 获取 OpenAPI JSON
+            String docAdminToken = adminStpLogic.createLoginSession("doc-admin-user");
+            adminTokens.add(docAdminToken);
+            mockMvc.perform(get("/docs").header("X-Admin-Token", docAdminToken))
+                    .andExpect(status().isFound());
+
+            mockMvc.perform(get("/v3/api-docs").header("X-Admin-Token", docAdminToken).accept(MediaType.APPLICATION_JSON))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.components.securitySchemes['X-Admin-Token'].type").value("apiKey"))
+                    .andExpect(jsonPath("$.components.securitySchemes['X-Admin-Token'].name").value("X-Admin-Token"))
+                    .andExpect(jsonPath("$.components.securitySchemes.satoken").doesNotExist())
+                    .andExpect(jsonPath("$.security[?(@['X-Admin-Token'])]", hasSize(1)))
+                    .andExpect(jsonPath("$.security[?(@.satoken)]", hasSize(0)));
+        }
+
+        @TestConfiguration(proxyBeanMethods = false)
+        static class AdminStpConfig {
+
+            @Bean
+            public StpInterface stpInterface() {
+                return new StpInterface() {
+                    @Override
+                    public List<String> getPermissionList(Object loginId, String loginType) {
+                        return Collections.emptyList();
+                    }
+
+                    @Override
+                    public List<String> getRoleList(Object loginId, String loginType) {
+                        if ("admin".equals(loginType) && "doc-admin-user".equals(String.valueOf(loginId))) {
+                            return List.of("doc-admin");
+                        }
+                        return Collections.emptyList();
+                    }
+                };
+            }
+        }
+    }
+
+    @Nested
+    @SpringBootTest
+    @AutoConfigureMockMvc
+    @Import(SplitGuardLoginTypeTest.SplitStpConfig.class)
+    @TestPropertySource(properties = {
+            "ateng.boot.openapi.satoken.login-type=member",
+            "ateng.boot.openapi.satoken.token-name=X-Member-Token",
+            "ateng.boot.openapi.guard.mode=SATOKEN",
+            "ateng.boot.openapi.guard.satoken.login-type=admin",
+            "ateng.boot.openapi.guard.satoken.roles=doc-admin",
+            "ateng.boot.web.shutdown.drain-timeout=0s"
+    })
+    @DisplayName("场景 8：文档展示业务锁头体系 (member) 与文档守卫体系 (admin) 正交分离")
+    class SplitGuardLoginTypeTest {
+
+        @Autowired
+        private MockMvc mockMvc;
+
+        private StpLogic adminStpLogic;
+        private StpLogic memberStpLogic;
+
+        private final List<String> adminTokens = new ArrayList<>();
+        private final List<String> memberTokens = new ArrayList<>();
+
+        @BeforeEach
+        void setUpSplitLogics() {
+            adminStpLogic = new StpLogic("admin");
+            adminStpLogic.setConfig(new SaTokenConfig().setTokenName("X-Admin-Token"));
+            SaManager.putStpLogic(adminStpLogic);
+
+            memberStpLogic = new StpLogic("member");
+            memberStpLogic.setConfig(new SaTokenConfig().setTokenName("X-Member-Token"));
+            SaManager.putStpLogic(memberStpLogic);
+        }
+
+        @AfterEach
+        void cleanUp() {
+            try {
+                if (adminStpLogic != null) {
+                    for (String token : adminTokens) {
+                        logoutSafely(() -> adminStpLogic.logoutByTokenValue(token));
+                    }
+                }
+                if (memberStpLogic != null) {
+                    for (String token : memberTokens) {
+                        logoutSafely(() -> memberStpLogic.logoutByTokenValue(token));
+                    }
+                }
+            } finally {
+                adminTokens.clear();
+                memberTokens.clear();
+                if (SaManager.stpLogicMap != null) {
+                    SaManager.stpLogicMap.remove("admin");
+                    SaManager.stpLogicMap.remove("member");
+                }
+            }
+        }
+
+        @Test
+        @DisplayName("测试 member 凭据无法访问守卫为 admin 的文档，admin 放行后契约锁头仍保持 X-Member-Token")
+        void testSplitSecurityAndGuardLoginTypes() throws Exception {
+            String memberToken = memberStpLogic.createLoginSession("vip-member");
+            memberTokens.add(memberToken);
+            mockMvc.perform(get("/v3/api-docs").header("X-Member-Token", memberToken))
+                    .andExpect(status().isUnauthorized());
+
+            String adminToken = adminStpLogic.createLoginSession("doc-admin-user");
+            adminTokens.add(adminToken);
+            mockMvc.perform(get("/v3/api-docs").header("X-Admin-Token", adminToken).accept(MediaType.APPLICATION_JSON))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.components.securitySchemes['X-Member-Token'].type").value("apiKey"))
+                    .andExpect(jsonPath("$.components.securitySchemes['X-Admin-Token']").doesNotExist())
+                    .andExpect(jsonPath("$.security[?(@['X-Member-Token'])]", hasSize(1)));
+        }
+
+        @TestConfiguration(proxyBeanMethods = false)
+        static class SplitStpConfig {
+
+            @Bean
+            public StpInterface stpInterface() {
+                return new StpInterface() {
+                    @Override
+                    public List<String> getPermissionList(Object loginId, String loginType) {
+                        return Collections.emptyList();
+                    }
+
+                    @Override
+                    public List<String> getRoleList(Object loginId, String loginType) {
+                        if ("admin".equals(loginType) && "doc-admin-user".equals(String.valueOf(loginId))) {
+                            return List.of("doc-admin");
+                        }
+                        return Collections.emptyList();
+                    }
+                };
+            }
+        }
+    }
+
+    private static void logoutSafely(Runnable logoutAction) {
+        try {
+            logoutAction.run();
+        } catch (Exception ignored) {
+            // 测试收尾单条注销异常不阻断其余会话与全局 StpLogic 清理
         }
     }
 }

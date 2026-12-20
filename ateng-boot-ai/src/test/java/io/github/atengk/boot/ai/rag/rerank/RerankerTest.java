@@ -251,4 +251,98 @@ class RerankerTest {
         assertThat(r1.compareTo(r1)).isZero();
         assertThat(r1.compareTo(rNull)).isNegative();
     }
+
+    @Test
+    @DisplayName("OpenAiCompatibleReranker: AUTO 模式自动识别阿里百炼端点并切换原生 DashScope 协议")
+    @SuppressWarnings("unchecked")
+    void testDashScopeAutoDetectionAndProtocolPayload() throws Exception {
+        HttpClient mockHttpClient = mock(HttpClient.class);
+        HttpResponse<String> mockResponse = mock(HttpResponse.class);
+
+        String dashScopeResponse = """
+                {
+                  "output": {
+                    "results": [
+                      {"index": 1, "relevance_score": 0.961},
+                      {"index": 0, "relevance_score": 0.125}
+                    ]
+                  },
+                  "usage": {"total_tokens": 96},
+                  "request_id": "req-dashscope-001"
+                }
+                """;
+        when(mockResponse.statusCode()).thenReturn(200);
+        when(mockResponse.body()).thenReturn(dashScopeResponse);
+        org.mockito.ArgumentCaptor<HttpRequest> requestCaptor = org.mockito.ArgumentCaptor.forClass(HttpRequest.class);
+        when(mockHttpClient.send(requestCaptor.capture(), any(HttpResponse.BodyHandler.class)))
+                .thenReturn(mockResponse);
+
+        String endpoint = "https://dashscope.aliyuncs.com/api/v1/services/rerank/text-rerank/text-rerank";
+        OpenAiCompatibleReranker reranker = new OpenAiCompatibleReranker(
+                endpoint,
+                "dashscope-test-key",
+                "gte-rerank-v2",
+                Duration.ofSeconds(5),
+                null,
+                RerankProtocol.AUTO,
+                mockHttpClient
+        );
+
+        assertThat(reranker.getProtocol()).isEqualTo(RerankProtocol.DASHSCOPE);
+        assertThat(reranker.getBaseUrl()).isEqualTo(endpoint);
+
+        TextSegment seg0 = TextSegment.from("Redis 分布式锁");
+        TextSegment seg1 = TextSegment.from("Controller 统一显式返回 Result 契约");
+        List<RerankResult> results = reranker.rerank("Controller 规范", List.of(seg0, seg1), 2);
+
+        assertThat(results).hasSize(2);
+        assertThat(results.get(0).index()).isEqualTo(1);
+        assertThat(results.get(0).score()).isEqualTo(0.961);
+        assertThat(results.get(0).segment()).isEqualTo(seg1);
+
+        HttpRequest sentRequest = requestCaptor.getValue();
+        assertThat(sentRequest.uri().toString()).isEqualTo(endpoint);
+        assertThat(sentRequest.headers().firstValue("Authorization")).contains("Bearer dashscope-test-key");
+    }
+
+    @Test
+    @DisplayName("OpenAiCompatibleReranker: 显式指定 DASHSCOPE 协议支持自定义 Workspace 域名且保留完整路径")
+    @SuppressWarnings("unchecked")
+    void testExplicitDashScopeProtocolWithCustomEndpoint() throws Exception {
+        HttpClient mockHttpClient = mock(HttpClient.class);
+        HttpResponse<String> mockResponse = mock(HttpResponse.class);
+
+        when(mockResponse.statusCode()).thenReturn(200);
+        when(mockResponse.body()).thenReturn("""
+                {
+                  "output": {
+                    "results": [
+                      {"index": 0, "relevance_score": 0.89}
+                    ]
+                  }
+                }
+                """);
+        org.mockito.ArgumentCaptor<HttpRequest> requestCaptor = org.mockito.ArgumentCaptor.forClass(HttpRequest.class);
+        when(mockHttpClient.send(requestCaptor.capture(), any(HttpResponse.BodyHandler.class)))
+                .thenReturn(mockResponse);
+
+        String customEndpoint = "https://ws-123.cn-beijing.maas.aliyuncs.com/custom-rerank/";
+        OpenAiCompatibleReranker reranker = new OpenAiCompatibleReranker(
+                customEndpoint,
+                "ws-key",
+                "gte-rerank-v2",
+                Duration.ofSeconds(5),
+                0.5,
+                RerankProtocol.DASHSCOPE,
+                mockHttpClient
+        );
+
+        assertThat(reranker.getProtocol()).isEqualTo(RerankProtocol.DASHSCOPE);
+        assertThat(reranker.getBaseUrl()).isEqualTo("https://ws-123.cn-beijing.maas.aliyuncs.com/custom-rerank");
+
+        List<RerankResult> results = reranker.rerank("问题", List.of(TextSegment.from("有效文档")), 1);
+        assertThat(results).hasSize(1);
+        assertThat(requestCaptor.getValue().uri().toString())
+                .isEqualTo("https://ws-123.cn-beijing.maas.aliyuncs.com/custom-rerank");
+    }
 }

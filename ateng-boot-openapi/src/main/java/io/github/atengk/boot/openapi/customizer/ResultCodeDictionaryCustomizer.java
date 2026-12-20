@@ -6,7 +6,7 @@ import io.github.atengk.boot.openapi.properties.OpenApiProperties;
 import io.github.atengk.boot.openapi.spi.ResultCodeProvider;
 import io.swagger.v3.oas.models.OpenAPI;
 import io.swagger.v3.oas.models.info.Info;
-import org.springdoc.core.customizers.OpenApiCustomizer;
+import org.springdoc.core.customizers.GlobalOpenApiCustomizer;
 import org.springframework.core.OrderComparator;
 import org.springframework.util.StringUtils;
 
@@ -27,7 +27,7 @@ import java.util.Objects;
  * @author Ateng
  * @since 2026-10-22
  */
-public class ResultCodeDictionaryCustomizer implements OpenApiCustomizer {
+public class ResultCodeDictionaryCustomizer implements GlobalOpenApiCustomizer {
 
     public static final String DICTIONARY_TITLE = "### 通用业务响应状态码字典 (Common Result Codes)";
     public static final String DEFAULT_CUSTOM_TITLE = "### 业务响应状态码字典 (Business Result Codes)";

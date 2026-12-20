@@ -1,7 +1,9 @@
 package io.github.atengk.boot.realtime.auth;
 
 import cn.dev33.satoken.session.SaSession;
+import cn.dev33.satoken.stp.StpLogic;
 import cn.dev33.satoken.stp.StpUtil;
+import io.github.atengk.boot.realtime.properties.RealtimeProperties;
 import io.github.atengk.boot.satoken.constant.SaTokenConstant;
 import io.github.atengk.boot.satoken.model.LoginUser;
 import org.junit.jupiter.api.DisplayName;
@@ -103,5 +105,102 @@ class SaTokenRealtimeAuthProviderTest {
 
             assertThat(payload).isNull();
         }
+    }
+
+    @Test
+    @DisplayName("配置自定义 loginType 时精准隔离 StpLogic，不接受其他 loginType 的令牌")
+    void testCustomLoginTypeIsolation() {
+        RealtimeProperties properties = new RealtimeProperties();
+        properties.getAuth().setLoginType("admin");
+
+        StpLogic adminLogic = mock(StpLogic.class);
+        when(adminLogic.getLoginIdByToken("admin-token-001")).thenReturn("100_admin01");
+        when(adminLogic.getLoginDeviceByToken("admin-token-001")).thenReturn("WEB");
+        when(adminLogic.getTokenSessionByToken("admin-token-001", false)).thenReturn(null);
+        when(adminLogic.getLoginIdByToken("default-user-token")).thenReturn(null);
+
+        SaTokenRealtimeAuthProvider adminProvider = new SaTokenRealtimeAuthProvider(
+                properties,
+                type -> "admin".equals(type) ? adminLogic : null,
+                new DefaultRealtimeUserIdResolver()
+        );
+
+        RealtimeAuthPayload okPayload = adminProvider.authenticate("admin-token-001");
+        assertThat(okPayload).isNotNull();
+        assertThat(okPayload.getUserId()).isEqualTo("admin01");
+        assertThat(okPayload.getTenantId()).isEqualTo(100L);
+        assertThat(okPayload.getDeviceType()).isEqualTo("WEB");
+
+        assertThat(adminProvider.authenticate("default-user-token")).isNull();
+    }
+
+    @Test
+    @DisplayName("未注册自定义 loginType（解析器返回 null）时安全拒绝认证并返回 null")
+    void testUnregisteredLoginTypeReturnsNull() {
+        RealtimeProperties properties = new RealtimeProperties();
+        properties.getAuth().setLoginType("missing-domain");
+
+        SaTokenRealtimeAuthProvider authProvider = new SaTokenRealtimeAuthProvider(
+                properties,
+                type -> null,
+                new DefaultRealtimeUserIdResolver()
+        );
+
+        assertThat(authProvider.authenticate("any-token")).isNull();
+    }
+
+    @Test
+    @DisplayName("无租户含下划线用户名 (user_abc) 不误拆，自定义 RealtimeUserIdResolver 优先于 LoginUser")
+    void testUnderlinedUserAndCustomResolverPrecedence() {
+        // 1. 默认解析器对 user_abc 不误拆
+        try (MockedStatic<StpUtil> stpMock = mockStatic(StpUtil.class)) {
+            stpMock.when(() -> StpUtil.getLoginIdByToken("token-underlined")).thenReturn("user_abc");
+            stpMock.when(() -> StpUtil.getLoginDeviceByToken("token-underlined")).thenReturn("PC");
+            stpMock.when(() -> StpUtil.getTokenSessionByToken("token-underlined")).thenReturn(null);
+
+            RealtimeAuthPayload payload = provider.authenticate("token-underlined");
+            assertThat(payload).isNotNull();
+            assertThat(payload.getUserId()).isEqualTo("user_abc");
+            assertThat(payload.getTenantId()).isNull();
+        }
+
+        // 2. 自定义 RealtimeUserIdResolver 覆盖 LoginUser.userId 与 tenantId
+        RealtimeProperties properties = new RealtimeProperties();
+        properties.getAuth().setLoginType("vip");
+        StpLogic vipLogic = mock(StpLogic.class);
+        SaSession tokenSession = mock(SaSession.class);
+        LoginUser loginUser = LoginUser.builder()
+                .userId("raw-u-1")
+                .tenantId("999")
+                .userName("VipUser")
+                .build();
+        when(tokenSession.get(SaTokenConstant.LOGIN_USER_KEY)).thenReturn(loginUser);
+        when(vipLogic.getLoginIdByToken("vip-token")).thenReturn("acme_raw-u-1");
+        when(vipLogic.getLoginDeviceByToken("vip-token")).thenReturn("APP");
+        when(vipLogic.getTokenSessionByToken("vip-token", false)).thenReturn(tokenSession);
+
+        RealtimeUserIdResolver customResolver = new RealtimeUserIdResolver() {
+            @Override
+            public String resolveUserId(String loginType, Object loginId) {
+                return "vip-mapped:" + loginId;
+            }
+
+            @Override
+            public Long resolveTenantId(String loginType, Object loginId) {
+                return 777L;
+            }
+        };
+
+        SaTokenRealtimeAuthProvider customProvider = new SaTokenRealtimeAuthProvider(
+                properties,
+                type -> vipLogic,
+                customResolver
+        );
+
+        RealtimeAuthPayload customPayload = customProvider.authenticate("vip-token");
+        assertThat(customPayload).isNotNull();
+        assertThat(customPayload.getUserId()).isEqualTo("vip-mapped:acme_raw-u-1");
+        assertThat(customPayload.getTenantId()).isEqualTo(777L);
+        assertThat(customPayload.getExtraAttributes()).containsEntry("userName", "VipUser");
     }
 }

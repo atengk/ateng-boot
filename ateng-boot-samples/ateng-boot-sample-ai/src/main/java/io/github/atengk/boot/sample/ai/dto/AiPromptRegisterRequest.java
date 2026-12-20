@@ -49,4 +49,19 @@ public class AiPromptRegisterRequest {
      * 提示词用途描述
      */
     private String description;
+
+    /**
+     * 可选作用域或租户标识（留空表示全局基线）
+     */
+    private String scope;
+
+    public AiPromptRegisterRequest(
+            String code,
+            String version,
+            String label,
+            String content,
+            List<String> requiredVariables,
+            String description) {
+        this(code, version, label, content, requiredVariables, description, null);
+    }
 }

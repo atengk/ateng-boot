@@ -14,8 +14,8 @@
 | **Web 门面** | Web `ResponseEntity` 与流式下载断连防卫 | `ExcelWebUtil` | - | 一等公民全面提供对称 `toResponseEntity*` 系列：`toResponseEntity`（含回调/`cleanupHook`/裁剪/AES 加密）、`toResponseEntityDynamic`、`toResponseEntityTemplate`、`toResponseEntityFailedRows`、`toResponseEntityErrorFeedback`、`toResponseEntityFill`、`toResponseEntityStreaming`、`toResponseEntityStreamingByCursor`、`toResponseEntityWithWatermark`；另含 `prepareWebResponse`、`createDownloadHeaders`、`export`、`builder`；RFC 5987 / 6266 防乱码与 `ClientAbortException`/`Broken pipe` 静默抑制 | `ExcelWebUtilTest`<br>`EmployeeRosterController`<br>`OnboardingImportController`<br>`WorkbookReportController`<br>`PayrollSecurityController`<br>`OrderStreamingController` |
 | **核心读取** | 同步全量与流式分批读取 | `ExcelUtil` | `default-batch-size`<br>`max-sync-rows` | `read(in, clazz)`（超限自动 Fail-Fast 阻断防 OOM）；`readBatch(in, clazz, batchSize, consumer)`（每次达到批次回调并即刻清空内存引用）；均支持带 `password` 透明解密重载 | `ExcelUtilTest`<br>`SampleExcelIntegrationTest` |
 | **多表流式读取** | 异构多工作表校验读取构建器 | `ExcelReaderBuilder`<br>`ExcelMultiSheetResult`<br>`ExcelUtil.reader` | `default-batch-size`<br>`max-sync-rows`<br>`validation.header-strategy`<br>`validation.max-error-rows` | `ExcelUtil.reader(in, [password]).validate().headerStrategy(s).maxErrorRows(n).sheet(0, ClassA).sheet(1, ClassB, consumer).read()`：按 Sheet 绑定独立 VO 与每 Sheet 专属校验配置（`validate`/`failFast`/`headerStrategy`）；聚合模式同步保留 1-based 物理行号视图（`getSheetRowRecords` / `getIndexedRowRecords` / `getNamedRowRecords`）并全模式兼容回填 `ExcelRowAware`（流式分批消费严守 O(1) 内存不累积）；通过 `getSheetErrors`、`getAllErrors`、`hasErrors`、`isCircuitBroken` 聚合跨表误差；默认全局 `maxTotalRows` 上限 `200,000` 行 | `ExcelReaderBuilderTest`<br>`WorkbookReportController`<br>`SampleExcelIntegrationTest` |
-| **数据校验** | JSR-303 行级校验与物理行号追踪 | `ExcelUtil`<br>`BatchValidationListener`<br>`ExcelReadResult`<br>`ExcelRowData`<br>`ExcelRowAware`<br>`ExcelErrorRow` | `max-sync-rows`<br>`validation.max-error-rows` | `readWithValidation` / `readWithResult(in, clazz, [maxSyncRows], [password])` / `readWithResult(in, clazz, headerStrategy, maxErrorRows, [maxSyncRows], [password])`（均在 `BatchValidationListener` 阶段前置受 `maxSyncRows` 安全上限防卫；按次显式传入 `<= 0` 表示本次不限制，流式 `readBatchWithValidation` 不受限）：按 1-based 物理行号聚合错误并保留有效行视图 `ExcelReadResult#getRowRecords()`（兼容跳过空行与多级表头）及 `ExcelRowAware#setRowIndex` 回填；提供 `ExcelErrorRow.of(modelClass, rowIndex, fieldName\|PropertyFunc, ...)`（未知字段 Fail-Fast 防错回 A 列）与 `ofRow(rowIndex, message)` | `ExcelValidationTest`<br>`ExcelRowTrackingAndErrorFactoryTest`<br>`OnboardingImportController`<br>`SampleExcelIntegrationTest` |
-| **错题集隔离** | 差错数据隔离提取与无损标红回写 | `ExcelUtil`<br>`ExcelWebUtil`<br>`ExcelFeedbackUtil`<br>`FailSplitRowWriteHandler`<br>`TypeConvertUtil` | - | `exportFailedRows` / `toResponseEntityFailedRows`（仅提取失败数据生成独立纠错文件并高亮）；`exportErrorFeedback` / `toResponseEntityErrorFeedback`（通过 `ExcelFeedbackUtil.getOrCreateErrorHighlightStyle` 复用单元格字体边框并填充 ROSE 浅粉底色与浮动批注回写） | `ExcelFailSplitTest`<br>`OnboardingImportController`<br>`SampleExcelIntegrationTest` |
+| **数据校验** | JSR-303 行级校验、物理行号回调与流式取消 | `ExcelUtil`<br>`BatchValidationListener`<br>`ExcelReadResult`<br>`ExcelReadProgress`<br>`ExcelRowData`<br>`ExcelRowAware`<br>`ExcelErrorRow`<br>`ExcelCancelledException` | `default-batch-size`<br>`max-sync-rows`<br>`validation.max-error-rows` | `readWithValidation` / `readWithResult(in, clazz, [maxSyncRows], [password])`（均前置受 `maxSyncRows` 防卫）；`BatchValidationListener.builder(clazz)` 与 `readBatchRowsWithValidation`：支持无侵入 1-based `rowDataConsumer(Consumer<List<ExcelRowData<T>>>)`、`O(batchSize)` `streamingErrorConsumer`（未显式设 `maxErrorRows` 时默认不限错误行数，可选 `unlimitedErrorRows()`）、`ExcelReadProgress` 节流快照（`progressConsumer` / `progressInterval`）、`cancelledChecker` 与线程中断联动抛出 `ExcelCancelledException(409, IMPORT, processedRows)`，互斥消费者 `.build()` 时 Fail-Fast，熔断自动 `flushIfCircuitBroken()`；保留 `ExcelErrorRow.of` / `ofRow` | `ExcelValidationTest`<br>`ExcelRowTrackingAndErrorFactoryTest`<br>`BatchValidationStreamingEnhancedTest`<br>`OnboardingImportController`<br>`SampleExcelIntegrationTest` |
+| **错题集隔离** | 抗 OOM 流式差错导出与多表批注回写 | `ExcelUtil`<br>`ExcelWebUtil`<br>`ExcelFeedbackUtil`<br>`StreamingFailSplitWriter`<br>`FailSplitRowWriteHandler`<br>`TypeConvertUtil` | `streaming-export.max-rows-per-sheet`<br>`security.formula-protection` | `ExcelUtil.streamingFailedRows(out\|supplier, clazz)`（`StreamingFailSplitWriter`）：懒初始化（0 错误默认不建流/不写空文件，可选 `writeHeaderWhenEmpty`）、`writeErrors` / `writeFailedRows` / `writeFailedRow`、`maxPreviewErrors`（自动剥离 `rowData`）与 `maxWriteRows` 双上限、可选末尾 `原始行号` + `失败原因` 列（0-based 列索引零偏移）、默认关闭 SXSSF 批注防 OOM（可选 `enableCellComments` / `maxCommentRows`）、自动跨 Sheet 与 AES-256 加密；小文件保留 `exportFailedRows` 与 `exportErrorFeedback(in, out, [sheetIndex], errorRows)` | `ExcelFailSplitTest`<br>`StreamingFailSplitWriterTest`<br>`OnboardingImportController`<br>`SampleExcelIntegrationTest` |
 | **数据安全** | 导出动态脱敏 | `@ExcelSensitive`<br>`SensitiveCellWriteHandler` | - | `@ExcelSensitive(type, keepHead, keepTail, maskChar)`：写出时流式拦截掩码，源实体在 JVM 内存中 100% 保持原始明文不变量，彻底根除掩码脏写 | `ExcelSensitiveTest`<br>`EmployeeRosterController`<br>`SampleExcelIntegrationTest` |
 | **企业主题** | 模版主题与智能列宽 | `@ExcelTheme`<br>`ExcelThemeEnum`<br>`ExcelThemeWriteHandler`<br>`SmartAutoColumnWidthWriteHandler` | `style.enabled`<br>`style.theme`<br>`style.zebra-stripe`<br>`style.auto-column-width`<br>`style.min-column-width`<br>`style.max-column-width`<br>`style.padding-column-width`<br>`style.font-name` | 5 套企业级内置主题（`MINIMAL_CLEAN`, `BUSINESS_BLUE`, `CLASSIC_GREY`, `FRESH_GREEN`, `WARM_ORANGE`）；中英文双字节补偿列宽防数值变 `###` | `ExcelThemeWriteHandlerTest`<br>`EmployeeRosterController`<br>`SampleExcelIntegrationTest` |
 | **链式编排** | 多 Sheet 链式构建与整表加密 | `ExcelBuilder` | - | `ExcelUtil.builder(out, [password]).theme(theme).encrypt(password).sheet(name, clazz, list).sheetDynamic(...).finish()`：实现 `AutoCloseable`，单工作簿异构混排、独立样式隔离并原生支持 AES-256 加密流式闭环 | `ExcelAdvancedFeaturesTest`<br>`WorkbookReportController`<br>`SampleExcelIntegrationTest` |
@@ -29,7 +29,7 @@
 | **复杂报表** | 模板数据填充与响应封装 | `ExcelUtil.fill`<br>`ExcelWebUtil.fill` / `toResponseEntityFill` | - | `fill(out, templateIn, data, [fillConfig], [password])` 与 `toResponseEntityFill`：基于预设 `.xlsx` 模板，支持 `{name}` 占位符与 `{.list}` 循环填充及可选 AES-256 加密输出 | `ExcelTemplateTest`<br>`WorkbookReportController`<br>`SampleExcelIntegrationTest` |
 | **动态导出** | 无实体动态流式导出 | `ExcelUtil.exportDynamic`<br>`ExcelWebUtil.exportDynamic` / `toResponseEntityDynamic` | - | `exportDynamic(out, [sheetName], headList, [dataKeys], dataList, [password])` 与 `toResponseEntityDynamic`：支持动态表头与 `List<Map>` / `List<List<?>>` 二维数据直接流式写出与加密 | `ExcelAdvancedFeaturesTest`<br>`WorkbookReportController`<br>`SampleExcelIntegrationTest` |
 | **异步中心** | 大文件异步导出任务中心与存储防卫 | `AsyncExportTaskService`<br>`InMemoryAsyncExportTaskService`<br>`RedisAsyncExportTaskService`<br>`ExportFileStorage`<br>`LocalFileSystemStorage`<br>`ExportTask` / `ExportTaskStatus` | `async-export.enabled`<br>`async-export.temp-dir`<br>`async-export.download-url-prefix`<br>`async-export.retention-period`<br>`async-export.lease-timeout`<br>`async-export.core-pool-size`<br>`async-export.max-pool-size`<br>`async-export.queue-capacity`<br>`async-export.redis.*` | `submit(taskName, executor)` / `updateProgress(taskId, progress)` / `getTask(taskId)` / `cancel(taskId)` / `cleanExpiredTasks(retention)`：受管线程池与四维上下文透传、`RedisAsyncExportTaskService` ZSet `ZREM` 原子清理及 `DisposableBean` 优雅停机；`LocalFileSystemStorage` 内置 `ExcelSecurityUtil.resolveContainedPath` 防路径穿越 | `AsyncExportTaskServiceTest`<br>`RedisAsyncExportTaskServiceTest`<br>`LocalFileSystemStorageTest`<br>`ExcelAsyncExportController`<br>`SampleExcelIntegrationTest` |
-| **流式分页** | 海量数据游标分页、进度回调与跨表轮转 | `StreamingPageExportTemplate`<br>`SheetNameFormatter`<br>`ExcelUtil.streaming`<br>`ExcelWebUtil.exportStreaming*` / `toResponseEntityStreaming*` | `streaming-export.max-rows-per-sheet`<br>`streaming-export.default-page-size` | 支持 `baseSheetName`、`sheetNameFormatter`（默认 `SheetNameFormatter.DEFAULT`）、`maxRowsPerSheet`、`encrypt(password)`、`expectedTotalRows(total)`、`onProgress(taskService, taskId)` / `onProgressDetail`、`writeBatch`、`exportByPage`、`exportByCursor` | `StreamingPageExportTemplateTest`<br>`OrderStreamingController`<br>`ExcelAsyncExportController`<br>`SampleExcelIntegrationTest` |
+| **流式分页** | 海量数据游标分页、进度回调、取消探针与跨表轮转 | `StreamingPageExportTemplate`<br>`SheetNameFormatter`<br>`ExcelCancelledException`<br>`ExcelUtil.streaming`<br>`ExcelWebUtil.exportStreaming*` / `toResponseEntityStreaming*` | `streaming-export.max-rows-per-sheet`<br>`streaming-export.default-page-size` | 支持 `baseSheetName`、`sheetNameFormatter`（默认 `SheetNameFormatter.DEFAULT`）、`maxRowsPerSheet`、`encrypt(password)`、`expectedTotalRows(total)`、`onProgress(taskService, taskId)` / `onProgressDetail`、`cancelledChecker(BooleanSupplier)`（联动线程中断，批间命中即刻停写清理并抛出 `ExcelCancelledException(409, EXPORT, processedRows)`，跳过空表、加密与 `100%` 进度）、`isCancelled()`、`writeBatch`、`exportByPage`、`exportByCursor` | `StreamingPageExportTemplateTest`<br>`StreamingExportCancellationTest`<br>`OrderStreamingController`<br>`ExcelAsyncExportController`<br>`SampleExcelIntegrationTest` |
 | **契约校验** | 导入预读首行表头校验 | `ExcelUtil.validateHeader`<br>`ExcelHeaderValidator`<br>`HeaderValidationStrategy`<br>`ExcelHeaderValidationException` | `validation.header-strategy` | `ExcelUtil.validateHeader(in, clazz, strategy, [password])` / `ExcelHeaderValidator.validate(targetClass, actualHeadRows, strategy)`：解析前轻量预读首行比对 `@ExcelProperty` 契约，顺序、名称与缺失列不符立即 Fail-Fast 阻断 | `ExcelHeaderValidatorTest`<br>`OnboardingImportController`<br>`SampleExcelIntegrationTest` |
 | **错误熔断** | 行级校验错误阈值自动熔断 | `BatchValidationListener`<br>`ExcelValidationException` | `validation.max-error-rows` | `BatchValidationListener(clazz, validator, failFast, maxErrorRows)`：累计校验错误行达到阈值时主动中断解析，防止全量解析垃圾数据耗尽系统 CPU 与内存 | `ExcelCircuitBreakerTest`<br>`OnboardingImportController`<br>`SampleExcelIntegrationTest` |
 | **注入防护** | CSV / Excel 公式注入主动防御 | `ExcelSecurityUtil`<br>`FormulaProtectionCellWriteHandler`<br>`@ExcelFormulaAllowed` | `security.formula-protection` | 自动拦截 `=,+,-,@,\t,\r` 前缀文本并转义为安全单引号 `'`，彻底防御 DDE 远程执行命令高危漏洞；支持 `@ExcelFormulaAllowed` 字段级白名单豁免 | `ExcelFormulaProtectionTest`<br>`PayrollSecurityController`<br>`SampleExcelIntegrationTest` |
@@ -728,28 +728,118 @@ public Result<ExcelReadResult<OnboardingImportVO>> importWithResult(
 
 ---
 
-### 5.4 差错数据独立剥离导出 (`exportFailedRows` & `toResponseEntityFailedRows`)
+### 5.4 差错数据独立剥离与抗 OOM 流式差错导出 (`exportFailedRows` & `StreamingFailSplitWriter`)
+
+#### 本节专属 YAML 配置
+```yaml
+ateng:
+  boot:
+    excel:
+      streaming-export:
+        # 差错清单单工作表最大行数上限（达到上限自动跨 Sheet 轮转，默认 1,000,000）
+        max-rows-per-sheet: 1000000
+      security:
+        # 对写出文本及【失败原因】说明列启用 CSV/Excel 公式注入前导单引号转译（默认 true）
+        formula-protection: true
+```
 
 #### 实战业务代码范式（逆向提取自 `OnboardingImportController`）
 ```java
+import io.github.atengk.boot.excel.enums.HeaderValidationStrategy;
+import io.github.atengk.boot.excel.model.ExcelErrorRow;
 import io.github.atengk.boot.excel.model.ExcelReadResult;
+import io.github.atengk.boot.excel.model.ExcelRowData;
+import io.github.atengk.boot.excel.streaming.StreamingFailSplitWriter;
 import io.github.atengk.boot.excel.util.ExcelUtil;
 import io.github.atengk.boot.excel.util.ExcelWebUtil;
 import io.github.atengk.boot.sample.excel.vo.OnboardingImportVO;
+import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.servlet.mvc.method.annotation.StreamingResponseBody;
 
+import java.io.UncheckedIOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+
+// 1. 中小文件一次性剥离导出失败行
 @PostMapping("/export-failed-rows-entity")
 public ResponseEntity<StreamingResponseBody> exportFailedRowsEntity(
         @RequestParam("file") MultipartFile file) throws Exception {
     try (InputStream in = file.getInputStream()) {
         ExcelReadResult<OnboardingImportVO> result = ExcelUtil.readWithResult(in, OnboardingImportVO.class);
-        // 仅将校验失败的数据提取生成独立纠错 Excel，并在最后一列追加校验失败原因（亦支持 HttpServletResponse 同步 overload）
+        // 仅将校验失败的数据提取生成独立纠错 Excel，并在最后一列追加校验失败原因（亦支持 HttpServletResponse 同步重载）
         return ExcelWebUtil.toResponseEntityFailedRows(
                 "入职导入失败明细.xlsx", OnboardingImportVO.class, result.getFailedData(), result.getErrors());
     }
 }
+
+// 2. 万级以上大数据集：磁盘临时转储 + 抗 OOM 流式差错隔离导出（含【原始行号】+【失败原因】+ ROSE 标红）
+@PostMapping(value = "/export-streaming-failed-rows", consumes = MediaType.MULTIPART_FORM_DATA_VALUE)
+public ResponseEntity<StreamingResponseBody> exportStreamingFailedRows(
+        @RequestParam("file") MultipartFile file,
+        @RequestParam(value = "batchSize", defaultValue = "100") int batchSize,
+        @RequestParam(value = "maxWriteRows", defaultValue = "10000") long maxWriteRows,
+        @RequestParam(value = "fileName", defaultValue = "员工入职流式差错清单.xlsx") String fileName) throws IOException {
+    Path tempUpload = ExcelUtil.createTempFile("ateng-excel-upload-", ".xlsx");
+    try {
+        file.transferTo(tempUpload);
+        return ExcelWebUtil.toResponseEntity(fileName, out -> {
+            Set<String> seenPhones = new HashSet<>();
+            try (InputStream in = Files.newInputStream(tempUpload);
+                 StreamingFailSplitWriter<OnboardingImportVO> failWriter = ExcelUtil.streamingFailedRows(out, OnboardingImportVO.class)
+                         .includeRowIndexColumn(true)   // 末尾排布为 [实体列..., 原始行号, 失败原因]，0-based 列索引零偏移
+                         .writeHeaderWhenEmpty(true)    // 下载流场景下 0 错也输出合法带表头空工作簿（文件落盘默认 false 不建空文件）
+                         .maxWriteRows(maxWriteRows)) {
+                ExcelUtil.readBatchRowsWithValidation(
+                        in,
+                        OnboardingImportVO.class,
+                        batchSize,
+                        HeaderValidationStrategy.LOOSE,
+                        0,
+                        null,
+                        validBatch -> {
+                            List<ExcelErrorRow> bizDuplicates = new ArrayList<>();
+                            for (ExcelRowData<OnboardingImportVO> rec : validBatch) {
+                                OnboardingImportVO vo = rec.data();
+                                if (vo.getPhone() != null && !seenPhones.add(vo.getPhone())) {
+                                    bizDuplicates.add(ExcelErrorRow.of(
+                                            OnboardingImportVO.class,
+                                            rec.rowIndex(),
+                                            OnboardingImportVO::getPhone,
+                                            vo.getPhone(),
+                                            "手机号与前序有效行重复",
+                                            vo
+                                    ));
+                                }
+                            }
+                            if (!bizDuplicates.isEmpty()) {
+                                failWriter.writeErrors(bizDuplicates);
+                            }
+                        },
+                        failWriter::writeErrors
+                );
+            }
+        }, () -> {
+            try {
+                Files.deleteIfExists(tempUpload);
+            } catch (IOException e) {
+                throw new UncheckedIOException("清理流式上传临时文件失败: " + tempUpload.getFileName(), e);
+            }
+        });
+    } catch (Throwable t) {
+        try {
+            Files.deleteIfExists(tempUpload);
+        } catch (IOException cleanupEx) {
+            t.addSuppressed(cleanupEx);
+        }
+        throw t;
+    }
+}
 ```
+
+#### 核心机制与边界防御
+- **抗 OOM 流式批感知与默认禁批注**：Apache POI 在 SXSSF 流式写模式下会将单元格悬浮批注（`Comment`）全量驻留堆内存（`XSSFCommentsTable`）。`StreamingFailSplitWriter` 默认仅保留 `O(1)` 工作簿级样式缓存的浅粉红标红与末尾【失败原因】列并关闭悬浮批注（如需批注可通过 `.enableCellComments(true)` 或 `.maxCommentRows(n)` 限行开启），配合 `FailSplitRowWriteHandler#prepareBatch`/`clearBatch` 批后即刻释放元数据，严守 `O(batchSize)` 恒定堆内存。
+- **懒初始化与双正交上限**：通过 `ExcelUtil.streamingFailedRows(Supplier<OutputStream>, Class<T>)` 延迟打开目标流，全程 0 错误默认不创建流与空文件（通过 `hasWrittenRows()` 判定）；`.maxPreviewErrors(n)` 留存的轻量预览（`getPreviewErrors()`）自动将 `rowData` 置为 `null` 防大对象驻留；`.maxWriteRows(limit)` 超限静默截断写盘并置位 `isTruncated()`（`getTotalFailedRowCount()` 仍精确累计总失败行数）。
 
 ---
 
@@ -799,24 +889,44 @@ public ResponseEntity<StreamingResponseBody> importTwoPhaseFeedback(
     return ExcelWebUtil.toResponseEntityErrorFeedback(fileName, new ByteArrayInputStream(bytes), mergedErrors);
 }
 ```
-> 提示：若导入 DTO/VO 需要直接在模型内部持有物理行号，可实现 `ExcelRowAware`（推荐配套 `@ExcelIgnore`），`BatchValidationListener` 将为所有解析行自动回填 1-based `rowIndex`；若需构造整行级错误（不绑定特定属性列），请使用 `ExcelErrorRow.ofRow(rowIndex, message)`，未知字段传入 `ExcelErrorRow.of(...)` 将立即抛出 `IllegalArgumentException` 防止错标至 A 列。
+> 提示：若导入 DTO/VO 需要直接在模型内部持有物理行号，可实现 `ExcelRowAware`（推荐配套 `@ExcelIgnore`），`BatchValidationListener` 将为所有解析行自动回填 1-based `rowIndex`；若需构造整行级错误（不绑定特定属性列），请使用 `ExcelErrorRow.ofRow(rowIndex, message)`，未知字段传入 `ExcelErrorRow.of(...)` 将立即抛出 `IllegalArgumentException` 防止错标至 A 列。针对多工作表原样回写，可调用 `ExcelUtil.exportErrorFeedback(in, out, sheetIndex, errorRows)` / `ExcelFeedbackUtil.renderErrorFeedback(in, out, sheetIndex, errorRows)` 指定目标 Sheet 索引；该方式基于 POI 全量 DOM 保留原表排版，万级以上大数据集请改用 `StreamingFailSplitWriter`。
 
 ---
 
-### 5.6 大数据量分批流式校验与消费 (`readBatchWithValidation`)
+### 5.6 大数据量分批流式校验、物理行号回调与取消探针 (`readBatchWithValidation` / `readBatchRowsWithValidation`)
 
-#### 实战业务代码范式
+#### 本节专属 YAML 配置
+```yaml
+ateng:
+  boot:
+    excel:
+      # 流式读取默认批次大小（默认 1000）
+      default-batch-size: 1000
+      validation:
+        # 导入表头契约校验策略（STRICT / LOOSE / DISABLED，默认 LOOSE）
+        header-strategy: LOOSE
+        # 传统聚合/普通流式默认错误行数熔断阈值（默认 500；streamingErrorConsumer 默认不限错误行数）
+        max-error-rows: 500
+```
+
+#### 实战业务代码范式（逆向提取自 `OnboardingImportController`）
 ```java
 import io.github.atengk.boot.core.model.Result;
+import io.github.atengk.boot.excel.enums.HeaderValidationStrategy;
+import io.github.atengk.boot.excel.exception.ExcelCancelledException;
+import io.github.atengk.boot.excel.listener.BatchValidationListener;
 import io.github.atengk.boot.excel.model.ExcelErrorRow;
+import io.github.atengk.boot.excel.model.ExcelReadProgress;
+import io.github.atengk.boot.excel.model.ExcelRowData;
+import io.github.atengk.boot.excel.streaming.StreamingFailSplitWriter;
 import io.github.atengk.boot.excel.util.ExcelUtil;
 import io.github.atengk.boot.sample.excel.vo.OnboardingImportVO;
 
+// 1. 基础分批流式校验消费（纯实体回调）
 @PostMapping("/import-batch")
 public Result<Map<String, Object>> importBatch(
         @RequestParam("file") MultipartFile file,
         @RequestParam(defaultValue = "100") int batchSize) throws Exception {
-    
     AtomicInteger totalSuccess = new AtomicInteger(0);
     List<ExcelErrorRow> errorRows = new CopyOnWriteArrayList<>();
 
@@ -826,7 +936,6 @@ public Result<Map<String, Object>> importBatch(
                 OnboardingImportVO.class,
                 batchSize,
                 batchList -> {
-                    // 分批校验通过的合法数据即刻消费入库并清空内存引用
                     employeeService.saveBatch(batchList);
                     totalSuccess.addAndGet(batchList.size());
                 },
@@ -836,7 +945,97 @@ public Result<Map<String, Object>> importBatch(
 
     return Result.success(Map.of("totalSuccess", totalSuccess.get(), "totalErrors", errorRows.size()));
 }
+
+// 2. 高阶流式全闭环：无侵入 1-based 物理行号回调 + O(batchSize) 流式错题写出 + 节流进度 + 取消探针
+@PostMapping(value = "/import-streaming-rows", consumes = MediaType.MULTIPART_FORM_DATA_VALUE)
+public Result<Map<String, Object>> importStreamingRows(
+        @RequestParam("file") MultipartFile file,
+        @RequestParam(value = "batchSize", defaultValue = "50") int batchSize,
+        @RequestParam(value = "maxPreviewErrors", defaultValue = "20") int maxPreviewErrors,
+        @RequestParam(value = "maxWriteRows", defaultValue = "1000") long maxWriteRows,
+        @RequestParam(value = "progressInterval", defaultValue = "0") int progressInterval,
+        @RequestParam(value = "cancelAtRow", defaultValue = "0") int cancelAtRow) throws IOException {
+    List<Map<String, Object>> validRowSummaries = new ArrayList<>();
+    List<ExcelReadProgress> progressSnapshots = new ArrayList<>();
+    Set<String> seenPhones = new HashSet<>();
+    AtomicBoolean cancelSignal = new AtomicBoolean(false);
+    ByteArrayOutputStream failOut = new ByteArrayOutputStream();
+
+    try (InputStream in = file.getInputStream()) {
+        StreamingFailSplitWriter<OnboardingImportVO> failWriter = ExcelUtil.streamingFailedRows(failOut, OnboardingImportVO.class)
+                .includeRowIndexColumn(true)
+                .maxPreviewErrors(maxPreviewErrors)
+                .maxWriteRows(maxWriteRows);
+        try (failWriter) {
+            var listenerBuilder = BatchValidationListener.builder(OnboardingImportVO.class)
+                    .batchSize(batchSize)
+                    .headerStrategy(HeaderValidationStrategy.LOOSE)
+                    .rowDataConsumer(batch -> {
+                        for (ExcelRowData<OnboardingImportVO> record : batch) {
+                            OnboardingImportVO vo = record.data();
+                            if (vo.getPhone() != null && !seenPhones.add(vo.getPhone())) {
+                                failWriter.writeErrors(List.of(ExcelErrorRow.of(
+                                        OnboardingImportVO.class,
+                                        record.rowIndex(),
+                                        OnboardingImportVO::getPhone,
+                                        vo.getPhone(),
+                                        "手机号在导入批次中重复",
+                                        vo
+                                )));
+                            } else {
+                                validRowSummaries.add(Map.of(
+                                        "rowIndex", record.rowIndex(),
+                                        "name", vo.getName() != null ? vo.getName() : "",
+                                        "phone", vo.getPhone() != null ? vo.getPhone() : ""
+                                ));
+                            }
+                            if (cancelAtRow > 0 && record.rowIndex() >= cancelAtRow) {
+                                cancelSignal.set(true);
+                            }
+                        }
+                    })
+                    .streamingErrorConsumer(failWriter::writeErrors)
+                    .progressConsumer(progressSnapshots::add)
+                    .cancelledChecker(cancelSignal::get);
+
+            if (progressInterval > 0) {
+                listenerBuilder.progressInterval(progressInterval);
+            }
+
+            try {
+                ExcelUtil.read(in, OnboardingImportVO.class, listenerBuilder.build());
+            } catch (ExcelCancelledException ex) {
+                Map<String, Object> cancelledResult = new LinkedHashMap<>();
+                cancelledResult.put("cancelled", true);
+                cancelledResult.put("code", ex.getCode());
+                cancelledResult.put("operation", ex.getOperation().name());
+                cancelledResult.put("processedRows", ex.getProcessedRows());
+                cancelledResult.put("validRows", validRowSummaries);
+                cancelledResult.put("progressSnapshots", progressSnapshots);
+                return Result.success(cancelledResult);
+            }
+
+            failWriter.finish();
+        }
+
+        Map<String, Object> result = new LinkedHashMap<>();
+        result.put("cancelled", false);
+        result.put("validRows", validRowSummaries);
+        result.put("failedRows", failWriter.getTotalFailedRowCount());
+        result.put("writtenFailRows", failWriter.getWrittenRowCount());
+        result.put("truncated", failWriter.isTruncated());
+        result.put("hasFailFile", failWriter.hasWrittenRows());
+        result.put("failFileBytes", failOut.size());
+        result.put("previewErrors", failWriter.getPreviewErrors());
+        result.put("progressSnapshots", progressSnapshots);
+        return Result.success(result);
+    }
+}
 ```
+
+#### 核心机制与边界防御
+- **互斥校验与默认解除 500 行熔断**：`BatchValidationListener.builder(clazz)` 对 `dataConsumer` vs `rowDataConsumer` 及 `errorConsumer` vs `streamingErrorConsumer` 实施构建期互斥 Fail-Fast；当接入 `streamingErrorConsumer` 且未显式调用 `maxErrorRows(n)` 时默认不限错误行数（亦支持 `unlimitedErrorRows()` 显式开启），避免万级差错导出在 500 行时意外停滞；触发 `maxErrorRows` 熔断时自动执行 `flushIfCircuitBroken()` 确保末批数据与错误不丢失。
+- **节流进度与即时取消**：`ExcelReadProgress` 默认按 `batchSize`（可配 `progressInterval`）在合法与失败两条路径均匀节流回调并在正常完结时兜底上报最终计数；`cancelledChecker` 与 `Thread.currentThread().isInterrupted()` 联动在 `hasNext()` / `invoke()` 命中后立即终止读取、丢弃未满批缓冲、跳过终态错误与完结进度回调，并抛出统一领域异常 `ExcelCancelledException(409, IMPORT, processedRows)`。
 
 ---
 
@@ -1144,7 +1343,7 @@ public ResponseEntity<StreamingResponseBody> exportStreamingByCursorEntity() {
     );
 }
 
-// 2. 显式模板流式写控制（支持自定义表名格式、AES-256 加密与进度回调）
+// 2. 显式模板流式写控制（支持自定义表名格式、AES-256 加密、进度回调与取消探针）
 try (StreamingPageExportTemplate<OrderBillVO> template = ExcelWebUtil.streaming(response, "订单流水_模板控制导出.xlsx", OrderBillVO.class)) {
     template.baseSheetName("交易账单")
             .sheetNameFormatter(SheetNameFormatter.DEFAULT)
@@ -1157,7 +1356,23 @@ try (StreamingPageExportTemplate<OrderBillVO> template = ExcelWebUtil.streaming(
     }
 }
 
-// 3. 大文件常量内存分批流式解析（readBatch）
+// 3. 批间取消探针中断导出（逆向提取自 OrderStreamingController#exportCancelDemo）
+AtomicBoolean cancelRequested = new AtomicBoolean(false);
+try (StreamingPageExportTemplate<OrderBillVO> template = ExcelUtil.streaming(out, OrderBillVO.class)) {
+    template.baseSheetName("订单流水")
+            .cancelledChecker(cancelRequested::get);
+    template.exportByPage(pageNum -> {
+        if (pageNum > 1) {
+            cancelRequested.set(true); // 写完第 1 页后置位取消，第 2 页写入前立即终止
+        }
+        return fetchOrdersByPage(pageNum, 100, 300);
+    });
+} catch (ExcelCancelledException ex) {
+    // 统一返回 409 CONFLICT 状态码并携带取消前已导出的 processedRows
+    log.info("流式导出任务已取消: code={}, processedRows={}", ex.getCode(), ex.getProcessedRows());
+}
+
+// 4. 大文件常量内存分批流式解析（readBatch）
 try (InputStream in = file.getInputStream()) {
     ExcelUtil.readBatch(in, OrderBillVO.class, 1000, batchList -> {
         // 常量内存消费：每 1000 条消费一次并即刻释放对象引用，有效防御 OOM
@@ -1168,6 +1383,7 @@ try (InputStream in = file.getInputStream()) {
 
 #### 核心机制与生产边界
 - **平滑换表**：`StreamingPageExportTemplate` 内部维护行计数器，当累加行数达到 `maxRowsPerSheet` 时，借助 `SheetNameFormatter`（默认生成 `交易账单`、`交易账单_2`、`交易账单_3`）自动创建新 Sheet 并重新渲染表头，避免超出 Excel 单表 `1,048,576` 行硬性限制。
+- **取消探针与确定性停写**：`cancelledChecker` 与 `Thread.currentThread().isInterrupted()` 在每轮拉取前后及 `writeBatch` 切片循环内即时检测；命中取消后立即抛出 `ExcelCancelledException(409, EXPORT, processedRows)`，并在 `finish()` 中自动跳过空表初始化、AES-256 加密封包与 `100%` 进度上报，确保受管临时文件零泄漏。`onProgress(AsyncExportTaskService, String)` 保持纯写入上报语义，不隐式轮询 Redis。
 - **内存零膨胀**：`readBatch` 每次仅保留 `batchSize` 批次大小的数据，并在回调结束后清空缓冲区，GC 能够即时回收已消费对象。
 
 ---
@@ -1471,5 +1687,6 @@ ateng:
 1. **逐行事件流解析与常数级堆内存**：底层基于 Apache Fesod 事件监听调度，读取时逐行触发消费并清空内部引用，不滞留全表 DOM 树；
 2. **单工作表物理行数极限**：Microsoft Excel 单 Sheet 物理容量上限为 1,048,576 行，`StreamingPageExportTemplate` 逼近 `maxRowsPerSheet` 时自动触发跨 Sheet 轮转；
 3. **CSV/Excel 公式注入 (DDE) 沙箱防御**：写出文本单元格时主动拦截特殊前缀（`=`, `+`, `-`, `@`, `\t`, `\r`）并转义为安全单引号 `'`；
-4. **确定性物理资源清理与安全闭环**：所有导出、加解密中转与临时文件严格在 `finally` 块中立即触发物理删除并注册销毁钩子，确保零资源泄漏与磁盘膨胀；
-5. **客户端网络中断 (Client Abort) 优雅抑制**：Web 流式传输中优雅捕获客户端提前断开连接异常并降级为调试日志，保障监控无假报警与资源安全闭环。
+4. **确定性物理资源清理与安全闭环**：所有导出、加解密中转与临时文件严格在 `finally` 块中立即触发物理删除并注册销毁钩子，确保零资源泄漏与磁盘膨胀；流式导出/导入命中取消信号后统一抛出 `ExcelCancelledException`（`409 CONFLICT`）并跳过加密封包、终态成功/错误及 `100%` 进度上报；
+5. **SXSSF 流式差错隔离防堆溢出边界**：`StreamingFailSplitWriter` 在流式模式下默认仅保留浅粉红样式标红与末尾【失败原因】列（可选末尾【原始行号】列）并关闭单元格悬浮批注，规避 Apache POI `XSSFCommentsTable` 全量批注驻留堆内存导致的 `OutOfMemoryError`（小文件原表批注回写保留在 `ExcelFeedbackUtil`）；
+6. **客户端网络中断 (Client Abort) 优雅抑制**：Web 流式传输中优雅捕获客户端提前断开连接异常并降级为调试日志，保障监控无假报警与资源安全闭环。

@@ -1,6 +1,6 @@
 # ateng-boot
 
-> 面向生产就绪的 Spring Boot 3（3.3.13）企业级基础设施与全能中间件 Starter 套件，坚持纯原生、零臃肿依赖与显式强类型契约设计；包含 1 个 BOM、1 个核心聚合全家桶、36 个按需解耦的业务 Starter 与 37 个离线可运行的示例工程。
+> 面向生产就绪的 Spring Boot 3（3.3.13）企业级基础设施与全能中间件 Starter 套件，坚持纯原生、零臃肿依赖与显式强类型契约设计；包含 1 个 BOM、1 个核心聚合全家桶、42 个按需解耦的业务 Starter 与 43 个离线可运行的示例工程。
 
 ## 外部应用集成核心约定 (Consumer Integration Guidelines)
 
@@ -19,12 +19,13 @@
 
 - [ateng-boot-bom](./ateng-boot-bom/README.md): Maven BOM 依赖物料清单、按需组合配方、版本覆盖与冲突排查指南
 - [ateng-boot-all](./ateng-boot-all/README.md) | [全家桶冒烟示例](./ateng-boot-samples/ateng-boot-sample-smoke-test/README.md): 一键聚合 `core` / `web` / `mybatis-plus` / `redis` / `excel` / `satoken` 六大核心底座
-- [ateng-boot-samples](./ateng-boot-samples/README.md): 37 个可独立运行的 Web 示例工程总览（默认离线可跑，支持 `-Dspring-boot.run.profiles=local` 联调真实中间件）
+- [ateng-boot-samples](./ateng-boot-samples/README.md): 43 个可独立运行的 Web 示例工程总览（默认离线可跑，支持 `-Dspring-boot.run.profiles=local` 联调真实中间件）
 
 ## 核心与 Web 运行时底座
 
 - [ateng-boot-core](./ateng-boot-core/README.md) | [示例](./ateng-boot-samples/ateng-boot-sample-core/README.md): 统一响应 `Result<T>`、`PageQuery`/`PageResult<T>`、`BusinessAssert`、`JsonUtil`、自适应虚拟线程与四维上下文透传、Snowflake `IdUtil`、脱敏 `@FieldSensitive` 与通用枚举 `IBaseEnum<T>`
 - [ateng-boot-web](./ateng-boot-web/README.md) | [示例](./ateng-boot-samples/ateng-boot-sample-web/README.md): MDC `TraceFilter`、全局异常脱敏、`Jackson2ObjectMapperBuilderCustomizer`（Long 防失真）、`@Idempotent`、`@RateLimiter`、`@ApiSign`、`@OperateLog`、XSS/IP 防卫与动态 CORS
+- [ateng-boot-i18n](./ateng-boot-i18n/README.md) | [示例](./ateng-boot-samples/ateng-boot-sample-i18n/README.md): `DynamicMessageSource`（L1 Caffeine + L2 Redis Hash 四级级联）、多租户叠加 `I18nTemplate` / ETag、Redis Pub/Sub 集群热失效、`AtengLocaleResolver` 与异常/校验/枚举协同
 
 ## 数据持久、缓存与检索
 
@@ -39,11 +40,14 @@
 
 - [ateng-boot-satoken](./ateng-boot-satoken/README.md) | [示例](./ateng-boot-samples/ateng-boot-sample-satoken/README.md): Sa-Token 企业级鉴权、`LoginHelper` 强类型载荷、Core/MP 审计贯通、L1+L2 权限缓存、多账号路由与微服务 Same-Token 零信任
 - [ateng-boot-social](./ateng-boot-social/README.md) | [示例](./ateng-boot-samples/ateng-boot-sample-social/README.md): OAuth2 第三方社会化登录、两阶段阅后即焚 `bindTicket` 绑定、开放重定向防御与 Sa-Token 多端会话联动
+- [ateng-boot-mfa](./ateng-boot-mfa/README.md) | [示例](./ateng-boot-samples/ateng-boot-sample-mfa/README.md): 纯 JDK RFC 6238 TOTP 动态口令、安全 `otpauth://` 编解码、高熵 PBKDF2 恢复码与同时间步单调防重放 (`MfaReplayGuard`)
+- [ateng-boot-oauth2-server](./ateng-boot-oauth2-server/README.md) | [示例](./ateng-boot-samples/ateng-boot-sample-oauth2-server/README.md): 纯 JDK OAuth 2.0 (RFC 6749/7636/7009) 与 OIDC 1.0 Core IdP 授权服务器底座、`OAuth2ServerTemplate`、PKCE `S256`、`RS256 id_token` 与多公钥轮换、RT 零宽限家族吊销、RP-Initiated Logout、Redis Lua 双模存储及 `ateng-boot-satoken` 桥接
 - [ateng-boot-encrypt](./ateng-boot-encrypt/README.md) | [示例](./ateng-boot-samples/ateng-boot-sample-encrypt/README.md): 全属性源透明配置加解密（AES-GCM/RSA/SM2/SM4）、Nacos 启动期穿透、多密钥轮换、Actuator `/env` 掩码与就地回写
 
 ## 网络通信、实时推送与消息队列
 
 - [ateng-boot-http](./ateng-boot-http/README.md) | [示例](./ateng-boot-samples/ateng-boot-sample-http/README.md): Spring 6 声明式 `@HttpClient`、`HttpTemplate`、多命名 `RestClient` 池化、SSE 流消费、mTLS 与四维上下文域隔离透传
+- [ateng-boot-webhook](./ateng-boot-webhook/README.md) | [示例](./ateng-boot-samples/ateng-boot-sample-webhook/README.md): 物理隔离 Apache HttpClient 5 安全出站 Webhook、双密钥 HMAC 对称签验、原子 DNS IP Pinning、禁 3xx/16KB 截断、`Retry-After` 退避死信与零内部头并发扇出
 - [ateng-boot-realtime](./ateng-boot-realtime/README.md) | [示例](./ateng-boot-samples/ateng-boot-sample-realtime/README.md): WebSocket 与 SSE 双规实时通信、`@RealtimeAction`、分布式群组、离线消息重放、Redis 集群广播与优雅停机
 - [ateng-boot-tcp](./ateng-boot-tcp/README.md) | [示例](./ateng-boot-samples/ateng-boot-sample-tcp/README.md): Netty 4.1 双模长连接 Server/Client、粘包拆包、mTLS、高低水位背压、全双工 RPC 与跨节点广播桥接
 - [ateng-boot-mqtt](./ateng-boot-mqtt/README.md) | [示例](./ateng-boot-samples/ateng-boot-sample-mqtt/README.md): Eclipse Paho MQTT v5 物联网通信、`@MqttListener`、`$share` 共享订阅、RPC 应答与死信受控重放
@@ -66,6 +70,7 @@
 - [ateng-boot-job-snail](./ateng-boot-job-snail/README.md) | [示例](./ateng-boot-samples/ateng-boot-sample-job-snail/README.md): SnailJob 调度与分布式重试双引擎加固、MapReduce 切片、看门狗熔断与脱网单元测试助手
 - [ateng-boot-statemachine](./ateng-boot-statemachine/README.md) | [示例](./ateng-boot-samples/ateng-boot-sample-statemachine/README.md): 无状态单例业务状态机 Fluent DSL、只读预检、CAS 前置并发跃迁、`performAfterCommit` 与拓扑图导出
 - [ateng-boot-liteflow](./ateng-boot-liteflow/README.md) | [示例](./ateng-boot-samples/ateng-boot-sample-liteflow/README.md): LiteFlow 规则与 DAG 流程编排、受管 `WHEN` 并行线程池透传、静态 EL 预检、历史回滚与 Saga 补偿
+- [ateng-boot-workflow](./ateng-boot-workflow/README.md) | [示例](./ateng-boot-samples/ateng-boot-sample-workflow/README.md): 轻量持久化 JSON 审批工作流引擎（`WorkflowTemplate`）、嵌套平衡 Fork-Join、会签阈值短路、退回重提、`ConditionGroup`/`ConditionRule` 零反射路由、字段权限防越权与 7 表动态表前缀 Flyway 双库迁移
 
 ## 商业交易、多端通知、AI 与运维观测
 
@@ -77,6 +82,7 @@
 - [ateng-boot-openapi](./ateng-boot-openapi/README.md) | [示例](./ateng-boot-samples/ateng-boot-sample-openapi/README.md): SpringDoc OpenAPI 3.0 契约治理、生产 404/CIDR/Sa-Token 五模守卫、枚举字典增强与离线导出
 - [ateng-boot-observability](./ateng-boot-observability/README.md) | [示例](./ateng-boot-samples/ateng-boot-sample-observability/README.md): K8s Liveness/Readiness 硬隔离、防假死安全探针、`MetricsTemplate` / `@ObservedMetric` 与 Actuator 端点防御
 - [ateng-boot-admin](./ateng-boot-admin/README.md) | [示例](./ateng-boot-samples/ateng-boot-sample-admin/README.md): Spring Boot Admin 运维监控看板、Sa-Token 登录守卫、SSRF 注册防火墙、离线清理与防抖告警
+- [ateng-boot-audit-diff](./ateng-boot-audit-diff/README.md) | [示例](./ateng-boot-samples/ateng-boot-sample-audit-diff/README.md): 轻量显式对象级字段变更 Diff（`AuditDiffTemplate` / `AuditDiffBuilder`）、复合集合 `elementKey` 对齐下钻、批量字典防 N+1、三道 Fail-Safe 零明文防线与事务提交后四维异步留痕
 
 ## Optional
 

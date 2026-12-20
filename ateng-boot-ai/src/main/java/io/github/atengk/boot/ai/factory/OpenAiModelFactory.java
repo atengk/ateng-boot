@@ -9,13 +9,16 @@ import io.github.atengk.boot.ai.exception.AiResultCode;
 import io.github.atengk.boot.ai.properties.AiModelConfig;
 import io.github.atengk.boot.ai.sanitizer.NativeJsonSchemaInterceptor;
 import io.github.atengk.boot.ai.streaming.ActiveStreamRegistry;
+import io.github.atengk.boot.ai.streaming.ReasoningContentSseInterceptor;
 import io.github.atengk.boot.ai.streaming.StreamCancellationInterceptor;
 import io.github.atengk.boot.ai.streaming.StreamEventListener;
 import io.github.atengk.boot.ai.streaming.StreamPropagatingExecutorService;
+import okhttp3.Cache;
 import okhttp3.Dispatcher;
 import okhttp3.OkHttpClient;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.util.StringUtils;
 
 import java.lang.reflect.Field;
@@ -46,7 +49,21 @@ public final class OpenAiModelFactory {
      * @return OpenAiChatModel 实例
      */
     public static OpenAiChatModel createChatModel(AiModelConfig config) {
-        return createChatModel(config, null);
+        return createChatModel(config, (List<ChatModelListener>) null);
+    }
+
+    /**
+     * 构建同步阻塞型 OpenAiChatModel 实例 (自动绑定容器全部 ChatModelListener)
+     *
+     * @param config            模型配置属性
+     * @param listenersProvider 链路监听器提供者 (可选)
+     * @return OpenAiChatModel 实例
+     */
+    public static OpenAiChatModel createManagedChatModel(AiModelConfig config, ObjectProvider<ChatModelListener> listenersProvider) {
+        List<ChatModelListener> listeners = listenersProvider != null
+                ? listenersProvider.orderedStream().toList()
+                : List.of();
+        return createChatModel(config, listeners);
     }
 
     /**
@@ -135,6 +152,144 @@ public final class OpenAiModelFactory {
     }
 
     /**
+     * 构建异步流式 OpenAiStreamingChatModel 实例 (自动绑定容器 ChatModelListener 与 ActiveStreamRegistry)
+     *
+     * @param config                       模型配置属性
+     * @param listenersProvider            链路监听器提供者 (可选)
+     * @param activeStreamRegistryProvider 活跃流式连接注册表提供者 (可选)
+     * @return OpenAiStreamingChatModel 实例
+     */
+    public static OpenAiStreamingChatModel createManagedStreamingChatModel(
+            AiModelConfig config,
+            ObjectProvider<ChatModelListener> listenersProvider,
+            ObjectProvider<ActiveStreamRegistry> activeStreamRegistryProvider) {
+        List<ChatModelListener> listeners = listenersProvider != null
+                ? listenersProvider.orderedStream().toList()
+                : List.of();
+        ActiveStreamRegistry registry = activeStreamRegistryProvider != null
+                ? activeStreamRegistryProvider.getIfAvailable()
+                : null;
+        return createStreamingChatModel(config, listeners, registry);
+    }
+
+    /**
+     * 构建异步流式 OpenAiStreamingChatModel 实例 (自动绑定容器 ChatModelListener)
+     *
+     * @param config               模型配置属性
+     * @param listenersProvider    链路监听器提供者 (可选)
+     * @param activeStreamRegistry 活跃流式连接注册表 (可选)
+     * @return OpenAiStreamingChatModel 实例
+     */
+    public static OpenAiStreamingChatModel createManagedStreamingChatModel(
+            AiModelConfig config,
+            ObjectProvider<ChatModelListener> listenersProvider,
+            ActiveStreamRegistry activeStreamRegistry) {
+        List<ChatModelListener> listeners = listenersProvider != null
+                ? listenersProvider.orderedStream().toList()
+                : List.of();
+        return createStreamingChatModel(config, listeners, activeStreamRegistry);
+    }
+
+    /**
+     * 优雅关闭模型实例关联的底层 HTTP 客户端线程池与连接池
+     * <p>
+     * 针对 {@link OpenAiChatModel}、{@link OpenAiStreamingChatModel} 与 {@link OpenAiEmbeddingModel}，
+     * 提取内部 {@link OkHttpClient} 并执行 {@code dispatcher().executorService().shutdown()}（放行在途流平滑结束，仅拒绝新任务）
+     * 与 {@code connectionPool().evictAll()} 释放空闲连接；若实例实现 {@link AutoCloseable} 则一并尝试关闭。
+     * </p>
+     *
+     * @param model 模型实例 (可为 null)
+     * @return 成功触发底层客户端或资源关闭返回 true，未持有可回收资源返回 false
+     */
+    public static boolean closeModel(Object model) {
+        if (model == null) {
+            return false;
+        }
+        boolean closed = false;
+        OkHttpClient okHttpClient = extractOkHttpClient(model);
+        if (okHttpClient != null) {
+            try {
+                Dispatcher dispatcher = okHttpClient.dispatcher();
+                if (dispatcher != null && !dispatcher.executorService().isShutdown()) {
+                    dispatcher.executorService().shutdown();
+                }
+            } catch (Throwable t) {
+                log.debug("关闭 OkHttpClient Dispatcher 异常: {}", t.getMessage());
+            }
+            try {
+                if (okHttpClient.connectionPool() != null) {
+                    okHttpClient.connectionPool().evictAll();
+                }
+            } catch (Throwable t) {
+                log.debug("清理 OkHttpClient ConnectionPool 异常: {}", t.getMessage());
+            }
+            try {
+                Cache cache = okHttpClient.cache();
+                if (cache != null && !cache.isClosed()) {
+                    cache.close();
+                }
+            } catch (Throwable t) {
+                log.debug("关闭 OkHttpClient Cache 异常: {}", t.getMessage());
+            }
+            closed = true;
+        }
+        if (model instanceof AutoCloseable closeable) {
+            try {
+                closeable.close();
+                closed = true;
+            } catch (Throwable t) {
+                log.debug("关闭 AutoCloseable 模型实例异常: {}", t.getMessage());
+            }
+        }
+        return closed;
+    }
+
+    /**
+     * 从 LangChain4j OpenAI 模型实例中安全提取底层 {@link OkHttpClient}（不存在时返回 null）
+     *
+     * @param model 模型实例
+     * @return OkHttpClient 实例或 null
+     */
+    public static OkHttpClient extractOkHttpClient(Object model) {
+        if (model == null) {
+            return null;
+        }
+        try {
+            Field clientField = findField(model.getClass(), "client");
+            if (clientField == null) {
+                return null;
+            }
+            clientField.setAccessible(true);
+            Object client = clientField.get(model);
+            if (client == null) {
+                return null;
+            }
+            Field okHttpClientField = findField(client.getClass(), "okHttpClient");
+            if (okHttpClientField == null) {
+                return null;
+            }
+            okHttpClientField.setAccessible(true);
+            Object candidate = okHttpClientField.get(client);
+            return candidate instanceof OkHttpClient ok ? ok : null;
+        } catch (Throwable t) {
+            log.debug("提取模型底层 OkHttpClient 跳过: {}", t.getMessage());
+            return null;
+        }
+    }
+
+    private static Field findField(Class<?> clazz, String name) {
+        Class<?> current = clazz;
+        while (current != null && current != Object.class) {
+            try {
+                return current.getDeclaredField(name);
+            } catch (NoSuchFieldException ignored) {
+                current = current.getSuperclass();
+            }
+        }
+        return null;
+    }
+
+    /**
      * 构建异步流式 OpenAiStreamingChatModel 实例
      *
      * @param config    模型配置属性
@@ -188,6 +343,7 @@ public final class OpenAiModelFactory {
         }
 
         OpenAiStreamingChatModel model = builder.build();
+        attachReasoningContentInterceptor(model, model.modelName());
         if (activeStreamRegistry != null) {
             attachStreamCancellation(model, activeStreamRegistry);
         }
@@ -196,6 +352,17 @@ public final class OpenAiModelFactory {
         }
 
         return model;
+    }
+
+    private static void attachReasoningContentInterceptor(Object model, String modelName) {
+        enhanceOkHttpClient(model, modelName, "SSE reasoning_content 思考链兼容适配器", okHttpClient -> {
+            if (okHttpClient.interceptors().stream().anyMatch(ReasoningContentSseInterceptor.class::isInstance)) {
+                return null;
+            }
+            return okHttpClient.newBuilder()
+                    .addInterceptor(new ReasoningContentSseInterceptor())
+                    .build();
+        });
     }
 
     private static void attachNativeJsonSchemaInterceptor(Object model, String modelName) {

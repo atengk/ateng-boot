@@ -50,6 +50,8 @@ class WebReadyCardSampleTest {
         // 验证边框与标头
         assertThat(card).contains("╔════════════════════════════════════════════════════════════════════════════╗");
         assertThat(card).contains(":: Ateng Boot ::");
+        assertThat(card).doesNotContain("(vunknown)");
+        assertThat(card).doesNotContain("(v1.2.0)");
         assertThat(card).contains("Application   : ateng-boot-sample-web");
 
         // 验证动态端口与在线接口文档直达地址
@@ -65,10 +67,11 @@ class WebReadyCardSampleTest {
     }
 
     @Test
-    @DisplayName("全真验证：零 XML 模式下控制台日志格式已注入 MDC traceId 标记")
+    @DisplayName("全真验证：零 XML 模式下日志关联格式已注入 MDC traceId 标记且不覆写原生控制台格式")
     void shouldVerifyZeroXmlLoggingInWebSample() {
-        String pattern = environment.getProperty("logging.pattern.console");
-        assertThat(pattern).isNotNull();
-        assertThat(pattern).contains("traceId");
+        String correlationPattern = environment.getProperty("logging.pattern.correlation");
+        assertThat(correlationPattern).isNotNull();
+        assertThat(correlationPattern).contains("traceId");
+        assertThat(environment.getProperty("logging.pattern.console")).isNull();
     }
 }

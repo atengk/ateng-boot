@@ -1,10 +1,13 @@
 package io.github.atengk.boot.sms.template;
 
+import io.github.atengk.boot.core.context.TenantContextHolder;
 import io.github.atengk.boot.core.util.BusinessAssert;
 import io.github.atengk.boot.core.util.DesensitizeUtil;
+import io.github.atengk.boot.core.util.IdUtil;
 import io.github.atengk.boot.sms.exception.SmsException;
 import io.github.atengk.boot.sms.exception.SmsRateLimitException;
 import io.github.atengk.boot.sms.exception.SmsVerifyCodeException;
+import io.github.atengk.boot.sms.limiter.SmsRateLimitPermit;
 import io.github.atengk.boot.sms.limiter.SmsRateLimiter;
 import io.github.atengk.boot.sms.model.SmsChannel;
 import io.github.atengk.boot.sms.model.SmsRequest;
@@ -37,16 +40,26 @@ public class SmsVerifyCodeTemplate {
     private final SmsProperties properties;
     private final SmsRateLimiter rateLimiter;
     private final SmsVerifyCodeRepository repository;
+    private final SmsVerifyCodeNamespaceResolver namespaceResolver;
     private final Random random = new SecureRandom();
 
     public SmsVerifyCodeTemplate(SmsTemplate smsTemplate,
                                  SmsProperties properties,
                                  SmsRateLimiter rateLimiter,
                                  SmsVerifyCodeRepository repository) {
+        this(smsTemplate, properties, rateLimiter, repository, null);
+    }
+
+    public SmsVerifyCodeTemplate(SmsTemplate smsTemplate,
+                                 SmsProperties properties,
+                                 SmsRateLimiter rateLimiter,
+                                 SmsVerifyCodeRepository repository,
+                                 SmsVerifyCodeNamespaceResolver namespaceResolver) {
         this.smsTemplate = smsTemplate;
         this.properties = properties != null ? properties : new SmsProperties();
         this.rateLimiter = rateLimiter;
         this.repository = repository;
+        this.namespaceResolver = namespaceResolver;
     }
 
     /**
@@ -98,18 +111,48 @@ public class SmsVerifyCodeTemplate {
      * @return 生成的验证码明文
      */
     public String generateAndSend(String phone, String bizType, String templateId, String channel, String signName, String ip) {
+        return generateAndSend(phone, bizType, templateId, channel, signName, ip, null);
+    }
+
+    /**
+     * 按隔离命名空间（如租户 ID）生成并发送验证码（使用默认模板与渠道）
+     *
+     * @param namespace 隔离命名空间/租户 ID（可为空）
+     * @param phone     目标手机号
+     * @param bizType   业务类型标识
+     * @return 生成的验证码明文
+     */
+    public String generateAndSendForNamespace(String namespace, String phone, String bizType) {
+        return generateAndSend(phone, bizType, null, null, null, null, namespace);
+    }
+
+    /**
+     * 生成验证码并通过短信发送（支持 IP 协同防刷与命名空间/租户隔离）
+     *
+     * @param phone      目标手机号
+     * @param bizType    业务类型标识
+     * @param templateId 短信模板ID
+     * @param channel    指定短信渠道名
+     * @param signName   覆盖短信签名
+     * @param ip         客户端 IP 地址（支持协同防刷）
+     * @param namespace  隔离命名空间/租户 ID（为 null 时按 SPI 或全局开关解析）
+     * @return 生成的验证码明文
+     */
+    public String generateAndSend(String phone, String bizType, String templateId,
+                                  String channel, String signName, String ip, String namespace) {
         BusinessAssert.hasText(phone, "目标手机号不能为空");
-        SmsVerifyCodeProperties codeProp = properties.getVerifyCode() != null
-                ? properties.getVerifyCode()
-                : new SmsVerifyCodeProperties();
+        SmsVerifyCodeProperties codeProp = resolveVerifyCodeProperties();
+        String effectiveNamespace = resolveEffectiveNamespace(namespace, codeProp);
+        String rateLimitNamespace = resolveRateLimitNamespace(effectiveNamespace);
 
         // 1. 前置重发冷却防刷拦截（前置于滑动窗口，避免虚耗频控配额）
-        repository.checkCooldown(phone, bizType);
+        repository.checkCooldown(effectiveNamespace, phone, bizType);
 
-        // 2. 滑动窗口频控防刷检查（使用独立 verify: 命名空间与普通通知频控严格隔离，支持手机号与 IP 协同）
+        // 2. 滑动窗口频控防刷检查（使用独立 verify: 命名空间与普通通知频控严格隔离，支持租户、手机号与独立 IP 协同）
+        SmsRateLimitPermit rateLimitPermit = null;
         if (rateLimiter != null) {
             try {
-                rateLimiter.acquire("verify", phone, ip);
+                rateLimitPermit = rateLimiter.acquireWithPermit(rateLimitNamespace, phone, ip);
             } catch (SmsRateLimitException rateEx) {
                 if (smsTemplate != null && smsTemplate.getMetricsRecorder() != null) {
                     smsTemplate.getMetricsRecorder().recordRateLimited("verify", channel);
@@ -120,25 +163,31 @@ public class SmsVerifyCodeTemplate {
 
         // 3. 生成随机安全验证码并写入仓储
         String code = generateCode(codeProp);
-        repository.save(
-                phone,
-                bizType,
-                code,
-                codeProp.getTtl(),
-                codeProp.getResendInterval(),
-                codeProp.getMaxRetryAttempts()
-        );
+        try {
+            repository.save(
+                    effectiveNamespace,
+                    phone,
+                    bizType,
+                    code,
+                    codeProp.getTtl(),
+                    codeProp.getResendInterval(),
+                    codeProp.getMaxRetryAttempts()
+            );
+        } catch (RuntimeException saveEx) {
+            rollbackRateLimitIfNeeded(codeProp, rateLimitPermit);
+            throw saveEx;
+        }
 
         try {
             // 4. 级联解析目标模板与执行渠道：显式入参 -> verifyCode.defaultTemplateId -> 解析后渠道 defaultTemplateId -> 默认兜底常量
             ChannelAndTemplate resolved = resolveTargetTemplate(templateId, codeProp, channel);
 
-            // 5. 组装发信请求并投递
+            // 5. 组装发信请求并投递（使用唯一流水 bizId 防止跨租户/跨用户在开启出站幂等时互相误拦截）
             SmsRequest request = SmsRequest.newBuilder(phone, resolved.templateId())
                     .param("code", code)
                     .channel(resolved.channelName())
                     .signName(signName)
-                    .bizId(bizType)
+                    .bizId(buildVerifyBizId(effectiveNamespace, bizType))
                     .urgent(true)
                     .skipRateLimit(true)
                     .build();
@@ -148,13 +197,15 @@ public class SmsVerifyCodeTemplate {
 
             SmsResult result = smsTemplate.send(request);
             if (!result.isSuccess()) {
-                log.warn("[SmsVerifyCodeTemplate] 验证码发送失败，回滚作废验证码: {}", result.getRawMessage());
-                repository.remove(phone, bizType);
+                log.warn("[SmsVerifyCodeTemplate] 验证码发送失败，回滚作废验证码并退还频控配额: {}", result.getRawMessage());
+                repository.remove(effectiveNamespace, phone, bizType);
+                rollbackRateLimitIfNeeded(codeProp, rateLimitPermit);
                 String msg = result.getRawMessage() != null ? result.getRawMessage() : "厂商发信拒绝";
                 throw new SmsVerifyCodeException("验证码短信发送失败: " + msg);
             }
         } catch (Exception ex) {
-            repository.remove(phone, bizType);
+            repository.remove(effectiveNamespace, phone, bizType);
+            rollbackRateLimitIfNeeded(codeProp, rateLimitPermit);
             if (ex instanceof SmsException se) {
                 throw se;
             }
@@ -175,7 +226,21 @@ public class SmsVerifyCodeTemplate {
      * @return true 表示验证通过
      */
     public boolean verify(String phone, String code, String bizType) {
-        return repository.verify(phone, code, bizType);
+        return verify(null, phone, code, bizType);
+    }
+
+    /**
+     * 按隔离命名空间校验并原子核销验证码
+     *
+     * @param namespace 隔离命名空间/租户 ID（可为空）
+     * @param phone     目标手机号
+     * @param code      待核验的验证码
+     * @param bizType   业务类型标识
+     * @return true 表示验证通过
+     */
+    public boolean verify(String namespace, String phone, String code, String bizType) {
+        SmsVerifyCodeProperties codeProp = resolveVerifyCodeProperties();
+        return repository.verify(resolveEffectiveNamespace(namespace, codeProp), phone, code, bizType);
     }
 
     /**
@@ -187,7 +252,21 @@ public class SmsVerifyCodeTemplate {
      * @return true 表示验证码有效且正确
      */
     public boolean check(String phone, String code, String bizType) {
-        return repository.check(phone, code, bizType);
+        return check(null, phone, code, bizType);
+    }
+
+    /**
+     * 按隔离命名空间只读核对验证码
+     *
+     * @param namespace 隔离命名空间/租户 ID（可为空）
+     * @param phone     目标手机号
+     * @param code      待核对的验证码
+     * @param bizType   业务类型标识
+     * @return true 表示验证码有效且正确
+     */
+    public boolean check(String namespace, String phone, String code, String bizType) {
+        SmsVerifyCodeProperties codeProp = resolveVerifyCodeProperties();
+        return repository.check(resolveEffectiveNamespace(namespace, codeProp), phone, code, bizType);
     }
 
     /**
@@ -197,7 +276,64 @@ public class SmsVerifyCodeTemplate {
      * @param bizType 业务类型标识
      */
     public void invalidate(String phone, String bizType) {
-        repository.remove(phone, bizType);
+        invalidate(null, phone, bizType);
+    }
+
+    /**
+     * 按隔离命名空间主动作废并清除指定手机号的验证码
+     *
+     * @param namespace 隔离命名空间/租户 ID（可为空）
+     * @param phone     目标手机号
+     * @param bizType   业务类型标识
+     */
+    public void invalidate(String namespace, String phone, String bizType) {
+        SmsVerifyCodeProperties codeProp = resolveVerifyCodeProperties();
+        repository.remove(resolveEffectiveNamespace(namespace, codeProp), phone, bizType);
+    }
+
+    private SmsVerifyCodeProperties resolveVerifyCodeProperties() {
+        return properties.getVerifyCode() != null
+                ? properties.getVerifyCode()
+                : new SmsVerifyCodeProperties();
+    }
+
+    private void rollbackRateLimitIfNeeded(SmsVerifyCodeProperties codeProp, SmsRateLimitPermit permit) {
+        if (rateLimiter != null && permit != null && !permit.isEmpty() && codeProp.isRollbackRateLimitOnFailure()) {
+            rateLimiter.rollback(permit);
+        }
+    }
+
+    private String resolveEffectiveNamespace(String explicitNamespace, SmsVerifyCodeProperties codeProp) {
+        if (StringUtils.hasText(explicitNamespace)) {
+            return explicitNamespace.trim();
+        }
+        if (namespaceResolver != null) {
+            String resolved = namespaceResolver.resolveNamespace();
+            if (StringUtils.hasText(resolved)) {
+                return resolved.trim();
+            }
+        }
+        if (codeProp != null && codeProp.isTenantIsolationEnabled()) {
+            String tenantId = TenantContextHolder.getTenantId();
+            if (StringUtils.hasText(tenantId)) {
+                return tenantId.trim();
+            }
+        }
+        return null;
+    }
+
+    private static String resolveRateLimitNamespace(String effectiveNamespace) {
+        return StringUtils.hasText(effectiveNamespace)
+                ? "verify:" + effectiveNamespace.trim()
+                : "verify";
+    }
+
+    private static String buildVerifyBizId(String effectiveNamespace, String bizType) {
+        String normalizedBizType = StringUtils.hasText(bizType) ? bizType.trim() : "verify";
+        String prefix = StringUtils.hasText(effectiveNamespace)
+                ? effectiveNamespace.trim() + ":" + normalizedBizType
+                : normalizedBizType;
+        return prefix + ":" + IdUtil.fastSimpleUUID();
     }
 
     private ChannelAndTemplate resolveTargetTemplate(String explicitTemplateId,

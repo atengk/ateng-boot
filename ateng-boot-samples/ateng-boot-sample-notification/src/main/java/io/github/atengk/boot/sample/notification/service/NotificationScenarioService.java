@@ -1,5 +1,7 @@
 package io.github.atengk.boot.sample.notification.service;
 
+import io.github.atengk.boot.notification.channel.NotificationChannel;
+import io.github.atengk.boot.notification.channel.NotificationChannelRegistry;
 import io.github.atengk.boot.notification.context.NotificationContextHolder;
 import io.github.atengk.boot.notification.exception.NotificationException;
 import io.github.atengk.boot.notification.exception.NotificationResultCode;
@@ -17,6 +19,7 @@ import io.github.atengk.boot.notification.template.NotificationTemplate;
 import io.github.atengk.boot.sample.notification.dto.BroadcastRequest;
 import io.github.atengk.boot.sample.notification.dto.CardMessageRequest;
 import io.github.atengk.boot.sample.notification.dto.ChannelSwitchRequest;
+import io.github.atengk.boot.sample.notification.dto.DirectChannelSendRequest;
 import io.github.atengk.boot.sample.notification.dto.FailoverDemoRequest;
 import io.github.atengk.boot.sample.notification.dto.ImageMessageRequest;
 import io.github.atengk.boot.sample.notification.dto.LinkMessageRequest;
@@ -52,6 +55,7 @@ public class NotificationScenarioService {
     private static final Duration BROADCAST_ASYNC_TIMEOUT = Duration.ofSeconds(30);
 
     private final NotificationTemplate notificationTemplate;
+    private final NotificationChannelRegistry channelRegistry;
 
     /**
      * 同步发送纯文本通知
@@ -250,6 +254,64 @@ public class NotificationScenarioService {
             throw new NotificationException(NotificationResultCode.NOTIFICATION_SEND_ERROR,
                     "切换通知渠道发信失败: " + e.getMessage(), e);
         }
+    }
+
+    /**
+     * 演示保存入库前直传临时 NotificationChannel 对象进行连通性试发（零注册表污染）
+     *
+     * @param request 临时渠道试发请求
+     * @return 发信结果
+     */
+    public NotificationSendResult sendDirectTest(DirectChannelSendRequest request) {
+        String effectiveName = StringUtils.hasText(request.getChannelName())
+                ? request.getChannelName().trim()
+                : "preview-channel";
+        NotificationChannel temporaryChannel = NotificationChannel.builder()
+                .name(effectiveName)
+                .platform(request.getPlatform())
+                .webhook(request.getWebhook())
+                .secret(request.getSecret())
+                .build();
+        TextMessage message = TextMessage.of(request.getContent());
+        if (request.isAsync()) {
+            try {
+                return notificationTemplate.sendAsync(temporaryChannel, message)
+                        .get(BROADCAST_ASYNC_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+            } catch (InterruptedException ex) {
+                Thread.currentThread().interrupt();
+                throw new NotificationException(NotificationResultCode.NOTIFICATION_SEND_ERROR,
+                        "异步直发试发等待中断", ex);
+            } catch (ExecutionException ex) {
+                Throwable cause = ex.getCause() != null ? ex.getCause() : ex;
+                if (cause instanceof NotificationException notificationEx) {
+                    throw notificationEx;
+                }
+                if (cause instanceof RuntimeException runtimeEx) {
+                    throw runtimeEx;
+                }
+                throw new NotificationException(NotificationResultCode.NOTIFICATION_SEND_ERROR,
+                        "异步直发试发异常: " + cause.getMessage(), cause);
+            } catch (TimeoutException ex) {
+                throw new NotificationException(NotificationResultCode.NOTIFICATION_SEND_ERROR,
+                        "异步直发试发等待超时", ex);
+            }
+        }
+        return notificationTemplate.send(temporaryChannel, message);
+    }
+
+    /**
+     * 演示主动驱逐动态渠道缓存（同步清理本地与集群远端节点动态缓存，不影响静态配置渠道）
+     *
+     * @param channelName 指定渠道名称（为空时全量清空动态缓存）
+     * @return 驱逐后剩余动态缓存条目数
+     */
+    public int evictDynamicChannelCache(String channelName) {
+        if (StringUtils.hasText(channelName)) {
+            notificationTemplate.evictChannelCache(channelName.trim());
+        } else {
+            notificationTemplate.evictAllChannelCache();
+        }
+        return channelRegistry.dynamicSize();
     }
 
     private TextMessage buildTextMessage(String content, Boolean atAll, List<String> mobiles, List<String> userIds) {

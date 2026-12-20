@@ -32,6 +32,7 @@ import java.util.Date;
 import java.util.Map;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Supplier;
@@ -85,9 +86,19 @@ public class WechatAutoCertificateManager implements DisposableBean {
     private final ConcurrentHashMap<String, ConcurrentHashMap<String, X509Certificate>> certificateCache = new ConcurrentHashMap<>();
 
     /**
-     * 商户证书刷新任务表：merchantId -> downloadRunnable
+     * 商户证书刷新任务表：merchantId -> 带代际戳的任务条目
      */
-    private final ConcurrentHashMap<String, Runnable> downloadTaskMap = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, TaskEntry> downloadTaskMap = new ConcurrentHashMap<>();
+
+    /**
+     * 商户注册/驱逐代际计数器（防止在途定时拉取任务在驱逐后回写陈旧证书）
+     */
+    private final ConcurrentHashMap<String, AtomicLong> merchantGenerations = new ConcurrentHashMap<>();
+
+    /**
+     * 证书注册与驱逐原子互斥锁（仅保护纯内存映射操作，网络拉取在锁外执行）
+     */
+    private final ReentrantLock certStateLock = new ReentrantLock();
 
     /**
      * 后台受管调度线程池
@@ -144,8 +155,17 @@ public class WechatAutoCertificateManager implements DisposableBean {
         if (merchantId == null || merchantId.isBlank() || downloadTask == null) {
             return;
         }
-        downloadTaskMap.put(merchantId, downloadTask);
-        runInitialFetchSafely(merchantId, downloadTask);
+        long generation;
+        certStateLock.lock();
+        try {
+            generation = bumpGeneration(merchantId);
+            downloadTaskMap.put(merchantId, new TaskEntry(generation, wrapGuardedTask(merchantId, generation, downloadTask)));
+        } finally {
+            if (certStateLock.isHeldByCurrentThread()) {
+                certStateLock.unlock();
+            }
+        }
+        runInitialFetchSafely(merchantId, downloadTaskMap.get(merchantId).task());
     }
 
     /**
@@ -158,8 +178,23 @@ public class WechatAutoCertificateManager implements DisposableBean {
         if (merchantId == null || merchantId.isBlank() || downloadTask == null) {
             return;
         }
-        if (downloadTaskMap.putIfAbsent(merchantId, downloadTask) == null && !hasCertificates(merchantId)) {
-            runInitialFetchSafely(merchantId, downloadTask);
+        TaskEntry registeredEntry = null;
+        certStateLock.lock();
+        try {
+            if (!downloadTaskMap.containsKey(merchantId)) {
+                long generation = bumpGeneration(merchantId);
+                TaskEntry entry = new TaskEntry(generation, wrapGuardedTask(merchantId, generation, downloadTask));
+                if (downloadTaskMap.putIfAbsent(merchantId, entry) == null) {
+                    registeredEntry = entry;
+                }
+            }
+        } finally {
+            if (certStateLock.isHeldByCurrentThread()) {
+                certStateLock.unlock();
+            }
+        }
+        if (registeredEntry != null && !hasCertificates(merchantId)) {
+            runInitialFetchSafely(merchantId, registeredEntry.task());
         }
     }
 
@@ -193,35 +228,57 @@ public class WechatAutoCertificateManager implements DisposableBean {
         // 懒加载并按商户复用默认 HTTP 下载客户端，避免 customHttpClientSupplier 返回 null 时周期轮换重复建池泄漏
         AtomicReference<HttpClient> defaultClientRef = new AtomicReference<>();
         ReentrantLock defaultClientLock = new ReentrantLock();
-        Runnable task = () -> {
-            HttpClient customClient = customHttpClientSupplier != null ? customHttpClientSupplier.get() : null;
-            HttpClient downloadClient = customClient;
-            if (downloadClient == null) {
-                downloadClient = defaultClientRef.get();
+
+        TaskEntry registeredEntry = null;
+        certStateLock.lock();
+        try {
+            if (downloadTaskMap.containsKey(merchantId)) {
+                return;
+            }
+            long expectedGen = bumpGeneration(merchantId);
+            Runnable task = () -> {
+                if (!isCurrentGeneration(merchantId, expectedGen)) {
+                    return;
+                }
+                HttpClient customClient = customHttpClientSupplier != null ? customHttpClientSupplier.get() : null;
+                HttpClient downloadClient = customClient;
                 if (downloadClient == null) {
-                    defaultClientLock.lock();
-                    try {
-                        downloadClient = defaultClientRef.get();
-                        if (downloadClient == null) {
-                            downloadClient = buildBootstrapDownloadClient(merchantId, serialNumber, keySource, effectiveHttp);
-                            defaultClientRef.set(downloadClient);
+                    downloadClient = defaultClientRef.get();
+                    if (downloadClient == null) {
+                        defaultClientLock.lock();
+                        try {
+                            downloadClient = defaultClientRef.get();
+                            if (downloadClient == null) {
+                                downloadClient = buildBootstrapDownloadClient(merchantId, serialNumber, keySource, effectiveHttp);
+                                defaultClientRef.set(downloadClient);
+                            }
+                        } finally {
+                            defaultClientLock.unlock();
                         }
-                    } finally {
-                        defaultClientLock.unlock();
                     }
                 }
-            }
 
-            CertificateDownloader downloader = new CertificateDownloader.Builder()
-                    .downloadUrl(CERT_DOWNLOAD_URL)
-                    .httpClient(downloadClient)
-                    .aeadCipher(new AeadAesCipher(apiV3Key.getBytes(StandardCharsets.UTF_8)))
-                    .certificateHandler(RSA_CERTIFICATE_HANDLER)
-                    .build();
-            Map<String, X509Certificate> downloaded = downloader.download();
-            registerCertificates(merchantId, downloaded);
-        };
-        registerMerchantIfAbsent(merchantId, task);
+                CertificateDownloader downloader = new CertificateDownloader.Builder()
+                        .downloadUrl(CERT_DOWNLOAD_URL)
+                        .httpClient(downloadClient)
+                        .aeadCipher(new AeadAesCipher(apiV3Key.getBytes(StandardCharsets.UTF_8)))
+                        .certificateHandler(RSA_CERTIFICATE_HANDLER)
+                        .build();
+                Map<String, X509Certificate> downloaded = downloader.download();
+                registerCertificatesIfCurrent(merchantId, expectedGen, downloaded);
+            };
+            TaskEntry entry = new TaskEntry(expectedGen, task);
+            if (downloadTaskMap.putIfAbsent(merchantId, entry) == null) {
+                registeredEntry = entry;
+            }
+        } finally {
+            if (certStateLock.isHeldByCurrentThread()) {
+                certStateLock.unlock();
+            }
+        }
+        if (registeredEntry != null && !hasCertificates(merchantId)) {
+            runInitialFetchSafely(merchantId, registeredEntry.task());
+        }
     }
 
     HttpClient buildBootstrapDownloadClient(String merchantId,
@@ -289,12 +346,37 @@ public class WechatAutoCertificateManager implements DisposableBean {
      * @param merchantId 微信商户号
      */
     public void unregisterMerchant(String merchantId) {
-        if (merchantId == null) {
+        if (merchantId == null || merchantId.isBlank()) {
             return;
         }
-        downloadTaskMap.remove(merchantId);
-        certificateCache.remove(merchantId);
+        certStateLock.lock();
+        try {
+            bumpGeneration(merchantId);
+            downloadTaskMap.remove(merchantId);
+            certificateCache.remove(merchantId);
+        } finally {
+            if (certStateLock.isHeldByCurrentThread()) {
+                certStateLock.unlock();
+            }
+        }
         log.info("Unregistered merchant [{}] from WechatAutoCertificateManager", merchantId);
+    }
+
+    /**
+     * 清空所有商户的证书下载任务与证书缓存（用于全量驱逐与测试隔离）
+     */
+    public void clearAll() {
+        certStateLock.lock();
+        try {
+            merchantGenerations.values().forEach(AtomicLong::incrementAndGet);
+            downloadTaskMap.clear();
+            certificateCache.clear();
+        } finally {
+            if (certStateLock.isHeldByCurrentThread()) {
+                certStateLock.unlock();
+            }
+        }
+        log.info("Cleared all merchants and cached platform certificates from WechatAutoCertificateManager");
     }
 
     /**
@@ -318,10 +400,10 @@ public class WechatAutoCertificateManager implements DisposableBean {
         }
 
         // 若当前缓存未命中，尝试执行一次同步刷新后再探测
-        Runnable task = downloadTaskMap.get(merchantId);
-        if (task != null) {
+        TaskEntry taskEntry = downloadTaskMap.get(merchantId);
+        if (taskEntry != null) {
             try {
-                task.run();
+                taskEntry.task().run();
                 ConcurrentHashMap<String, X509Certificate> updated = certificateCache.get(merchantId);
                 if (updated != null) {
                     for (Map.Entry<String, X509Certificate> entry : updated.entrySet()) {
@@ -380,9 +462,12 @@ public class WechatAutoCertificateManager implements DisposableBean {
      * @param merchantId 微信商户号
      */
     public void refreshCertificate(String merchantId) {
-        Runnable task = downloadTaskMap.get(merchantId);
-        if (task != null) {
-            task.run();
+        if (merchantId == null) {
+            return;
+        }
+        TaskEntry entry = downloadTaskMap.get(merchantId);
+        if (entry != null) {
+            entry.task().run();
         }
     }
 
@@ -390,15 +475,52 @@ public class WechatAutoCertificateManager implements DisposableBean {
      * 手动触发全量商户的证书更新
      */
     public void refreshAll() {
-        for (Map.Entry<String, Runnable> entry : downloadTaskMap.entrySet()) {
+        for (Map.Entry<String, TaskEntry> entry : downloadTaskMap.entrySet()) {
             try {
-                entry.getValue().run();
+                entry.getValue().task().run();
                 log.info("Refreshed WeChat platform certificates for merchant [{}]", entry.getKey());
             } catch (Exception e) {
                 log.error("Failed to refresh WeChat platform certificates for merchant [{}]: {}",
                         entry.getKey(), e.getMessage(), e);
             }
         }
+    }
+
+    private long bumpGeneration(String merchantId) {
+        return merchantGenerations.computeIfAbsent(merchantId, k -> new AtomicLong(0)).incrementAndGet();
+    }
+
+    private boolean isCurrentGeneration(String merchantId, long expectedGeneration) {
+        AtomicLong current = merchantGenerations.get(merchantId);
+        return current != null && current.get() == expectedGeneration;
+    }
+
+    private Runnable wrapGuardedTask(String merchantId, long expectedGeneration, Runnable delegate) {
+        return () -> {
+            if (isCurrentGeneration(merchantId, expectedGeneration)) {
+                delegate.run();
+            }
+        };
+    }
+
+    private void registerCertificatesIfCurrent(String merchantId,
+                                               long expectedGeneration,
+                                               Map<String, X509Certificate> certificates) {
+        certStateLock.lock();
+        try {
+            if (!isCurrentGeneration(merchantId, expectedGeneration)) {
+                log.debug("Discarded stale certificate download result for evicted merchant [{}]", merchantId);
+                return;
+            }
+            registerCertificates(merchantId, certificates);
+        } finally {
+            if (certStateLock.isHeldByCurrentThread()) {
+                certStateLock.unlock();
+            }
+        }
+    }
+
+    private record TaskEntry(long generation, Runnable task) {
     }
 
     /**
@@ -427,8 +549,7 @@ public class WechatAutoCertificateManager implements DisposableBean {
             scheduledExecutor.shutdownNow();
             Thread.currentThread().interrupt();
         }
-        certificateCache.clear();
-        downloadTaskMap.clear();
+        clearAll();
         log.info("WechatAutoCertificateManager destroyed cleanly");
     }
 }

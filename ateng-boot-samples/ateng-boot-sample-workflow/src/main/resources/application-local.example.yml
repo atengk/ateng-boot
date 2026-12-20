@@ -1,0 +1,35 @@
+# ------------------------------------------------------------------
+# 本地真实 MySQL / PostgreSQL 与可选 Redis 工作流联调配置模板
+# 复制本文件为 application-local.yml 并填入真实凭据，附加 -Dspring-boot.run.profiles=local 启动即可
+# 严禁将包含真实密钥的 application-local.yml 提交至 Git（已被 .gitignore 忽略）
+# ------------------------------------------------------------------
+
+spring:
+  datasource:
+    # 方式一：MySQL 8.x 联调
+    url: jdbc:mysql://YOUR_MYSQL_HOST:3306/YOUR_WORKFLOW_DB?useUnicode=true&characterEncoding=utf8&useSSL=false&serverTimezone=Asia/Shanghai&allowPublicKeyRetrieval=true
+    driver-class-name: com.mysql.cj.jdbc.Driver
+    username: YOUR_DB_USERNAME
+    password: YOUR_DB_PASSWORD
+
+    # 方式二：切换 PostgreSQL 15+ 联调时，替换为以下驱动与 JDBC URL：
+    # url: jdbc:postgresql://YOUR_PG_HOST:5432/YOUR_WORKFLOW_DB
+    # driver-class-name: org.postgresql.Driver
+    # username: YOUR_PG_USERNAME
+    # password: YOUR_PG_PASSWORD
+
+  # 可选：若需验证 Redis Lua 分布式实例短锁，补充引入 spring-boot-starter-data-redis 后启用以下配置
+  # data:
+  #   redis:
+  #     host: YOUR_REDIS_HOST
+  #     port: 6379
+  #     password: YOUR_REDIS_PASSWORD
+  #     database: 0
+
+ateng:
+  boot:
+    workflow:
+      # 与真实库对齐自定义表前缀（需满足 ^[a-z][a-z0-9_]{0,31}$）
+      table-prefix: oa_
+      # 生产建议严格模式（禁止回退有界内存兜底）
+      storage-mode: MYBATIS_PLUS

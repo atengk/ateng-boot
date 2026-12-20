@@ -351,6 +351,10 @@ class SampleNotificationIntegrationTest {
                 .andExpect(jsonPath("$.code").value(200))
                 .andExpect(jsonPath("$.data.channel").value("dynamic-security-bot"));
 
+        // 验证自定义动态渠道隔离于静态池之外：getAll 不包含动态租户渠道
+        assertFalse(channelRegistry.getAll().containsKey(SampleCustomNotificationChannelProvider.DYNAMIC_CHANNEL_NAME));
+        assertTrue(channelRegistry.dynamicSize() >= 1);
+
         RecordedRequest recorded = mockServer.takeRequest(3, TimeUnit.SECONDS);
         assertNotNull(recorded);
         assertThat(recorded.getPath()).startsWith("/webhook/dynamic-security");
@@ -765,13 +769,15 @@ class SampleNotificationIntegrationTest {
                 .secret("SEC_GENERIC_SECRET_SAMPLE")
                 .build());
 
-        // 1. 真实 HTTP 直连本地仿真网关验证全四端协议（企微 card_action、钉钉无二次编码+非空 singleURL、飞书加签、通用防重放头）
+        // 1. 真实 HTTP 直连本地仿真网关验证全四端协议（带按钮企微 card_action、钉钉无二次编码+singleURL、飞书加签、通用防重放头）
         NotificationSendResult wecomRes = notificationTemplate.send("gw-wecom",
-                CardMessage.of("企微网关卡片", "验证必填 card_action"));
+                CardMessage.of("企微网关卡片", "验证必填 card_action")
+                        .singleAction("查看工单", "https://ops.example.com/wecom/1"));
         assertTrue(wecomRes.isSuccess());
 
         NotificationSendResult dingRes = notificationTemplate.send("gw-dingtalk",
-                CardMessage.of("钉钉网关卡片", "验证非空 singleURL 与无二次编码加签"));
+                CardMessage.of("钉钉网关卡片", "验证非空 singleURL 与无二次编码加签")
+                        .singleAction("查看工单", "https://ops.example.com/ding/1"));
         assertTrue(dingRes.isSuccess());
 
         NotificationSendResult feishuRes = notificationTemplate.send("gw-feishu",
@@ -975,5 +981,70 @@ class SampleNotificationIntegrationTest {
         assertNotNull(wecomReq);
         assertThat(wecomReq.getBody().readUtf8())
                 .contains("https://img.example.com/alert-banner.png");
+    }
+
+    @Test
+    @DisplayName("端到端验证直传临时渠道试发 (/channel/direct-test)、动态缓存热驱逐 (/channel/evict) 与无按钮卡片降级 Markdown")
+    void testDirectChannelTestEvictAndButtonlessCardDowngradeEndpoint() throws Exception {
+        enqueueSuccessResponse();
+        enqueueSuccessResponse();
+        enqueueSuccessResponse();
+
+        // 1. 保存入库前直传临时 NotificationChannel 同步/异步试发（零注册表污染）
+        String directPayload = String.format("""
+                {
+                  "channelName": "unsaved-preview-bot",
+                  "platform": "DINGTALK",
+                  "webhook": "%s",
+                  "secret": "SEC_TEMP_PREVIEW_123",
+                  "content": "保存前直传临时渠道连通性试发验证",
+                  "async": false
+                }
+                """, mockServer.url("/webhook/direct-preview"));
+        mockMvc.perform(post("/sample/notification/channel/direct-test")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(directPayload))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code").value(200))
+                .andExpect(jsonPath("$.data.success").value(true))
+                .andExpect(jsonPath("$.data.channel").value("unsaved-preview-bot"));
+        assertFalse(channelRegistry.has("unsaved-preview-bot"));
+
+        // 2. 动态渠道加载后主动热驱逐（不伤及静态注册渠道）
+        channelRegistry.get(SampleCustomNotificationChannelProvider.DYNAMIC_CHANNEL_NAME);
+        assertTrue(channelRegistry.has(SampleCustomNotificationChannelProvider.DYNAMIC_CHANNEL_NAME));
+        mockMvc.perform(post("/sample/notification/channel/evict")
+                        .param("channelName", SampleCustomNotificationChannelProvider.DYNAMIC_CHANNEL_NAME))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code").value(200))
+                .andExpect(jsonPath("$.data").value(0));
+        assertFalse(channelRegistry.has(SampleCustomNotificationChannelProvider.DYNAMIC_CHANNEL_NAME));
+        assertTrue(channelRegistry.size() >= 4, "静态 YAML 配置渠道不能受动态驱逐影响");
+
+        // 3. 无按钮 CardMessage 默认降级为原生 markdown（绝不注入伪造厂商官网 URL）
+        String buttonlessCard = """
+                {
+                  "channel": "dingtalk-dev",
+                  "title": "无按钮卡片降级验证",
+                  "content": "核心交易通道 SLA 恢复至 99.99%",
+                  "headerColor": "GREEN"
+                }
+                """;
+        mockMvc.perform(post("/sample/notification/message/card")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(buttonlessCard))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code").value(200))
+                .andExpect(jsonPath("$.data.success").value(true));
+
+        // 消费前两次请求后检查第 3 条无按钮卡片请求体
+        mockServer.takeRequest(3, TimeUnit.SECONDS);
+        RecordedRequest cardReq = mockServer.takeRequest(3, TimeUnit.SECONDS);
+        assertNotNull(cardReq);
+        String cardBody = cardReq.getBody().readUtf8();
+        assertThat(cardBody)
+                .contains("\"msgtype\":\"markdown\"")
+                .doesNotContain("open.dingtalk.com")
+                .doesNotContain("work.weixin.qq.com");
     }
 }

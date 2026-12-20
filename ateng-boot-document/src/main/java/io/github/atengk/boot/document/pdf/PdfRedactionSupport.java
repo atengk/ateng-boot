@@ -9,6 +9,7 @@ import io.github.atengk.boot.document.pdf.model.TextPositionMatch;
 import org.apache.pdfbox.pdmodel.PDDocument;
 import org.apache.pdfbox.pdmodel.PDPage;
 import org.apache.pdfbox.pdmodel.PDPageContentStream;
+import org.apache.pdfbox.pdmodel.PDResources;
 import org.apache.pdfbox.pdmodel.common.PDRectangle;
 import org.apache.pdfbox.pdmodel.graphics.image.PDImageXObject;
 import org.apache.pdfbox.rendering.ImageType;
@@ -170,7 +171,11 @@ final class PdfRedactionSupport {
                         continue;
                     }
                     float gx = llx + tp.getXDirAdj();
-                    float gBottomY = lly + (tp.getPageHeight() - tp.getYDirAdj());
+                    float dir = tp.getDir();
+                    float dirPageHeight = (Float.compare(dir, 90.0f) == 0 || Float.compare(dir, 270.0f) == 0)
+                            ? tp.getPageWidth()
+                            : tp.getPageHeight();
+                    float gBottomY = lly + (dirPageHeight - tp.getYDirAdj());
                     float gRightX = gx + tp.getWidthDirAdj();
                     float gTopY = gBottomY + tp.getHeightDir();
 
@@ -292,6 +297,7 @@ final class PdfRedactionSupport {
             }
 
             page.setAnnotations(Collections.emptyList());
+            page.setResources(new PDResources());
             PDImageXObject pdImage = PDImageXObject.createFromByteArray(doc, encodedBytes, "redact-page-" + pageIdx);
             try (PDPageContentStream cs = new PDPageContentStream(doc, page, PDPageContentStream.AppendMode.OVERWRITE, true, true)) {
                 applyVisualCoordinateTransform(cs, visibleBox, rotation);

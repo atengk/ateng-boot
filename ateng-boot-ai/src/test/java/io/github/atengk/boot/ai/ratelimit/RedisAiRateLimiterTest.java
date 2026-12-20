@@ -100,4 +100,34 @@ class RedisAiRateLimiterTest {
 
         assertThat(rpsCaptor.getValue()).isEqualTo("0.5");
     }
+
+    @Test
+    @DisplayName("Redis 分布式双层用户+租户限流传递双键数组并支持动态规则 SPI 覆盖")
+    void testRedisDualLayerKeysWithUserAndProvider() {
+        AtengAiRateLimitProperties props = new AtengAiRateLimitProperties();
+        props.setDefaultRps(10.0);
+        props.setDefaultUserRps(2.0);
+
+        StringRedisTemplate redisTemplate = mock(StringRedisTemplate.class);
+        when(redisTemplate.execute(any(DefaultRedisScript.class), anyList(), any(), any(), any(), any(), any()))
+                .thenReturn(1L);
+
+        RedisAiRateLimiter limiter = new RedisAiRateLimiter(props, redisTemplate);
+        assertThat(limiter.tryAcquire("tenant-redis", "user-99", "qwen-max", 100)).isTrue();
+
+        @SuppressWarnings("unchecked")
+        org.mockito.ArgumentCaptor<java.util.List<String>> keysCaptor =
+                org.mockito.ArgumentCaptor.forClass(java.util.List.class);
+        org.mockito.Mockito.verify(redisTemplate, org.mockito.Mockito.times(2)).execute(
+                any(DefaultRedisScript.class),
+                keysCaptor.capture(),
+                any(), any(), any(), any(), any()
+        );
+        java.util.List<String> keys = keysCaptor.getAllValues().stream()
+                .flatMap(java.util.List::stream)
+                .toList();
+        assertThat(keys).hasSize(4);
+        assertThat(keys).anyMatch(k -> k.contains(":user:user-99:"));
+        assertThat(keys).anyMatch(k -> k.contains("tenant-redis:qwen-max"));
+    }
 }

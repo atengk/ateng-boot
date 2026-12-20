@@ -146,9 +146,11 @@ class RedisJobClusterLockProviderTest {
         JobLockHandle handleA = nodeAProvider.tryLock("invoiceJob", Duration.ofMinutes(2));
         assertThat(handleA.isAcquired()).isTrue();
 
-        // 2. 节点 B 同时抢同一任务锁 -> 互斥失败
+        // 2. 节点 B 同时抢同一任务锁 -> 互斥失败（正常锁竞争非存储异常）
         JobLockHandle handleB = nodeBProvider.tryLock("invoiceJob", Duration.ofMinutes(2));
         assertThat(handleB.isAcquired()).isFalse();
+        assertThat(handleB.isError()).isFalse();
+        assertThat(handleB.getError()).isNull();
 
         // 3. 节点 A 释放锁后，节点 B 重新抢锁成功
         boolean releasedA = nodeAProvider.unlock(handleA);
@@ -228,9 +230,11 @@ class RedisJobClusterLockProviderTest {
         RedisJobClusterLockProvider lockProvider = new RedisJobClusterLockProvider(
                 redisTemplate, "ateng:job:lock:", "node-A", Duration.ofMinutes(5));
 
-        // Redis 崩溃时不抛出未捕获异常导致调度器中断，而是安全返回未获取句柄
+        // Redis 崩溃时不抛出未捕获异常导致调度器中断，而是安全返回带错误标识的句柄以区分正常抢锁竞争
         JobLockHandle handle = lockProvider.tryLock("failingRedisJob", Duration.ofMinutes(1));
         assertThat(handle.isAcquired()).isFalse();
+        assertThat(handle.isError()).isTrue();
+        assertThat(handle.getError()).isNotNull().hasMessageContaining("Redis connection refused");
 
         // unlock 遇到异常时安全返回 false
         when(redisTemplate.execute(any(RedisScript.class), anyList(), any()))
@@ -335,6 +339,23 @@ class RedisJobClusterLockProviderTest {
                     assertThat(context).hasSingleBean(JobClusterLockProvider.class);
                     JobClusterLockProvider provider = context.getBean(JobClusterLockProvider.class);
                     assertThat(provider).isInstanceOf(LocalJobClusterLockProvider.class);
+                });
+    }
+
+    @Test
+    @DisplayName("测试自动装配：cluster-lock.type=REDIS 但缺失 StringRedisTemplate 时启动期 Fail-Fast 报错")
+    void testAutoConfigurationFailFastWhenRedisTypeWithoutTemplate() {
+        new ApplicationContextRunner()
+                .withConfiguration(AutoConfigurations.of(AtengJobLocalAutoConfiguration.class))
+                .withPropertyValues(
+                        "ateng.boot.job.local.cluster-lock.enabled=true",
+                        "ateng.boot.job.local.cluster-lock.type=REDIS"
+                )
+                .run(context -> {
+                    assertThat(context).hasFailed();
+                    assertThat(context.getStartupFailure())
+                            .hasRootCauseInstanceOf(IllegalStateException.class)
+                            .hasStackTraceContaining("REDIS");
                 });
     }
 

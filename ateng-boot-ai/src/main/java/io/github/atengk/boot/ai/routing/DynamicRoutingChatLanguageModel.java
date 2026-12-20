@@ -23,6 +23,7 @@ import io.github.atengk.boot.ai.registry.AiModelRegistry;
 import io.github.atengk.boot.ai.sanitizer.JsonPayloadSanitizer;
 import io.github.atengk.boot.ai.tenant.AiTenantModelResolver;
 import io.github.atengk.boot.core.context.TenantContextHolder;
+import io.github.atengk.boot.core.context.UserContextHolder;
 import org.springframework.util.StringUtils;
 
 import java.util.List;
@@ -177,24 +178,34 @@ public class DynamicRoutingChatLanguageModel implements ChatLanguageModel {
         ChatLanguageModel model = resolveModel(modelName);
 
         String tenantId = !TenantContextHolder.isIgnoreTenant() ? TenantContextHolder.getTenantId() : null;
-        int promptTokens = (rateLimiter != null || (quotaChecker != null && StringUtils.hasText(tenantId)))
+        String normalizedTenantId = StringUtils.hasText(tenantId) ? tenantId.trim() : null;
+        String userId = UserContextHolder.getUserId();
+        boolean quotaActive = quotaChecker != null && (normalizedTenantId != null || StringUtils.hasText(userId));
+        int promptTokens = (rateLimiter != null || quotaActive)
                 ? FallbackTokenEstimator.estimatePromptTokens(preprocessed)
                 : 0;
-        if (rateLimiter != null) {
-            rateLimiter.acquire(tenantId, modelName, promptTokens);
-        }
-        if (quotaChecker != null && StringUtils.hasText(tenantId)) {
-            quotaChecker.checkQuota(tenantId.trim(), modelName, promptTokens);
+        io.github.atengk.boot.ai.ratelimit.AiRateLimiter.acquireCompat(rateLimiter, normalizedTenantId, userId, modelName, promptTokens);
+        if (quotaActive) {
+            AiQuotaChecker.checkQuotaCompat(quotaChecker, normalizedTenantId, userId, modelName, promptTokens);
         }
 
         Response<AiMessage> response = executor.apply(model, preprocessed);
 
-        if (quotaChecker != null && StringUtils.hasText(tenantId) && response != null) {
+        if (quotaActive && response != null) {
             TokenUsage usage = response.tokenUsage();
-            int totalTokens = (usage != null && usage.totalTokenCount() != null)
+            String responseText = response.content() != null && response.content().text() != null
+                    ? response.content().text() : "";
+            TokenUsage fallback = FallbackTokenEstimator.estimate(
+                    FallbackTokenEstimator.extractPromptText(preprocessed), responseText);
+            int inTokens = (usage != null && usage.inputTokenCount() != null) ? usage.inputTokenCount()
+                    : (fallback.inputTokenCount() != null ? fallback.inputTokenCount() : promptTokens);
+            int outTokens = (usage != null && usage.outputTokenCount() != null) ? usage.outputTokenCount()
+                    : (fallback.outputTokenCount() != null ? fallback.outputTokenCount() : 0);
+            int totalTokens = (usage != null && usage.totalTokenCount() != null && usage.totalTokenCount() > 0)
                     ? usage.totalTokenCount()
-                    : FallbackTokenEstimator.estimateTokens(response.content() != null ? response.content().text() : "");
-            quotaChecker.recordUsage(tenantId.trim(), modelName, totalTokens);
+                    : (inTokens + outTokens);
+            AiQuotaChecker.recordUsageCompat(quotaChecker, normalizedTenantId, userId, modelName,
+                    inTokens, outTokens, totalTokens, false);
         }
 
         Response<AiMessage> sanitizedResponse = postprocessResponse(response);

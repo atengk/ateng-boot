@@ -130,4 +130,38 @@ class AtengApiSignAutoConfigurationTest {
             assertThat(provider.getSignKey("app", SignAlgorithm.SM2)).isEqualTo("sm2-priv");
         });
     }
+
+    @Test
+    @DisplayName("默认保持 allowDefaultFallback=true 与 requireNonceStore=false，并支持短名称请求头别名绑定")
+    void shouldBindHeaderAliasesAndSecurityPolicyFlags() {
+        contextRunner.withPropertyValues(
+                "ateng.boot.web.sign.enabled=true"
+        ).run(context -> {
+            WebProperties props = context.getBean(WebProperties.class);
+            assertThat(props.getSign().isAllowDefaultFallback()).isTrue();
+            assertThat(props.getSign().isRequireNonceStore()).isFalse();
+        });
+
+        contextRunner.withPropertyValues(
+                "ateng.boot.web.sign.enabled=true",
+                "ateng.boot.web.sign.app-id-header=X-Open-App",
+                "ateng.boot.web.sign.timestamp-header=X-Open-Ts",
+                "ateng.boot.web.sign.nonce-header=X-Open-Nonce",
+                "ateng.boot.web.sign.signature-header=X-Open-Sig",
+                "ateng.boot.web.sign.allow-default-fallback=false",
+                "ateng.boot.web.sign.require-nonce-store=true"
+        ).run(context -> {
+            WebProperties props = context.getBean(WebProperties.class);
+            assertThat(props.getSign().getHeaderAppId()).isEqualTo("X-Open-App");
+            assertThat(props.getSign().getAppIdHeader()).isEqualTo("X-Open-App");
+            assertThat(props.getSign().getHeaderTimestamp()).isEqualTo("X-Open-Ts");
+            assertThat(props.getSign().getTimestampHeader()).isEqualTo("X-Open-Ts");
+            assertThat(props.getSign().getHeaderNonce()).isEqualTo("X-Open-Nonce");
+            assertThat(props.getSign().getNonceHeader()).isEqualTo("X-Open-Nonce");
+            assertThat(props.getSign().getHeaderSignature()).isEqualTo("X-Open-Sig");
+            assertThat(props.getSign().getSignatureHeader()).isEqualTo("X-Open-Sig");
+            assertThat(props.getSign().isAllowDefaultFallback()).isFalse();
+            assertThat(props.getSign().isRequireNonceStore()).isTrue();
+        });
+    }
 }

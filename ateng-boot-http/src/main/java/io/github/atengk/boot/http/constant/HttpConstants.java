@@ -17,6 +17,11 @@ public final class HttpConstants {
     public static final String HEADER_PROPAGATE_CONTEXT_OVERRIDE = "X-Ateng-Internal-Propagate-Context";
 
     /**
+     * 单次请求 TraceId 透传控制内部标记头（用于在拦截器链路中传递并在出站前严格剥离）
+     */
+    public static final String HEADER_PROPAGATE_TRACE_ID_OVERRIDE = "X-Ateng-Internal-Propagate-Trace-Id";
+
+    /**
      * 单次请求目标客户端名称内部标记头（用于在拦截器链路中传递并在出站前严格剥离）
      */
     public static final String HEADER_CLIENT_NAME_OVERRIDE = "X-Ateng-Internal-Client-Name";

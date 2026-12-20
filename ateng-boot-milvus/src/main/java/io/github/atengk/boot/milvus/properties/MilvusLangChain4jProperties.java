@@ -70,6 +70,11 @@ public class MilvusLangChain4jProperties {
     private boolean autoCreateCollection = true;
 
     /**
+     * 新建集合时是否将多租户列 (tenantFieldName) 声明为静态 VARCHAR PartitionKey 字段（默认 false 保持与旧动态字段 Schema 兼容）
+     */
+    private boolean enableTenantPartitionKey = false;
+
+    /**
      * 专属读写一致性级别 (可选，默认继承全局配置)
      */
     private MilvusConsistencyLevel consistencyLevel;

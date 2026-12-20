@@ -4,6 +4,7 @@ import io.github.atengk.boot.core.context.AsyncContext;
 import io.github.atengk.boot.core.util.AsyncUtil;
 import io.github.atengk.boot.core.util.BusinessAssert;
 import io.github.atengk.boot.core.util.IdUtil;
+import io.github.atengk.boot.core.util.TemplateRenderUtil.ChannelEscapeMode;
 import io.github.atengk.boot.core.util.TransactionUtil;
 import io.github.atengk.boot.notification.channel.NotificationChannel;
 import io.github.atengk.boot.notification.channel.NotificationChannelRegistry;
@@ -132,7 +133,7 @@ public class NotificationTemplate implements NotificationOperations, Application
 
     @Override
     public NotificationSendResult send(NotificationMessage message) {
-        return send(null, message);
+        return send((String) null, message);
     }
 
     @Override
@@ -167,36 +168,15 @@ public class NotificationTemplate implements NotificationOperations, Application
             NotificationChannel channel = candidates.get(i);
             lastAttemptedChannel = channel;
             attemptedChannelNames.add(channel.getName());
-            boolean isFailover = (i > 0);
-            if (isFailover) {
+            if (i > 0) {
                 log.warn("通知发信触发主备故障转移 (Failover): 主渠道 [{}] 发生瞬态异常，正在切换至备用渠道 [{}] (平台={}) 进行重试...",
                         primaryChannel.getName(), channel.getName(), channel.getPlatform());
             }
 
-            long startTime = System.nanoTime();
-            publishEvent(new NotificationSendingEvent(this, channel, message));
-
             try {
-                // 客户端主动滑动窗口频控与微退避排队（超时将直接抛出 NotificationRateLimitException）
-                if (rateLimiter != null) {
-                    rateLimiter.acquire(channel);
-                }
-
-                NotificationProvider provider = getProvider(channel.getPlatform());
-                BusinessAssert.notNull(provider, "未找到支持平台 [" + channel.getPlatform() + "] 的通知驱动");
-
-                // 执行驱动底层物理网络推送
-                NotificationSendResult result = provider.send(channel, message, restClient);
-
-                // 发布发送成功事件
-                publishEvent(new NotificationSentEvent(this, channel, message, result));
-
-                return result;
+                return executeSingleAttempt(channel, message);
             } catch (Throwable ex) {
-                Duration cost = Duration.ofNanos(System.nanoTime() - startTime);
-                publishEvent(new NotificationSendFailedEvent(this, channel, message, ex, cost));
                 lastException = ex;
-
                 // 仅当遭遇瞬态外部异常（网络超时、HTTP 429 频控、HTTP 5xx 故障等）且仍有备用渠道时继续故障转移
                 if (!isTransientException(ex) || i == candidates.size() - 1) {
                     break;
@@ -216,19 +196,25 @@ public class NotificationTemplate implements NotificationOperations, Application
                     lastException);
         }
 
-        if (lastException instanceof NotificationException notificationException) {
-            throw notificationException;
+        throw translateSingleSendException(lastAttemptedChannel, lastException);
+    }
+
+    @Override
+    public NotificationSendResult send(NotificationChannel channel, NotificationMessage message) {
+        BusinessAssert.notNull(channel, "目标通知渠道不能为空");
+        validateMessage(message);
+
+        // 直传临时渠道不写入全局注册表，并跳过 backupChannels 故障转移以真实暴露试发结果
+        try {
+            return executeSingleAttempt(channel, message);
+        } catch (Throwable ex) {
+            throw translateSingleSendException(channel, ex);
         }
-        String maskedUrl = NotificationDesensitizeUtil.maskWebhook(lastAttemptedChannel.getWebhook());
-        throw new NotificationSendException(lastAttemptedChannel.getName(), lastAttemptedChannel.getPlatform().name(), null,
-                NotificationResultCode.NOTIFICATION_SEND_ERROR,
-                "协同平台推送异常 [target=" + maskedUrl + "]: " + (lastException != null ? lastException.getMessage() : "unknown"),
-                lastException);
     }
 
     @Override
     public CompletableFuture<NotificationSendResult> sendAsync(NotificationMessage message) {
-        return sendAsync(null, message);
+        return sendAsync((String) null, message);
     }
 
     @Override
@@ -238,25 +224,20 @@ public class NotificationTemplate implements NotificationOperations, Application
         NotificationChannel channel = channelRegistry.get(resolvedChannelName);
         BusinessAssert.notNull(channel, "未找到目标通知渠道: " + resolvedChannelName);
 
-        Executor executor = obtainAsyncExecutor();
-        Supplier<NotificationSendResult> asyncTask = AsyncContext.wrapSupplier(() -> {
-            try {
-                return send(resolvedChannelName, message);
-            } catch (Throwable ex) {
-                triggerFailureHandler(channel, message, ex);
-                if (ex instanceof RuntimeException runtimeException) {
-                    throw runtimeException;
-                }
-                throw new NotificationException(NotificationResultCode.NOTIFICATION_SEND_ERROR, ex.getMessage(), ex);
-            }
-        });
+        return submitAsyncSend(channel, message, () -> send(resolvedChannelName, message));
+    }
 
-        return CompletableFuture.supplyAsync(asyncTask, executor);
+    @Override
+    public CompletableFuture<NotificationSendResult> sendAsync(NotificationChannel channel, NotificationMessage message) {
+        BusinessAssert.notNull(channel, "目标通知渠道不能为空");
+        BusinessAssert.notNull(message, "通知消息不能为空");
+
+        return submitAsyncSend(channel, message, () -> send(channel, message));
     }
 
     @Override
     public void sendAfterCommit(NotificationMessage message) {
-        sendAfterCommit(null, message);
+        sendAfterCommit((String) null, message);
     }
 
     @Override
@@ -266,32 +247,35 @@ public class NotificationTemplate implements NotificationOperations, Application
         NotificationChannel channel = channelRegistry.get(resolvedChannelName);
         BusinessAssert.notNull(channel, "未找到目标通知渠道: " + resolvedChannelName);
 
-        Runnable commitTask = AsyncContext.wrap(() -> {
-            try {
-                send(resolvedChannelName, message);
-            } catch (Throwable ex) {
-                triggerFailureHandler(channel, message, ex);
-            }
-        });
+        scheduleAfterCommit(channel, resolvedChannelName, message, () -> send(resolvedChannelName, message));
+    }
 
-        if (TransactionUtil.isSynchronizationActive()) {
-            TransactionUtil.executeAfterCommit(commitTask);
-        } else {
-            log.debug("当前处于非事务上下文或未激活事务同步器，sendAfterCommit 就地同步执行 [channel={}]", resolvedChannelName);
-            commitTask.run();
-        }
+    @Override
+    public void sendAfterCommit(NotificationChannel channel, NotificationMessage message) {
+        BusinessAssert.notNull(channel, "目标通知渠道不能为空");
+        BusinessAssert.notNull(message, "通知消息不能为空");
+
+        scheduleAfterCommit(channel, channel.getName(), message, () -> send(channel, message));
     }
 
     @Override
     public NotificationSendResult sendTemplate(String templateContent, Map<String, Object> variables) {
-        return sendTemplate(null, templateContent, variables);
+        return sendTemplate((String) null, templateContent, variables);
     }
 
     @Override
     public NotificationSendResult sendTemplate(String channelName, String templateContent, Map<String, Object> variables) {
         BusinessAssert.notNull(templateContent, "模板正文不能为空");
-        String rendered = templateRenderer.render(templateContent, variables);
+        String rendered = templateRenderer.render(templateContent, variables, ChannelEscapeMode.PLAIN_TEXT);
         return send(channelName, TextMessage.of(rendered));
+    }
+
+    @Override
+    public NotificationSendResult sendTemplate(NotificationChannel channel, String templateContent, Map<String, Object> variables) {
+        BusinessAssert.notNull(channel, "目标通知渠道不能为空");
+        BusinessAssert.notNull(templateContent, "模板正文不能为空");
+        String rendered = templateRenderer.render(templateContent, variables, ChannelEscapeMode.PLAIN_TEXT);
+        return send(channel, TextMessage.of(rendered));
     }
 
     @Override
@@ -299,6 +283,29 @@ public class NotificationTemplate implements NotificationOperations, Application
         BusinessAssert.notNull(messageTemplate, "消息模板对象不能为空");
         NotificationMessage renderedMessage = renderMessage(messageTemplate, variables);
         return send(channelName, renderedMessage);
+    }
+
+    @Override
+    public NotificationSendResult sendTemplate(NotificationChannel channel, NotificationMessage messageTemplate, Map<String, Object> variables) {
+        BusinessAssert.notNull(channel, "目标通知渠道不能为空");
+        BusinessAssert.notNull(messageTemplate, "消息模板对象不能为空");
+        NotificationMessage renderedMessage = renderMessage(messageTemplate, variables);
+        return send(channel, renderedMessage);
+    }
+
+    @Override
+    public NotificationChannel evictChannelCache(String channelName) {
+        if (channelRegistry == null) {
+            return null;
+        }
+        return channelRegistry.evictDynamic(channelName);
+    }
+
+    @Override
+    public void evictAllChannelCache() {
+        if (channelRegistry != null) {
+            channelRegistry.evictAllDynamic();
+        }
     }
 
     @Override
@@ -393,23 +400,93 @@ public class NotificationTemplate implements NotificationOperations, Application
         return AsyncUtil.getExecutor();
     }
 
+    private NotificationSendResult executeSingleAttempt(NotificationChannel channel, NotificationMessage message) {
+        long startTime = System.nanoTime();
+        publishEvent(new NotificationSendingEvent(this, channel, message));
+        try {
+            // 客户端主动滑动窗口频控与微退避排队（超时将直接抛出 NotificationRateLimitException）
+            if (rateLimiter != null) {
+                rateLimiter.acquire(channel);
+            }
+
+            NotificationProvider provider = getProvider(channel.getPlatform());
+            BusinessAssert.notNull(provider, "未找到支持平台 [" + channel.getPlatform() + "] 的通知驱动");
+
+            NotificationSendResult result = provider.send(channel, message, restClient);
+            publishEvent(new NotificationSentEvent(this, channel, message, result));
+            return result;
+        } catch (Throwable ex) {
+            Duration cost = Duration.ofNanos(System.nanoTime() - startTime);
+            publishEvent(new NotificationSendFailedEvent(this, channel, message, ex, cost));
+            throw ex;
+        }
+    }
+
+    private RuntimeException translateSingleSendException(NotificationChannel channel, Throwable ex) {
+        if (ex instanceof NotificationException notificationException) {
+            return notificationException;
+        }
+        String maskedUrl = NotificationDesensitizeUtil.maskWebhook(channel.getWebhook());
+        return new NotificationSendException(channel.getName(), channel.getPlatform().name(), null,
+                NotificationResultCode.NOTIFICATION_SEND_ERROR,
+                "协同平台推送异常 [target=" + maskedUrl + "]: " + (ex != null ? ex.getMessage() : "unknown"),
+                ex);
+    }
+
+    private CompletableFuture<NotificationSendResult> submitAsyncSend(NotificationChannel channel,
+                                                                      NotificationMessage message,
+                                                                      Supplier<NotificationSendResult> action) {
+        Executor executor = obtainAsyncExecutor();
+        Supplier<NotificationSendResult> asyncTask = AsyncContext.wrapSupplier(() -> {
+            try {
+                return action.get();
+            } catch (Throwable ex) {
+                triggerFailureHandler(channel, message, ex);
+                if (ex instanceof RuntimeException runtimeException) {
+                    throw runtimeException;
+                }
+                throw new NotificationException(NotificationResultCode.NOTIFICATION_SEND_ERROR, ex.getMessage(), ex);
+            }
+        });
+        return CompletableFuture.supplyAsync(asyncTask, executor);
+    }
+
+    private void scheduleAfterCommit(NotificationChannel channel,
+                                     String channelLabel,
+                                     NotificationMessage message,
+                                     Runnable action) {
+        Runnable commitTask = AsyncContext.wrap(() -> {
+            try {
+                action.run();
+            } catch (Throwable ex) {
+                triggerFailureHandler(channel, message, ex);
+            }
+        });
+        if (TransactionUtil.isSynchronizationActive()) {
+            TransactionUtil.executeAfterCommit(commitTask);
+        } else {
+            log.debug("当前处于非事务上下文或未激活事务同步器，sendAfterCommit 就地同步执行 [channel={}]", channelLabel);
+            commitTask.run();
+        }
+    }
+
     private NotificationMessage renderMessage(NotificationMessage template, Map<String, Object> variables) {
         if (template instanceof TextMessage text) {
-            String rendered = templateRenderer.render(text.getContent(), variables);
+            String rendered = templateRenderer.render(text.getContent(), variables, ChannelEscapeMode.PLAIN_TEXT);
             TextMessage result = new TextMessage(rendered);
             result.setMention(text.getMention());
             return result;
         }
         if (template instanceof MarkdownMessage md) {
-            String renderedTitle = templateRenderer.render(md.getTitle(), variables);
-            String renderedContent = templateRenderer.render(md.getContent(), variables);
+            String renderedTitle = templateRenderer.render(md.getTitle(), variables, ChannelEscapeMode.PLAIN_TEXT);
+            String renderedContent = templateRenderer.render(md.getContent(), variables, ChannelEscapeMode.MARKDOWN);
             MarkdownMessage result = new MarkdownMessage(renderedTitle, renderedContent);
             result.setMention(md.getMention());
             return result;
         }
         if (template instanceof CardMessage card) {
-            String renderedTitle = templateRenderer.render(card.getTitle(), variables);
-            String renderedContent = templateRenderer.render(card.getContent(), variables);
+            String renderedTitle = templateRenderer.render(card.getTitle(), variables, ChannelEscapeMode.PLAIN_TEXT);
+            String renderedContent = templateRenderer.render(card.getContent(), variables, ChannelEscapeMode.MARKDOWN);
             CardMessage result = new CardMessage(renderedTitle, renderedContent);
             result.setHeaderColor(card.getHeaderColor());
             result.setBtnOrientation(card.getBtnOrientation());
@@ -421,10 +498,10 @@ public class NotificationTemplate implements NotificationOperations, Application
             return result;
         }
         if (template instanceof LinkMessage link) {
-            String renderedTitle = templateRenderer.render(link.getTitle(), variables);
-            String renderedText = templateRenderer.render(link.getText(), variables);
-            String renderedPicUrl = templateRenderer.render(link.getPicUrl(), variables);
-            String renderedMessageUrl = templateRenderer.render(link.getMessageUrl(), variables);
+            String renderedTitle = templateRenderer.render(link.getTitle(), variables, ChannelEscapeMode.PLAIN_TEXT);
+            String renderedText = templateRenderer.render(link.getText(), variables, ChannelEscapeMode.PLAIN_TEXT);
+            String renderedPicUrl = templateRenderer.render(link.getPicUrl(), variables, ChannelEscapeMode.PLAIN_TEXT);
+            String renderedMessageUrl = templateRenderer.render(link.getMessageUrl(), variables, ChannelEscapeMode.PLAIN_TEXT);
             LinkMessage result = new LinkMessage(renderedTitle, renderedText, renderedMessageUrl, renderedPicUrl);
             result.setMention(link.getMention());
             return result;

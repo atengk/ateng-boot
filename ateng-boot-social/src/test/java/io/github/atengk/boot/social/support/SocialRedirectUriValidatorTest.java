@@ -150,4 +150,85 @@ class SocialRedirectUriValidatorTest {
                 .isInstanceOf(SocialRedirectUriInvalidException.class)
                 .hasMessageContaining("不在允许的白名单列表中");
     }
+
+    @Test
+    @DisplayName("10. validateAbsoluteCallbackUri 对空值与空白串快速失败 (7008)")
+    void testAbsoluteCallbackUriRejectsBlankAndNull() {
+        for (String blank : new String[]{null, "", "   "}) {
+            assertThatThrownBy(() -> SocialRedirectUriValidator.validateAbsoluteCallbackUri(blank, List.of("example.com")))
+                    .isInstanceOf(SocialRedirectUriInvalidException.class)
+                    .satisfies(e -> assertThat(((SocialRedirectUriInvalidException) e).getResultCode())
+                            .isEqualTo(SocialResultCode.SOCIAL_REDIRECT_URI_INVALID));
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+            "/",
+            "/callback",
+            "/oauth/callback?channel=web",
+            "//evil.com/cb",
+            "/\\evil.com/cb",
+            "\\\\evil.com\\cb",
+            "\\evil.com",
+            "https://example.com/cb\r\nSet-Cookie:x=1",
+            "javascript:alert(1)",
+            "data:text/html,hi",
+            "vbscript:msgbox(1)",
+            "ftp://example.com/cb",
+            "https://",
+            "not a valid uri"
+    })
+    @DisplayName("11. validateAbsoluteCallbackUri 严格拦截相对路径、伪协议、CRLF 与非法协议/URI")
+    void testAbsoluteCallbackUriRejectsRelativeAndMalicious(String maliciousUri) {
+        assertThatThrownBy(() -> SocialRedirectUriValidator.validateAbsoluteCallbackUri(maliciousUri, null))
+                .isInstanceOf(SocialRedirectUriInvalidException.class)
+                .satisfies(e -> assertThat(((SocialRedirectUriInvalidException) e).getResultCode())
+                        .isEqualTo(SocialResultCode.SOCIAL_REDIRECT_URI_INVALID));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+            "https://trusted.example.com@evil.com/oauth/cb",
+            "https://example.com/oauth/cb#access_token=123",
+            "https://example.com/oauth/cb#"
+    })
+    @DisplayName("12. validateAbsoluteCallbackUri 拦截 userinfo 与 #fragment (RFC 6749 §3.1.2)")
+    void testAbsoluteCallbackUriRejectsUserinfoAndFragment(String invalidOAuthUri) {
+        assertThatThrownBy(() -> SocialRedirectUriValidator.validateAbsoluteCallbackUri(
+                invalidOAuthUri, List.of("example.com", "*.example.com")))
+                .isInstanceOf(SocialRedirectUriInvalidException.class)
+                .satisfies(e -> assertThat(((SocialRedirectUriInvalidException) e).getResultCode())
+                        .isEqualTo(SocialResultCode.SOCIAL_REDIRECT_URI_INVALID));
+    }
+
+    @Test
+    @DisplayName("13. validateAbsoluteCallbackUri 放行合法绝对 http/https 地址并执行精确/泛域名白名单校对")
+    void testAbsoluteCallbackUriValidAndWhitelist() {
+        List<String> whitelist = List.of("localhost", "*.example.com");
+
+        assertThatCode(() -> SocialRedirectUriValidator.validateAbsoluteCallbackUri(
+                "  http://localhost:8080/oauth/callback?app=portal  ", whitelist))
+                .doesNotThrowAnyException();
+        assertThatCode(() -> SocialRedirectUriValidator.validateAbsoluteCallbackUri(
+                "https://tenant-a.example.com:8443/callback", whitelist))
+                .doesNotThrowAnyException();
+        assertThatCode(() -> SocialRedirectUriValidator.validateAbsoluteCallbackUri(
+                "https://any-custom.tenant.io/cb", null))
+                .doesNotThrowAnyException();
+
+        assertThatThrownBy(() -> SocialRedirectUriValidator.validateAbsoluteCallbackUri(
+                "https://evil.org/callback", whitelist))
+                .isInstanceOf(SocialRedirectUriInvalidException.class)
+                .hasMessageContaining("不在允许的白名单列表中");
+    }
+
+    @Test
+    @DisplayName("14. hasConfiguredAllowedDomains 准确识别有效非空白域名白名单")
+    void testHasConfiguredAllowedDomains() {
+        assertThat(SocialRedirectUriValidator.hasConfiguredAllowedDomains(null)).isFalse();
+        assertThat(SocialRedirectUriValidator.hasConfiguredAllowedDomains(List.of())).isFalse();
+        assertThat(SocialRedirectUriValidator.hasConfiguredAllowedDomains(List.of("", "   "))).isFalse();
+        assertThat(SocialRedirectUriValidator.hasConfiguredAllowedDomains(List.of(" ", "example.com"))).isTrue();
+    }
 }

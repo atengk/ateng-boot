@@ -1,6 +1,7 @@
 package io.github.atengk.boot.web.ready;
 
 import io.github.atengk.boot.core.diagnostic.SlowBeanDiagnosticPostProcessor;
+import io.github.atengk.boot.core.util.VersionUtil;
 import io.github.atengk.boot.web.properties.WebProperties;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.DisplayName;
@@ -116,5 +117,29 @@ class ApplicationReadyCardListenerTest {
         // 模拟 Knife4j 开启属性
         env.setProperty("knife4j.enable", "true");
         assertThat(ApplicationReadyCardListener.resolveDocPath(env, context)).isEqualTo("/doc.html");
+    }
+
+    @Test
+    @DisplayName("resolveFrameworkVersion: 不再硬编码过期版本，未打包时优雅省略 (v...) 徽标")
+    void shouldNotHardcodeStaleFrameworkVersion() {
+        String version = ApplicationReadyCardListener.resolveFrameworkVersion();
+        assertThat(version).isNotBlank();
+        assertThat(version).isNotEqualTo("1.2.0");
+
+        WebProperties properties = new WebProperties();
+        ApplicationReadyCardListener listener = new ApplicationReadyCardListener(properties);
+        MockEnvironment env = new MockEnvironment();
+        GenericApplicationContext context = new GenericApplicationContext();
+        context.setEnvironment(env);
+        context.refresh();
+
+        String card = listener.buildCard(context, env, Duration.ofMillis(500));
+        assertThat(card).contains(":: Ateng Boot ::");
+        if (VersionUtil.UNKNOWN_VERSION.equals(version)) {
+            assertThat(card).doesNotContain("(vunknown)");
+            assertThat(card).doesNotContain("(v1.2.0)");
+        } else {
+            assertThat(card).contains(":: Ateng Boot :: (v" + version + ")");
+        }
     }
 }

@@ -171,3 +171,108 @@ flowchart TD
 - 清零 `InMemoryJobLogStorageProvider` 与 `AntiStormJobAlertAggregator` 中的 `synchronized` 关键字，全面切换为 `ReentrantLock`（遵循 `isHeldByCurrentThread()` + `finally` 释放范式）；
 - `JobLocalProperties` 与 `JobContext` 新增单次执行最大日志行数 `maxLogLinesPerExecution`（默认 `500`）与强类型 `Duration logRetention = Duration.ofDays(7)`（保留 `@Deprecated logRetentionDays` 向后兼容并在写入时惰性清理过期记录）。
   > **演进注记（#1137）**：`JobLocalProperties` 中的 `@Deprecated` 旧整型配置 `logRetentionDays` 及其联动追踪状态已净切移除，统一收口为强类型 `Duration logRetention`。
+
+---
+
+## 增量演进附录三：轻量 Redis Pub/Sub 集群动态同步 SPI、任务级并发隔离与生产韧性修补 (2026-12-07)
+
+针对 Issue `#1206` 核查发现的多副本集群动态调度不同步、并发生命周期变更缺乏任务级锁、`params` 上下文注入安全隐患、执行日志热路径写放大及 `REDIS` 锁策略缺失等问题，坚持**零 Redisson 强依赖**与 **100% 向后兼容**原则，经由两轮设计前沿质询达成并固化以下 7 项增强架构决策：
+
+### 1. 轻量集群动态同步 SPI 与显式装配拓扑 (`LocalJobClusterSyncProvider`)
+- **纯原生零 Redisson 同步通道**：新增 `LocalJobClusterSyncProvider` SPI，默认提供基于 Spring 原生 `StringRedisTemplate#convertAndSend` + `RedisMessageListenerContainer` 的 `RedisLocalJobClusterSyncProvider`，以及零开销保底实现 `NoopLocalJobClusterSyncProvider`；
+- **显式开启 (Opt-in) 防误建连边界**：由于容器引入 `spring-boot-starter-data-redis` 时（如 `ateng-boot-all` 或双模 Sample 工程）Spring Boot 会默认装配指向本地 `localhost:6379` 的 `RedisConnectionFactory` 与 `StringRedisTemplate`，而 `RedisMessageListenerContainer` 会在启动阶段主动建立 `SUBSCRIBE` 长连接；因此新增 `ateng.boot.job.local.cluster-sync` 配置组，其中 `enabled` 默认 **`false`**，`type` 支持 `ClusterSyncType`（`AUTO` / `REDIS` / `NONE`，默认 `AUTO`）：
+  - `enabled = false` 或 `type = NONE`：统一装配 `NoopLocalJobClusterSyncProvider`，保证单机应用与离线 CI 零后台 Redis 连接噪声；
+  - `enabled = true` 且 `type = AUTO`：类路径及容器均具备 `StringRedisTemplate` 与 `RedisConnectionFactory` 时装配 `RedisLocalJobClusterSyncProvider`，缺失时平滑降级 `Noop`；
+  - `enabled = true` 且 `type = REDIS`：若容器缺失 `StringRedisTemplate` 或 `RedisConnectionFactory`，启动期立即抛出 `IllegalStateException` **Fail-Fast** 阻断启动；
+- **频道协议与节点标识防碰撞**：默认广播频道 `topic = "ateng:job:local:sync"`；支持可选配置 `node-id`，缺省自动生成 `<hostname>:<8位随机UUID>`，彻底杜绝同宿主机部署多实例时因共享 `hostname` 导致自过滤误吞邻居节点广播；
+- **发布 Fail-Open 与消费异常隔离**：本机 `taskMap` 与持久化写入成功后，若向 Redis Pub/Sub 发布事件发生网络异常，仅记录 `ERROR` 日志并累加失败指标，**严禁回滚**本机与持久化变更，调用方法仍返回 `true`；订阅回调最外层统一 `catch (Throwable)` 隔离畸形报文与回调异常，防止单条错误消息中断监听线程。
+
+### 2. 固定 64 条带任务级 `ReentrantLock`、纯本地应用与自适应仓储仲裁
+- **虚拟线程友好固定条带锁**：在 `LocalJobRegistry` 引入固定 64 条带 `ReentrantLock` 数组按 `jobName` 哈希路由，串行化同一任务的全部生命周期与调度变更操作（`register`、`pause`、`resume`、`updateCron`、`updateFixedRate`、`updateFixedDelay`、`remove`、`reload` 及同步回调），兼顾 JDK 21+ 虚拟线程防 Carrier Pinning、消除动态移锁竞态及防范高频增删动态任务导致的锁表内存泄漏；
+- **纯本地应用路径防回环**：同步消费者严格调用纯本地方法（`applyLocal*`：仅更新本机 `taskMap`、触发器定义与 `ScheduledFuture`），严禁二次写入 `JobMetadataRepository` 或触发二次广播，并在消费入口前置 `sourceNodeId` 自过滤；
+- **自适应仓储仲裁 (`verify-from-repository`)**：新增 `ateng.boot.job.local.cluster-sync.verify-from-repository`（默认 **`true`**）。当容器中的 `JobMetadataRepository` 为非默认内存仓储（即 `!(repo instanceof InMemoryJobMetadataRepository)`）且开启回查时，消费端先回查仓储权威定义再走 `applyLocal*` 全量对齐本机状态（若仓储记录已不存在则执行 `applyLocalRemove`），根治 Pub/Sub 乱序与节点启动竞态；当使用默认单机内存仓储 `InMemoryJobMetadataRepository` 时，跳过回查直接应用消息载荷，并依据消息内单调递增 `eventTimestamp` 拦截乱序旧消息。
+
+### 3. 显式 `RELOAD(jobName)` 门面、`LocalJobDynamicReloadHandler` 与 Actuator 对齐
+- **受控事件集合**：`LocalJobSyncEventType` 覆盖 `PAUSE`、`RESUME`、`UPDATE_CRON`、`UPDATE_FIXED_RATE`、`UPDATE_FIXED_DELAY`、`REMOVE` 及动态任务重建事件 `RELOAD(jobName)`；严禁默认广播单次 `trigger` 执行指令，严禁跨节点序列化 `Trigger`、Lambda 或 `JobHandler` 实例；
+- **显式触发 `reload(String jobName)`**：在 `LocalJobTemplate` 与 `LocalJobRegistry` 新增对称方法 `boolean reload(String jobName)`——先在任务条带锁内调用本机 `LocalJobDynamicReloadHandler` 完成注册/替换/移除，再广播 `RELOAD(jobName)`；启动期 `@LocalJob` 注解扫描与常规编程式 `register*` 均**不**自动广播 `RELOAD`，彻底避免 $N$ 节点启动期产生 $N^2$ 广播风暴；
+- **声明式返回值回调 SPI**：新增函数式扩展点 `LocalJobDynamicReloadHandler`，签名为 `Optional<LocalJobRegistration> reload(String jobName)`（`LocalJobRegistration` 为封装 `JobDefinition` 与 `JobHandler` 的不可变值对象）。返回非空时由 `LocalJobRegistry` 在条带锁内统一原子完成“不存在则注册、已存在则替换定义与处理器并按状态重调度”，返回 `Optional.empty()` 时自动执行 `applyLocalRemove` 注销任务，避免回调内部反调门面引发二次广播或锁重入耦合；当容器未注册 `LocalJobDynamicReloadHandler` Bean 时，本机调用 `reload` 记录 `WARN`、返回 `false` 且不发广播，远端节点收到 `RELOAD` 时记录 `WARN` 并安全忽略；
+- **Actuator 端点对称对齐**：`LocalJobEndpoint`（`/actuator/localjobs`）在 `POST /actuator/localjobs/{jobName}` 中新增 `action = "reload"` 委托 `jobTemplate.reload(jobName)`，并在 `GET /actuator/localjobs` 响应中补充只读 `clusterSync` 运行态摘要（`enabled`、`provider`、`topic`、`nodeId`）。
+
+### 4. 入参 `params` 上下文覆写安全防卫 (`allowContextOverrideFromParams`)
+- **彻底根治 `"null"` 注入缺陷**：`ScheduledJobTask` 提取 `params` 中的 `traceId`、`userId` 与 `tenantId` 时，严格过滤 `null` 与空白字符串，杜绝 `{"userId": null}` 经 `String.valueOf` 被写入字面量 `"null"`；
+- **默认禁止外部覆写并兼容 `JobTenantMode.PARAM`**：新增 `ateng.boot.job.local.allow-context-override-from-params`（默认 **`false`**）：
+  - 为 `false` 时：彻底禁止 `params` 覆写 `traceId` 与 `userId`（`traceId` 恒生成 32 位无锁 UUID，`userId` 沿用调用方已认证上下文或回退 `"SYSTEM"`）；对于显式声明 `JobTenantMode.PARAM` 的任务，仅当调用方当前线程 `TenantContextHolder` 为空时方采纳非空 `params["tenantId"]`，**严禁外部入参覆写调用方已绑定的租户上下文**；非 `PARAM` 模式完全忽略 `params["tenantId"]`；
+  - 为 `true` 时：允许非空非空白的 `params` 字段显式覆写 `traceId`、`userId` 与 `tenantId`。
+
+### 5. 日志热路径清理限流、抢锁噪声降噪与单行截断防 OOM
+- **清理热路径 CAS 频控解耦**：新增 `ateng.boot.job.local.log-cleanup-interval`（`Duration`，默认 **`1h`**，`0s` 表示关闭写入路径自动清理）。`LocalJobRegistry` 维护全局 `AtomicLong lastCleanupEpochMs`（初值 `0`）进行无锁 CAS 频控，仅当距离上次清理间隔已达到 `logCleanupInterval` 时才调用一次 `logStorageProvider.cleanExpiredLogs(...)`，既保持首次执行兼容惰性清理语义，又消除高频任务每次执行同步触发全表条件删除的写放大；
+- **抢锁跳过噪声默认免落盘**：新增 `ateng.boot.job.local.persist-cluster-locked-log`（默认 **`false`**）。多节点抢锁失败时仍照常更新内存 `lastStatus = "SKIPPED_CLUSTER_LOCKED"`、发布 `JobDiscardedEvent` 与累加 `ateng.job.local.discarded` 指标，但默认跳过 `JobLogStorageProvider.saveLog(...)` 持久化落盘；同时保留 `DISCARDED`（重叠丢弃与拦截器拒绝）日志记录以便问题排查；
+- **单行日志长度截断**：在 `JobContext` 与 `JobLocalProperties` 新增 `max-log-line-length`（默认 **`2000`** 字符，`<= 0` 表示不限制），单行超出上限时自动截断并追加 `... [LINE_TRUNCATED]` 标记。
+
+### 6. `preferDatabaseConfig = true` 全量在线可调字段仲裁与防反向覆写
+- **内部可空感知合并，100% 向后兼容**：对外保持 `JobDefinition` 既有 getter（`isClusterLock()`、`getMaxRetries()`、`getTenantConcurrency()` 等）签名与默认值语义 100% 不变，内部补充基本类型字段显式赋值感知，防止仅持久化部分列（如单测仅构造 `status` 与 `fixedRate`）时反向误抹除注解配置；
+- **全量保留持久化在线调优字段**：重启注册命中 `metadataRepository.findByJobName(jobName)` 时，不再局限于 5 个基础字段，而是全量合并 DB 中的 `status`、`triggerType`（并按生效 `triggerType` 互斥清空非当前触发类型的 `cron`/`fixedRate`/`fixedDelay`）、`cron`/`fixedRate`/`fixedDelay`、`initialDelay`、`description`、`strategy`、`timeout`、`maxRetries`、`retryInterval`、`clusterLock`、`clusterLockLeaseTime`、`clusterLockMinHoldTime`、`fallbackMethod`、`tenantConcurrency` 与 `tenantMode`（仓储未设值或非空约束缺失项回退注解静态配置）；
+- **禁止静默反向覆写仓储**：当 `preferDatabaseConfig = true` 且持久化记录已存在时，**不再调用 `metadataRepository.save(definition)`**，仅在仓储无该任务记录时执行初始化落库。
+
+### 7. `REDIS` 集群锁启动期 Fail-Fast、`JobLockHandle` 错误态与低基数可观测闭环
+- **启动期强约束 Fail-Fast**：当 `ateng.boot.job.local.cluster-lock.enabled = true` 且显式指定 `type = REDIS` 但容器缺失 `StringRedisTemplate` 时，自动装配在启动期直接抛出 `IllegalStateException` 快速失败，不再静默降级为单机 `LocalJobClusterLockProvider`；
+- **`JobLockHandle` 存储异常错误态区分**：在不破坏 `JobClusterLockProvider` 接口签名的前提下，于 `JobLockHandle` 新增错误态工厂 `JobLockHandle.error(lockKey, cause)`、`isError()` 与 `getError()`，使 `RedisJobClusterLockProvider` 捕获 Redis 连接或命令异常时能够显式区分“正常锁竞争被他人持有”与“底层锁存储异常”；
+- **`ClusterLockFailurePolicy` 可配容错与防风暴告警联动**：新增 `ateng.boot.job.local.cluster-lock.failure-policy`（默认 **`FAIL_CLOSED`**）：
+  - **`FAIL_CLOSED`（默认）**：跳过业务执行防止重复跑批，记录 `lastStatus = "CLUSTER_LOCK_ERROR"` 与失败审计记录，并**仅发布 `JobFailedEvent`**（自动复用 `AntiStormJobAlertAggregator` 三阶防风暴告警与自愈恢复闭环，不重复发布 `JobDiscardedEvent` 避免指标双重计数），返回 `JobResult.failure(...)`；
+  - **`FAIL_OPEN`（可选）**：打印 `ERROR` 级别故障日志并计数错误指标后，放行本次本地执行；
+- **低基数 Micrometer 指标扩展**：`LocalJobMetricsBinder` 新增两条低基数 Counter：`ateng.job.local.cluster.lock.error`（标签：`jobName`、`policy=FAIL_CLOSED|FAIL_OPEN`，覆盖两种容错模式消除监控盲区）与 `ateng.job.local.cluster.sync`（标签：`direction=PUBLISH|RECEIVE`、`eventType`、`outcome=SUCCESS|FAILED|IGNORED`）。
+
+---
+
+## 增量演进附录四：单体与微服务通用企业级调度增强与上游集成契约 (2026-12-16)
+
+> **决策状态**：`Accepted`（经两轮 `/grill-with-docs` 深度质询定稿，已于 `#1256` 完成编码与全量测试验收落地；所有新增配置与接口严守 100% 向后兼容）。
+
+面向“单体多实例与微服务多副本共用的常规企业级定时任务”落地诉求，在不引入独立调度中心（Zero-Coordinator）前提下，针对跨服务共享中间件串扰、多环境配置外置、容器化时区偏差、长任务丢锁与调度池饥饿、无 Redis 多实例防重、异步手动运维、集群防风暴失真以及上游平台（如 `ateng-solid-ext-job-local`）无缝集成痛点，确立以下 6 项演进架构决策：
+
+### 1. 模块定位与非目标边界（Zero-Coordinator）
+- **核心定位**：`ateng-boot-job-local` 正式定位为**面向单体与微服务的无中心轻量定时调度底座**，聚焦覆盖企业日常 80% 常规周期任务与运维任务（多环境配置化、防重叠、防跨服务串锁、长任务自动续期、多租户隔离、可观测与防风暴告警）；
+- **明确非目标（继续交由 `ateng-boot-job-xxl` / `ateng-boot-job-snail`）**：严守轻量底座边界，不做大数据静态/动态分片与 MapReduce、DAG 跨任务编排依赖、Misfire 历史失火批量回补、以及内嵌独立 Web 管理后台。
+
+### 2. 双层正交身份治理（应用命名空间 `namespace` 与统一实例 `nodeId`）
+针对“不同微服务共用同一套 Redis/锁表”与“同一应用在单体多活或微服务多副本（含同宿主机多进程）部署时必须共享锁并区分实例”的双重诉求，拆分为两层正交标识：
+- **应用级命名空间（`namespace`）**：
+  - 新增 `ateng.boot.job.local.namespace`（缺省空）与 `ateng.boot.job.local.isolate-by-application-name`（默认 **`true`**）；
+  - 解析优先级：显式 `namespace` > 开启 `isolate-by-application-name` 时的 `spring.application.name` > 空字符串（未设置应用名的单机保持无前缀段）；
+  - 隔离范围：仅在未显式覆写自定义锁前缀或广播频道时自动拼入命名空间（如 Redis 锁键 `ateng:job:lock:<namespace>:<jobName>`、Pub/Sub 主题 `ateng:job:local:sync:<namespace>`、防风暴 Redis 键 `ateng:job:alert:<namespace>:<jobName>`、JDBC 锁键 `<namespace>:<jobName>`），避免跨服务串锁与误广播；滚动升级期可通过设 `isolate-by-application-name=false` 平滑沿用旧键名。
+- **实例级统一节点标识（`nodeId`）**：
+  - 提升至顶层配置 `ateng.boot.job.local.node-id`（向后兼容保留 `cluster-sync.node-id` 兜底覆盖），缺省按 `<hostname>:<8位随机UUID>` 生成，彻底杜绝同宿主机部署多实例时发生标识碰撞；
+  - 全模块单一真源复用：集群锁属主签名、Pub/Sub `sourceNodeId` 自过滤、审计记录 `JobExecutionRecord.nodeId` 与运行态快照保持 100% 一致。
+
+### 3. 三层外部化配置仲裁与显式时区（`zone`）
+- **三层配置仲裁顺序（由高到低）**：
+  1. `JobMetadataRepository` 持久化记录（当 `prefer-database-config=true` 且仓储已存在记录，全量尊重后台在线调整）；
+  2. YAML / Nacos 任务级轻量覆写 `ateng.boot.job.local.jobs.<jobName>.*`；
+  3. `@LocalJob` 静态注解（接入 Spring `EmbeddedValueResolver` 全量解析 `${...}` 占位符）> 模块全局默认值。
+- **YAML 任务级覆写契约**：支持按任务名外部化覆写 `enabled`、`cron`、`fixed-rate`、`fixed-delay`、`initial-delay`、`zone`、`strategy`、`timeout`、`max-retries`、`retry-interval`、`cluster-lock`、`cluster-lock-lease-time`、`cluster-lock-min-hold-time`、`cluster-lock-auto-renew` 与 `params`（`Map<String, Object>` 静态默认入参）；`defaultParams` 与运行期手动 `trigger(params)` 执行浅合并且运行期参数优先，保留上下文键仍严格受 `allowContextOverrideFromParams` 守卫。
+- **显式时区支持（`zone`）**：新增全局 `ateng.boot.job.local.zone` 与单任务 `@LocalJob(zone = ...)`（支持 `${...}` 占位符），**缺省留空沿用 `ZoneId.systemDefault()`** 以确保既有单测与存量部署零破坏；显式配置后统一贯通 `CronTrigger`、`JobInfo.nextExecutionTime` 与 `LocalJobTemplate.getNextExecutionTimes(...)`（同步提供带 `ZoneId` 的重载方法）。
+
+### 4. 集群锁 Watchdog 自动续期与调度/Worker 非阻塞解耦
+- **集群锁看门狗自动续期（Watchdog）**：
+  - 接通既有 `JobClusterLockProvider.renew(handle, leaseTime)` 原子 Lua 续期能力，新增全局 `ateng.boot.job.local.cluster-lock.auto-renew`（默认 **`true`**）与 `@LocalJob` / `JobDefinition` 单任务覆写（`JobDefinition` 维持可空 `Boolean` 与 `hasExplicit*()` 显式感知语义）；
+  - 持锁执行期间通过 `localJobTaskScheduler` 按 `leaseTime / 3`（下限 `1s`）定期续期，任务结束/异常/中断时在 `finally` 中确定性取消续期定时器，再执行 `unlock(handle, minHoldTime)`；
+  - 设立防僵尸占锁上限 `ateng.boot.job.local.cluster-lock.max-renew-duration`（默认 **`2h`**，`0s` 表示不限制；若任务配置的 `timeout` 更短则随超时熔断自然终止续期）；
+  - 续期失败（如存储切主或长时间 GC 失锁）默认采取**保守不强杀策略**——记录 `ERROR` 日志、发布 `JobClusterLockRenewFailedEvent` 并累加低基数 Micrometer 指标 `ateng.job.local.cluster.lock.renew.failed`（避免暴力中断正在落库的半事务）；提供可选开关 `ateng.boot.job.local.cluster-lock.interrupt-on-renew-failure`（默认 **`false`**），供强一致性业务按需开启“失锁立即中断 Worker”。
+- **调度池与 Worker 池非阻塞解耦及虚拟线程适配**：
+  - `CRON` 与 `FIXED_RATE` 触发时，`localJobTaskScheduler` 时钟线程仅负责极速分发、异步提交至 `localJobWorkerExecutor`，**不再在调度线程上阻塞等待 `future.get()`**，彻底消除少数长任务占满调度池导致同节点其余 Cron 饥饿延期的隐患；硬超时控制改由调度器挂载一次性延时看门狗对目标 Worker 线程发送 `interrupt()` 信号；
+  - `FIXED_DELAY` 改为任务异步完成后的 `finally` 回调中按 `fixedDelay` 预约下次触发，兼顾调度池零阻塞与“上次完成到下次开始间隔”原生语义；`OverlappingStrategy` 四阶策略语义 100% 不变；
+  - 新增 `ateng.boot.job.local.worker.*` 强类型配置（`core-pool-size`、`max-pool-size`、`queue-capacity`、`keep-alive`、`thread-name-prefix`、`mode = AUTO | PLATFORM | VIRTUAL`），复用 `ateng-boot-core` `AsyncExecutorFactory` 双模装配平台线程池或 JDK 21+ 虚拟线程执行器；`LocalJobRegistry` 构造依赖由 `ThreadPoolTaskExecutor` 放宽为 `AsyncTaskExecutor`（保留 Bean 名称 `localJobWorkerExecutor`，100% 兼容外部自定义覆盖）。
+
+### 5. 纯 ANSI 可选 `JdbcJobClusterLockProvider`（无 Redis 兜底）
+- **显式开启装配防误伤**：`ClusterLockType` 新增 `JDBC`；**`AUTO` 模式严格保持 `REDIS -> LOCAL` 探测顺序，绝不因容器存在 `DataSource` 就隐式启用 `JDBC`**（避免无锁表的常规工程或单测启动报错）；仅当显式配置 `ateng.boot.job.local.cluster-lock.type=JDBC` 时启用（缺 `JdbcTemplate` / `DataSource` 时启动期 Fail-Fast）；
+- **纯 ANSI 零方言极简锁表**：在 `pom.xml` 可选引入 `spring-jdbc`（`<optional>true</optional>`）；锁表（默认 `ateng_job_lock`，表名可通过 `cluster-lock.jdbc.table-name` 配置）仅包含 `lock_key VARCHAR(200) PRIMARY KEY`（含 `namespace` 前缀）、`lock_owner VARCHAR(128) NOT NULL`、`acquired_at TIMESTAMP(3) NOT NULL`、`lease_expire_at TIMESTAMP(3) NOT NULL`；
+- **跨库原子抢锁与安全建表**：优先 `UPDATE ... SET lock_owner = ?, acquired_at = ?, lease_expire_at = ? WHERE lock_key = ? AND lease_expire_at <= ?`，影响 0 行则执行 `INSERT` 并捕获主键冲突，原生实现 `unlock`、`unlock(minHoldTime)`、`renew` 与 `isLocked`；新增 `cluster-lock.jdbc.auto-create-table`（默认 **`false`**，生产严格遵循 DBA 建表与 Flyway 治理规范，仅本地开发或 H2 单测可显式开启）。
+
+### 6. 高频运维补齐与上游管理端（如 `ateng-solid-ext-job-local`）零破坏集成契约
+- **异步手动触发（`triggerAsync`）**：`LocalJobTemplate` 新增 `CompletableFuture<JobResult> triggerAsync(String jobName[, Map<String, Object> params])`（委托受管 Worker 池执行并经 `AsyncContext.wrap` 完整保留调用方操作人/租户/MDC；任务不存在立即返回已完成的失败 Future；满队拒绝抛出受控拒绝异常以便上游转业务错误码）；`LocalJobEndpoint`（`/actuator/localjobs/{jobName}`）同步新增 `action=triggerAsync`；
+- **显式纯手动任务**：`@LocalJob` 新增 `boolean manual() default false`；仅当显式 `manual = true` 时允许省略 `cron`/`fixedRate`/`fixedDelay` 注册为 `TriggerType.MANUAL`（既支持后台手工运维/补账任务免写假 Cron，又保留“误漏周期配置启动期 Fail-Fast”的防呆护栏）；
+- **多 Pod 共享防风暴告警（`JobAlertStateStore` SPI）**：抽取轻量 `JobAlertStateStore` SPI（内置本地内存实现与基于原生 `StringRedisTemplate` Lua 的分布式状态实现，自动带 `namespace` 隔离）；新增 `ateng.boot.job.local.alert.anti-storm.store-type`（`AUTO | REDIS | LOCAL`，默认 `AUTO`），在 `alert.enabled=true` 且启用 Redis 时自动实现多副本共享首发/静默计数/恢复状态，Redis 异常时 **Fail-Open 降级本地内存**，绝不吞掉故障告警；
+- **面向 `ateng-solid-ext-job-local` 等上游系统的零破坏集成契约**：
+  1. `JobClusterLockProvider` 新增 `default String getProviderName()`（内置分别返回 `"LOCAL"` / `"REDIS"` / `"JDBC"`，默认 `"CUSTOM"`），彻底淘汰上游按全限定类名硬编码探测锁类型的脆弱写法；
+  2. `LocalJobTemplate` 新增 `LocalJobRuntimeInfo getRuntimeInfo()`，一次性交付统一 `nodeId`、`namespace`、`zone`、集群锁类型/自动续期状态、集群同步启用状态/驱动类型/主题及 Worker 模式，并同步输出于 `/actuator/localjobs`；
+  3. `JobExecutionRecord` 增量补充 `nodeId` 与 `tenantId` 字段，`JobInfo` 补充 `zone` 与 `clusterLockAutoRenew`；`JobDefinition` 所有新增字段均保持可空与 `hasExplicit*()` 合并语义，严格保持 `LocalJobLifecycleManager.LIFECYCLE_PHASE` 不变，确保上游数据库仓储、异步微批日志与三段启停相序 **100% 零破坏兼容**。

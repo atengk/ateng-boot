@@ -6,17 +6,22 @@ import io.github.atengk.boot.document.properties.DocumentConverterProperties;
 import io.github.atengk.boot.document.properties.DocumentProperties;
 import io.github.atengk.boot.document.util.DocumentWebHelper;
 import org.springframework.core.io.ByteArrayResource;
+import org.springframework.http.HttpStatusCode;
 import org.springframework.http.MediaType;
 import org.springframework.http.client.SimpleClientHttpRequestFactory;
 import org.springframework.util.LinkedMultiValueMap;
 import org.springframework.util.MultiValueMap;
+import org.springframework.web.client.HttpClientErrorException;
+import org.springframework.web.client.HttpServerErrorException;
 import org.springframework.web.client.RestClient;
 
 import java.io.IOException;
 import java.io.InputStream;
+import java.net.HttpURLConnection;
 import java.net.URI;
 import java.time.Duration;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Objects;
 
 /**
@@ -95,17 +100,28 @@ public class GotenbergDocumentConverter implements DocumentConverter {
 
     @Override
     public byte[] docxToPdf(InputStream docxInputStream) {
+        return docxToPdf(docxInputStream, null);
+    }
+
+    @Override
+    public byte[] docxToPdf(InputStream docxInputStream, Map<String, String> options) {
         Objects.requireNonNull(docxInputStream, "待转换的 DOCX 输入流不能为空");
-        return executeMultipartConvert(docxInputStream, LIBREOFFICE_CONVERT_PATH, "document.docx");
+        return executeMultipartConvert(docxInputStream, LIBREOFFICE_CONVERT_PATH, "document.docx", options);
     }
 
     @Override
     public byte[] htmlToPdf(InputStream htmlInputStream) {
-        Objects.requireNonNull(htmlInputStream, "待转换的 HTML 输入流不能为空");
-        return executeMultipartConvert(htmlInputStream, CHROMIUM_HTML_CONVERT_PATH, "index.html");
+        return htmlToPdf(htmlInputStream, null);
     }
 
-    private byte[] executeMultipartConvert(InputStream sourceStream, String endpointPath, String partFilename) {
+    @Override
+    public byte[] htmlToPdf(InputStream htmlInputStream, Map<String, String> options) {
+        Objects.requireNonNull(htmlInputStream, "待转换的 HTML 输入流不能为空");
+        return executeMultipartConvert(htmlInputStream, CHROMIUM_HTML_CONVERT_PATH, "index.html", options);
+    }
+
+    private byte[] executeMultipartConvert(InputStream sourceStream, String endpointPath,
+                                           String partFilename, Map<String, String> options) {
         long maxBytes = resolveMaxDocumentSizeBytes();
         byte[] payload;
         try {
@@ -125,14 +141,52 @@ public class GotenbergDocumentConverter implements DocumentConverter {
         };
         MultiValueMap<String, Object> multipartBody = new LinkedMultiValueMap<>();
         multipartBody.add("files", fileResource);
+        if (options != null && !options.isEmpty()) {
+            for (Map.Entry<String, String> entry : options.entrySet()) {
+                String key = entry.getKey();
+                String value = entry.getValue();
+                if (key == null || value == null) {
+                    continue;
+                }
+                String trimmedKey = key.trim();
+                if (trimmedKey.isEmpty() || "files".equals(trimmedKey)) {
+                    continue;
+                }
+                multipartBody.add(trimmedKey, value);
+            }
+        }
 
         try {
             byte[] pdfBytes = restClient.post()
                     .uri(baseUrl + endpointPath)
                     .contentType(MediaType.MULTIPART_FORM_DATA)
                     .body(multipartBody)
-                    .retrieve()
-                    .body(byte[].class);
+                    .exchange((req, res) -> {
+                        HttpStatusCode status = res.getStatusCode();
+                        if (status.is3xxRedirection()) {
+                            throw new DocumentException(DocumentResultCode.CONVERSION_FAILED,
+                                    "Gotenberg 转换服务返回禁止的 HTTP 重定向响应 (" + status.value() + "): " + endpointPath);
+                        }
+                        if (status.is4xxClientError()) {
+                            throw new HttpClientErrorException(status,
+                                    "Gotenberg 转换端点返回客户端错误状态码: " + status.value());
+                        }
+                        if (status.is5xxServerError()) {
+                            throw new HttpServerErrorException(status,
+                                    "Gotenberg 转换端点返回服务端错误状态码: " + status.value());
+                        }
+                        long contentLength = res.getHeaders().getContentLength();
+                        if (contentLength > maxBytes) {
+                            throw new DocumentException(DocumentResultCode.DOCUMENT_SIZE_EXCEEDED,
+                                    String.format("Gotenberg 返回的转换后 PDF 体积超出安全上限 (%d bytes): %d", maxBytes, contentLength));
+                        }
+                        try (InputStream bodyStream = res.getBody()) {
+                            if (bodyStream == null) {
+                                return new byte[0];
+                            }
+                            return DocumentWebHelper.readBytesBounded(bodyStream, maxBytes);
+                        }
+                    });
             if (pdfBytes == null || pdfBytes.length == 0) {
                 throw new DocumentException(DocumentResultCode.CONVERSION_FAILED,
                         "Gotenberg 转换服务返回空 PDF 内容: " + endpointPath);
@@ -164,7 +218,14 @@ public class GotenbergDocumentConverter implements DocumentConverter {
 
     private static RestClient createDefaultRestClient(
             String baseUrl, Duration connectTimeout, Duration readTimeout) {
-        SimpleClientHttpRequestFactory requestFactory = new SimpleClientHttpRequestFactory();
+        SimpleClientHttpRequestFactory requestFactory = new SimpleClientHttpRequestFactory() {
+            @Override
+            protected void prepareConnection(HttpURLConnection connection, String httpMethod) throws IOException {
+                super.prepareConnection(connection, httpMethod);
+                // 显式禁用 HTTP 3xx 自动重定向，防止转换网关响应篡改或 SSRF 跳转风险
+                connection.setInstanceFollowRedirects(false);
+            }
+        };
         requestFactory.setConnectTimeout(connectTimeout);
         requestFactory.setReadTimeout(readTimeout);
 

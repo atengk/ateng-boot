@@ -82,6 +82,17 @@ public class IngestOptions {
     private EmbeddingStore<TextSegment> embeddingStore;
 
     /**
+     * 挂载至每一个切片 Metadata 且参与去重查重/级联清理作用域强过滤的隔离字典（例如 {@code kb_id}）
+     */
+    @Builder.Default
+    private Map<String, Object> scopeMetadata = new LinkedHashMap<>();
+
+    /**
+     * 单文档最大允许读取字节上限覆盖（可选；大于 0 时覆盖全局默认 maxDocumentBytes）
+     */
+    private Long maxDocumentBytes;
+
+    /**
      * 挂载至每一个切片 Metadata 的自定义扩展业务元数据字典
      */
     @Builder.Default

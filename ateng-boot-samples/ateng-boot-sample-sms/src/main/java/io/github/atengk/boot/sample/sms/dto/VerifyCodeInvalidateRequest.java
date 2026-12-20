@@ -35,4 +35,9 @@ public class VerifyCodeInvalidateRequest implements Serializable {
      */
     @NotBlank(message = "业务类型不能为空")
     private String bizType;
+
+    /**
+     * 可选隔离命名空间/租户 ID
+     */
+    private String namespace;
 }

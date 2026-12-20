@@ -10,9 +10,11 @@ import org.springframework.data.redis.core.Cursor;
 import org.springframework.data.redis.core.RedisCallback;
 import org.springframework.data.redis.core.ScanOptions;
 import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.data.redis.core.script.DefaultRedisScript;
 import org.springframework.data.redis.core.types.Expiration;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
@@ -30,7 +32,26 @@ import java.util.concurrent.TimeUnit;
 @RequiredArgsConstructor
 public class SaTokenRedisDao implements SaTokenDaoByObjectFollowString, SaTokenDao {
 
+    /**
+     * 单键原子读取并删除 Lua 脚本（GET + DEL，杜绝并发 TOCTOU 双花）
+     */
+    private static final DefaultRedisScript<String> GET_AND_DELETE_SCRIPT = createGetAndDeleteScript();
+
     private final StringRedisTemplate stringRedisTemplate;
+
+    private static DefaultRedisScript<String> createGetAndDeleteScript() {
+        DefaultRedisScript<String> script = new DefaultRedisScript<>();
+        script.setScriptText("""
+                local val = redis.call('GET', KEYS[1])
+                if val then
+                    redis.call('DEL', KEYS[1])
+                    return val
+                end
+                return nil
+                """);
+        script.setResultType(String.class);
+        return script;
+    }
 
     @Override
     public String get(String key) {
@@ -74,6 +95,28 @@ public class SaTokenRedisDao implements SaTokenDaoByObjectFollowString, SaTokenD
     @Override
     public void delete(String key) {
         stringRedisTemplate.delete(key);
+    }
+
+    /**
+     * 基于 Redis Lua 原子读取并删除指定键（单次阅后即焚消费原语，并发请求仅首次返回值）
+     *
+     * @param key Redis 完整键名
+     * @return 原有字符串值；键不存在或已过期时返回 {@code null}
+     */
+    public String getAndDelete(String key) {
+        if (key == null || key.isBlank()) {
+            return null;
+        }
+        return stringRedisTemplate.execute(GET_AND_DELETE_SCRIPT, Collections.singletonList(key));
+    }
+
+    /**
+     * 获取底层托管的 {@link StringRedisTemplate} 实例
+     *
+     * @return {@link StringRedisTemplate}
+     */
+    public StringRedisTemplate getStringRedisTemplate() {
+        return stringRedisTemplate;
     }
 
     @Override

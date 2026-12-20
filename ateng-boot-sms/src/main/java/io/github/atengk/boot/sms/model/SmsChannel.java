@@ -23,7 +23,7 @@ import java.util.Map;
  * @since 2026-11-02
  */
 @Getter
-@Builder
+@Builder(toBuilder = true)
 @ToString(exclude = {"accessKeySecret"})
 public class SmsChannel implements Serializable {
 

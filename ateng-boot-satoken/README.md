@@ -11,7 +11,8 @@
 | **会话登录** | 强类型登录与端隔离 | `LoginHelper` | `enabled`<br>`token.timeout`<br>`token.active-timeout`<br>`token.is-concurrent`<br>`token.is-share`<br>`token.max-login-count`<br>`token.token-style` | `login(LoginUser)` / `login(loginType, LoginUser)` / `login(LoginUser, deviceType)` / `login(loginType, LoginUser, deviceType)` / `login(LoginUser, SaLoginParameter)` / `login(loginType, LoginUser, SaLoginParameter)`（自动嗅探固化 `loginIp`） | `LoginHelperTest` / `AuthSessionController` |
 | **会话注销** | 会话与设备注销 | `LoginHelper` | - | `logout([loginType])` / `logoutByTokenValue([loginType,] tokenValue)` / `logoutByDevice([loginType,] deviceType)` / `logoutByLoginId(loginId[, deviceType])` / `logoutByLoginType(loginType, loginId[, deviceType])` | `LoginHelperTest` / `AuthSessionController` |
 | **状态与续签** | 状态校验与有效期续期 | `LoginHelper` | `token.timeout`<br>`token.active-timeout` | `isLogin([loginType])` / `checkLogin([loginType])` / `getTokenValue([loginType])` / `getTokenValueByLoginId(loginId[, deviceType])` / `getTokenValueByLoginType(loginType, loginId[, deviceType])` / `getTokenTimeout([loginType])` / `getSessionTimeout([loginType])` / `getLoginDeviceType([loginType])` / `renewTimeout([loginType,] Duration)` / `renewTimeoutByToken([loginType,] tokenValue, Duration)` | `LoginHelperTest` / `SaTokenPropertiesTest` / `AuthSessionController` / `SampleSaTokenTokenPropertiesIntegrationTest` |
-| **短效凭据** | 强类型临时业务令牌 | `TempTokenHelper`<br>`LoginHelper` | - | `createTempToken(Object, Duration)` / `parseTempToken(String)` / `parseTempToken(String, Class<T>)` / `getTempTokenTimeout(String)` / `deleteTempToken(String)`（零 `@class` 纯 JSON） | `TempTokenHelperTest` / `AuthSessionController` |
+| **短效凭据** | 强类型临时业务令牌（含单次原子消费） | `TempTokenHelper`<br>`LoginHelper` | - | `createTempToken(Object, Duration)` / `parseTempToken(String)` / `parseTempToken(String, Class<T>)` / `consumeTempToken(String)` / `consumeTempToken(String, Class<T>)`（Redis Lua `GET+DEL` 或分段 `ReentrantLock` 原子阅后即焚，零 `@class` 纯 JSON） / `getTempTokenTimeout(String)` / `deleteTempToken(String)` | `TempTokenHelperTest` / `AuthSessionController` |
+| **挑战令牌** | 带试错上限自毁的通用挑战令牌 | `ChallengeTokenHelper`<br>`ChallengeTokenSnapshot<T>`<br>`ChallengeFailureResult`<br>`ChallengeFailureStatus` | `ateng.boot.redis.enabled` | `create(payload, maxAttempts, ttl[, metadata])` / `consume([token, Class<T>])` / `consumeIfValid(token, Class<T>)` / `consumeSnapshotIfValid(token, Class<T>)` / `recordFailureAndConsumeIfExhausted(token)`（Redis Lua 单键原子递增与满次数自毁，非 Redis 64 分段 `ReentrantLock` 有界内存回退） / `inspect(token, Class<T>)` / `getMetadata(token)` / `getRemainingTimeout(token)` / `delete(token)` | `ChallengeTokenHelperTest` / `AuthSessionController` / `SampleSaTokenIntegrationTest` |
 | **设备治理** | 踢人下线与同端顶替 | `LoginHelper` | `token.is-concurrent`<br>`token.is-share`<br>`token.max-login-count` | `kickout(loginId[, deviceType])` / `kickoutByLoginType(loginType, loginId[, deviceType])` / `kickoutByToken([loginType,] tokenValue)` / `kickoutDevice([loginType,] loginId, deviceType)` / `kickoutByDevice([loginType,] loginId, deviceType)` / `replaced(loginId[, deviceType])` / `replacedByLoginType(loginType, loginId[, deviceType])` | `LoginHelperOnlineUserTest` / `OnlineSessionController` |
 | **账号封禁** | 阶梯封禁与受限校验 | `LoginHelper`<br>`@SaCheckDisable` | - | `disable(loginId, [service,] Duration)` / `disableByLoginType(loginType, loginId, [service,] Duration)` / `untieDisable(loginId[, service])` / `untieDisableByLoginType(...)` / `isDisable(...)` / `isDisableByLoginType(...)` / `checkDisable(...)` / `checkDisableByLoginType(...)` / `getDisableTime(...)` / `getDisableTimeByLoginType(...)` | `LoginHelperTest` / `OnlineSessionController` |
 | **二级认证** | 敏感操作二次安全窗 | `LoginHelper`<br>`@SaCheckSafe` | - | `openSafe([service,] Duration)` / `openSafeByLoginType(...)` / `isSafe([service])` / `isSafeByLoginType(...)` / `checkSafe([service])` / `checkSafeByLoginType(...)` / `closeSafe([service])` / `closeSafeByLoginType(...)` | `LoginHelperTest` / `AccessControlController` |
@@ -33,8 +34,8 @@
 | **内部零信任** | Same-Token 防伪全闭环 | `@CheckSameToken`<br>`SameTokenGlobalFilter`<br>`SameTokenCheckSupport`<br>`SameTokenClientHttpRequestInterceptor` | `same-token.enabled`<br>`same-token.header-name`<br>`same-token.token-value`<br>`same-token.auto-inject-client`<br>`same-token.global-check`<br>`same-token.excludes` | 无参标记注解 `@CheckSameToken`（切面校验）；开启 `same-token.global-check=true` 时注册高优先级 Servlet 全局过滤器统一校验入站请求（自动放行 `excludes` 并防御 `..` 路径穿越，兼容 `SA-SAME-TOKEN`/`Same-Token`/`SAME_TOKEN`，拒访返回 HTTP 200 + `Result(403)`）；自动注入 `RestClientCustomizer` / `RestTemplateCustomizer` | `SaCheckSameTokenAspectTest` / `SameTokenGlobalFilterTest` / `SameTokenClientHttpRequestInterceptorTest` / `InternalClusterController` / `SampleSaTokenGlobalSameTokenIntegrationTest` |
 | **安全事件** | Spring 原生事件总线桥接 | `SaTokenEventPublisher` | - | 桥接发布 8 类事件：`SaLoginEvent`、`SaLogoutEvent`、`SaKickoutEvent`、`SaReplacedEvent`、`SaDisableEvent`、`SaUntieDisableEvent`、`SaOpenSafeEvent`、`SaCloseSafeEvent` | `SaTokenEventPublisherTest` / `ImpersonateAuditController` |
 | **分布式 DAO** | 纯 JSON 会话持久层 | `SaTokenRedisDao` | `ateng.boot.redis.enabled` | `get` / `set` / `update` / `delete` / `getTimeout` / `updateTimeout` / `searchData`（`ScanOptions.count(1000)`，纯 JSON 无 `@class`、`SET KEEPTTL`；并继承 `SaTokenDao` 提供的 `getObject` / `setObject` / `updateObject` / `deleteObject` / `getObjectTimeout` / `updateObjectTimeout`） | `SaTokenRedisDaoTest` / `SampleSaTokenIntegrationTest` |
-| **OpenAPI** | Knife4j 全局鉴权弹窗 | `SaTokenOpenApiCustomizer` | `openapi.enabled`<br>`openapi.token-name` | 自动挂载 APIKey `SecurityScheme` 与全局 `SecurityRequirement` | `SaTokenOpenApiCustomizerTest` |
-| **异常与防火墙** | 显式契约转译与防火墙 | `SaTokenExceptionHandler`<br>`SaFirewallStrategy` | - | 全量异常转译为 HTTP 200 + 401/403/400 `Result<Void>`；防火墙拦截返回 `Result.fail(400, ...)` | `SampleSaTokenIntegrationTest` |
+| **OpenAPI** | Knife4j 全局鉴权弹窗 | `SaTokenOpenApiCustomizer` | `openapi.enabled`<br>`openapi.token-name` | 独立模式下幂等防重挂载 APIKey `SecurityScheme` 与全局 `SecurityRequirement`；与 `ateng-boot-openapi` 共存时通过 `@ConditionalOnMissingClass` 自动退让消除双锁头 | `SaTokenOpenApiCustomizerTest` |
+| **异常与防火墙** | 显式契约转译与协议路径豁免 | `SaTokenExceptionHandler`<br>`SaTokenExcludedExceptionResolver`<br>`SaTokenExceptionExclusionMatcher`<br>`SaFirewallStrategy` | `exception-handler.exclude-paths` | 默认全量异常转译为 HTTP 200 + 401/403/400 `Result<Void>`；命中 `exclude-paths`（含 `..` 路径穿越防卫与 `contextPath` 剥离）或 `SaTokenExceptionExclusionMatcher` SPI 时向上透传 `SaTokenException`，由 `SaTokenExcludedExceptionResolver` 跳过全局兜底切面、优先交由协议专属 `@RestControllerAdvice` 或下游 `HandlerExceptionResolver` 输出原生 HTTP 400/401 响应；防火墙拦截返回 `Result.fail(400, ...)` | `SaTokenExceptionHandlerTest` / `SaTokenPropertiesTest` / `SampleSaTokenIntegrationTest` |
 
 ---
 
@@ -60,7 +61,7 @@
 
 #### 模式二：独立直接引入（显式指定版本号）
 
-若工程未导入 `ateng-boot-bom`，需显式指定当前基线版本号 `<version>1.2.0</version>`：
+若工程未导入 `ateng-boot-bom`，需显式指定当前基线版本号 `<version>1.2.1</version>`：
 
 ```xml
 <dependency>
@@ -337,6 +338,75 @@ public class AuthSessionController {
     }
 
     /**
+     * 单次原子消费临时业务令牌（读取与销毁合并为原子步骤，并发场景仅首次成功）
+     */
+    @PostMapping("/temp-token/consume")
+    @Anonymous
+    public Result<TempTokenVO> consumeTempToken(
+            @NotBlank(message = "临时令牌不能为空") @RequestParam("token") String token) {
+        TempTokenTicketVO payload = TempTokenHelper.consumeTempToken(token, TempTokenTicketVO.class);
+        if (payload == null) {
+            return Result.fail(CommonResultCode.UNAUTHORIZED.getCode(), "临时业务令牌无效、已过期或已被消费");
+        }
+        return Result.success(TempTokenVO.builder()
+                .token(token.trim())
+                .ttlSeconds(0L)
+                .payload(payload)
+                .build());
+    }
+
+    /**
+     * 签发并核验带最大试错上限的通用挑战令牌（支撑二次校验、一次性握手或换票）
+     */
+    @PostMapping("/challenge-token/issue")
+    public Result<ChallengeTokenIssueVO> issueChallengeToken(@Valid @RequestBody ChallengeTokenIssueDTO request) {
+        LoginHelper.checkLogin();
+        ChallengeTicketPayloadVO payload = ChallengeTicketPayloadVO.builder()
+                .bizScene(request.getBizScene().trim())
+                .targetId(request.getTargetId().trim())
+                .expectedCode(request.getExpectedCode().trim())
+                .requesterId(LoginHelper.getUserId())
+                .build();
+        String token = challengeTokenHelper.create(
+                payload, 3, Duration.ofSeconds(300L), request.getMetadata());
+        return Result.success(ChallengeTokenIssueVO.builder()
+                .token(token)
+                .maxAttempts(3)
+                .ttlSeconds(challengeTokenHelper.getRemainingTimeout(token))
+                .metadata(challengeTokenHelper.getMetadata(token))
+                .build());
+    }
+
+    @PostMapping("/challenge-token/verify")
+    @Anonymous
+    public Result<ChallengeTokenVerifyVO> verifyChallengeToken(@Valid @RequestBody ChallengeTokenVerifyDTO request) {
+        String token = request.getToken().trim();
+        ChallengeTokenSnapshot<ChallengeTicketPayloadVO> current =
+                challengeTokenHelper.inspect(token, ChallengeTicketPayloadVO.class);
+        if (current == null || current.payload() == null) {
+            return Result.fail(CommonResultCode.UNAUTHORIZED.getCode(), "挑战令牌无效、已过期或已销毁");
+        }
+        if (!CryptoUtil.constantTimeEquals(current.payload().getExpectedCode(), request.getSubmittedCode().trim())) {
+            ChallengeFailureResult failure = challengeTokenHelper.recordFailureAndConsumeIfExhausted(token);
+            return Result.success(ChallengeTokenVerifyVO.builder()
+                    .verified(false).consumed(false)
+                    .failureStatus(failure.status().name())
+                    .failedAttempts(failure.failedAttempts())
+                    .maxAttempts(failure.maxAttempts())
+                    .remainingAttempts(failure.remainingAttempts())
+                    .destroyed(failure.destroyed())
+                    .build());
+        }
+        ChallengeTokenSnapshot<ChallengeTicketPayloadVO> consumed =
+                challengeTokenHelper.consumeSnapshotIfValid(token, ChallengeTicketPayloadVO.class);
+        if (consumed == null) {
+            return Result.fail(CommonResultCode.UNAUTHORIZED.getCode(), "挑战令牌已被并发消费或已失效");
+        }
+        return Result.success(ChallengeTokenVerifyVO.builder()
+                .verified(true).consumed(true).destroyed(true).build());
+    }
+
+    /**
      * 指定设备端注销 / 当前会话注销
      */
     @PostMapping("/logout-device")
@@ -390,7 +460,7 @@ public class AuthSessionController {
 }
 ```
 
-> 补充门面：`LoginHelper` 同时提供按指定 Token 续期方法 `renewTimeoutByToken(tokenValue, Duration)` 及 `renewTimeoutByToken(loginType, tokenValue, Duration)`，以及 `TempTokenHelper` 全量静态委托入口。
+> 补充门面：`LoginHelper` 同时提供按指定 Token 续期方法 `renewTimeoutByToken(tokenValue, Duration)` 及 `renewTimeoutByToken(loginType, tokenValue, Duration)`，以及 `TempTokenHelper` 全量静态委托入口（含原子消费 `consumeTempToken`）；`ChallengeTokenHelper` 通过 `@ConditionalOnMissingBean` 自动装配，在 Redis 环境下依托单键 Hash + Lua 原子保障并发消费仅一次成功与试错满 `maxAttempts` 立即自毁，无 Redis 时自动降级为 64 分段 `ReentrantLock` + 有界本地内存防 OOM 容器。
 
 ---
 
@@ -1543,6 +1613,7 @@ public class TenantAndRouteGovernanceController {
 
 1. **注解自动路由优先级与懒加载**：开启 `auto-route-annotation-type=true`（默认）时，`SaTokenAnnotationAutoRouteRegistrar` 替换 `@SaCheckPermission`、`@SaCheckRole`、`@SaCheckLogin`、`@SaCheckSafe`、`@SaCheckDisable` 处理器（天然覆盖 `@SaCheckOr`），当注解未写 `type()` 时按 `当前请求路由命中 loginType > primary-login-type > "login"` 解析并通过 `LoginHelper.getStpLogic(resolvedType)` 懒加载。
 2. **YAML 静态规则与共享路径防误杀**：`ateng-boot-web` 保持对 `ateng-boot-satoken` 零反向依赖；业务方可通过 YAML `path-permissions` 直接治理框架内置端点（如 `/api/system/enums/**`），并通过 `shared-login-type-paths` 允许 `admin` / `member` 任一活跃登录体系放行共享路径，同时显式命中 `login-type-routes` 的端点严格锁定各自体系、绝不串号。
+3. **`@Anonymous` 协议/公开端点与多账号路由正交共存**：未命中 `login-type-routes` 的 `@Anonymous` 公开/协议端点（如 `/oauth2/**`）在 `preHandle` 阶段重置 `SaTokenRouteContextHolder` 为 `null` 并短路跳过 `checkLogin`，绝不会因线程遗留上下文引发未授权路由误切换；命中特定路由前缀的匿名端点则严格锁定对应 `loginType`（不跨端串号注入其他体系会话），全链路上下文均在 `afterCompletion` 与异常路径统一清理（锚定 `AtengSaTokenInterceptorTest`）。
 
 ---
 
@@ -1835,7 +1906,7 @@ public class SampleSecurityEventListener {
 ## 12. OpenAPI / Knife4j 鉴权弹窗无侵入自动化
 
 ### 场景痛点
-前后端联调或通过 Swagger / Knife4j 文档调试受保护接口时，手工在每个请求单独填写真实请求头极其繁琐。当类路径引入 `springdoc-openapi-starter-webmvc-ui` 时，`SaTokenOpenApiCustomizer` 自动在 OpenAPI Schema 中注册全局 Header 鉴权定义。
+前后端联调或通过 Swagger / Knife4j 文档调试受保护接口时，手工在每个请求单独填写真实请求头极其繁琐。当仅引入 `springdoc-openapi-starter-webmvc-ui` 时，`SaTokenOpenApiCustomizer` 自动在 OpenAPI Schema 中幂等防重注册全局 Header 鉴权定义；当项目同时引入 `ateng-boot-openapi` 时，本配置类依托 `@ConditionalOnMissingClass` 自动退让，交由 `ateng-boot-openapi` 侧 `SaTokenSecurityCustomizer` 统一管控多 `loginType` / 自定义 `tokenName` 锁头，彻底避免双锁头重复弹窗。
 
 ### 12.1 专属 YAML 配置片段
 
@@ -1844,7 +1915,7 @@ ateng:
   boot:
     satoken:
       openapi:
-        enabled: true             # 是否自动注入 Knife4j / OpenAPI 全局鉴权弹窗 (默认: true)
+        enabled: true             # 仅独立使用 SpringDoc 时生效；引入 ateng-boot-openapi 时由后者 openapi.satoken.enabled 接管
         token-name: satoken       # 鉴权 Header 名称（未配置时自动回退 sa-token.token-name，兜底 satoken）
 ```
 
@@ -1856,6 +1927,7 @@ ateng:
 // 自动化装配条件（源自 AtengSaTokenAutoConfiguration.java）
 @Configuration(proxyBeanMethods = false)
 @ConditionalOnClass(GlobalOpenApiCustomizer.class)
+@ConditionalOnMissingClass("io.github.atengk.boot.openapi.autoconfigure.OpenApiAutoConfiguration")
 public static class OpenApiConfiguration {
 
     @Bean
@@ -1970,6 +2042,8 @@ public class DatabaseUserRolePermissionLoader implements UserRolePermissionLoade
 | 其它 `SaTokenException` / 防火墙拦截 | `SaTokenExceptionHandler` / `SaFirewallStrategy` | `200` | `400` | 具体安全或防火墙拦截提示（防火墙返回 `Result.fail(400, ...)`） |
 | `@CheckDataOwner` / `LoginHelper.checkSelf*` / `LoginFailureLockService.checkIpLocked` / 租户请求头格式或切换校验失败 / 临时令牌反序列化失败 | `ateng-boot-web` `GlobalExceptionHandler`（捕获 `BusinessException`） | `200` | `403` / `400` | `"无权访问该资源"` / `"客户端 IP 连续登录失败次数超限，已被临时锁定"` / `"非法租户标识格式"` / `"无权切换或访问目标租户"` / 具体临时令牌校验失败提示 |
 
+> **标准协议路径豁免（OAuth2 / OIDC HTTP 400 / 401 原生响应）**：默认空配置下上述全部规则保持 100% 向后兼容；当通过 `ateng.boot.satoken.exception-handler.exclude-paths`（如 `/oauth2/**`、`/protocol/**`）或注册 `SaTokenExceptionExclusionMatcher` SPI 声明豁免后，命中请求抛出的 `SaTokenException` 及其子类将向上透传，并由 `SaTokenExcludedExceptionResolver` 自动跳过无作用域的全局兜底切面、优先交由协议专属 `@RestControllerAdvice` 或下游自定义 `HandlerExceptionResolver` 输出标准 HTTP `400`/`401` 协议 JSON（自动剥离 `contextPath` 并拦截 `..` 路径穿越片段）。
+
 ---
 
 ## 15. 全量配置项与默认值参考 (`SaTokenProperties`)
@@ -2022,8 +2096,9 @@ public class DatabaseUserRolePermissionLoader implements UserRolePermissionLoade
 | `tenant.platform-tenant-ids` | `List<String>` | `[]` | 有权执行跨租户切换的平台级租户白名单（留空时仅要求超管身份） |
 | `online-session.max-scan-limit` | `int` | `2000` | 条件/排序分页检索在线会话单次最大安全扫描采样上限（替代旧硬编码 `500`） |
 | `online-session.default-sort-by-login-time-desc` | `boolean` | `true` | 在线会话分页查询是否默认按登录时间（`loginTime`）倒序排列（设 `false` 回退快速分页路径） |
-| `openapi.enabled` | `boolean` | `true` | OpenAPI / Knife4j 鉴权注入开关 |
-| `openapi.token-name` | `String` | `null` | Swagger Header 名称（默认回退 Sa-Token 配置） |
+| `openapi.enabled` | `boolean` | `true` | OpenAPI / Knife4j 鉴权注入开关（引入 `ateng-boot-openapi` 时自动退让由 `ateng.boot.openapi.satoken.enabled` 接管） |
+| `openapi.token-name` | `String` | `null` | Swagger Header 名称（默认回退 Sa-Token 配置；共存且未设 `openapi.satoken.login-type` 时作为过渡兼容回退） |
+| `exception-handler.exclude-paths` | `` `List<String>` `` | `[]` | 异常拦截豁免 AntPath 路径模式列表（命中路径或 `SaTokenExceptionExclusionMatcher` SPI 时透传 `SaTokenException` 交由协议处理器输出标准 HTTP 400/401 响应） |
 
 <details>
 <summary>点击展开完整生产参考 application.yml 配置模板</summary>
@@ -2124,8 +2199,10 @@ ateng:
         max-scan-limit: 2000
         default-sort-by-login-time-desc: true
       openapi:
-        enabled: true
-        token-name: satoken
+        enabled: true             # 引入 ateng-boot-openapi 时自动退让由后者接管
+        token-name: satoken       # 独立使用 SpringDoc 时的默认锁头 Header 名称
+      exception-handler:
+        exclude-paths: []         # 可选协议路径豁免 AntPath 列表（如 /oauth2/**、/protocol/**）
 ```
 
 </details>

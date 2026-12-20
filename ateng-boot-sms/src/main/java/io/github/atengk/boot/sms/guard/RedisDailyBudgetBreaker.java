@@ -69,16 +69,57 @@ public class RedisDailyBudgetBreaker implements DailyBudgetBreaker {
     }
 
     private String getTodayKey() {
-        return KEY_PREFIX + LocalDate.now(clock).format(DateTimeFormatter.ISO_LOCAL_DATE);
+        return buildTodayKey(null);
+    }
+
+    private String buildTodayKey(String normalizedScope) {
+        String date = LocalDate.now(clock).format(DateTimeFormatter.ISO_LOCAL_DATE);
+        return normalizedScope == null
+                ? KEY_PREFIX + date
+                : KEY_PREFIX + normalizedScope + ":" + date;
+    }
+
+    private static String normalizeScope(String scope) {
+        return (scope != null && !scope.isBlank()) ? scope.trim() : null;
     }
 
     @Override
     public void checkAndIncrement(int count) throws SmsBudgetExceededException {
+        acquireInternal(null, count, 0L, true);
+    }
+
+    @Override
+    public void checkAndIncrement(String scope, int count) throws SmsBudgetExceededException {
+        acquireInternal(scope, count, 0L, true);
+    }
+
+    @Override
+    public void checkAndIncrement(String scope, long count, long quota) throws SmsBudgetExceededException {
+        acquireInternal(scope, count, quota, true);
+    }
+
+    @Override
+    public boolean tryAcquire(long count) {
+        return acquireInternal(null, count, 0L, false);
+    }
+
+    @Override
+    public boolean tryAcquire(String scope, long count) {
+        return acquireInternal(scope, count, 0L, false);
+    }
+
+    @Override
+    public boolean tryAcquire(String scope, long count, long quota) {
+        return acquireInternal(scope, count, quota, false);
+    }
+
+    private boolean acquireInternal(String scope, long count, long quotaOverride, boolean throwOnExceed) {
         if (count <= 0) {
-            return;
+            return true;
         }
-        long quota = getDailyMaxQuota();
-        String key = getTodayKey();
+        String normalizedScope = normalizeScope(scope);
+        long effectiveQuota = quotaOverride > 0 ? quotaOverride : getDailyMaxQuota();
+        String key = buildTodayKey(normalizedScope);
 
         Long result;
         try {
@@ -86,22 +127,34 @@ public class RedisDailyBudgetBreaker implements DailyBudgetBreaker {
                     redisScript,
                     Collections.singletonList(key),
                     String.valueOf(count),
-                    String.valueOf(quota)
+                    String.valueOf(effectiveQuota)
             );
         } catch (Exception ex) {
-            log.warn("[RedisDailyBudgetBreaker] Redis 通信异常，降级记录日志: {}", ex.getMessage());
-            return;
+            log.warn("[RedisDailyBudgetBreaker] Redis 通信异常 (scope={})，降级记录日志: {}", normalizedScope, ex.getMessage());
+            return true;
         }
 
         if (result != null && result == -1L) {
-            long current = getCurrentDailyCount();
-            log.error("[RedisDailyBudgetBreaker] 短信单日累计发信量触发硬熔断 (当前累计: {}, 拟发: {}, 配额上限: {})",
-                    current, count, quota);
-            if (eventPublisher != null) {
-                eventPublisher.publishEvent(new SmsBudgetExceededEvent(this, quota, current, count));
+            long current = getCurrentDailyCount(normalizedScope);
+            int attempted = (int) Math.min(Integer.MAX_VALUE, count);
+            if (throwOnExceed) {
+                log.error("[RedisDailyBudgetBreaker] 短信单日累计发信量触发硬熔断 (scope={}, 当前累计: {}, 拟发: {}, 配额上限: {})",
+                        normalizedScope, current, count, effectiveQuota);
+            } else {
+                log.warn("[RedisDailyBudgetBreaker] 短信单日累计发信量达到上限 (scope={}, 当前累计: {}, 拟发: {}, 配额上限: {})",
+                        normalizedScope, current, count, effectiveQuota);
             }
-            throw new SmsBudgetExceededException(quota, current);
+            if (eventPublisher != null) {
+                eventPublisher.publishEvent(
+                        new SmsBudgetExceededEvent(this, effectiveQuota, current, attempted, normalizedScope)
+                );
+            }
+            if (throwOnExceed) {
+                throw new SmsBudgetExceededException(effectiveQuota, current);
+            }
+            return false;
         }
+        return true;
     }
 
     @Override
@@ -111,21 +164,33 @@ public class RedisDailyBudgetBreaker implements DailyBudgetBreaker {
 
     @Override
     public long getCurrentDailyCount() {
+        return getCurrentDailyCount(null);
+    }
+
+    @Override
+    public long getCurrentDailyCount(String scope) {
+        String normalizedScope = normalizeScope(scope);
         try {
-            String val = redisTemplate.opsForValue().get(getTodayKey());
+            String val = redisTemplate.opsForValue().get(buildTodayKey(normalizedScope));
             return val != null ? Long.parseLong(val) : 0L;
         } catch (Exception ex) {
-            log.warn("[RedisDailyBudgetBreaker] 获取单日累计发信量异常: {}", ex.getMessage());
+            log.warn("[RedisDailyBudgetBreaker] 获取单日累计发信量异常 (scope={}): {}", normalizedScope, ex.getMessage());
             return 0L;
         }
     }
 
     @Override
     public void reset() {
+        reset(null);
+    }
+
+    @Override
+    public void reset(String scope) {
+        String normalizedScope = normalizeScope(scope);
         try {
-            redisTemplate.delete(getTodayKey());
+            redisTemplate.delete(buildTodayKey(normalizedScope));
         } catch (Exception ex) {
-            log.warn("[RedisDailyBudgetBreaker] 重置单日预算计数器异常: {}", ex.getMessage());
+            log.warn("[RedisDailyBudgetBreaker] 重置单日预算计数器异常 (scope={}): {}", normalizedScope, ex.getMessage());
         }
     }
 }

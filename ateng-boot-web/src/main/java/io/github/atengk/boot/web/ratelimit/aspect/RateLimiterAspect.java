@@ -4,6 +4,7 @@ import io.github.atengk.boot.core.code.CommonResultCode;
 import io.github.atengk.boot.core.context.TenantContextHolder;
 import io.github.atengk.boot.core.context.UserContextHolder;
 import io.github.atengk.boot.core.exception.BusinessException;
+import io.github.atengk.boot.core.util.DigestUtil;
 import io.github.atengk.boot.web.ratelimit.annotation.LimitType;
 import io.github.atengk.boot.web.ratelimit.annotation.RateLimiter;
 import io.github.atengk.boot.web.ratelimit.properties.RateLimiterProperties;
@@ -11,6 +12,7 @@ import io.github.atengk.boot.web.ratelimit.store.InMemoryRateLimiterStore;
 import io.github.atengk.boot.web.ratelimit.store.RateLimiterStore;
 import io.github.atengk.boot.web.util.IpUtil;
 import io.github.atengk.boot.web.util.ServletUtil;
+import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 import org.aspectj.lang.ProceedingJoinPoint;
 import org.aspectj.lang.annotation.Around;
@@ -22,7 +24,6 @@ import org.springframework.beans.factory.DisposableBean;
 import org.springframework.core.DefaultParameterNameDiscoverer;
 import org.springframework.core.Ordered;
 import org.springframework.core.ParameterNameDiscoverer;
-import org.springframework.expression.EvaluationContext;
 import org.springframework.expression.Expression;
 import org.springframework.expression.ExpressionParser;
 import org.springframework.expression.spel.standard.SpelExpressionParser;
@@ -30,10 +31,15 @@ import org.springframework.expression.spel.support.StandardEvaluationContext;
 import org.springframework.util.StringUtils;
 
 import java.lang.reflect.Method;
+import java.util.Collections;
+import java.util.Enumeration;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
+import java.util.TreeMap;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.regex.Pattern;
 
 /**
  * 接口限流防刷 AOP 切面
@@ -200,6 +206,7 @@ public class RateLimiterAspect implements Ordered, DisposableBean {
                 String tenantId = TenantContextHolder.getTenantId();
                 sb.append(StringUtils.hasText(tenantId) ? tenantId : "default");
             }
+            case HEADER -> sb.append(resolveHeaderLimitKey(rateLimiter));
             case DEFAULT -> {
                 var request = ServletUtil.getRequest();
                 if (request != null && StringUtils.hasText(request.getRequestURI())) {
@@ -243,11 +250,19 @@ public class RateLimiterAspect implements Ordered, DisposableBean {
         Object[] args = joinPoint.getArgs();
         String[] paramNames = parameterNameDiscoverer.getParameterNames(method);
 
-        EvaluationContext context = new StandardEvaluationContext();
+        StandardEvaluationContext context = new StandardEvaluationContext();
+        boolean hasHeadersParam = false;
         if (paramNames != null && paramNames.length > 0) {
             for (int i = 0; i < paramNames.length; i++) {
+                if ("headers".equals(paramNames[i])) {
+                    hasHeadersParam = true;
+                }
                 context.setVariable(paramNames[i], args[i]);
             }
+        }
+        context.registerFunction("header", RESOLVE_SPEL_HEADER_METHOD);
+        if (!hasHeadersParam) {
+            context.setVariable("headers", buildReadOnlyHeadersMap());
         }
 
         try {
@@ -262,5 +277,76 @@ public class RateLimiterAspect implements Ordered, DisposableBean {
         } catch (Exception e) {
             throw new BusinessException(CommonResultCode.BAD_REQUEST.getCode(), "解析限流键 SpEL 表达式失败: " + spelExpression, e);
         }
+    }
+
+    private static final int HEADER_VALUE_MAX_LENGTH = 64;
+    private static final Pattern HEADER_UNSAFE_CHAR_PATTERN = Pattern.compile("[\\s\\p{Cntrl}:]+");
+    private static final Method RESOLVE_SPEL_HEADER_METHOD = lookupResolveSpelHeaderMethod();
+
+    private static Method lookupResolveSpelHeaderMethod() {
+        try {
+            return RateLimiterAspect.class.getDeclaredMethod("resolveSpelHeader", String.class);
+        } catch (NoSuchMethodException e) {
+            throw new IllegalStateException("RateLimiterAspect#resolveSpelHeader(String) method not found", e);
+        }
+    }
+
+    /**
+     * SpEL 上下文内置 {@code #header(name)} 函数实现，读取当前请求中指定名称的请求头值
+     *
+     * @param headerName 请求头名称
+     * @return 请求头值，不存在或无请求上下文时返回 null
+     */
+    public static String resolveSpelHeader(String headerName) {
+        if (!StringUtils.hasText(headerName)) {
+            return null;
+        }
+        return ServletUtil.getHeader(headerName.trim());
+    }
+
+    /**
+     * 构造大小写不敏感的只读请求头视图，用于 SpEL {@code #headers['...']} 变量访问
+     */
+    private static Map<String, String> buildReadOnlyHeadersMap() {
+        HttpServletRequest request = ServletUtil.getRequest();
+        if (request == null) {
+            return Collections.emptyMap();
+        }
+        Enumeration<String> names = request.getHeaderNames();
+        if (names == null) {
+            return Collections.emptyMap();
+        }
+        Map<String, String> headers = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
+        while (names.hasMoreElements()) {
+            String name = names.nextElement();
+            if (StringUtils.hasText(name)) {
+                headers.putIfAbsent(name, request.getHeader(name));
+            }
+        }
+        return Collections.unmodifiableMap(headers);
+    }
+
+    /**
+     * 解析 HEADER 维度限流键，包含头名称小写归一化、缺失按 IP 兜底、特殊字符清洗与超长头值 SHA-256 折叠
+     */
+    private String resolveHeaderLimitKey(RateLimiter rateLimiter) {
+        String headerName = rateLimiter.headerName();
+        if (!StringUtils.hasText(headerName)) {
+            throw new BusinessException(CommonResultCode.INTERNAL_SERVER_ERROR,
+                    "LimitType.HEADER 限流必须指定非空的 headerName 属性");
+        }
+        String normalizedName = headerName.trim();
+        String lowerHeaderName = normalizedName.toLowerCase(Locale.ROOT);
+        String rawValue = ServletUtil.getHeader(normalizedName);
+        if (!StringUtils.hasText(rawValue)) {
+            String ip = IpUtil.getClientIp();
+            return lowerHeaderName + ":" + (StringUtils.hasText(ip) ? "anonymous_ip:" + ip : "anonymous_header");
+        }
+        String trimmedValue = rawValue.trim();
+        if (trimmedValue.length() > HEADER_VALUE_MAX_LENGTH) {
+            return lowerHeaderName + ":sha256:" + DigestUtil.sha256Hex(trimmedValue);
+        }
+        String sanitized = HEADER_UNSAFE_CHAR_PATTERN.matcher(trimmedValue).replaceAll("_");
+        return lowerHeaderName + ":" + sanitized;
     }
 }

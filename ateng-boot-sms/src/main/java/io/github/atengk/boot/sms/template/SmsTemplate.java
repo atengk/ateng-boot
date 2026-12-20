@@ -1,6 +1,7 @@
 package io.github.atengk.boot.sms.template;
 
 import io.github.atengk.boot.core.context.AsyncContext;
+import io.github.atengk.boot.core.context.TenantContextHolder;
 import io.github.atengk.boot.core.exception.BusinessException;
 import io.github.atengk.boot.core.util.AsyncUtil;
 import io.github.atengk.boot.core.util.BatchSliceUtil;
@@ -29,6 +30,7 @@ import io.github.atengk.boot.sms.loadbalancer.SmsChannelLoadBalancer;
 import io.github.atengk.boot.sms.metrics.SmsMetricsRecorder;
 import io.github.atengk.boot.sms.metrics.SmsSendOutcome;
 import io.github.atengk.boot.sms.model.*;
+import io.github.atengk.boot.sms.properties.SmsGuardProperties;
 import io.github.atengk.boot.sms.properties.SmsProperties;
 import io.github.atengk.boot.sms.provider.AbstractHttpSmsProvider;
 import io.github.atengk.boot.sms.provider.SmsProvider;
@@ -396,9 +398,44 @@ public class SmsTemplate implements DisposableBean {
      * @throws SmsBudgetExceededException 当达到单日成本预算上限时触发硬熔断抛出
      */
     public SmsResult send(SmsRequest request) {
+        return sendInternal(request, null);
+    }
+
+    /**
+     * 使用外部临时构造的 {@link SmsChannel} 渠道直发单条短信（直发测试与自定义配置隔离通道）
+     * <p>
+     * 不会将临时渠道注册到 {@link SmsChannelRegistry}，不读取或污染渠道熔断器（CircuitBreaker）与单渠道配额守卫（QuotaGuard），
+     * 亦不会触发 {@code failoverChannel} 容灾顺延链；适用于管理后台凭证预检、测试联通性及多租户旁路直发场景。
+     * </p>
+     *
+     * @param channel 临时或直连的短信渠道配置对象（必须指定 {@code supplier} 或 {@code providerCode}）
+     * @param request 发信请求值对象
+     * @return SmsResult 统一发信结果
+     */
+    public SmsResult sendWithChannel(SmsChannel channel, SmsRequest request) {
+        BusinessAssert.notNull(channel, "发信渠道 SmsChannel 不能为空");
+        BusinessAssert.notNull(request, "发信请求 SmsRequest 不能为空");
+        return sendInternal(request, normalizeDirectChannel(channel));
+    }
+
+    /**
+     * 使用外部临时构造的 {@link SmsChannel} 渠道异步直发单条短信（自动透传全链路四维上下文）
+     *
+     * @param channel 临时或直连的短信渠道配置对象
+     * @param request 发信请求值对象
+     * @return CompletableFuture 异步结果
+     */
+    public CompletableFuture<SmsResult> sendWithChannelAsync(SmsChannel channel, SmsRequest request) {
+        BusinessAssert.notNull(channel, "发信渠道 SmsChannel 不能为空");
+        BusinessAssert.notNull(request, "发信请求 SmsRequest 不能为空");
+        return CompletableFuture.supplyAsync(AsyncContext.wrapSupplier(() -> sendWithChannel(channel, request)), executor);
+    }
+
+    private SmsResult sendInternal(SmsRequest request, SmsChannel explicitChannel) {
         BusinessAssert.notNull(request, "发信请求 SmsRequest 不能为空");
         BusinessAssert.hasText(request.getPhone(), "目标手机号不能为空");
 
+        boolean directMode = (explicitChannel != null);
         long startTime = clock.millis();
         SmsRequest effectiveRequest = request;
         SmsChannel channel = null;
@@ -411,8 +448,8 @@ public class SmsTemplate implements DisposableBean {
         String blockCategory = null;
 
         try {
-            // 1. 三级级联解析目标发信渠道并校检模板/纯文本发送模式
-            channel = resolveChannel(effectiveRequest.getChannel());
+            // 1. 解析目标发信渠道（直发模式跳过注册中心与级联寻址）并校检模板/纯文本发送模式
+            channel = directMode ? explicitChannel : resolveChannel(effectiveRequest.getChannel());
             String effectiveTemplateId = validateAndResolveMode(channel, effectiveRequest.getTemplateId(), effectiveRequest.getContent());
 
             // 2. 统一发送拦截链前置钩子（含高优先级安全沙箱拦截/重定向/纯日志模拟）
@@ -437,7 +474,7 @@ public class SmsTemplate implements DisposableBean {
                 if (sendContext.getRequest() != null) {
                     effectiveRequest = sendContext.getRequest();
                 }
-                channel = syncChannelAfterPreSend(sendContext, channel, effectiveRequest.getChannel());
+                channel = syncChannelAfterPreSend(sendContext, channel, effectiveRequest.getChannel(), !directMode);
                 effectiveTemplateId = validateAndResolveMode(channel, effectiveRequest.getTemplateId(), effectiveRequest.getContent());
             }
 
@@ -495,21 +532,22 @@ public class SmsTemplate implements DisposableBean {
                 lockAcquired = true;
             }
 
-            // 7. 单日成本预算硬熔断防卫
-            if (dailyBudgetBreaker != null) {
-                dailyBudgetBreaker.checkAndIncrement(effectiveRequest.getPhones().size());
-            }
+            // 7. 单日成本预算硬熔断防卫（支持可选按租户/作用域隔离）
+            checkDailyBudget(channel, effectiveRequest.getPhones().size());
 
-            // 8. 经由高可用顺延容灾链执行物理发信
+            // 8. 经由直发通道或高可用顺延容灾链执行物理发信
             if (log.isDebugEnabled()) {
-                log.debug("[SmsTemplate] 准备发送短信 -> 目标号码: {}, 初始渠道: {}, 驱动: {}, 模板: {}",
+                log.debug("[SmsTemplate] 准备发送短信 -> 目标号码: {}, 初始渠道: {}, 驱动: {}, 模板: {}, 直发模式: {}",
                         DesensitizeUtil.mobilePhone(effectiveRequest.getPhone()),
                         channel.getName(),
                         channel.resolveProviderCode(),
-                        effectiveTemplateId != null ? effectiveTemplateId : "[PLAIN_TEXT]");
+                        effectiveTemplateId != null ? effectiveTemplateId : "[PLAIN_TEXT]",
+                        directMode);
             }
 
-            result = failoverChain.execute(effectiveRequest, channel);
+            result = directMode
+                    ? executeDirectWithChannel(effectiveRequest, channel)
+                    : failoverChain.execute(effectiveRequest, channel);
 
             // 若物理发信显式返回失败，释放已持有的幂等锁以允许业务重试
             if (result != null && !result.isSuccess() && lockAcquired && idempotentGuard != null) {
@@ -629,9 +667,44 @@ public class SmsTemplate implements DisposableBean {
      * @throws SmsBudgetExceededException 当达到单日成本预算上限时触发硬熔断抛出
      */
     public BatchSmsResult sendBatch(BatchSmsRequest request) {
+        return sendBatchInternal(request, null);
+    }
+
+    /**
+     * 使用外部临时构造的 {@link SmsChannel} 渠道直发批量营销/通知短信
+     * <p>
+     * 不会将临时渠道注册到 {@link SmsChannelRegistry}，不读取或污染渠道熔断器与单渠道配额守卫，
+     * 亦不会触发容灾顺延切换，保留透明切片并发聚合与出站防护能力。
+     * </p>
+     *
+     * @param channel 临时或直连的短信渠道配置对象（必须指定 {@code supplier} 或 {@code providerCode}）
+     * @param request 批量发信请求
+     * @return 批量聚合结果 BatchSmsResult
+     */
+    public BatchSmsResult sendBatchWithChannel(SmsChannel channel, BatchSmsRequest request) {
+        BusinessAssert.notNull(channel, "发信渠道 SmsChannel 不能为空");
+        BusinessAssert.notNull(request, "批量发信请求 BatchSmsRequest 不能为空");
+        return sendBatchInternal(request, normalizeDirectChannel(channel));
+    }
+
+    /**
+     * 使用外部临时构造的 {@link SmsChannel} 渠道异步直发批量短信（自动透传全链路四维上下文）
+     *
+     * @param channel 临时或直连的短信渠道配置对象
+     * @param request 批量发信请求
+     * @return CompletableFuture 异步批量结果
+     */
+    public CompletableFuture<BatchSmsResult> sendBatchWithChannelAsync(SmsChannel channel, BatchSmsRequest request) {
+        BusinessAssert.notNull(channel, "发信渠道 SmsChannel 不能为空");
+        BusinessAssert.notNull(request, "批量发信请求 BatchSmsRequest 不能为空");
+        return CompletableFuture.supplyAsync(AsyncContext.wrapSupplier(() -> sendBatchWithChannel(channel, request)), executor);
+    }
+
+    private BatchSmsResult sendBatchInternal(BatchSmsRequest request, SmsChannel explicitChannel) {
         BusinessAssert.notNull(request, "批量发信请求 BatchSmsRequest 不能为空");
         BusinessAssert.notEmpty(request.getPhones(), "目标手机号列表不能为空");
 
+        boolean directMode = (explicitChannel != null);
         long startTime = clock.millis();
         BatchSmsRequest effectiveRequest = request;
         SmsChannel channel = null;
@@ -644,8 +717,8 @@ public class SmsTemplate implements DisposableBean {
         String blockCategory = null;
 
         try {
-            // 1. 三级级联解析目标渠道
-            SmsChannel targetChannel = resolveChannel(effectiveRequest.getChannel());
+            // 1. 解析目标渠道（直发模式跳过注册中心与级联寻址）
+            SmsChannel targetChannel = directMode ? explicitChannel : resolveChannel(effectiveRequest.getChannel());
             channel = targetChannel;
 
             String effectiveTemplateId = validateAndResolveMode(targetChannel, effectiveRequest.getTemplateId(), effectiveRequest.getContent());
@@ -680,7 +753,7 @@ public class SmsTemplate implements DisposableBean {
                 if (sendContext.getBatchRequest() != null) {
                     effectiveRequest = sendContext.getBatchRequest();
                 }
-                targetChannel = syncChannelAfterPreSend(sendContext, targetChannel, effectiveRequest.getChannel());
+                targetChannel = syncChannelAfterPreSend(sendContext, targetChannel, effectiveRequest.getChannel(), !directMode);
                 channel = targetChannel;
                 effectiveTemplateId = validateAndResolveMode(targetChannel, effectiveRequest.getTemplateId(), effectiveRequest.getContent());
             }
@@ -753,12 +826,10 @@ public class SmsTemplate implements DisposableBean {
                 }
             }
 
-            // 5. 单日成本预算硬熔断防卫（基于实际拟放行发信量）
-            if (dailyBudgetBreaker != null) {
-                dailyBudgetBreaker.checkAndIncrement(allowedPhones.size());
-            }
+            // 5. 单日成本预算硬熔断防卫（基于实际拟放行发信量，支持可选按租户/作用域隔离）
+            checkDailyBudget(targetChannel, allowedPhones.size());
 
-            // 6. 个性化批量发信分支（每个号码拥有独立的动态参数模型，统一受容灾链、熔断器与单渠道配额守卫治理）
+            // 6. 个性化批量发信分支（每个号码拥有独立的动态参数模型）
             if (effectiveRequest.isPersonalized()) {
                 Map<String, SmsParam> filteredParams = new LinkedHashMap<>();
                 for (String p : allowedPhones) {
@@ -776,7 +847,9 @@ public class SmsTemplate implements DisposableBean {
                         .urgent(effectiveRequest.isUrgent())
                         .build();
 
-                BatchSmsResult nativeResult = failoverChain.executePersonalizedBatch(filteredRequest, targetChannel);
+                BatchSmsResult nativeResult = directMode
+                        ? executePersonalizedBatchDirectWithChannel(filteredRequest, targetChannel)
+                        : failoverChain.executePersonalizedBatch(filteredRequest, targetChannel);
                 if (nativeResult != null) {
                     if (blacklistedPhones.isEmpty()) {
                         batchResult = nativeResult;
@@ -812,7 +885,9 @@ public class SmsTemplate implements DisposableBean {
 
                     Supplier<SliceExecutionResult> singleTask = () -> {
                         try {
-                            SmsResult res = failoverChain.execute(singleReq, finalTargetChannel);
+                            SmsResult res = directMode
+                                    ? executeDirectWithChannel(singleReq, finalTargetChannel)
+                                    : failoverChain.execute(singleReq, finalTargetChannel);
                             return new SliceExecutionResult(List.of(phone), res, null);
                         } catch (Exception ex) {
                             log.error("[SmsTemplate] 个性化批次号码投递异常 -> 号码: {}, 错误: {}",
@@ -856,7 +931,9 @@ public class SmsTemplate implements DisposableBean {
 
                 Supplier<SliceExecutionResult> sliceTask = () -> {
                     try {
-                        SmsResult res = failoverChain.execute(sliceRequest, finalTargetChannel);
+                        SmsResult res = directMode
+                                ? executeDirectWithChannel(sliceRequest, finalTargetChannel)
+                                : failoverChain.execute(sliceRequest, finalTargetChannel);
                         return new SliceExecutionResult(slice, res, null);
                     } catch (Exception ex) {
                         log.error("[SmsTemplate] 批次切片投递异常 -> 批次号码数: {}, 错误: {}", slice.size(), ex.getMessage());
@@ -1572,11 +1649,121 @@ public class SmsTemplate implements DisposableBean {
         }
     }
 
-    private SmsChannel syncChannelAfterPreSend(SmsSendContext sendContext, SmsChannel currentChannel, String requestChannelName) {
+    private SmsChannel normalizeDirectChannel(SmsChannel channel) {
+        if (!StringUtils.hasText(channel.resolveProviderCode())) {
+            throw new SmsException(SmsResultCode.SMS_PARAM_INVALID,
+                    "临时渠道 SmsChannel 必须指定 supplier 或 providerCode");
+        }
+        String effectiveName = StringUtils.hasText(channel.getName()) ? channel.getName().trim() : "transient-channel";
+        if (effectiveName.equals(channel.getName())) {
+            return channel;
+        }
+        return channel.toBuilder().name(effectiveName).build();
+    }
+
+    private SmsResult executeDirectWithChannel(SmsRequest request, SmsChannel targetChannel) {
+        boolean isPlainText = !StringUtils.hasText(request.getTemplateId()) && StringUtils.hasText(request.getContent());
+        String targetTemplateId = isPlainText ? null : targetChannel.resolveTemplateId(request.getTemplateId());
+        if (!isPlainText) {
+            BusinessAssert.hasText(targetTemplateId,
+                    () -> "短信模板编码不能为空 (渠道 [" + targetChannel.getName() + "] 未配置 defaultTemplateId 且发信请求未指定模板)");
+        }
+        String targetSignName = targetChannel.resolveSignName(request.getTemplateId(), request.getSignName());
+        SmsRequest channelRequest = request.withTemplateSignAndChannel(targetTemplateId, targetSignName, targetChannel.getName());
+
+        SmsProvider provider = failoverChain.resolveProvider(targetChannel);
+        if (provider == null) {
+            String missingCode = targetChannel.resolveProviderCode();
+            throw new SmsSendException(targetChannel.getName(), "PROVIDER_NOT_FOUND",
+                    "未找到云厂商驱动: " + missingCode, SmsResultCode.SMS_CHANNEL_NOT_FOUND,
+                    "未找到云厂商驱动: " + missingCode);
+        }
+        if (isPlainText && !provider.supportsPlainText()) {
+            throw new SmsException(SmsResultCode.SMS_PARAM_INVALID,
+                    "短信厂商 [" + targetChannel.resolveProviderCode() + "] 仅支持模板发送，不支持无模板纯文本直发");
+        }
+
+        if (log.isDebugEnabled()) {
+            log.debug("[SmsTemplate] 临时渠道直发短信 -> 渠道: {}, 驱动: {}, 模板: {}, 签名: {}, 目标号码: {}",
+                    targetChannel.getName(),
+                    targetChannel.resolveProviderCode(),
+                    targetTemplateId != null ? targetTemplateId : "[PLAIN_TEXT]",
+                    targetSignName,
+                    DesensitizeUtil.mobilePhone(request.getPhone()));
+        }
+
+        SmsResult result = provider.send(channelRequest, targetChannel);
+        if (result != null && result.isSuccess()) {
+            return result;
+        }
+        String rawCode = result != null ? result.getRawCode() : "UNKNOWN";
+        String rawMsg = result != null ? result.getRawMessage() : "Send failed";
+        throw new SmsSendException(targetChannel.getName(), rawCode, rawMsg,
+                SmsResultCode.SMS_SEND_ERROR, rawMsg);
+    }
+
+    private BatchSmsResult executePersonalizedBatchDirectWithChannel(BatchSmsRequest request, SmsChannel targetChannel) {
+        boolean isPlainText = !StringUtils.hasText(request.getTemplateId()) && StringUtils.hasText(request.getContent());
+        String targetTemplateId = isPlainText ? null : targetChannel.resolveTemplateId(request.getTemplateId());
+        String targetSignName = targetChannel.resolveSignName(request.getTemplateId(), request.getSignName());
+
+        SmsProvider provider = failoverChain.resolveProvider(targetChannel);
+        if (provider == null) {
+            String missingCode = targetChannel.resolveProviderCode();
+            throw new SmsSendException(targetChannel.getName(), "PROVIDER_NOT_FOUND",
+                    "未找到云厂商驱动: " + missingCode, SmsResultCode.SMS_CHANNEL_NOT_FOUND,
+                    "未找到云厂商驱动: " + missingCode);
+        }
+        if (isPlainText && !provider.supportsPlainText()) {
+            throw new SmsException(SmsResultCode.SMS_PARAM_INVALID,
+                    "短信厂商 [" + targetChannel.resolveProviderCode() + "] 仅支持模板发送，不支持无模板纯文本直发");
+        }
+
+        BatchSmsRequest channelRequest = request.withTemplateSignAndChannel(
+                targetTemplateId, targetSignName, targetChannel.getName());
+        BatchSmsResult nativeResult = provider.sendPersonalizedBatch(channelRequest, targetChannel);
+        if (nativeResult == null) {
+            return null;
+        }
+        if (nativeResult.isSuccess() || nativeResult.getSuccessCount() > 0) {
+            return nativeResult;
+        }
+        throw new SmsSendException(targetChannel.getName(), "BATCH_FAILED",
+                "个性化批量直发全部失败", SmsResultCode.SMS_SEND_ERROR, "个性化批量直发全部失败");
+    }
+
+    private void checkDailyBudget(SmsChannel channel, int count) {
+        if (dailyBudgetBreaker == null || count <= 0) {
+            return;
+        }
+        String scope = resolveBudgetScope(channel);
+        dailyBudgetBreaker.checkAndIncrement(scope, count);
+    }
+
+    private String resolveBudgetScope(SmsChannel channel) {
+        SmsGuardProperties guard = properties != null ? properties.getGuard() : null;
+        if (guard == null || !guard.isDailyBudgetTenantIsolationEnabled()) {
+            return null;
+        }
+        String tenantId = TenantContextHolder.getTenantId();
+        if (StringUtils.hasText(tenantId)) {
+            return tenantId.trim();
+        }
+        if (channel != null && StringUtils.hasText(channel.getName())) {
+            return channel.getName().trim();
+        }
+        return null;
+    }
+
+    private SmsChannel syncChannelAfterPreSend(SmsSendContext sendContext,
+                                               SmsChannel currentChannel,
+                                               String requestChannelName,
+                                               boolean allowRegistryFallback) {
         if (sendContext.getChannel() != null && sendContext.getChannel() != currentChannel) {
             return sendContext.getChannel();
         }
-        if (requestChannelName != null && (currentChannel == null || !requestChannelName.equals(currentChannel.getName()))) {
+        if (allowRegistryFallback && requestChannelName != null
+                && (currentChannel == null || !requestChannelName.equals(currentChannel.getName()))) {
             SmsChannel resolved = resolveChannel(requestChannelName);
             sendContext.setChannel(resolved);
             return resolved;

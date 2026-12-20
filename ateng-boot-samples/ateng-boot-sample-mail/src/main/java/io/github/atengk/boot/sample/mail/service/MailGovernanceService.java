@@ -567,6 +567,7 @@ public class MailGovernanceService {
         copy.setMaxAttachmentSize(mailProperties.getMaxAttachmentSize());
         copy.setMaxTotalSize(mailProperties.getMaxTotalSize());
         copy.setMaxDynamicAccounts(mailProperties.getMaxDynamicAccounts());
+        copy.setDynamicCacheTtl(mailProperties.getDynamicCacheTtl());
         copy.setArchiveBcc(mailProperties.getArchiveBcc());
         if (mailProperties.getAsync() != null) {
             copy.setAsync(mailProperties.getAsync());

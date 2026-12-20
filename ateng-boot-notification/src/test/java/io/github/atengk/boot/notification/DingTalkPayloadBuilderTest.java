@@ -1,8 +1,10 @@
 package io.github.atengk.boot.notification;
 
 import io.github.atengk.boot.notification.adapter.DingTalkPayloadBuilder;
+import io.github.atengk.boot.notification.adapter.NotificationPayloadOptions;
 import io.github.atengk.boot.notification.exception.NotificationException;
 import io.github.atengk.boot.notification.exception.NotificationResultCode;
+import io.github.atengk.boot.notification.model.CardActionFallbackStrategy;
 import io.github.atengk.boot.notification.model.CardButton;
 import io.github.atengk.boot.notification.model.CardButtonOrientation;
 import io.github.atengk.boot.notification.model.CardMessage;
@@ -162,18 +164,42 @@ class DingTalkPayloadBuilderTest {
     }
 
     @Test
-    @DisplayName("验证 CardMessage 无任何按钮时自动降级为 singleAction 并兜底合规非空 singleURL")
+    @DisplayName("验证 CardMessage 无有效按钮 URL 时默认降级为原生 markdown（消除 open.dingtalk.com 伪链接）并支持多策略切换")
     @SuppressWarnings("unchecked")
-    void testBuildCardPayloadWithoutButtons() {
-        CardMessage card = CardMessage.of("纯展示通知", "无任何交互跳转按钮");
+    void testBuildCardPayloadWithoutButtonsFallbackStrategies() {
+        CardMessage card = CardMessage.of("纯展示通知", "无任何交互跳转按钮")
+                .singleAction("只有文案没有链接", "   ");
 
-        Map<String, Object> payload = builder.buildPayload(card);
+        // 1. 默认 DOWNGRADE_TO_MARKDOWN
+        Map<String, Object> mdPayload = builder.buildPayload(card);
+        assertEquals("markdown", mdPayload.get("msgtype"));
+        Map<String, Object> mdNode = (Map<String, Object>) mdPayload.get("markdown");
+        assertEquals("纯展示通知", mdNode.get("title"));
+        String mdText = (String) mdNode.get("text");
+        assertTrue(mdText.contains("### 纯展示通知"));
+        assertTrue(mdText.contains("无任何交互跳转按钮"));
+        assertFalse(mdText.contains("open.dingtalk.com"));
 
-        assertEquals("actionCard", payload.get("msgtype"));
-        Map<String, Object> actionCard = (Map<String, Object>) payload.get("actionCard");
-        assertEquals("查看详情", actionCard.get("singleTitle"));
-        assertEquals("https://open.dingtalk.com", actionCard.get("singleURL"));
-        assertNull(actionCard.get("btns"));
+        // 2. FALLBACK_DEFAULT_URL
+        NotificationPayloadOptions fallbackOpts = NotificationPayloadOptions.builder()
+                .cardActionFallbackStrategy(CardActionFallbackStrategy.FALLBACK_DEFAULT_URL)
+                .build();
+        Map<String, Object> fallbackPayload = builder.buildPayload(card, fallbackOpts);
+        assertEquals("actionCard", fallbackPayload.get("msgtype"));
+        Map<String, Object> fallbackCard = (Map<String, Object>) fallbackPayload.get("actionCard");
+        assertEquals("查看详情", fallbackCard.get("singleTitle"));
+        assertEquals("https://open.dingtalk.com", fallbackCard.get("singleURL"));
+        assertNull(fallbackCard.get("btns"));
+
+        // 3. OMIT_ACTION
+        NotificationPayloadOptions omitOpts = NotificationPayloadOptions.builder()
+                .cardActionFallbackStrategy(CardActionFallbackStrategy.OMIT_ACTION)
+                .build();
+        Map<String, Object> omitPayload = builder.buildPayload(card, omitOpts);
+        assertEquals("actionCard", omitPayload.get("msgtype"));
+        Map<String, Object> omitCard = (Map<String, Object>) omitPayload.get("actionCard");
+        assertNull(omitCard.get("singleURL"));
+        assertNull(omitCard.get("btns"));
     }
 
     @Test
@@ -250,7 +276,7 @@ class DingTalkPayloadBuilderTest {
     }
 
     @Test
-    @DisplayName("验证 CardMessage @提醒文本幂等去重及手机号前缀边界匹配")
+    @DisplayName("验证 CardMessage（降级 markdown 与 actionCard）@提醒文本幂等去重及手机号前缀边界匹配")
     @SuppressWarnings("unchecked")
     void testCardMentionIdempotencyAndPrefixBoundary() {
         CardMessage alreadyMentionedCard = (CardMessage) CardMessage.of("发布审批", "通知 @所有人 与 @138000000010 处理工单")
@@ -258,8 +284,9 @@ class DingTalkPayloadBuilderTest {
                 .atMobiles("13800000001");
 
         Map<String, Object> payload = builder.buildPayload(alreadyMentionedCard);
-        Map<String, Object> actionCard = (Map<String, Object>) payload.get("actionCard");
-        String text = (String) actionCard.get("text");
+        assertEquals("markdown", payload.get("msgtype"));
+        Map<String, Object> mdNode = (Map<String, Object>) payload.get("markdown");
+        String text = (String) mdNode.get("text");
 
         assertEquals(1, text.split("@所有人", -1).length - 1);
         // 正文仅有 138000000010 前缀相似号时，仍应正确注入 @13800000001

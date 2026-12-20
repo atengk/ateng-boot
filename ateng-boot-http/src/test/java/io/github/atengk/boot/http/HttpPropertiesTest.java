@@ -33,5 +33,9 @@ class HttpPropertiesTest {
         assertThat(properties.getPool().getValidateAfterInactivity()).isEqualTo(Duration.ofSeconds(2));
         assertThat(properties.getSsl().isInsecure()).isFalse();
         assertThat(properties.getProxy().isEnabled()).isFalse();
+        assertThat(properties.getFollowRedirects()).isNull();
+        assertThat(properties.getBlockInternalAddress()).isNull();
+        assertThat(properties.getTracing().isDefaultPropagateContext()).isTrue();
+        assertThat(properties.getTracing().isPropagateTraceIdOnUntrusted()).isTrue();
     }
 }

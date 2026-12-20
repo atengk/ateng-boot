@@ -2,12 +2,14 @@ package io.github.atengk.boot.notification.provider;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import io.github.atengk.boot.core.util.JsonUtil;
+import io.github.atengk.boot.notification.adapter.NotificationPayloadOptions;
 import io.github.atengk.boot.notification.adapter.WeComPayloadBuilder;
 import io.github.atengk.boot.notification.channel.NotificationChannel;
 import io.github.atengk.boot.notification.exception.NotificationResultCode;
 import io.github.atengk.boot.notification.exception.NotificationSendException;
 import io.github.atengk.boot.notification.model.NotificationMessage;
 import io.github.atengk.boot.notification.model.Platform;
+import io.github.atengk.boot.notification.properties.NotificationProperties;
 import io.github.atengk.boot.notification.util.NotificationDesensitizeUtil;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.http.MediaType;
@@ -27,8 +29,19 @@ import java.util.Map;
 @Slf4j
 public class WeComNotificationProvider extends AbstractNotificationProvider {
 
+    private final NotificationPayloadOptions payloadOptions;
+
     public WeComNotificationProvider() {
+        this(NotificationPayloadOptions.defaults());
+    }
+
+    public WeComNotificationProvider(NotificationProperties properties) {
+        this(NotificationPayloadOptions.from(properties));
+    }
+
+    public WeComNotificationProvider(NotificationPayloadOptions payloadOptions) {
         super(Platform.WECOM);
+        this.payloadOptions = payloadOptions != null ? payloadOptions : NotificationPayloadOptions.defaults();
     }
 
     @Override
@@ -41,8 +54,8 @@ public class WeComNotificationProvider extends AbstractNotificationProvider {
                     NotificationDesensitizeUtil.maskWebhook(targetUrl), channel.getName(), messageId);
         }
 
-        // 1. 转译构建企业微信专有 Payload（包含自动 Markdown 表格降级与图片计算）
-        Map<String, Object> payload = WeComPayloadBuilder.INSTANCE.buildPayload(message);
+        // 1. 转译构建企业微信专有 Payload（包含自动 Markdown 表格降级与无按钮卡片适配）
+        Map<String, Object> payload = WeComPayloadBuilder.INSTANCE.buildPayload(message, payloadOptions);
 
         // 2. 执行 HTTP POST 发送（传入不可变 URI 实例，防止 Query 参数被二次编码）
         ResponseEntity<String> response = restClient.post()

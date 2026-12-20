@@ -170,4 +170,36 @@ public @interface LocalJob {
      * @return 租户调度模态
      */
     io.github.atengk.boot.job.local.enums.JobTenantMode tenantMode() default io.github.atengk.boot.job.local.enums.JobTenantMode.IGNORE;
+
+    /**
+     * 任务显式调度时区标识（如 {@code Asia/Shanghai}、{@code UTC}，支持 {@code ${...}} 占位符）
+     * <p>
+     * 缺省为空时继承全局 {@code ateng.boot.job.local.zone}，均未配置时沿用 JVM 系统默认时区。
+     * </p>
+     *
+     * @return 时区 ID 文本
+     */
+    String zone() default "";
+
+    /**
+     * 集群互斥锁看门狗自动续期覆写开关（支持 {@code "true"}、{@code "false"} 或 {@code ${...}} 占位符）
+     * <p>
+     * 缺省为空表示继承全局 {@code ateng.boot.job.local.cluster-lock.auto-renew} 开关。
+     * </p>
+     *
+     * @return 自动续期布尔字符串
+     */
+    String clusterLockAutoRenew() default "";
+
+    /**
+     * 是否声明为纯手动触发运维任务（默认 false）
+     * <p>
+     * 仅当显式声明 {@code manual = true} 时允许省略 {@code cron}/{@code fixedRate}/{@code fixedDelay}
+     * 并注册为 {@link io.github.atengk.boot.job.local.enums.TriggerType#MANUAL}；
+     * 否则未配置任何调度周期仍将在启动期 Fail-Fast 报错防呆。
+     * </p>
+     *
+     * @return 是否纯手动触发任务
+     */
+    boolean manual() default false;
 }

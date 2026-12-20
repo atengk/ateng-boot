@@ -4,6 +4,8 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
+import java.net.Inet6Address;
+import java.net.InetAddress;
 import java.net.ServerSocket;
 import java.util.List;
 
@@ -223,5 +225,170 @@ class NetUtilTest {
         NetUtil.configure(null, null, List.of("*"));
         byte[] ignoredMac = NetUtil.getLocalMacBytes();
         assertThat(ignoredMac).isNotNull().isEmpty();
+    }
+
+    @Test
+    @DisplayName("SSRF 防护：IPv4 内网、回环、云元数据、CGNAT、测试网与保留段全边界判定")
+    void shouldDetectInternalAndReservedIpv4Addresses() throws Exception {
+        // Loopback & AnyLocal
+        assertInternalAndBlocked("127.0.0.1");
+        assertInternalAndBlocked("127.255.255.254");
+        assertInternalAndBlocked("0.0.0.0");
+        assertInternalAndBlocked("0.1.2.3");
+
+        // RFC1918 私网
+        assertInternalAndBlocked("10.0.0.1");
+        assertInternalAndBlocked("10.255.255.255");
+        assertInternalAndBlocked("172.16.0.1");
+        assertInternalAndBlocked("172.31.255.254");
+        assertInternalAndBlocked("192.168.0.1");
+        assertInternalAndBlocked("192.168.255.254");
+
+        // Link-Local (含云元数据 169.254.169.254) & CGNAT (含阿里云元数据 100.100.100.200)
+        assertInternalAndBlocked("169.254.0.1");
+        assertInternalAndBlocked("169.254.169.254");
+        assertInternalAndBlocked("100.64.0.0");
+        assertInternalAndBlocked("100.100.100.200");
+        assertInternalAndBlocked("100.127.255.255");
+
+        // IETF 协议、TEST-NET、6to4 中继、Benchmark、组播与保留广播
+        assertInternalAndBlocked("192.0.0.1");
+        assertInternalAndBlocked("192.0.2.1");
+        assertInternalAndBlocked("192.88.99.1");
+        assertInternalAndBlocked("198.18.0.1");
+        assertInternalAndBlocked("198.19.255.254");
+        assertInternalAndBlocked("198.51.100.1");
+        assertInternalAndBlocked("203.0.113.1");
+        assertInternalAndBlocked("224.0.0.1");
+        assertInternalAndBlocked("239.255.255.255");
+        assertInternalAndBlocked("240.0.0.1");
+        assertInternalAndBlocked("255.255.255.255");
+
+        // 带端口及 SSRF 常见进制/简写绕过形态
+        assertInternalAndBlocked("169.254.169.254:80");
+        assertInternalAndBlocked("0x7f000001");
+        assertInternalAndBlocked("2130706433");
+        assertInternalAndBlocked("0177.0.0.1");
+        assertInternalAndBlocked("127.1");
+        assertInternalAndBlocked("169.254.43518");
+        assertInternalAndBlocked("localhost");
+        assertInternalAndBlocked("metadata.localhost.");
+
+        // 合法公网 IPv4（含所有私网相邻边界外侧）
+        assertPublicAndAllowed("1.1.1.1");
+        assertPublicAndAllowed("8.8.8.8");
+        assertPublicAndAllowed("8.8.8.8:443");
+        assertPublicAndAllowed("9.255.255.255");
+        assertPublicAndAllowed("11.0.0.1");
+        assertPublicAndAllowed("100.63.255.255");
+        assertPublicAndAllowed("100.128.0.1");
+        assertPublicAndAllowed("172.15.255.255");
+        assertPublicAndAllowed("172.32.0.1");
+        assertPublicAndAllowed("192.167.255.255");
+        assertPublicAndAllowed("192.169.0.1");
+        assertPublicAndAllowed("198.17.255.255");
+        assertPublicAndAllowed("198.20.0.1");
+        assertPublicAndAllowed("223.5.5.5");
+
+        // InetAddress 重载校验
+        assertThat(NetUtil.isInternalOrReservedAddress(InetAddress.getByAddress(new byte[]{127, 0, 0, 1}))).isTrue();
+        assertThat(NetUtil.isInternalOrReservedAddress(InetAddress.getByAddress(new byte[]{(byte) 169, (byte) 254, (byte) 169, (byte) 254}))).isTrue();
+        assertThat(NetUtil.isInternalOrReservedAddress(InetAddress.getByAddress(new byte[]{8, 8, 8, 8}))).isFalse();
+        assertThat(NetUtil.isPublicAddress(InetAddress.getByAddress(new byte[]{8, 8, 8, 8}))).isTrue();
+    }
+
+    @Test
+    @DisplayName("SSRF 防护：IPv6 保留段、IPv4-mapped IPv6、NAT64、6to4 与 Fail-Closed 边界判定")
+    void shouldDetectInternalAndReservedIpv6AndMappedAddresses() throws Exception {
+        // IPv6 Loopback、AnyLocal、ULA、Link-Local、Site-Local、Multicast 与特殊保留段
+        assertInternalAndBlocked("::1");
+        assertInternalAndBlocked("[::1]:8080");
+        assertInternalAndBlocked("::");
+        assertInternalAndBlocked("fc00::1");
+        assertInternalAndBlocked("fd00:ec2::254");
+        assertInternalAndBlocked("fe80::1");
+        assertInternalAndBlocked("fe80::1%eth0");
+        assertInternalAndBlocked("[fe80::1%eth0]:443");
+        assertInternalAndBlocked("fec0::1");
+        assertInternalAndBlocked("ff02::1");
+        assertInternalAndBlocked("100::1");
+        assertInternalAndBlocked("2001::1");
+        assertInternalAndBlocked("2001:2::1");
+        assertInternalAndBlocked("2001:10::1");
+        assertInternalAndBlocked("2001:20::1");
+        assertInternalAndBlocked("2001:db8::1");
+
+        // IPv4-mapped IPv6 字符串与原生 16 字节 Inet6Address 同口径校验
+        assertInternalAndBlocked("::ffff:127.0.0.1");
+        assertInternalAndBlocked("::ffff:7f00:1");
+        assertInternalAndBlocked("::ffff:10.0.0.1");
+        assertInternalAndBlocked("::ffff:169.254.169.254");
+        assertInternalAndBlocked("::ffff:100.64.0.1");
+        assertInternalAndBlocked("[::ffff:192.168.1.1]:8080");
+
+        byte[] mappedLoopbackBytes = new byte[]{
+                0, 0, 0, 0, 0, 0, 0, 0, 0, 0, (byte) 0xFF, (byte) 0xFF, 127, 0, 0, 1
+        };
+        Inet6Address mappedLoopbackAddr = Inet6Address.getByAddress(null, mappedLoopbackBytes, 0);
+        assertThat(NetUtil.isInternalOrReservedAddress(mappedLoopbackAddr)).isTrue();
+        assertThat(NetUtil.isPublicAddress(mappedLoopbackAddr)).isFalse();
+
+        byte[] mappedPublicBytes = new byte[]{
+                0, 0, 0, 0, 0, 0, 0, 0, 0, 0, (byte) 0xFF, (byte) 0xFF, 8, 8, 8, 8
+        };
+        Inet6Address mappedPublicAddr = Inet6Address.getByAddress(null, mappedPublicBytes, 0);
+        assertThat(NetUtil.isInternalOrReservedAddress(mappedPublicAddr)).isFalse();
+        assertThat(NetUtil.isPublicAddress(mappedPublicAddr)).isTrue();
+
+        assertPublicAndAllowed("::ffff:8.8.8.8");
+        assertPublicAndAllowed("::ffff:0808:0808");
+        assertPublicAndAllowed("::ffff:1.1.1.1");
+
+        // NAT64 与 6to4 映射内嵌 IPv4 同口径判定
+        assertInternalAndBlocked("64:ff9b::127.0.0.1");
+        assertInternalAndBlocked("64:ff9b::169.254.169.254");
+        assertPublicAndAllowed("64:ff9b::8.8.8.8");
+
+        assertInternalAndBlocked("2002:7f00:0001::");
+        assertInternalAndBlocked("2002:a9fe:a9fe::");
+        assertPublicAndAllowed("2002:0808:0808::");
+
+        // 合法公网 IPv6 单播地址
+        assertPublicAndAllowed("2001:4860:4860::8888");
+        assertPublicAndAllowed("2606:4700:4700::1111");
+        assertPublicAndAllowed("[2606:4700:4700::1111]:443");
+        InetAddress publicIpv6 = InetAddress.getByName("2606:4700:4700::1111");
+        assertThat(NetUtil.isInternalOrReservedAddress(publicIpv6)).isFalse();
+        assertThat(NetUtil.isPublicAddress(publicIpv6)).isTrue();
+
+        // null、空白、非 IP 域名与畸形输入 Fail-Closed 防御（禁止触发网络 DNS 解析）
+        assertThat(NetUtil.isInternalOrReservedAddress((InetAddress) null)).isTrue();
+        assertThat(NetUtil.isPublicAddress((InetAddress) null)).isFalse();
+        assertInternalAndBlocked(null);
+        assertInternalAndBlocked("");
+        assertInternalAndBlocked("   ");
+        assertInternalAndBlocked("internal.service.consul");
+        assertInternalAndBlocked("8.8.8.8:99999");
+        assertInternalAndBlocked("[8.8.8.8]");
+        assertInternalAndBlocked("fe80::1%");
+        assertInternalAndBlocked("2001:db8:::1");
+    }
+
+    private static void assertInternalAndBlocked(String ipAddress) {
+        assertThat(NetUtil.isInternalOrReservedAddress(ipAddress))
+                .as("预期判定为内网或保留地址: %s", ipAddress)
+                .isTrue();
+        assertThat(NetUtil.isPublicAddress(ipAddress))
+                .as("预期非公网地址: %s", ipAddress)
+                .isFalse();
+    }
+
+    private static void assertPublicAndAllowed(String ipAddress) {
+        assertThat(NetUtil.isInternalOrReservedAddress(ipAddress))
+                .as("预期放行合法公网地址: %s", ipAddress)
+                .isFalse();
+        assertThat(NetUtil.isPublicAddress(ipAddress))
+                .as("预期判定为公网地址: %s", ipAddress)
+                .isTrue();
     }
 }

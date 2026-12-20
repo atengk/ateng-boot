@@ -2,6 +2,9 @@ package io.github.atengk.boot.http.autoconfigure;
 
 import io.github.atengk.boot.core.autoconfigure.AtengAsyncAutoConfiguration;
 import io.github.atengk.boot.http.customizer.HttpClient5Customizer;
+import io.github.atengk.boot.http.dns.HttpDnsResolver;
+import io.github.atengk.boot.http.dns.HttpHostAddressValidator;
+import io.github.atengk.boot.http.dns.SafeDnsResolver;
 import io.github.atengk.boot.http.error.HttpErrorHandler;
 import io.github.atengk.boot.http.factory.ClientHttpRequestFactoryBuilder;
 import io.github.atengk.boot.http.factory.RestClientRegistry;
@@ -14,6 +17,7 @@ import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.boot.autoconfigure.AutoConfiguration;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnBean;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnClass;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
@@ -22,6 +26,7 @@ import org.springframework.boot.autoconfigure.web.client.RestClientBuilderConfig
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.boot.web.client.RestClientCustomizer;
 import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
 import org.springframework.core.annotation.Order;
 import org.springframework.core.env.Environment;
 import org.springframework.http.client.ClientHttpRequestFactory;
@@ -51,15 +56,27 @@ public class AtengHttpAutoConfiguration {
      * 构建底层物理 ClientHttpRequestFactory Bean
      * 依据运行环境自动适配 Apache HttpClient 5 连接池或平滑回退 JDK 17 原生 Client
      *
-     * @param properties 配置属性
-     * @param httpClient5Customizers 自定义 HttpClient 5 定制器提供者
+     * @param properties              配置属性
+     * @param httpClient5Customizers  自定义 HttpClient 5 定制器提供者
+     * @param httpDnsResolverProvider 自定义安全 DNS 解析器提供者
+     * @param addressValidatorProvider 目标地址安全校验器提供者
      * @return ClientHttpRequestFactory 物理请求工厂
      */
     @Bean
     @ConditionalOnMissingBean
     public ClientHttpRequestFactory clientHttpRequestFactory(HttpProperties properties,
-                                                             ObjectProvider<HttpClient5Customizer> httpClient5Customizers) {
-        return ClientHttpRequestFactoryBuilder.build(properties, httpClient5Customizers.orderedStream().toList());
+                                                             ObjectProvider<HttpClient5Customizer> httpClient5Customizers,
+                                                             ObjectProvider<HttpDnsResolver> httpDnsResolverProvider,
+                                                             ObjectProvider<HttpHostAddressValidator> addressValidatorProvider) {
+        HttpDnsResolver effectiveDnsResolver = resolveDnsResolver(
+                httpDnsResolverProvider.getIfAvailable(),
+                addressValidatorProvider.getIfAvailable()
+        );
+        return ClientHttpRequestFactoryBuilder.build(
+                properties,
+                httpClient5Customizers.orderedStream().toList(),
+                effectiveDnsResolver
+        );
     }
 
     /**
@@ -217,12 +234,15 @@ public class AtengHttpAutoConfiguration {
      * 注册多命名 HTTP 客户端注册表 RestClientRegistry Bean
      * 纳管多命名客户端 RestClient 单例缓存，统一实现多级 BaseUrl 解析、超时隔离与配置策略动态融合，共享全局物理连接池
      *
-     * @param restClientBuilder          受管的基础 RestClient.Builder
-     * @param clientHttpRequestFactory   全局物理连接工厂
-     * @param properties                 HTTP 模块根配置属性
-     * @param httpErrorHandler           统一异常响应处理器
-     * @param environment                Spring 环境变量与配置上下文
+     * @param restClientBuilder        受管的基础 RestClient.Builder
+     * @param clientHttpRequestFactory 全局物理连接工厂
+     * @param properties               HTTP 模块根配置属性
+     * @param httpErrorHandler         统一异常响应处理器
+     * @param environment              Spring 环境变量与配置上下文
      * @param loggingInterceptorProvider 日志拦截器提供者（按需用于专属重试拦截器环绕）
+     * @param customizersProvider      Apache HttpClient 5 定制器列表提供者
+     * @param httpDnsResolverProvider  自定义安全 DNS 解析器提供者
+     * @param addressValidatorProvider 目标地址安全校验器提供者
      * @return RestClientRegistry 实例
      */
     @Bean
@@ -233,8 +253,14 @@ public class AtengHttpAutoConfiguration {
                                                  HttpErrorHandler httpErrorHandler,
                                                  Environment environment,
                                                  ObjectProvider<HttpLoggingInterceptor> loggingInterceptorProvider,
-                                                 ObjectProvider<List<HttpClient5Customizer>> customizersProvider) {
+                                                 ObjectProvider<List<HttpClient5Customizer>> customizersProvider,
+                                                 ObjectProvider<HttpDnsResolver> httpDnsResolverProvider,
+                                                 ObjectProvider<HttpHostAddressValidator> addressValidatorProvider) {
         List<HttpClient5Customizer> customizers = customizersProvider.getIfAvailable();
+        HttpDnsResolver effectiveDnsResolver = resolveDnsResolver(
+                httpDnsResolverProvider.getIfAvailable(),
+                addressValidatorProvider.getIfAvailable()
+        );
         return new RestClientRegistry(
                 restClientBuilder,
                 clientHttpRequestFactory,
@@ -242,7 +268,42 @@ public class AtengHttpAutoConfiguration {
                 httpErrorHandler,
                 environment,
                 loggingInterceptorProvider.getIfAvailable(),
-                customizers
+                customizers,
+                effectiveDnsResolver
         );
+    }
+
+    private static HttpDnsResolver resolveDnsResolver(HttpDnsResolver customResolver,
+                                                      HttpHostAddressValidator validator) {
+        if (customResolver != null && validator != null) {
+            return SafeDnsResolver.of(customResolver, validator);
+        }
+        if (customResolver != null) {
+            return customResolver;
+        }
+        if (validator != null) {
+            return SafeDnsResolver.of(validator);
+        }
+        return null;
+    }
+
+    /**
+     * Apache HttpClient 5 原生 {@code DnsResolver} Bean 桥接内部配置类
+     * 当类路径存在 HttpClient 5 且容器注册了自定义 {@code org.apache.hc.client5.http.DnsResolver} Bean
+     * 而未显式注册 {@link HttpDnsResolver} Bean 时，自动桥接纳入全局与多命名客户端链路，并保持对无 HttpClient 5 环境的类加载安全隔离
+     *
+     * @author Ateng
+     * @since 2026-12-09
+     */
+    @Configuration(proxyBeanMethods = false)
+    @ConditionalOnClass(org.apache.hc.client5.http.DnsResolver.class)
+    static class ApacheDnsResolverBridgeConfiguration {
+
+        @Bean
+        @ConditionalOnBean(org.apache.hc.client5.http.DnsResolver.class)
+        @ConditionalOnMissingBean(HttpDnsResolver.class)
+        public HttpDnsResolver apacheHttpDnsResolverBridge(org.apache.hc.client5.http.DnsResolver apacheDnsResolver) {
+            return apacheDnsResolver::resolve;
+        }
     }
 }

@@ -82,10 +82,73 @@ public class MailProperties {
     private DataSize maxTotalSize = DataSize.ofMegabytes(50);
 
     /**
-     * 动态编程式发信账号 LRU 缓存容量上限，默认 100
+     * 动态编程式发信账号 LRU 缓存容量上限，默认 100（向后兼容别名，双向同步至 registry.dynamicCacheMaxSize）
      */
     @Min(value = 1, message = "maxDynamicAccounts 必须大于或等于 1")
     private int maxDynamicAccounts = 100;
+
+    /**
+     * 动态编程式发信账号 LRU 缓存最大容量上限（顶级便捷别名，双向同步至 registry.dynamicCacheMaxSize）
+     */
+    @Min(value = 1, message = "dynamicCacheMaxSize 必须大于或等于 1")
+    private Integer dynamicCacheMaxSize;
+
+    /**
+     * 动态发信账号缓存过期 TTL（顶级便捷别名，双向同步至 registry.dynamicCacheTtl）
+     */
+    @ValidDuration(allowZero = true, message = "dynamicCacheTtl 不能为负数")
+    private Duration dynamicCacheTtl;
+
+    /**
+     * 动态账号注册中心缓存 TTL 与 Redis Pub/Sub 集群热驱逐配置
+     */
+    @Valid
+    @NestedConfigurationProperty
+    private MailRegistryProperties registry = new MailRegistryProperties();
+
+    public int getMaxDynamicAccounts() {
+        return registry != null ? registry.getDynamicCacheMaxSize() : maxDynamicAccounts;
+    }
+
+    public void setMaxDynamicAccounts(int maxDynamicAccounts) {
+        this.maxDynamicAccounts = maxDynamicAccounts;
+        if (this.registry != null && maxDynamicAccounts > 0) {
+            this.registry.setDynamicCacheMaxSize(maxDynamicAccounts);
+        }
+    }
+
+    public Integer getDynamicCacheMaxSize() {
+        if (registry != null) {
+            return registry.getDynamicCacheMaxSize();
+        }
+        return dynamicCacheMaxSize != null ? dynamicCacheMaxSize : maxDynamicAccounts;
+    }
+
+    public void setDynamicCacheMaxSize(Integer dynamicCacheMaxSize) {
+        this.dynamicCacheMaxSize = dynamicCacheMaxSize;
+        if (dynamicCacheMaxSize != null) {
+            this.maxDynamicAccounts = dynamicCacheMaxSize;
+            if (this.registry != null) {
+                this.registry.setDynamicCacheMaxSize(dynamicCacheMaxSize);
+            }
+        }
+    }
+
+    public Duration getDynamicCacheTtl() {
+        return registry != null ? registry.getDynamicCacheTtl() : dynamicCacheTtl;
+    }
+
+    public void setDynamicCacheTtl(Duration dynamicCacheTtl) {
+        this.dynamicCacheTtl = dynamicCacheTtl;
+        if (this.registry != null) {
+            this.registry.setDynamicCacheTtl(dynamicCacheTtl);
+        }
+    }
+
+    public void setRegistry(MailRegistryProperties registry) {
+        this.registry = registry != null ? registry : new MailRegistryProperties();
+        this.maxDynamicAccounts = this.registry.getDynamicCacheMaxSize();
+    }
 
     /**
      * 专职受管异步发信执行器配置（支持平台线程池与虚拟线程双模自适应）

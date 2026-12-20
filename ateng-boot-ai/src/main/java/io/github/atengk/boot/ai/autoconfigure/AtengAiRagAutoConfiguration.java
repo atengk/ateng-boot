@@ -44,7 +44,9 @@ import io.github.atengk.boot.ai.rag.splitter.RecursiveCharacterSplitter;
 import io.github.atengk.boot.ai.rag.splitter.TableSplitter;
 import io.github.atengk.boot.ai.rag.splitter.TokenCharacterSplitter;
 import io.github.atengk.boot.ai.rag.store.VectorStoreFactory;
+import io.github.atengk.boot.ai.rag.store.VectorStoreProvider;
 import io.github.atengk.boot.ai.registry.AiModelRegistry;
+import io.github.atengk.boot.ai.registry.EmbeddingModelProvider;
 import io.github.atengk.boot.ai.registry.EmbeddingModelRegistry;
 import io.github.atengk.boot.ai.template.AiTemplate;
 import io.github.atengk.boot.ai.template.EmbeddingTemplate;
@@ -177,18 +179,29 @@ public class AtengAiRagAutoConfiguration {
     @ConditionalOnMissingBean(EmbeddingModelRegistry.class)
     public EmbeddingModelRegistry embeddingModelRegistry(
             ObjectProvider<EmbeddingModel> defaultEmbeddingModelProvider,
+            ObjectProvider<EmbeddingModelProvider> embeddingProvidersProvider,
             AtengAiProperties properties) {
-        EmbeddingModelRegistry registry = new EmbeddingModelRegistry();
         AtengAiRagProperties rag = properties.getRag();
+        io.github.atengk.boot.ai.properties.AiRegistryProperties regProps =
+                (rag != null && rag.getRegistry() != null && (rag.getRegistry().getMaxSize() > 0 || rag.getRegistry().getTtl() != null))
+                        ? rag.getRegistry()
+                        : properties.getRegistry();
+        int maxSize = regProps != null ? regProps.getMaxSize() : 0;
+        java.time.Duration ttl = regProps != null ? regProps.getTtl() : null;
+        EmbeddingModelRegistry registry = new EmbeddingModelRegistry(
+                maxSize,
+                ttl,
+                embeddingProvidersProvider.orderedStream().toList()
+        );
 
-        // 1. 注册默认主模型 (若存在)
+        // 1. 注册默认主模型 (若存在，标记为静态基础模型豁免淘汰)
         EmbeddingModel defaultModel = defaultEmbeddingModelProvider.getIfAvailable();
         if (defaultModel != null) {
             String defaultAlias = rag != null && StringUtils.hasText(rag.getModelName()) ? rag.getModelName() : null;
             registry.registerDefault(defaultModel, defaultAlias);
         }
 
-        // 2. 遍历装配命名 embeddings 字典
+        // 2. 遍历装配命名 embeddings 字典（标记为静态基础模型，豁免淘汰）
         if (rag != null && rag.getEmbeddings() != null && !rag.getEmbeddings().isEmpty()) {
             for (Map.Entry<String, AiModelConfig> entry : rag.getEmbeddings().entrySet()) {
                 String name = entry.getKey();
@@ -200,9 +213,9 @@ public class AtengAiRagAutoConfiguration {
                 if (effectiveConfig.isConfigured() || StringUtils.hasText(effectiveConfig.getApiKey())) {
                     Integer dim = effectiveConfig.getDimensions();
                     EmbeddingModel namedModel = OpenAiModelFactory.createEmbeddingModel(effectiveConfig, dim);
-                    registry.register(name, namedModel);
+                    registry.registerStatic(name, namedModel);
                     if (StringUtils.hasText(effectiveConfig.getModelName()) && !name.equalsIgnoreCase(effectiveConfig.getModelName())) {
-                        registry.register(effectiveConfig.getModelName(), namedModel);
+                        registry.registerStatic(effectiveConfig.getModelName(), namedModel);
                     }
                     log.info("自动装配命名 EmbeddingModel [name={}, modelName={}, baseUrl={}, dimension={}]",
                             name, effectiveConfig.getModelName(), effectiveConfig.getBaseUrl(), dim);
@@ -223,12 +236,13 @@ public class AtengAiRagAutoConfiguration {
     @Bean
     @ConditionalOnMissingBean(EmbeddingStore.class)
     @Conditional(VectorStoreCondition.class)
-    public EmbeddingStore<TextSegment> embeddingStore(AtengAiProperties properties) {
+    public EmbeddingStore<TextSegment> embeddingStore(AtengAiProperties properties,
+                                                      ObjectProvider<VectorStoreProvider> vectorStoreProvider) {
         AtengAiRagProperties rag = properties.getRag();
         VectorStoreProperties storeProps = rag != null && rag.getStore() != null
                 ? rag.getStore()
                 : new VectorStoreProperties();
-        return VectorStoreFactory.createEmbeddingStore(storeProps);
+        return VectorStoreFactory.createEmbeddingStore(storeProps, vectorStoreProvider.getIfAvailable());
     }
 
     /**
@@ -372,19 +386,33 @@ public class AtengAiRagAutoConfiguration {
     @ConditionalOnMissingBean(Reranker.class)
     @Conditional(RerankCondition.class)
     public Reranker openAiCompatibleReranker(AtengAiProperties properties) {
-        AtengAiRagProperties.RerankProperties rerankProps = properties.getRag().getRerank();
-        String apiKey = StringUtils.hasText(rerankProps.getApiKey())
-                ? rerankProps.getApiKey()
-                : properties.getModel().getApiKey();
-        log.info("自动装配默认 OpenAiCompatibleReranker [baseUrl={}, modelName={}]",
-                rerankProps.getBaseUrl(), rerankProps.getModelName());
-        return new OpenAiCompatibleReranker(
+        AtengAiRagProperties rag = properties.getRag();
+        AtengAiRagProperties.RerankProperties rerankProps = rag.getRerank();
+        String apiKey = resolveRerankApiKey(rerankProps, rag, properties.getModel());
+        OpenAiCompatibleReranker reranker = new OpenAiCompatibleReranker(
                 rerankProps.getBaseUrl(),
                 apiKey,
                 rerankProps.getModelName(),
                 rerankProps.getTimeout(),
-                rerankProps.getMinScore()
+                rerankProps.getMinScore(),
+                rerankProps.getProtocol()
         );
+        log.info("自动装配默认 OpenAiCompatibleReranker [protocol={}, baseUrl={}, modelName={}]",
+                reranker.getProtocol(), reranker.getBaseUrl(), reranker.getModelName());
+        return reranker;
+    }
+
+    private static String resolveRerankApiKey(
+            AtengAiRagProperties.RerankProperties rerankProps,
+            AtengAiRagProperties rag,
+            AiModelConfig rootModel) {
+        if (rerankProps != null && StringUtils.hasText(rerankProps.getApiKey())) {
+            return rerankProps.getApiKey();
+        }
+        if (rag != null && rag.getModel() != null && StringUtils.hasText(rag.getModel().getApiKey())) {
+            return rag.getModel().getApiKey();
+        }
+        return rootModel != null ? rootModel.getApiKey() : null;
     }
 
     /**
@@ -572,15 +600,19 @@ public class AtengAiRagAutoConfiguration {
             DocumentSplitter documentSplitter,
             ObjectProvider<EmbeddingStore<TextSegment>> defaultStoreProvider,
             ObjectProvider<Executor> executorProvider,
-            ObjectProvider<Bm25KeywordRetriever> bm25RetrieverProvider) {
+            ObjectProvider<Bm25KeywordRetriever> bm25RetrieverProvider,
+            AtengAiProperties properties) {
         log.info("自动装配 RAG 端到端 ETL Ingestion 摄取管道与生命周期治理门面 (RagIngestionTemplate)");
+        AtengAiRagProperties.IngestionProperties ingestionProps =
+                properties != null && properties.getRag() != null ? properties.getRag().getIngestion() : null;
         return new RagIngestionTemplate(
                 parserManager,
                 embeddingTemplate,
                 documentSplitter,
                 defaultStoreProvider,
                 executorProvider.getIfAvailable(),
-                bm25RetrieverProvider.getIfAvailable()
+                bm25RetrieverProvider.getIfAvailable(),
+                ingestionProps
         );
     }
 

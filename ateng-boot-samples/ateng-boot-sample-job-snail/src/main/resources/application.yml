@@ -21,10 +21,10 @@ ateng:
     job:
       snail:
         enabled: true
+        # 调度服务端地址（支持逗号分隔多活节点；Starter 默认空值旁路，样例开启以便演练完整桥接能力）
         server: "127.0.0.1:17888"
         group: "ateng-boot-sample-job-snail"
-        namespace: "default"
-        token: "default_token"
+        # namespace 与 token 留空时不覆盖原生 snail-job.* 及官方 1.10.0 默认常量（如需联调自建命名空间可按需显式指定）
         port: 17889
         timeout: 10s
         drain-timeout: 30s
@@ -36,6 +36,7 @@ ateng:
           context-aspect-enabled: true
           batch-template-enabled: true
           tenant-template-enabled: true
+          allow-user-id-from-params: false
         retry:
           enabled: true
           context-aspect-enabled: true

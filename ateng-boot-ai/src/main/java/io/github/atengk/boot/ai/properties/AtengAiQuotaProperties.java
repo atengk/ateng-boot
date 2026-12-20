@@ -21,6 +21,11 @@ public class AtengAiQuotaProperties {
     private boolean enabled = true;
 
     /**
+     * 是否按 modelName 物理隔离各模型配额计数器（默认 true，防止高成本推理模型与轻量模型混用计数器；设为 false 时退回单租户总计模式）
+     */
+    private boolean isolateByModel = true;
+
+    /**
      * 单租户单日大模型调用次数上限（<= 0 表示不限制）
      */
     private long dailyRequestLimit = 0;
@@ -29,6 +34,36 @@ public class AtengAiQuotaProperties {
      * 单租户单日大模型 Token 累计消耗上限（<= 0 表示不限制）
      */
     private long dailyTokenLimit = 0;
+
+    /**
+     * 单租户自然月大模型调用次数上限（<= 0 表示不限制）
+     */
+    private long monthlyRequestLimit = 0;
+
+    /**
+     * 单租户自然月大模型 Token 累计消耗上限（<= 0 表示不限制）
+     */
+    private long monthlyTokenLimit = 0;
+
+    /**
+     * 单用户单日大模型调用次数上限（<= 0 表示不限制，仅在上下文携带 userId 时生效）
+     */
+    private long userDailyRequestLimit = 0;
+
+    /**
+     * 单用户单日大模型 Token 累计消耗上限（<= 0 表示不限制，仅在上下文携带 userId 时生效）
+     */
+    private long userDailyTokenLimit = 0;
+
+    /**
+     * 单用户自然月大模型调用次数上限（<= 0 表示不限制）
+     */
+    private long userMonthlyRequestLimit = 0;
+
+    /**
+     * 单用户自然月大模型 Token 累计消耗上限（<= 0 表示不限制）
+     */
+    private long userMonthlyTokenLimit = 0;
 
     /**
      * Redis 分布式滑动窗口计数键前缀
@@ -46,48 +81,125 @@ public class AtengAiQuotaProperties {
     private Map<String, Long> tenantTokenLimits = new LinkedHashMap<>();
 
     /**
-     * 解析指定租户应生效的单日调用次数上限
-     *
-     * @param tenantId 租户标识
-     * @return 该租户适用的调用次数上限
+     * 针对特定租户定制的自然月调用次数上限映射
      */
-    public long resolveDailyRequestLimit(String tenantId) {
-        if (tenantId != null && !tenantId.isBlank() && tenantRequestLimits != null) {
-            Long limit = tenantRequestLimits.get(tenantId.trim());
-            if (limit != null) {
-                return limit;
-            }
-        }
-        return dailyRequestLimit;
-    }
+    private Map<String, Long> tenantMonthlyRequestLimits = new LinkedHashMap<>();
 
     /**
-     * 解析指定租户应生效的单日 Token 消耗上限
-     *
-     * @param tenantId 租户标识
-     * @return 该租户适用的 Token 消耗上限
+     * 针对特定租户定制的自然月 Token 消耗上限映射
      */
+    private Map<String, Long> tenantMonthlyTokenLimits = new LinkedHashMap<>();
+
+    /**
+     * 针对特定模型定制的单日调用次数上限映射（key 为 modelName）
+     */
+    private Map<String, Long> modelRequestLimits = new LinkedHashMap<>();
+
+    /**
+     * 针对特定模型定制的单日 Token 消耗上限映射（key 为 modelName）
+     */
+    private Map<String, Long> modelTokenLimits = new LinkedHashMap<>();
+
+    /**
+     * 针对特定模型定制的自然月调用次数上限映射（key 为 modelName）
+     */
+    private Map<String, Long> modelMonthlyRequestLimits = new LinkedHashMap<>();
+
+    /**
+     * 针对特定模型定制的自然月 Token 消耗上限映射（key 为 modelName）
+     */
+    private Map<String, Long> modelMonthlyTokenLimits = new LinkedHashMap<>();
+
+    /**
+     * 针对特定用户定制的单日调用次数上限映射（key 为 userId）
+     */
+    private Map<String, Long> userRequestLimits = new LinkedHashMap<>();
+
+    /**
+     * 针对特定用户定制的单日 Token 消耗上限映射（key 为 userId）
+     */
+    private Map<String, Long> userTokenLimits = new LinkedHashMap<>();
+
+    /**
+     * 针对特定用户定制的自然月调用次数上限映射（key 为 userId）
+     */
+    private Map<String, Long> userMonthlyRequestLimits = new LinkedHashMap<>();
+
+    /**
+     * 针对特定用户定制的自然月 Token 消耗上限映射（key 为 userId）
+     */
+    private Map<String, Long> userMonthlyTokenLimits = new LinkedHashMap<>();
+
+    public long resolveDailyRequestLimit(String tenantId) {
+        return resolveMapOrDefault(tenantRequestLimits, tenantId, dailyRequestLimit);
+    }
+
     public long resolveDailyTokenLimit(String tenantId) {
-        if (tenantId != null && !tenantId.isBlank() && tenantTokenLimits != null) {
-            Long limit = tenantTokenLimits.get(tenantId.trim());
-            if (limit != null) {
-                return limit;
-            }
-        }
-        return dailyTokenLimit;
+        return resolveMapOrDefault(tenantTokenLimits, tenantId, dailyTokenLimit);
+    }
+
+    public long resolveMonthlyRequestLimit(String tenantId) {
+        return resolveMapOrDefault(tenantMonthlyRequestLimits, tenantId, monthlyRequestLimit);
+    }
+
+    public long resolveMonthlyTokenLimit(String tenantId) {
+        return resolveMapOrDefault(tenantMonthlyTokenLimits, tenantId, monthlyTokenLimit);
+    }
+
+    public long resolveModelDailyRequestLimit(String modelName) {
+        return resolveMapOrDefault(modelRequestLimits, modelName, 0L);
+    }
+
+    public long resolveModelDailyTokenLimit(String modelName) {
+        return resolveMapOrDefault(modelTokenLimits, modelName, 0L);
+    }
+
+    public long resolveModelMonthlyRequestLimit(String modelName) {
+        return resolveMapOrDefault(modelMonthlyRequestLimits, modelName, 0L);
+    }
+
+    public long resolveModelMonthlyTokenLimit(String modelName) {
+        return resolveMapOrDefault(modelMonthlyTokenLimits, modelName, 0L);
+    }
+
+    public long resolveUserDailyRequestLimit(String userId) {
+        return resolveMapOrDefault(userRequestLimits, userId, userDailyRequestLimit);
+    }
+
+    public long resolveUserDailyTokenLimit(String userId) {
+        return resolveMapOrDefault(userTokenLimits, userId, userDailyTokenLimit);
+    }
+
+    public long resolveUserMonthlyRequestLimit(String userId) {
+        return resolveMapOrDefault(userMonthlyRequestLimits, userId, userMonthlyRequestLimit);
+    }
+
+    public long resolveUserMonthlyTokenLimit(String userId) {
+        return resolveMapOrDefault(userMonthlyTokenLimits, userId, userMonthlyTokenLimit);
     }
 
     public Map<String, Long> getTenantRequestLimits() {
-        if (tenantRequestLimits == null || tenantRequestLimits.isEmpty()) {
-            return Collections.emptyMap();
-        }
-        return Collections.unmodifiableMap(tenantRequestLimits);
+        return unmodifiableOrEmpty(tenantRequestLimits);
     }
 
     public Map<String, Long> getTenantTokenLimits() {
-        if (tenantTokenLimits == null || tenantTokenLimits.isEmpty()) {
+        return unmodifiableOrEmpty(tenantTokenLimits);
+    }
+
+    private static long resolveMapOrDefault(Map<String, Long> map, String key, long defaultVal) {
+        if (key != null && !key.isBlank() && map != null) {
+            Long val = map.get(key.trim());
+            if (val != null) {
+                return val;
+            }
+        }
+        return defaultVal;
+    }
+
+    private static Map<String, Long> unmodifiableOrEmpty(Map<String, Long> map) {
+        if (map == null || map.isEmpty()) {
             return Collections.emptyMap();
         }
-        return Collections.unmodifiableMap(tenantTokenLimits);
+        return Collections.unmodifiableMap(map);
     }
 }

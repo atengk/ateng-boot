@@ -61,6 +61,13 @@ class ObservabilityPropertiesTest {
         assertThat(properties.getHealth().getSearch().isEnabled()).isTrue();
         assertThat(properties.getHealth().getMail().isEnabled()).isTrue();
         assertThat(properties.getHealth().getMail().getCacheTtl()).isEqualTo(Duration.ofSeconds(60));
+        assertThat(properties.getHealth().getMail().isIgnoreWhenEmpty()).isFalse();
+        assertThat(properties.getHealth().getSms().isEnabled()).isTrue();
+        assertThat(properties.getHealth().getSms().getCacheTtl()).isEqualTo(Duration.ofSeconds(60));
+        assertThat(properties.getHealth().getSms().isIgnoreWhenEmpty()).isFalse();
+        assertThat(properties.getHealth().getNotification().isEnabled()).isTrue();
+        assertThat(properties.getHealth().getNotification().getCacheTtl()).isEqualTo(Duration.ofSeconds(60));
+        assertThat(properties.getHealth().getNotification().isIgnoreWhenEmpty()).isFalse();
 
         // 端点安全默认配置
         assertThat(properties.getSecurity()).isNotNull();
@@ -114,6 +121,13 @@ class ObservabilityPropertiesTest {
                         "ateng.boot.observability.health.search.enabled=false",
                         "ateng.boot.observability.health.mail.enabled=false",
                         "ateng.boot.observability.health.mail.cache-ttl=120s",
+                        "ateng.boot.observability.health.mail.ignore-when-empty=true",
+                        "ateng.boot.observability.health.sms.enabled=false",
+                        "ateng.boot.observability.health.sms.cache-ttl=90s",
+                        "ateng.boot.observability.health.sms.ignore-when-empty=true",
+                        "ateng.boot.observability.health.notification.enabled=false",
+                        "ateng.boot.observability.health.notification.cache-ttl=45s",
+                        "ateng.boot.observability.health.notification.ignore-when-empty=true",
                         "ateng.boot.observability.security.lockdown-enabled=true",
                         "ateng.boot.observability.security.management-context-enabled=false",
                         "ateng.boot.observability.security.token=SEC_TOKEN_123456",
@@ -161,6 +175,13 @@ class ObservabilityPropertiesTest {
                     assertThat(props.getHealth().getSearch().isEnabled()).isFalse();
                     assertThat(props.getHealth().getMail().isEnabled()).isFalse();
                     assertThat(props.getHealth().getMail().getCacheTtl()).isEqualTo(Duration.ofSeconds(120));
+                    assertThat(props.getHealth().getMail().isIgnoreWhenEmpty()).isTrue();
+                    assertThat(props.getHealth().getSms().isEnabled()).isFalse();
+                    assertThat(props.getHealth().getSms().getCacheTtl()).isEqualTo(Duration.ofSeconds(90));
+                    assertThat(props.getHealth().getSms().isIgnoreWhenEmpty()).isTrue();
+                    assertThat(props.getHealth().getNotification().isEnabled()).isFalse();
+                    assertThat(props.getHealth().getNotification().getCacheTtl()).isEqualTo(Duration.ofSeconds(45));
+                    assertThat(props.getHealth().getNotification().isIgnoreWhenEmpty()).isTrue();
                     assertThat(props.getHealth().getRealtime().isEnabled()).isTrue();
                     assertThat(props.getSecurity().isLockdownEnabled()).isTrue();
                     assertThat(props.getSecurity().isManagementContextEnabled()).isFalse();

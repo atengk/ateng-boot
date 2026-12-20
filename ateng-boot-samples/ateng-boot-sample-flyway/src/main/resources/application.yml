@@ -79,6 +79,8 @@ ateng:
         enabled: true
         ds-key-name: ateng_ds_key
         tenant-id-name: ateng_tenant_id
+        module-name: ateng_module_name
+      auto-ignore-tenant-history-tables: true
       routing:
         skip-slave: true
         skip-read-only-group: true
@@ -97,6 +99,18 @@ ateng:
           mixed: false
           placeholders:
             auditScope: platform-audit
+      modules:
+        billing:
+          enabled: true
+          order: 200
+          locations:
+            - classpath:db/migration/modules/billing
+          table: flyway_schema_history_billing
+          placeholders:
+            currency: CNY
+        legacy_report:
+          order: 300
+          table: flyway_schema_history_legacy_report
       tenant:
         enabled: true
         migrate-on-startup: true

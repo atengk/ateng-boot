@@ -1,7 +1,11 @@
 package io.github.atengk.boot.job.local.metrics;
 
 import io.github.atengk.boot.job.local.config.AtengJobLocalAutoConfiguration;
+import io.github.atengk.boot.job.local.enums.ClusterLockFailurePolicy;
+import io.github.atengk.boot.job.local.enums.LocalJobSyncEventType;
 import io.github.atengk.boot.job.local.enums.TriggerType;
+import io.github.atengk.boot.job.local.event.JobClusterLockErrorEvent;
+import io.github.atengk.boot.job.local.event.JobClusterSyncEvent;
 import io.github.atengk.boot.job.local.event.JobDiscardedEvent;
 import io.github.atengk.boot.job.local.event.JobFailedEvent;
 import io.github.atengk.boot.job.local.event.JobSuccessEvent;
@@ -144,6 +148,65 @@ class LocalJobMetricsTest {
         assertThat(gauge.value()).isEqualTo(3.0);
         assertThat(gauge.value()).isEqualTo(5.0);
         assertThat(gauge.value()).isEqualTo(1.0);
+    }
+
+    @Test
+    @DisplayName("测试集群锁存储异常事件正确记录 ateng.job.local.cluster.lock.error Counter（覆盖 FAIL_CLOSED 与 FAIL_OPEN）")
+    void testClusterLockErrorCounterMetricsRecorded() {
+        metricsBinder.onJobClusterLockError(new JobClusterLockErrorEvent(
+                this, "settleJob", TriggerType.CRON, "trace-lock-err-1",
+                ClusterLockFailurePolicy.FAIL_CLOSED, new RuntimeException("Redis down"), "Redis down"));
+        metricsBinder.onJobClusterLockError(new JobClusterLockErrorEvent(
+                this, "settleJob", TriggerType.CRON, "trace-lock-err-2",
+                ClusterLockFailurePolicy.FAIL_OPEN, new RuntimeException("Redis timeout"), "Redis timeout"));
+
+        Counter failClosedCounter = meterRegistry.find(LocalJobMetricsBinder.METRIC_CLUSTER_LOCK_ERROR)
+                .tag("jobName", "settleJob")
+                .tag("policy", "FAIL_CLOSED")
+                .counter();
+        Counter failOpenCounter = meterRegistry.find(LocalJobMetricsBinder.METRIC_CLUSTER_LOCK_ERROR)
+                .tag("jobName", "settleJob")
+                .tag("policy", "FAIL_OPEN")
+                .counter();
+
+        assertThat(failClosedCounter).isNotNull();
+        assertThat(failClosedCounter.count()).isEqualTo(1.0);
+        assertThat(failOpenCounter).isNotNull();
+        assertThat(failOpenCounter.count()).isEqualTo(1.0);
+    }
+
+    @Test
+    @DisplayName("测试集群同步事件正确记录 ateng.job.local.cluster.sync Counter（direction/eventType/outcome 低基数标签）")
+    void testClusterSyncCounterMetricsRecorded() {
+        metricsBinder.onJobClusterSync(new JobClusterSyncEvent(
+                this, "PUBLISH", LocalJobSyncEventType.UPDATE_CRON, "SUCCESS", "dailyJob", "node-1", "Published"));
+        metricsBinder.onJobClusterSync(new JobClusterSyncEvent(
+                this, "RECEIVE", LocalJobSyncEventType.RELOAD, "IGNORED", "dailyJob", "node-1", "Self filtered"));
+        metricsBinder.onJobClusterSync(new JobClusterSyncEvent(
+                this, "RECEIVE", null, "FAILED", null, null, "Malformed JSON"));
+
+        Counter pubCounter = meterRegistry.find(LocalJobMetricsBinder.METRIC_CLUSTER_SYNC)
+                .tag("direction", "PUBLISH")
+                .tag("eventType", "UPDATE_CRON")
+                .tag("outcome", "SUCCESS")
+                .counter();
+        Counter ignoredCounter = meterRegistry.find(LocalJobMetricsBinder.METRIC_CLUSTER_SYNC)
+                .tag("direction", "RECEIVE")
+                .tag("eventType", "RELOAD")
+                .tag("outcome", "IGNORED")
+                .counter();
+        Counter failedCounter = meterRegistry.find(LocalJobMetricsBinder.METRIC_CLUSTER_SYNC)
+                .tag("direction", "RECEIVE")
+                .tag("eventType", "UNKNOWN")
+                .tag("outcome", "FAILED")
+                .counter();
+
+        assertThat(pubCounter).isNotNull();
+        assertThat(pubCounter.count()).isEqualTo(1.0);
+        assertThat(ignoredCounter).isNotNull();
+        assertThat(ignoredCounter.count()).isEqualTo(1.0);
+        assertThat(failedCounter).isNotNull();
+        assertThat(failedCounter.count()).isEqualTo(1.0);
     }
 
     @Test

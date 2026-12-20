@@ -54,6 +54,12 @@
         <module>ateng-boot-sample-liteflow</module>
         <module>ateng-boot-sample-ai</module>
         <module>ateng-boot-sample-milvus</module>
+        <module>ateng-boot-sample-mfa</module>
+        <module>ateng-boot-sample-webhook</module>
+        <module>ateng-boot-sample-workflow</module>
+        <module>ateng-boot-sample-audit-diff</module>
+        <module>ateng-boot-sample-oauth2-server</module>
+        <module>ateng-boot-sample-i18n</module>
     </modules>
 
     <properties>

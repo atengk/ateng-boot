@@ -1,0 +1,23 @@
+# 本地联调覆写配置模板：
+# 复制本文件为 application-local.yml 并按需修改后，附带 -Dspring-boot.run.profiles=local 启动；
+# application-local.yml 已被 .gitignore 忽略，不会误提交至版本库。
+
+ateng:
+  boot:
+    audit-diff:
+      dispatch:
+        # 设为 false 可在本地同步断点调试存储与事件监听器
+        async: true
+        executor-bean-name: ""
+      security:
+        extra-sensitive-keywords:
+          - "webhookKey"
+          - "YOUR_CUSTOM_SENSITIVE_KEYWORD"
+        excluded-sensitive-fields:
+          - "passwordRetryCount"
+
+# 如需外接真实审计日志接收端时使用环境变量注入占位符（严禁明文硬编码凭据）
+sample:
+  audit-diff:
+    webhook-sink-url: ${AUDIT_DIFF_WEBHOOK_URL:https://YOUR_AUDIT_SINK_HOST/collect}
+    webhook-sink-token: ${AUDIT_DIFF_WEBHOOK_TOKEN:YOUR_AUDIT_SINK_TOKEN}

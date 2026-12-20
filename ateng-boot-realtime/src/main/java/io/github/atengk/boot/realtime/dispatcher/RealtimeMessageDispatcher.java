@@ -9,9 +9,13 @@ import io.github.atengk.boot.core.util.IdUtil;
 import io.github.atengk.boot.core.util.JsonUtil;
 import io.github.atengk.boot.core.util.ValidatorUtil;
 import io.github.atengk.boot.realtime.annotation.RealtimeAction;
+import io.github.atengk.boot.realtime.group.RealtimeGroupAuthProvider;
+import io.github.atengk.boot.realtime.group.RealtimeGroupManager;
 import io.github.atengk.boot.realtime.model.RealtimeMessage;
 import io.github.atengk.boot.realtime.model.SessionKey;
+import io.github.atengk.boot.realtime.properties.RealtimeProperties;
 import io.github.atengk.boot.realtime.session.RealtimeSession;
+import io.github.atengk.boot.realtime.session.RealtimeSessionContextHolder;
 import jakarta.validation.ConstraintViolation;
 import jakarta.validation.ConstraintViolationException;
 import jakarta.validation.Valid;
@@ -29,8 +33,10 @@ import org.springframework.core.annotation.AnnotationUtils;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.lang.reflect.Parameter;
+import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -52,6 +58,9 @@ public class RealtimeMessageDispatcher implements SmartInitializingSingleton, Ap
     private ApplicationContext applicationContext;
     private final ObjectProvider<RealtimeMessageListener> messageListeners;
     private final ObjectProvider<RealtimeActionInterceptor> actionInterceptors;
+    private final RealtimeProperties properties;
+    private final ObjectProvider<RealtimeGroupManager> groupManagerProvider;
+    private final ObjectProvider<RealtimeGroupAuthProvider> groupAuthProvider;
 
     /**
      * 事件动作路由表: event -> ActionMethod
@@ -59,13 +68,24 @@ public class RealtimeMessageDispatcher implements SmartInitializingSingleton, Ap
     private final Map<String, ActionMethod> actionMap = new ConcurrentHashMap<>();
 
     public RealtimeMessageDispatcher(ObjectProvider<RealtimeMessageListener> messageListeners) {
-        this(messageListeners, null);
+        this(messageListeners, null, new RealtimeProperties(), null, null);
     }
 
     public RealtimeMessageDispatcher(ObjectProvider<RealtimeMessageListener> messageListeners,
                                      ObjectProvider<RealtimeActionInterceptor> actionInterceptors) {
+        this(messageListeners, actionInterceptors, new RealtimeProperties(), null, null);
+    }
+
+    public RealtimeMessageDispatcher(ObjectProvider<RealtimeMessageListener> messageListeners,
+                                     ObjectProvider<RealtimeActionInterceptor> actionInterceptors,
+                                     RealtimeProperties properties,
+                                     ObjectProvider<RealtimeGroupManager> groupManagerProvider,
+                                     ObjectProvider<RealtimeGroupAuthProvider> groupAuthProvider) {
         this.messageListeners = messageListeners;
         this.actionInterceptors = actionInterceptors;
+        this.properties = properties != null ? properties : new RealtimeProperties();
+        this.groupManagerProvider = groupManagerProvider;
+        this.groupAuthProvider = groupAuthProvider;
     }
 
     @Override
@@ -133,6 +153,22 @@ public class RealtimeMessageDispatcher implements SmartInitializingSingleton, Ap
             return false;
         }
         String event = message.getEvent().trim();
+        boolean builtinGroupEvent = RealtimeMessage.EVENT_SUBSCRIBE.equalsIgnoreCase(event)
+                || RealtimeMessage.EVENT_UNSUBSCRIBE.equalsIgnoreCase(event);
+
+        // 0. 只读端点/会话安全防御（Heartbeat 已在 Handler 层放行；此处拦截所有非订阅写入与禁止只读订阅的指令）
+        if (session.isReadOnly() && !isAllowedOnReadOnly(event, properties)) {
+            log.warn("[Realtime] 只读连接端点拒绝上行指令: event={}, sessionKey={}, endpointId={}",
+                    event, session.getSessionKey(), session.getEndpointId());
+            handleActionReply(session, message, event,
+                    Result.failure(CommonResultCode.FORBIDDEN.getCode(), "当前只读连接端点禁止发送上行业务指令"));
+            return true;
+        }
+
+        // 0.5 内置群组自订阅/退订控制面指令 ($subscribe / $unsubscribe)
+        if (builtinGroupEvent) {
+            return handleBuiltinGroupCommand(session, message, event);
+        }
 
         // 1. 优先匹配 @RealtimeAction 注解处理方法
         ActionMethod actionMethod = actionMap.get(event);
@@ -191,15 +227,20 @@ public class RealtimeMessageDispatcher implements SmartInitializingSingleton, Ap
         // 2. 未匹配到注解时，委托 RealtimeMessageListener SPI 兜底处理
         if (messageListeners != null) {
             boolean[] handled = {false};
-            messageListeners.orderedStream().forEach(listener -> {
-                try {
-                    listener.onMessage(session, message);
-                    handled[0] = true;
-                } catch (Throwable t) {
-                    log.warn("[Realtime] RealtimeMessageListener 执行异常: listener={}, error={}",
-                            listener.getClass().getName(), t.getMessage(), t);
-                }
-            });
+            try {
+                bindDispatchContext(session, message);
+                messageListeners.orderedStream().forEach(listener -> {
+                    try {
+                        listener.onMessage(session, message);
+                        handled[0] = true;
+                    } catch (Throwable t) {
+                        log.warn("[Realtime] RealtimeMessageListener 执行异常: listener={}, error={}",
+                                listener.getClass().getName(), t.getMessage(), t);
+                    }
+                });
+            } finally {
+                clearDispatchContext();
+            }
             if (handled[0]) {
                 return true;
             }
@@ -374,6 +415,166 @@ public class RealtimeMessageDispatcher implements SmartInitializingSingleton, Ap
         } else if (message.getTenantId() != null && !message.getTenantId().isBlank()) {
             TenantContextHolder.setTenantId(message.getTenantId());
         }
+        RealtimeSessionContextHolder.setSession(session);
+    }
+
+    /**
+     * 判断指定上行事件在只读会话端点下是否允许放行
+     *
+     * @param eventName  上行事件名
+     * @param properties 实时通信配置属性
+     * @return 是否允许在只读会话中处理
+     */
+    public static boolean isAllowedOnReadOnly(String eventName, RealtimeProperties properties) {
+        if (eventName == null || eventName.isBlank()) {
+            return false;
+        }
+        String trimmed = eventName.trim();
+        boolean builtinGroupEvent = RealtimeMessage.EVENT_SUBSCRIBE.equalsIgnoreCase(trimmed)
+                || RealtimeMessage.EVENT_UNSUBSCRIBE.equalsIgnoreCase(trimmed);
+        return builtinGroupEvent
+                && properties != null
+                && properties.getGroup() != null
+                && properties.getGroup().isAllowSubscribeOnReadOnly();
+    }
+
+    private boolean handleBuiltinGroupCommand(RealtimeSession session, RealtimeMessage<?> message, String event) {
+        try {
+            bindDispatchContext(session, message);
+            boolean subscribe = RealtimeMessage.EVENT_SUBSCRIBE.equalsIgnoreCase(event);
+            RealtimeProperties.GroupProperties groupProps = properties.getGroup();
+            if (groupProps == null || !groupProps.isClientSubscribeEnabled()) {
+                handleActionReply(session, message, event,
+                        Result.failure(CommonResultCode.FORBIDDEN.getCode(), "系统未开启客户端主动订阅群组开关"));
+                return true;
+            }
+            GroupCommandTarget target = extractGroupTargets(message.getData());
+            List<String> groupIds = target.groupIds();
+            if (groupIds.isEmpty()) {
+                handleActionReply(session, message, event,
+                        Result.failure(CommonResultCode.BAD_REQUEST.getCode(), "目标群组标识 groupId 不能为空"));
+                return true;
+            }
+            RealtimeGroupManager groupManager = groupManagerProvider != null ? groupManagerProvider.getIfAvailable() : null;
+            if (groupManager == null) {
+                handleActionReply(session, message, event,
+                        Result.failure(CommonResultCode.INTERNAL_SERVER_ERROR.getCode(), "群组管理器尚未初始化"));
+                return true;
+            }
+            RealtimeGroupAuthProvider authProvider = groupAuthProvider != null ? groupAuthProvider.getIfAvailable() : null;
+            if (subscribe) {
+                if (authProvider == null) {
+                    log.warn("[Realtime] 未装配 RealtimeGroupAuthProvider，按 Fail-Closed 策略拒绝客户端入群: groupIds={}, sessionKey={}",
+                            groupIds, session.getSessionKey());
+                    handleActionReply(session, message, event,
+                            Result.failure(CommonResultCode.FORBIDDEN.getCode(), "未装配群组鉴权 SPI，拒绝主动订阅群组"));
+                    return true;
+                }
+                for (String groupId : groupIds) {
+                    if (!authProvider.canJoin(session, groupId)) {
+                        log.warn("[Realtime] 客户端订阅群组鉴权被拒绝: groupId={}, sessionKey={}", groupId, session.getSessionKey());
+                        handleActionReply(session, message, event,
+                                Result.failure(CommonResultCode.FORBIDDEN.getCode(), "无权订阅目标群组: " + groupId));
+                        return true;
+                    }
+                }
+                for (String groupId : groupIds) {
+                    groupManager.joinGroup(groupId, session.getSessionKey());
+                }
+                Object ackData = target.batch() ? groupIds : groupIds.get(0);
+                handleActionReply(session, message, event, Result.success(ackData));
+                return true;
+            } else {
+                if (authProvider != null) {
+                    for (String groupId : groupIds) {
+                        if (!authProvider.canLeave(session, groupId)) {
+                            log.warn("[Realtime] 客户端退订群组被拒绝: groupId={}, sessionKey={}", groupId, session.getSessionKey());
+                            handleActionReply(session, message, event,
+                                    Result.failure(CommonResultCode.FORBIDDEN.getCode(), "无权退出目标群组: " + groupId));
+                            return true;
+                        }
+                    }
+                }
+                for (String groupId : groupIds) {
+                    groupManager.leaveGroup(groupId, session.getSessionKey());
+                }
+                Object ackData = target.batch() ? groupIds : groupIds.get(0);
+                handleActionReply(session, message, event, Result.success(ackData));
+                return true;
+            }
+        } finally {
+            clearDispatchContext();
+        }
+    }
+
+    private static GroupCommandTarget extractGroupTargets(Object data) {
+        if (data == null) {
+            return new GroupCommandTarget(Collections.emptyList(), false);
+        }
+        if (data instanceof String s) {
+            String trimmed = s.trim();
+            return trimmed.isEmpty()
+                    ? new GroupCommandTarget(Collections.emptyList(), false)
+                    : new GroupCommandTarget(Collections.singletonList(trimmed), false);
+        }
+        if (data instanceof Collection<?> collection) {
+            return new GroupCommandTarget(collectDistinctNonBlank(collection), true);
+        }
+        if (data instanceof Map<?, ?> map) {
+            Object batchCandidate = firstNonNull(map, "groupIds", "groups", "topics");
+            if (batchCandidate instanceof Collection<?> collection) {
+                return new GroupCommandTarget(collectDistinctNonBlank(collection), true);
+            }
+            if (batchCandidate != null) {
+                String trimmed = String.valueOf(batchCandidate).trim();
+                List<String> list = trimmed.isEmpty() ? Collections.emptyList() : Collections.singletonList(trimmed);
+                return new GroupCommandTarget(list, true);
+            }
+            Object singleCandidate = firstNonNull(map, "groupId", "group", "topic");
+            if (singleCandidate instanceof Collection<?> collection) {
+                return new GroupCommandTarget(collectDistinctNonBlank(collection), true);
+            }
+            if (singleCandidate != null) {
+                String trimmed = String.valueOf(singleCandidate).trim();
+                List<String> list = trimmed.isEmpty() ? Collections.emptyList() : Collections.singletonList(trimmed);
+                return new GroupCommandTarget(list, false);
+            }
+            return new GroupCommandTarget(Collections.emptyList(), false);
+        }
+        String trimmed = String.valueOf(data).trim();
+        return trimmed.isEmpty()
+                ? new GroupCommandTarget(Collections.emptyList(), false)
+                : new GroupCommandTarget(Collections.singletonList(trimmed), false);
+    }
+
+    private static Object firstNonNull(Map<?, ?> map, String... keys) {
+        for (String key : keys) {
+            Object val = map.get(key);
+            if (val != null) {
+                return val;
+            }
+        }
+        return null;
+    }
+
+    private static List<String> collectDistinctNonBlank(Collection<?> raw) {
+        if (raw == null || raw.isEmpty()) {
+            return Collections.emptyList();
+        }
+        Set<String> seen = new LinkedHashSet<>(raw.size());
+        for (Object item : raw) {
+            if (item == null) {
+                continue;
+            }
+            String trimmed = String.valueOf(item).trim();
+            if (!trimmed.isEmpty()) {
+                seen.add(trimmed);
+            }
+        }
+        return seen.isEmpty() ? Collections.emptyList() : new ArrayList<>(seen);
+    }
+
+    private record GroupCommandTarget(List<String> groupIds, boolean batch) {
     }
 
     private void triggerAfterCompletion(List<RealtimeActionInterceptor> interceptors,
@@ -396,6 +597,7 @@ public class RealtimeMessageDispatcher implements SmartInitializingSingleton, Ap
     }
 
     private void clearDispatchContext() {
+        RealtimeSessionContextHolder.clear();
         MDC.remove("traceId");
         UserContextHolder.clear();
         TenantContextHolder.clear();

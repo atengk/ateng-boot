@@ -34,6 +34,8 @@ class RealtimePropertiesTest {
 
             // Auth defaults
             assertThat(properties.getAuth().isAllowAnonymous()).isFalse();
+            assertThat(properties.getAuth().getLoginType()).isNull();
+            assertThat(properties.getAuth().getTokenName()).isNull();
             assertThat(properties.getAuth().getTokenQueryParamNames()).containsExactly("token", "satoken", "access_token");
             assertThat(properties.getAuth().getHeaderName()).isEqualTo("Authorization");
             assertThat(properties.getAuth().getTokenPrefix()).isEqualTo("Bearer ");
@@ -63,6 +65,7 @@ class RealtimePropertiesTest {
 
             // CORS defaults
             assertThat(properties.getCors().getAllowedOrigins()).containsExactly("*");
+            assertThat(properties.getCors().isAllowCredentials()).isFalse();
 
             // Offline defaults
             assertThat(properties.getOffline().isEnabled()).isFalse();
@@ -76,6 +79,10 @@ class RealtimePropertiesTest {
                 "ateng.boot.realtime.enabled=true",
                 "ateng.boot.realtime.cluster-mode=standalone",
                 "ateng.boot.realtime.auth.allow-anonymous=true",
+                "ateng.boot.realtime.auth.login-type=admin",
+                "ateng.boot.realtime.auth.token-name=X-Admin-Token",
+                "ateng.boot.realtime.cors.allowed-origins[0]=https://*.example.com",
+                "ateng.boot.realtime.cors.allow-credentials=true",
                 "ateng.boot.realtime.websocket.path=/ws/custom",
                 "ateng.boot.realtime.websocket.max-text-message-buffer-size=128KB",
                 "ateng.boot.realtime.sse.path=/sse/custom",
@@ -91,6 +98,10 @@ class RealtimePropertiesTest {
 
             assertThat(properties.getClusterMode()).isEqualTo(ClusterMode.STANDALONE);
             assertThat(properties.getAuth().isAllowAnonymous()).isTrue();
+            assertThat(properties.getAuth().getLoginType()).isEqualTo("admin");
+            assertThat(properties.getAuth().getTokenName()).isEqualTo("X-Admin-Token");
+            assertThat(properties.getCors().getAllowedOrigins()).containsExactly("https://*.example.com");
+            assertThat(properties.getCors().isAllowCredentials()).isTrue();
             assertThat(properties.getWebsocket().getPath()).isEqualTo("/ws/custom");
             assertThat(properties.getWebsocket().getMaxTextMessageBufferSize()).isEqualTo(DataSize.ofKilobytes(128));
             assertThat(properties.getSse().getPath()).isEqualTo("/sse/custom");

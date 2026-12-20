@@ -3,24 +3,31 @@ package io.github.atengk.boot.core.util;
 import javax.crypto.Cipher;
 import javax.crypto.spec.OAEPParameterSpec;
 import javax.crypto.spec.PSource;
+import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
 import java.security.GeneralSecurityException;
 import java.security.Key;
 import java.security.KeyFactory;
 import java.security.KeyPair;
 import java.security.KeyPairGenerator;
+import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.security.PrivateKey;
 import java.security.PublicKey;
 import java.security.SecureRandom;
 import java.security.Signature;
 import java.security.interfaces.RSAKey;
+import java.security.interfaces.RSAPublicKey;
 import java.security.spec.MGF1ParameterSpec;
 import java.security.spec.PKCS8EncodedKeySpec;
 import java.security.spec.PSSParameterSpec;
+import java.security.spec.RSAPublicKeySpec;
 import java.security.spec.X509EncodedKeySpec;
 import java.util.Arrays;
 import java.util.Base64;
+import java.util.Collections;
+import java.util.LinkedHashMap;
+import java.util.Map;
 
 /**
  * 纯 JDK 17 原生 RSA 非对称加解密与数字签名原语工具类
@@ -38,7 +45,12 @@ public final class RsaUtil {
     public static final String SIGN_ALGORITHM_PSS = "RSASSA-PSS";
     public static final int DEFAULT_KEY_SIZE = 2048;
     public static final int OAEP_SHA256_OVERHEAD = 66;
+    public static final String JWK_KTY_RSA = "RSA";
+    public static final String JWK_USE_SIG = "sig";
+    public static final String JWK_ALG_RS256 = "RS256";
 
+    private static final Base64.Encoder BASE64_URL_ENCODER = Base64.getUrlEncoder().withoutPadding();
+    private static final Base64.Decoder BASE64_URL_DECODER = Base64.getUrlDecoder();
     private static final SecureRandom SECURE_RANDOM = new SecureRandom();
     private static final OAEPParameterSpec OAEP_SHA256_SPEC = new OAEPParameterSpec(
             "SHA-256",
@@ -491,6 +503,212 @@ public final class RsaUtil {
      */
     public static boolean verifyPssBase64(String data, String signatureBase64, String publicKeyStr) {
         return verifyBase64Internal(SIGN_ALGORITHM_PSS, PSS_SHA256_SPEC, data, signatureBase64, publicKeyStr);
+    }
+
+    /**
+     * 将非负 {@link BigInteger} 转换为无符号大端序（Unsigned Big-Endian）字节数组
+     * 当最高位为 1 时，{@link BigInteger#toByteArray()} 会前置 {@code 0x00} 符号字节；
+     * 本方法严格剥离多余前导 {@code 0x00} 字节以符合 RFC 7518 JWA {@code Base64urlUInt} 规范，并对 {@code 0} 保留单字节 {@code {0}}
+     *
+     * @param value 非负大整数
+     * @return 无符号大端序字节数组
+     * @throws IllegalArgumentException 入参为 {@code null} 或负数时抛出
+     */
+    public static byte[] toUnsignedBigEndianBytes(BigInteger value) {
+        if (value == null) {
+            throw new IllegalArgumentException("大整数值不能为 null");
+        }
+        if (value.signum() < 0) {
+            throw new IllegalArgumentException("RSA JWK 无符号整数字段不能为负数");
+        }
+        byte[] bytes = value.toByteArray();
+        if (bytes.length > 1 && bytes[0] == 0x00) {
+            return Arrays.copyOfRange(bytes, 1, bytes.length);
+        }
+        return bytes;
+    }
+
+    /**
+     * 将非负 {@link BigInteger} 按 RFC 7518 {@code Base64urlUInt} 规则编码为无填充 Base64URL 字符串
+     *
+     * @param value 非负大整数
+     * @return 无 padding 的 Base64URL 字符串
+     * @throws IllegalArgumentException 入参为 {@code null} 或负数时抛出
+     */
+    public static String encodeBase64UrlUInt(BigInteger value) {
+        return BASE64_URL_ENCODER.encodeToString(toUnsignedBigEndianBytes(value));
+    }
+
+    /**
+     * 提取 RSA 公钥模数 {@code n} 的无符号大端序 Base64URL（无 padding）编码
+     *
+     * @param publicKey RSA 公钥
+     * @return 模数 {@code n} 的 Base64URL 字符串
+     * @throws IllegalArgumentException 公钥为 {@code null} 时抛出
+     */
+    public static String encodeModulusBase64Url(RSAPublicKey publicKey) {
+        if (publicKey == null) {
+            throw new IllegalArgumentException("RSA 公钥不能为 null");
+        }
+        return encodeBase64UrlUInt(publicKey.getModulus());
+    }
+
+    /**
+     * 提取 RSA 公钥指数 {@code e} 的无符号大端序 Base64URL（无 padding）编码
+     *
+     * @param publicKey RSA 公钥
+     * @return 公钥指数 {@code e} 的 Base64URL 字符串
+     * @throws IllegalArgumentException 公钥为 {@code null} 时抛出
+     */
+    public static String encodeExponentBase64Url(RSAPublicKey publicKey) {
+        if (publicKey == null) {
+            throw new IllegalArgumentException("RSA 公钥不能为 null");
+        }
+        return encodeBase64UrlUInt(publicKey.getPublicExponent());
+    }
+
+    /**
+     * 严格遵循 RFC 7638 Section 3.1 计算 RSA 公钥的 SHA-256 JWK Thumbprint（常用于标准 {@code kid} 指纹）
+     * 按规范字典序序列化 {@code {"e":"...","kty":"RSA","n":"..."}} 为 UTF-8 字节后计算 SHA-256 并编码为无 padding Base64URL
+     *
+     * @param publicKey RSA 公钥
+     * @return 43 位无 padding Base64URL SHA-256 Thumbprint
+     * @throws IllegalArgumentException 公钥为 {@code null} 时抛出
+     */
+    public static String computeJwkThumbprint(RSAPublicKey publicKey) {
+        if (publicKey == null) {
+            throw new IllegalArgumentException("RSA 公钥不能为 null");
+        }
+        String n = encodeModulusBase64Url(publicKey);
+        String e = encodeExponentBase64Url(publicKey);
+        String canonicalJson = "{\"e\":\"" + e + "\",\"kty\":\"" + JWK_KTY_RSA + "\",\"n\":\"" + n + "\"}";
+        try {
+            byte[] digest = MessageDigest.getInstance("SHA-256")
+                    .digest(canonicalJson.getBytes(StandardCharsets.UTF_8));
+            return BASE64_URL_ENCODER.encodeToString(digest);
+        } catch (NoSuchAlgorithmException ex) {
+            throw new IllegalStateException("当前 JDK 环境不支持 SHA-256 算法", ex);
+        }
+    }
+
+    /**
+     * 严格遵循 RFC 7638 计算通用 {@link PublicKey}（必须为 {@link RSAPublicKey}）的 SHA-256 JWK Thumbprint
+     *
+     * @param publicKey RSA 公钥
+     * @return Base64URL SHA-256 Thumbprint
+     * @throws IllegalArgumentException 公钥为 {@code null} 或非 {@link RSAPublicKey} 时抛出
+     */
+    public static String computeJwkThumbprint(PublicKey publicKey) {
+        if (!(publicKey instanceof RSAPublicKey rsaPublicKey)) {
+            throw new IllegalArgumentException("仅支持 RSAPublicKey 计算 RSA JWK Thumbprint");
+        }
+        return computeJwkThumbprint(rsaPublicKey);
+    }
+
+    /**
+     * 将 RSA 公钥导出为标准 RSA JWK 只读映射字典
+     * 默认包含：{@code kty="RSA"}, {@code use="sig"}, {@code alg="RS256"}, {@code kid=RFC 7638 Thumbprint}, {@code n}, {@code e}
+     *
+     * @param publicKey RSA 公钥
+     * @return 不可变标准 RSA JWK 属性字典
+     */
+    public static Map<String, Object> toJwkMap(RSAPublicKey publicKey) {
+        return toJwkMap(publicKey, null, JWK_USE_SIG, JWK_ALG_RS256);
+    }
+
+    /**
+     * 将通用 {@link PublicKey}（必须为 {@link RSAPublicKey}）导出为标准 RSA JWK 只读映射字典
+     *
+     * @param publicKey RSA 公钥
+     * @return 不可变标准 RSA JWK 属性字典
+     * @throws IllegalArgumentException 公钥为 {@code null} 或非 {@link RSAPublicKey} 时抛出
+     */
+    public static Map<String, Object> toJwkMap(PublicKey publicKey) {
+        if (!(publicKey instanceof RSAPublicKey rsaPublicKey)) {
+            throw new IllegalArgumentException("仅支持 RSAPublicKey 导出为 RSA JWK");
+        }
+        return toJwkMap(rsaPublicKey);
+    }
+
+    /**
+     * 将 RSA 公钥导出为自定义元数据参数的标准 RSA JWK 只读映射字典
+     *
+     * @param publicKey RSA 公钥（非 null）
+     * @param kid       可选自定义密钥 ID；为空或空白时自动回退计算 RFC 7638 Thumbprint
+     * @param use       可选用途标识（如 {@code "sig"}、{@code "enc"}；为空或空白时省略）
+     * @param alg       可选算法标识（如 {@code "RS256"}、{@code "PS256"}；为空或空白时省略）
+     * @return 不可变标准 RSA JWK 属性字典
+     * @throws IllegalArgumentException {@code publicKey} 为 {@code null} 时抛出
+     */
+    public static Map<String, Object> toJwkMap(RSAPublicKey publicKey, String kid, String use, String alg) {
+        if (publicKey == null) {
+            throw new IllegalArgumentException("RSA 公钥不能为 null");
+        }
+        String effectiveKid = (kid != null && !kid.isBlank()) ? kid.trim() : computeJwkThumbprint(publicKey);
+        Map<String, Object> jwk = new LinkedHashMap<>(6);
+        jwk.put("kty", JWK_KTY_RSA);
+        if (use != null && !use.isBlank()) {
+            jwk.put("use", use.trim());
+        }
+        if (alg != null && !alg.isBlank()) {
+            jwk.put("alg", alg.trim());
+        }
+        jwk.put("kid", effectiveKid);
+        jwk.put("n", encodeModulusBase64Url(publicKey));
+        jwk.put("e", encodeExponentBase64Url(publicKey));
+        return Collections.unmodifiableMap(jwk);
+    }
+
+    /**
+     * 从标准 RSA 公钥 JWK Map 对称解析还原 {@link RSAPublicKey}
+     * 校验 {@code kty == "RSA"} 与无符号大端序 Base64URL {@code n}/{@code e} 参数合法性
+     *
+     * @param jwk RSA 公钥 JWK 字典
+     * @return 还原的 {@link RSAPublicKey}
+     * @throws IllegalArgumentException JWK 为空、类型不为 RSA 或参数解码失败时抛出
+     */
+    public static RSAPublicKey parsePublicKeyFromJwk(Map<String, ?> jwk) {
+        if (jwk == null || jwk.isEmpty()) {
+            throw new IllegalArgumentException("RSA JWK Map 不能为空");
+        }
+        Object kty = jwk.get("kty");
+        if (!JWK_KTY_RSA.equals(kty)) {
+            throw new IllegalArgumentException("JWK kty 必须为 RSA，实际值: " + kty);
+        }
+        BigInteger modulus = decodeBase64UrlUIntField(jwk, "n");
+        BigInteger exponent = decodeBase64UrlUIntField(jwk, "e");
+        if (modulus.signum() <= 0 || exponent.signum() <= 0) {
+            throw new IllegalArgumentException("RSA JWK 模数 n 与指数 e 必须为正整数");
+        }
+        try {
+            PublicKey key = KeyFactory.getInstance(ALGORITHM_RSA)
+                    .generatePublic(new RSAPublicKeySpec(modulus, exponent));
+            if (!(key instanceof RSAPublicKey rsaPublicKey)) {
+                throw new IllegalArgumentException("无法构造标准 RSAPublicKey");
+            }
+            return rsaPublicKey;
+        } catch (IllegalArgumentException e) {
+            throw e;
+        } catch (Exception e) {
+            throw new IllegalArgumentException("从 JWK 解析 RSA 公钥失败", e);
+        }
+    }
+
+    private static BigInteger decodeBase64UrlUIntField(Map<String, ?> jwk, String field) {
+        Object raw = jwk.get(field);
+        if (!(raw instanceof String str) || str.isBlank()) {
+            throw new IllegalArgumentException("RSA JWK 缺少合法字符串字段: " + field);
+        }
+        byte[] bytes;
+        try {
+            bytes = BASE64_URL_DECODER.decode(str.trim());
+        } catch (IllegalArgumentException e) {
+            throw new IllegalArgumentException("RSA JWK 字段 Base64URL 格式非法: " + field, e);
+        }
+        if (bytes.length == 0) {
+            throw new IllegalArgumentException("RSA JWK 字段解码字节为空: " + field);
+        }
+        return new BigInteger(1, bytes);
     }
 
     private static byte[] signInternal(String algorithm, PSSParameterSpec pssSpec, byte[] data, PrivateKey privateKey) {

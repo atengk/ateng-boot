@@ -66,6 +66,11 @@ public class SecurityOptions {
     private int keyLength = 256;
 
     /**
+     * 已加密源 PDF 文档的当前打开密码或管理密码（可选，用于对已保护文档重新应用权限策略）
+     */
+    private String password;
+
+    /**
      * 快速构建只读只查、禁止打印与禁止复制的最高安全选项
      *
      * @param ownerPassword 权限管理密码

@@ -7,9 +7,10 @@ import lombok.AllArgsConstructor;
 import lombok.Builder;
 import lombok.Data;
 import lombok.NoArgsConstructor;
-import org.dromara.anduin.model.AuthCallback;
 
 import java.io.Serializable;
+import java.util.LinkedHashMap;
+import java.util.Map;
 
 /**
  * 个人中心已登录态直接绑定第三方社交账号请求契约
@@ -32,7 +33,7 @@ public class SocialDirectBindRequest implements Serializable {
     private String userId;
 
     /**
-     * 第三方平台返回的授权凭据 code（如微信小程序 js_code、OAuth2 回调换码 code 等）
+     * 第三方平台返回的授权凭据 code
      */
     private String code;
 
@@ -42,34 +43,25 @@ public class SocialDirectBindRequest implements Serializable {
     private String state;
 
     /**
-     * 支付宝等平台专用授权码 (auth_code，可选)
+     * 平台专用扩展授权码 authCode（可选）
      */
     private String authCode;
 
     /**
-     * OAuth 1.0a 平台（如 Twitter）回调令牌 (oauth_token，可选)
+     * 扩展回调参数字典（可选）
      */
-    private String oauthToken;
+    @Builder.Default
+    private Map<String, String> extraParams = new LinkedHashMap<>();
 
     /**
-     * OAuth 1.0a 平台（如 Twitter）回调校验码 (oauth_verifier，可选)
-     */
-    private String oauthVerifier;
-
-    /**
-     * Apple 登录首次授权回调附带的用户信息 JSON 字符串 (user，可选)
-     */
-    private String user;
-
-    /**
-     * JSR-303 组合凭证非空校验：code、authCode、oauthToken 至少提供一项
+     * JSR-303 组合凭证非空校验：code 与 authCode 至少提供一项
      *
      * @return true 表示至少携带一项有效授权凭据
      */
     @JsonIgnore
-    @AssertTrue(message = "授权凭证 (code / authCode / oauthToken) 不能为空")
+    @AssertTrue(message = "授权凭证 (code / authCode) 不能为空")
     public boolean isCredentialPresent() {
-        return SocialDirectCallbackSupport.isCredentialPresent(code, authCode, oauthToken);
+        return SocialDirectCallbackSupport.isCredentialPresent(code, authCode);
     }
 
     /**
@@ -79,15 +71,15 @@ public class SocialDirectBindRequest implements Serializable {
      */
     @JsonIgnore
     public boolean hasExtendedCallbackFields() {
-        return SocialDirectCallbackSupport.hasExtendedCallbackFields(authCode, oauthToken, oauthVerifier, user);
+        return SocialDirectCallbackSupport.hasExtendedCallbackFields(authCode, extraParams);
     }
 
     /**
-     * 转换为底层 Anduin 标准 AuthCallback 回调模型
+     * 转换为自有标准化 {@link SocialCallback} 回调模型
      *
-     * @return AuthCallback 实例
+     * @return SocialCallback 实例
      */
-    public AuthCallback toAuthCallback() {
-        return SocialDirectCallbackSupport.toAuthCallback(code, state, authCode, oauthToken, oauthVerifier, user);
+    public SocialCallback toSocialCallback() {
+        return SocialDirectCallbackSupport.toSocialCallback(code, state, authCode, extraParams);
     }
 }

@@ -4,6 +4,8 @@ import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.github.atengk.boot.core.context.TenantContextHolder;
+import io.github.atengk.boot.sample.satoken.dto.ChallengeTokenIssueDTO;
+import io.github.atengk.boot.sample.satoken.dto.ChallengeTokenVerifyDTO;
 import io.github.atengk.boot.sample.satoken.dto.DefenseLoginRequestDTO;
 import io.github.atengk.boot.sample.satoken.dto.LoginRequestDTO;
 import io.github.atengk.boot.sample.satoken.dto.OrderCreateDTO;
@@ -13,7 +15,9 @@ import io.github.atengk.boot.sample.satoken.dto.UserProfileDTO;
 import io.github.atengk.boot.sample.satoken.entity.TenantOrderEntity;
 import io.github.atengk.boot.sample.satoken.mapper.TenantOrderMapper;
 import io.github.atengk.boot.satoken.model.LoginUser;
+import io.github.atengk.boot.satoken.util.ChallengeTokenHelper;
 import io.github.atengk.boot.satoken.util.LoginHelper;
+import io.github.atengk.boot.satoken.util.TempTokenHelper;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.DisplayName;
@@ -81,6 +85,9 @@ class SampleSaTokenIntegrationTest {
 
     @Autowired(required = false)
     private io.github.atengk.boot.satoken.defense.LoginFailureLockService loginDefenseService;
+
+    @Autowired(required = false)
+    private ChallengeTokenHelper challengeTokenHelper;
 
     @Autowired(required = false)
     private org.springframework.boot.web.client.RestTemplateBuilder restTemplateBuilder;
@@ -2556,6 +2563,168 @@ class SampleSaTokenIntegrationTest {
             if (adminToken != null && !adminToken.isBlank()) {
                 LoginHelper.logoutByTokenValue("admin", adminToken);
             }
+        }
+    }
+
+    @Test
+    @DisplayName("49. 验证临时令牌单次原子消费 (/auth/temp-token/consume) 与带试错上限的挑战令牌闭环 (/auth/challenge-token/*)")
+    void shouldVerifyAtomicTempTokenConsumeAndChallengeTokenLifecycle() throws Exception {
+        LoginRequestDTO loginReq = LoginRequestDTO.builder()
+                .userId("challenge_user_01")
+                .username("challenge_user_01")
+                .tenantId("tenant_hz")
+                .build();
+        MvcResult loginRes = mockMvc.perform(post("/sample/satoken/auth/login")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(loginReq)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code").value(200))
+                .andReturn();
+        String sessionToken = objectMapper.readTree(loginRes.getResponse().getContentAsString()).get("data").asText();
+
+        String tempToken = null;
+        String failChallengeToken = null;
+        String passChallengeToken = null;
+        try {
+            // 1. 签发并单次原子消费临时业务令牌（二次消费立即返回 401）
+            TempTokenIssueDTO tempIssueDto = TempTokenIssueDTO.builder()
+                    .bizScene("QR_EXCHANGE")
+                    .resourceId("QR-20261209-01")
+                    .resourceName("扫码确认票据")
+                    .timeoutSeconds(120L)
+                    .build();
+            MvcResult tempIssueRes = mockMvc.perform(post("/sample/satoken/auth/temp-token/issue")
+                            .header("satoken", sessionToken)
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content(objectMapper.writeValueAsString(tempIssueDto)))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.code").value(200))
+                    .andReturn();
+            tempToken = objectMapper.readTree(tempIssueRes.getResponse().getContentAsString())
+                    .path("data").path("token").asText();
+
+            mockMvc.perform(post("/sample/satoken/auth/temp-token/consume")
+                            .param("token", tempToken))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.code").value(200))
+                    .andExpect(jsonPath("$.data.payload.bizScene").value("QR_EXCHANGE"))
+                    .andExpect(jsonPath("$.data.payload.resourceId").value("QR-20261209-01"));
+
+            mockMvc.perform(post("/sample/satoken/auth/temp-token/consume")
+                            .param("token", tempToken))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.code").value(401));
+
+            // 2. 签发 maxAttempts=2 的挑战令牌并验证连续输错两次后原子自毁
+            ChallengeTokenIssueDTO failIssueDto = ChallengeTokenIssueDTO.builder()
+                    .bizScene("SENSITIVE_OP_CONFIRM")
+                    .targetId("OP-20261209-01")
+                    .expectedCode("886699")
+                    .maxAttempts(2)
+                    .timeoutSeconds(180L)
+                    .metadata(Map.of("stage", "CHALLENGE"))
+                    .build();
+            MvcResult failIssueRes = mockMvc.perform(post("/sample/satoken/auth/challenge-token/issue")
+                            .header("satoken", sessionToken)
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content(objectMapper.writeValueAsString(failIssueDto)))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.code").value(200))
+                    .andExpect(jsonPath("$.data.maxAttempts").value(2))
+                    .andExpect(jsonPath("$.data.metadata.stage").value("CHALLENGE"))
+                    .andReturn();
+            failChallengeToken = objectMapper.readTree(failIssueRes.getResponse().getContentAsString())
+                    .path("data").path("token").asText();
+
+            // 只读探查：remainingAttempts=2
+            mockMvc.perform(get("/sample/satoken/auth/challenge-token/inspect")
+                            .param("token", failChallengeToken))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.code").value(200))
+                    .andExpect(jsonPath("$.data.failedAttempts").value(0))
+                    .andExpect(jsonPath("$.data.remainingAttempts").value(2));
+
+            // 第 1 次输错 -> RECORDED，剩余 1 次
+            mockMvc.perform(post("/sample/satoken/auth/challenge-token/verify")
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content(objectMapper.writeValueAsString(
+                                    new ChallengeTokenVerifyDTO(failChallengeToken, "000001"))))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.code").value(200))
+                    .andExpect(jsonPath("$.data.verified").value(false))
+                    .andExpect(jsonPath("$.data.failureStatus").value("RECORDED"))
+                    .andExpect(jsonPath("$.data.failedAttempts").value(1))
+                    .andExpect(jsonPath("$.data.remainingAttempts").value(1))
+                    .andExpect(jsonPath("$.data.destroyed").value(false));
+
+            // 第 2 次输错 -> EXHAUSTED_DESTROYED 原子自毁
+            mockMvc.perform(post("/sample/satoken/auth/challenge-token/verify")
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content(objectMapper.writeValueAsString(
+                                    new ChallengeTokenVerifyDTO(failChallengeToken, "000002"))))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.code").value(200))
+                    .andExpect(jsonPath("$.data.verified").value(false))
+                    .andExpect(jsonPath("$.data.failureStatus").value("EXHAUSTED_DESTROYED"))
+                    .andExpect(jsonPath("$.data.failedAttempts").value(2))
+                    .andExpect(jsonPath("$.data.remainingAttempts").value(0))
+                    .andExpect(jsonPath("$.data.destroyed").value(true));
+
+            // 自毁后再次探查或提交正确码均立即拦截 (401)
+            mockMvc.perform(post("/sample/satoken/auth/challenge-token/verify")
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content(objectMapper.writeValueAsString(
+                                    new ChallengeTokenVerifyDTO(failChallengeToken, "886699"))))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.code").value(401));
+
+            // 3. 签发新挑战令牌并提交正确口令一次原子核销，重复核销返回 401
+            ChallengeTokenIssueDTO passIssueDto = ChallengeTokenIssueDTO.builder()
+                    .bizScene("WS_HANDSHAKE")
+                    .targetId("WS-SESSION-01")
+                    .expectedCode("PASS-2026")
+                    .maxAttempts(3)
+                    .timeoutSeconds(180L)
+                    .build();
+            MvcResult passIssueRes = mockMvc.perform(post("/sample/satoken/auth/challenge-token/issue")
+                            .header("satoken", sessionToken)
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content(objectMapper.writeValueAsString(passIssueDto)))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.code").value(200))
+                    .andReturn();
+            passChallengeToken = objectMapper.readTree(passIssueRes.getResponse().getContentAsString())
+                    .path("data").path("token").asText();
+
+            mockMvc.perform(post("/sample/satoken/auth/challenge-token/verify")
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content(objectMapper.writeValueAsString(
+                                    new ChallengeTokenVerifyDTO(passChallengeToken, "PASS-2026"))))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.code").value(200))
+                    .andExpect(jsonPath("$.data.verified").value(true))
+                    .andExpect(jsonPath("$.data.consumed").value(true))
+                    .andExpect(jsonPath("$.data.destroyed").value(true));
+
+            mockMvc.perform(post("/sample/satoken/auth/challenge-token/verify")
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content(objectMapper.writeValueAsString(
+                                    new ChallengeTokenVerifyDTO(passChallengeToken, "PASS-2026"))))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.code").value(401));
+        } finally {
+            if (tempToken != null && !tempToken.isBlank()) {
+                TempTokenHelper.deleteTempToken(tempToken);
+            }
+            if (challengeTokenHelper != null) {
+                if (failChallengeToken != null && !failChallengeToken.isBlank()) {
+                    challengeTokenHelper.delete(failChallengeToken);
+                }
+                if (passChallengeToken != null && !passChallengeToken.isBlank()) {
+                    challengeTokenHelper.delete(passChallengeToken);
+                }
+            }
+            LoginHelper.kickoutByToken(sessionToken);
         }
     }
 }

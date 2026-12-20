@@ -53,12 +53,16 @@ _Avoid_: RabbitHealth, SafeRabbitProbe, RabbitConnectionProbe
 _Avoid_: EsHealthIndicator, ElasticCheck, SearchProbe
 
 **MailSafeHealthIndicator**:
-面向 ateng-boot-mail 的邮件通信防假死安全健康探针，仅探测 `MailAccountRegistry` 中静态预热账号列表的物理 SMTP 连通性（跳过动态租户缓存账号以避免单租户异常拖垮全局状态，静态账号为空时返回 `UNKNOWN`），内置默认 `60s` 防刷缓存 TTL 防范公网邮箱服务商限流，并对异常详情中的邮箱、密码与令牌自动脱敏掩码。
+面向 ateng-boot-mail 的邮件通信防假死安全健康探针，仅探测 `MailAccountRegistry` 中静态预热账号列表的物理 SMTP 连通性（跳过动态租户缓存账号以避免单租户异常拖垮全局状态；静态账号为空时默认返回 `UNKNOWN`，开启 `ateng.boot.observability.health.mail.ignore-when-empty=true` 后零外呼返回 `UP` 与 `mode=dynamic-only` 诊断详情），内置默认 `60s` 防刷缓存 TTL 防范公网邮箱服务商限流，并对异常详情中的邮箱、密码与令牌自动脱敏掩码。
 _Avoid_: MailHealthProbe, SmtpHealthIndicator, EmailHealthCheck
 
 **SmsSafeHealthIndicator**:
-面向 ateng-boot-sms 的短信渠道防假死安全健康探针，仅检视 `SmsChannelRegistry` 静态注册渠道的凭据合法性、熔断状态与可选只读余额探查（`probe-balance`，绝不消耗计费短信，跳过动态租户缓存且空静态池返回 `UNKNOWN`），标配 `60s` 防刷缓存与异常凭据自动脱敏。
+面向 ateng-boot-sms 的短信渠道防假死安全健康探针，仅检视 `SmsChannelRegistry` 静态注册渠道的凭据合法性、熔断状态与可选只读余额探查（`probe-balance`，绝不消耗计费短信，跳过动态租户缓存；空静态池默认返回 `UNKNOWN`，开启 `ateng.boot.observability.health.sms.ignore-when-empty=true` 后零外呼返回 `UP` 与 `mode=dynamic-only`），标配 `60s` 防刷缓存与异常凭据自动脱敏。
 _Avoid_: SmsHealthProbe, SmsGatewayIndicator, SmsBalanceCheck
+
+**NotificationSafeHealthIndicator**:
+面向 ateng-boot-notification 的协同通知安全健康探针，对 `NotificationChannelRegistry` 中静态通知渠道执行纯只读平台与 Webhook 地址完整性校验（0 次外呼 Webhook 请求，Webhook 地址与加签 Secret 自动脱敏；空静态池默认返回 `UNKNOWN`，开启 `ateng.boot.observability.health.notification.ignore-when-empty=true` 后返回 `UP` 与 `mode=dynamic-only`），内置默认 `60s` 防刷缓存。
+_Avoid_: NotificationHealthProbe, WebhookHealthIndicator, NotifyHealthCheck
 
 **MetricsTemplate**:
 业务指标度量统一编程式操作门面，基于 Micrometer 封装 Counter、Timer、Gauge 与 DistributionSummary 的高频采集语义，提供流式计时、函数式测量与常用多维打标能力。

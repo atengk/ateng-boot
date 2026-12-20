@@ -57,6 +57,9 @@
 | **清空死信切片队列** | `XxlJobDeadLetterController` | `DELETE /sample/job-xxl/dead-letter/clear` | `curl -X DELETE "http://localhost:8080/sample/job-xxl/dead-letter/clear"` |
 | **Actuator 运维全景端点** | `XxlJobEndpoint` | `GET /actuator/xxljobs` | `curl -X GET "http://localhost:8080/actuator/xxljobs"` |
 
+> [!NOTE]
+> 本 Sample 在保持核心安全默认加固（`glue-enabled: false`、`allow-user-id-from-params: false`、`allow-bare-tenant-param: false`）的前提下，为交互演示 `POST /actuator/xxljobs/**` 在线触发与治理接口显式开启了 `endpoint-write-enabled: true`；生产环境建议保持默认 `false`。
+
 ---
 
 ## 4. 全真自动化回归命令

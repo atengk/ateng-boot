@@ -15,6 +15,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Enumeration;
 import java.util.List;
+import java.util.Locale;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.regex.Pattern;
 
@@ -48,6 +49,11 @@ public final class NetUtil {
     private static final Pattern VIRTUAL_INTERFACE_PATTERN = Pattern.compile(
             "(?i).*(docker|veth|vmnet|virbr|vboxnet|vbox|virtualbox|vmware|hyper-v|wsl|dummy|tailscale|zerotier|wireguard|openvpn|tap|tun|vpn|sangfor|atrust|clash|npcap|虚拟).*"
     );
+
+    private static final Pattern IPV4_DECIMAL_SEGMENT = Pattern.compile("^(0|[1-9][0-9]*)$");
+    private static final Pattern IPV4_OCTAL_SEGMENT = Pattern.compile("^0[0-7]+$");
+    private static final Pattern IPV4_HEX_SEGMENT = Pattern.compile("^0[xX][0-9a-fA-F]+$");
+    private static final Pattern IPV6_HEXTET_PATTERN = Pattern.compile("^[0-9a-fA-F]{1,4}$");
 
     private static volatile String cachedLocalIpv4;
 
@@ -713,5 +719,458 @@ public final class NetUtil {
      */
     public static boolean canConnect(String host, int port, int timeoutMillis) {
         return isReachable(host, port, timeoutMillis);
+    }
+
+    /**
+     * 判定指定网络地址是否属于 SSRF 敏感的内网、回环、链路本地或保留地址段
+     * <p>
+     * 覆盖且拦截以下全部风险段（含 {@code null}Fail-Closed 防御）：
+     * <ul>
+     *     <li>IPv4：AnyLocal {@code 0.0.0.0/8}、RFC1918 私网（{@code 10.0.0.0/8}、{@code 172.16.0.0/12}、{@code 192.168.0.0/16}）、
+     *     CGNAT（{@code 100.64.0.0/10}）、Loopback（{@code 127.0.0.0/8}）、Link-Local/云元数据（{@code 169.254.0.0/16}）、
+     *     IETF 协议/测试网/6to4 中继/Benchmark（{@code 192.0.0.0/24}、{@code 192.0.2.0/24}、{@code 192.88.99.0/24}、
+     *     {@code 198.18.0.0/15}、{@code 198.51.100.0/24}、{@code 203.0.113.0/24}）、组播与保留段（{@code 224.0.0.0/4}、{@code 240.0.0.0/4}）；</li>
+     *     <li>IPv6：非全球单播区间（{@code ::}、{@code ::1}、ULA {@code fc00::/7}、Link-Local {@code fe80::/10}、
+     *     Site-Local {@code fec0::/10}、组播 {@code ff00::/8}、Discard-Only {@code 100::/64} 等）、Teredo/Benchmark/ORCHID/Doc 保留段，
+     *     以及将 IPv4-mapped IPv6（{@code ::ffff:0:0/96}）、NAT64（{@code 64:ff9b::/96}）与 6to4（{@code 2002::/16}）还原内嵌 IPv4 后同口径校验。</li>
+     * </ul>
+     *
+     * @param address 待判定 {@link InetAddress} 实例
+     * @return 属于内网/保留地址或入参为空/非法时返回 {@code true}（Fail-Closed）；公网可达单播地址返回 {@code false}
+     */
+    public static boolean isInternalOrReservedAddress(InetAddress address) {
+        if (address == null) {
+            return true;
+        }
+        byte[] raw = address.getAddress();
+        if (raw == null) {
+            return true;
+        }
+        if (raw.length == 4) {
+            return isInternalOrReservedIpv4(raw[0] & 0xFF, raw[1] & 0xFF, raw[2] & 0xFF, raw[3] & 0xFF);
+        }
+        if (raw.length == 16) {
+            return isInternalOrReservedIpv6(raw);
+        }
+        return true;
+    }
+
+    /**
+     * 判定指定 IP 字面量字符串是否属于 SSRF 敏感的内网、回环、链路本地或保留地址段
+     * <p>
+     * 仅执行零 DNS 阻塞的纯数值字面量解析（兼容 {@code ip:port}、{@code [ipv6]:port}、Scope ID {@code fe80::1%eth0}、
+     * {@code localhost}/{@code *.localhost} 及十进制整型/十六进制/八进制/简写 IPv4 绕过变体）；遇到空白或不可解析串按 Fail-Closed 返回 {@code true}。
+     * </p>
+     *
+     * @param ipAddress 待判定 IP 字符串或 {@code localhost}
+     * @return 属于内网/保留地址或为空/非法时返回 {@code true}；合法公网 IP 字面量返回 {@code false}
+     */
+    public static boolean isInternalOrReservedAddress(String ipAddress) {
+        if (ipAddress == null || ipAddress.isBlank()) {
+            return true;
+        }
+        String candidate = ipAddress.trim();
+
+        // 1. 剥离可选端口与 IPv6 方括号包裹
+        if (candidate.startsWith("[")) {
+            int closingBracket = candidate.indexOf(']');
+            if (closingBracket <= 1) {
+                return true;
+            }
+            String inner = candidate.substring(1, closingBracket).trim();
+            String tail = candidate.substring(closingBracket + 1).trim();
+            if (!tail.isEmpty()) {
+                if (!tail.startsWith(":") || !isValidPortLiteral(tail.substring(1))) {
+                    return true;
+                }
+            }
+            if (!inner.contains(":")) {
+                return true;
+            }
+            candidate = inner;
+        } else {
+            int firstColon = candidate.indexOf(':');
+            int lastColon = candidate.lastIndexOf(':');
+            if (firstColon >= 0 && firstColon == lastColon) {
+                String hostPart = candidate.substring(0, firstColon).trim();
+                String portPart = candidate.substring(firstColon + 1).trim();
+                if (hostPart.isEmpty() || !isValidPortLiteral(portPart)) {
+                    return true;
+                }
+                candidate = hostPart;
+            }
+        }
+
+        // 2. IPv6 字面量解析与范围判定（剥离合法非空 Scope ID）
+        if (candidate.contains(":")) {
+            int scopeIdx = candidate.indexOf('%');
+            String ipv6Literal = candidate;
+            if (scopeIdx >= 0) {
+                if (scopeIdx == 0 || scopeIdx == candidate.length() - 1
+                        || candidate.indexOf('%', scopeIdx + 1) >= 0) {
+                    return true;
+                }
+                String scopePart = candidate.substring(scopeIdx + 1);
+                for (int i = 0; i < scopePart.length(); i++) {
+                    if (Character.isWhitespace(scopePart.charAt(i))) {
+                        return true;
+                    }
+                }
+                ipv6Literal = candidate.substring(0, scopeIdx);
+            }
+            byte[] ipv6Bytes = parseIpv6LiteralBytes(ipv6Literal);
+            return ipv6Bytes == null || isInternalOrReservedIpv6(ipv6Bytes);
+        }
+
+        // 3. localhost 与 IPv4 各进制/简写变体字面量判定（零 DNS 查询）
+        String cleanHost = stripTrailingDots(candidate).toLowerCase(Locale.ROOT);
+        if (cleanHost.isEmpty()) {
+            return true;
+        }
+        if ("localhost".equals(cleanHost) || cleanHost.endsWith(".localhost")) {
+            return true;
+        }
+        byte[] ipv4Bytes = parseIpv4LiteralBytes(cleanHost);
+        if (ipv4Bytes == null) {
+            return true;
+        }
+        return isInternalOrReservedIpv4(
+                ipv4Bytes[0] & 0xFF,
+                ipv4Bytes[1] & 0xFF,
+                ipv4Bytes[2] & 0xFF,
+                ipv4Bytes[3] & 0xFF
+        );
+    }
+
+    /**
+     * 判定指定网络地址是否为公网可达单播地址（{@link #isInternalOrReservedAddress(InetAddress)} 的严格补集）
+     *
+     * @param address 待判定 {@link InetAddress} 实例
+     * @return 为公网单播地址返回 {@code true}；为内网/保留地址或 {@code null} 返回 {@code false}
+     */
+    public static boolean isPublicAddress(InetAddress address) {
+        return !isInternalOrReservedAddress(address);
+    }
+
+    /**
+     * 判定指定 IP 字面量字符串是否为公网可达单播地址（{@link #isInternalOrReservedAddress(String)} 的严格补集）
+     *
+     * @param ipAddress 待判定 IP 字面量字符串
+     * @return 为公网单播地址返回 {@code true}；为内网/保留地址、空白或无法解析串返回 {@code false}
+     */
+    public static boolean isPublicAddress(String ipAddress) {
+        return !isInternalOrReservedAddress(ipAddress);
+    }
+
+    private static boolean isInternalOrReservedIpv4(int b0, int b1, int b2, int b3) {
+        // 0.0.0.0/8 (AnyLocal / "This" Network)
+        if (b0 == 0) {
+            return true;
+        }
+        // 10.0.0.0/8 (RFC 1918)
+        if (b0 == 10) {
+            return true;
+        }
+        // 100.64.0.0/10 (CGNAT 共享地址段，含阿里云元数据 100.100.100.200)
+        if (b0 == 100 && (b1 & 0xC0) == 64) {
+            return true;
+        }
+        // 127.0.0.0/8 (Loopback)
+        if (b0 == 127) {
+            return true;
+        }
+        // 169.254.0.0/16 (Link-Local，含云元数据 169.254.169.254)
+        if (b0 == 169 && b1 == 254) {
+            return true;
+        }
+        // 172.16.0.0/12 (RFC 1918)
+        if (b0 == 172 && (b1 & 0xF0) == 16) {
+            return true;
+        }
+        // 192.0.0.0/24 (IETF Protocol Assignments) & 192.0.2.0/24 (TEST-NET-1)
+        if (b0 == 192 && b1 == 0 && (b2 == 0 || b2 == 2)) {
+            return true;
+        }
+        // 192.88.99.0/24 (6to4 Relay Anycast，RFC 7526 废弃)
+        if (b0 == 192 && b1 == 88 && b2 == 99) {
+            return true;
+        }
+        // 192.168.0.0/16 (RFC 1918)
+        if (b0 == 192 && b1 == 168) {
+            return true;
+        }
+        // 198.18.0.0/15 (Benchmarking, RFC 2544)
+        if (b0 == 198 && (b1 & 0xFE) == 18) {
+            return true;
+        }
+        // 198.51.100.0/24 (TEST-NET-2)
+        if (b0 == 198 && b1 == 51 && b2 == 100) {
+            return true;
+        }
+        // 203.0.113.0/24 (TEST-NET-3)
+        if (b0 == 203 && b1 == 0 && b2 == 113) {
+            return true;
+        }
+        // 224.0.0.0/4 (Multicast) & 240.0.0.0/4 (Reserved / 255.255.255.255 Broadcast)
+        return b0 >= 224;
+    }
+
+    private static boolean isInternalOrReservedIpv6(byte[] addr) {
+        if (addr == null || addr.length != 16) {
+            return true;
+        }
+
+        // 1. IPv4-mapped IPv6 (::ffff:0:0/96) -> 还原内嵌 IPv4 后同口径校验
+        boolean prefixZeroToNine = true;
+        for (int i = 0; i < 10; i++) {
+            if (addr[i] != 0) {
+                prefixZeroToNine = false;
+                break;
+            }
+        }
+        if (prefixZeroToNine && (addr[10] & 0xFF) == 0xFF && (addr[11] & 0xFF) == 0xFF) {
+            return isInternalOrReservedIpv4(
+                    addr[12] & 0xFF, addr[13] & 0xFF, addr[14] & 0xFF, addr[15] & 0xFF);
+        }
+
+        int b0 = addr[0] & 0xFF;
+        int b1 = addr[1] & 0xFF;
+        int b2 = addr[2] & 0xFF;
+        int b3 = addr[3] & 0xFF;
+        int b4 = addr[4] & 0xFF;
+        int b5 = addr[5] & 0xFF;
+
+        // 2. NAT64 Well-Known Prefix (64:ff9b::/96) -> 还原内嵌 IPv4 后同口径校验
+        if (b0 == 0x00 && b1 == 0x64 && b2 == 0xFF && b3 == 0x9B) {
+            boolean midZero = true;
+            for (int i = 4; i < 12; i++) {
+                if (addr[i] != 0) {
+                    midZero = false;
+                    break;
+                }
+            }
+            if (midZero) {
+                return isInternalOrReservedIpv4(
+                        addr[12] & 0xFF, addr[13] & 0xFF, addr[14] & 0xFF, addr[15] & 0xFF);
+            }
+        }
+
+        // 3. 拦截所有非全球单播区间（不在 2000::/3 内）
+        // 涵盖 ::、::1、::/96、::ffff:0:0:0/96、100::/64、fc00::/7 (ULA)、fe80::/10、fec0::/10、ff00::/8 等
+        if ((b0 & 0xE0) != 0x20) {
+            return true;
+        }
+
+        // 4. 全球单播 2000::/3 内的专用/保留段拦截
+        // 2001:0000::/32 (Teredo 隧道)
+        if (b0 == 0x20 && b1 == 0x01 && b2 == 0x00 && b3 == 0x00) {
+            return true;
+        }
+        // 2001:0002::/48 (Benchmarking, RFC 5180)
+        if (b0 == 0x20 && b1 == 0x01 && b2 == 0x00 && b3 == 0x02 && b4 == 0x00 && b5 == 0x00) {
+            return true;
+        }
+        // 2001:0010::/28 & 2001:0020::/28 (ORCHID / ORCHIDv2)
+        if (b0 == 0x20 && b1 == 0x01 && b2 == 0x00 && ((b3 & 0xF0) == 0x10 || (b3 & 0xF0) == 0x20)) {
+            return true;
+        }
+        // 2001:0db8::/32 (Documentation, RFC 3849)
+        if (b0 == 0x20 && b1 == 0x01 && b2 == 0x0D && b3 == 0xB8) {
+            return true;
+        }
+        // 2002::/16 (6to4) -> 还原嵌入 IPv4 后同口径校验
+        if (b0 == 0x20 && b1 == 0x02) {
+            return isInternalOrReservedIpv4(b2, b3, b4, b5);
+        }
+
+        return false;
+    }
+
+    private static boolean isValidPortLiteral(String portStr) {
+        if (portStr == null || portStr.isEmpty() || portStr.length() > 5) {
+            return false;
+        }
+        for (int i = 0; i < portStr.length(); i++) {
+            char c = portStr.charAt(i);
+            if (c < '0' || c > '9') {
+                return false;
+            }
+        }
+        try {
+            int port = Integer.parseInt(portStr);
+            return port >= 1 && port <= MAX_PORT;
+        } catch (NumberFormatException e) {
+            return false;
+        }
+    }
+
+    private static String stripTrailingDots(String host) {
+        int end = host.length();
+        while (end > 0 && host.charAt(end - 1) == '.') {
+            end--;
+        }
+        return host.substring(0, end);
+    }
+
+    private static byte[] parseIpv4LiteralBytes(String host) {
+        String[] parts = host.split("\\.", -1);
+        if (parts.length < 1 || parts.length > 4) {
+            return null;
+        }
+        long[] values = new long[parts.length];
+        for (int i = 0; i < parts.length; i++) {
+            long parsed = parseIpv4Segment(parts[i]);
+            if (parsed < 0) {
+                return null;
+            }
+            values[i] = parsed;
+        }
+        byte[] result = new byte[4];
+        if (parts.length == 1) {
+            long v = values[0];
+            if (v > 0xFFFFFFFFL) {
+                return null;
+            }
+            result[0] = (byte) ((v >>> 24) & 0xFF);
+            result[1] = (byte) ((v >>> 16) & 0xFF);
+            result[2] = (byte) ((v >>> 8) & 0xFF);
+            result[3] = (byte) (v & 0xFF);
+            return result;
+        }
+        for (int i = 0; i < parts.length - 1; i++) {
+            if (values[i] > 0xFFL) {
+                return null;
+            }
+            result[i] = (byte) values[i];
+        }
+        long tail = values[parts.length - 1];
+        long maxTail = (1L << (8 * (5 - parts.length))) - 1;
+        if (tail > maxTail) {
+            return null;
+        }
+        for (int i = parts.length - 1; i < 4; i++) {
+            int shift = 8 * (3 - i);
+            result[i] = (byte) ((tail >>> shift) & 0xFF);
+        }
+        return result;
+    }
+
+    private static long parseIpv4Segment(String segment) {
+        if (segment == null || segment.isEmpty()) {
+            return -1L;
+        }
+        try {
+            if (IPV4_HEX_SEGMENT.matcher(segment).matches()) {
+                return Long.parseLong(segment.substring(2), 16);
+            }
+            if (IPV4_OCTAL_SEGMENT.matcher(segment).matches()) {
+                return Long.parseLong(segment.substring(1), 8);
+            }
+            if (IPV4_DECIMAL_SEGMENT.matcher(segment).matches()) {
+                return Long.parseLong(segment, 10);
+            }
+            return -1L;
+        } catch (NumberFormatException e) {
+            return -1L;
+        }
+    }
+
+    private static byte[] parseIpv6LiteralBytes(String ip) {
+        if (ip == null || ip.isEmpty()) {
+            return null;
+        }
+        String normalized = ip;
+        if (ip.contains(".")) {
+            int lastColon = ip.lastIndexOf(':');
+            if (lastColon < 0) {
+                return null;
+            }
+            byte[] ipv4Suffix = parseStrictDottedIpv4(ip.substring(lastColon + 1));
+            if (ipv4Suffix == null) {
+                return null;
+            }
+            String syntheticHex = String.format(Locale.ROOT, "%x:%x",
+                    ((ipv4Suffix[0] & 0xFF) << 8) | (ipv4Suffix[1] & 0xFF),
+                    ((ipv4Suffix[2] & 0xFF) << 8) | (ipv4Suffix[3] & 0xFF));
+            normalized = ip.substring(0, lastColon + 1) + syntheticHex;
+        }
+        return parsePureIpv6Bytes(normalized);
+    }
+
+    private static byte[] parseStrictDottedIpv4(String ipv4) {
+        String[] parts = ipv4.split("\\.", -1);
+        if (parts.length != 4) {
+            return null;
+        }
+        byte[] bytes = new byte[4];
+        for (int i = 0; i < 4; i++) {
+            if (!IPV4_DECIMAL_SEGMENT.matcher(parts[i]).matches()) {
+                return null;
+            }
+            try {
+                int val = Integer.parseInt(parts[i], 10);
+                if (val < 0 || val > 255) {
+                    return null;
+                }
+                bytes[i] = (byte) val;
+            } catch (NumberFormatException e) {
+                return null;
+            }
+        }
+        return bytes;
+    }
+
+    private static byte[] parsePureIpv6Bytes(String ip) {
+        int doubleColonIdx = ip.indexOf("::");
+        if (doubleColonIdx >= 0 && ip.indexOf("::", doubleColonIdx + 2) >= 0) {
+            return null;
+        }
+        String[] leftParts;
+        String[] rightParts;
+        if (doubleColonIdx >= 0) {
+            String left = ip.substring(0, doubleColonIdx);
+            String right = ip.substring(doubleColonIdx + 2);
+            leftParts = left.isEmpty() ? new String[0] : left.split(":", -1);
+            rightParts = right.isEmpty() ? new String[0] : right.split(":", -1);
+            if (leftParts.length + rightParts.length >= 8) {
+                return null;
+            }
+        } else {
+            leftParts = ip.split(":", -1);
+            rightParts = new String[0];
+            if (leftParts.length != 8) {
+                return null;
+            }
+        }
+
+        byte[] result = new byte[16];
+        int offset = 0;
+        for (String group : leftParts) {
+            if (!writeHextet(group, result, offset)) {
+                return null;
+            }
+            offset += 2;
+        }
+        if (doubleColonIdx >= 0) {
+            int missingGroups = 8 - leftParts.length - rightParts.length;
+            offset += missingGroups * 2;
+        }
+        for (String group : rightParts) {
+            if (!writeHextet(group, result, offset)) {
+                return null;
+            }
+            offset += 2;
+        }
+        return result;
+    }
+
+    private static boolean writeHextet(String group, byte[] target, int offset) {
+        if (!IPV6_HEXTET_PATTERN.matcher(group).matches()) {
+            return false;
+        }
+        int value = Integer.parseInt(group, 16);
+        target[offset] = (byte) ((value >>> 8) & 0xFF);
+        target[offset + 1] = (byte) (value & 0xFF);
+        return true;
     }
 }

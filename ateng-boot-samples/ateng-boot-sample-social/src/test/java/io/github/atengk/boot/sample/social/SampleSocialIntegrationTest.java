@@ -1,14 +1,16 @@
 package io.github.atengk.boot.sample.social;
 
+import cn.dev33.satoken.SaManager;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.github.atengk.boot.core.context.TenantContextHolder;
+import io.github.atengk.boot.core.util.CryptoUtil;
+import io.github.atengk.boot.core.util.JsonUtil;
 import io.github.atengk.boot.sample.social.listener.SampleSocialEventListener;
-import io.github.atengk.boot.sample.social.service.SampleSocialScenarioService;
+import io.github.atengk.boot.sample.social.provider.SampleSocialAppConfigProvider;
 import io.github.atengk.boot.sample.social.service.SampleSocialUserDetailsService;
 import io.github.atengk.boot.social.code.SocialResultCode;
-import io.github.atengk.boot.social.config.SocialAppConfig;
-import io.github.atengk.boot.social.http.SpringRestClientHttpImpl;
+import io.github.atengk.boot.social.http.SocialHttpClient;
 import io.github.atengk.boot.social.model.SocialBindRequest;
 import io.github.atengk.boot.social.model.SocialDirectBindRequest;
 import io.github.atengk.boot.social.model.SocialDirectLoginRequest;
@@ -17,9 +19,10 @@ import io.github.atengk.boot.social.model.SocialTokenRevokeRequest;
 import io.github.atengk.boot.social.model.SocialUnbindRequest;
 import io.github.atengk.boot.social.model.StateContext;
 import io.github.atengk.boot.social.template.SocialAuthTemplate;
+import okhttp3.mockwebserver.Dispatcher;
 import okhttp3.mockwebserver.MockResponse;
 import okhttp3.mockwebserver.MockWebServer;
-import org.dromara.anduin.http.HttpClientAdapter;
+import okhttp3.mockwebserver.RecordedRequest;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
@@ -32,12 +35,24 @@ import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.MvcResult;
 
 import java.io.IOException;
+import java.math.BigInteger;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
-import java.util.Base64;
+import java.security.KeyPair;
+import java.security.KeyPairGenerator;
+import java.security.PrivateKey;
+import java.security.Signature;
+import java.security.interfaces.RSAPublicKey;
+import java.time.Instant;
+import java.util.Arrays;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.hasItem;
 import static org.hamcrest.Matchers.hasSize;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
@@ -45,15 +60,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 /**
- * 社交登录自验样例工程端到端集成测试
- * <p>
- * 依托 MockWebServer 模拟第三方 OAuth2 服务端与微信小程序服务端接口，
- * 100% 覆盖内置 {@code SocialAuthController} 以及按业务领域拆分的四大 Controller：
- * 1. {@link io.github.atengk.boot.sample.social.controller.SocialWebOAuthController}
- * 2. {@link io.github.atengk.boot.sample.social.controller.SocialMiniProgramAuthController}
- * 3. {@link io.github.atengk.boot.sample.social.controller.SocialAccountBindController}
- * 4. {@link io.github.atengk.boot.sample.social.controller.SocialMultiTenantConfigController}
- * </p>
+ * 社交登录四领域控制器双模离线 MockWebServer 端到端集成测试
  *
  * @author Ateng
  * @since 2026-11-03
@@ -69,7 +76,7 @@ class SampleSocialIntegrationTest {
     private ObjectMapper objectMapper;
 
     @Autowired
-    private HttpClientAdapter httpClientAdapter;
+    private SocialHttpClient socialHttpClient;
 
     @Autowired
     private SocialAuthTemplate socialAuthTemplate;
@@ -81,7 +88,7 @@ class SampleSocialIntegrationTest {
     private SampleSocialUserDetailsService userDetailsService;
 
     @Autowired
-    private SampleSocialScenarioService scenarioService;
+    private SampleSocialAppConfigProvider configProvider;
 
     private MockWebServer mockWebServer;
 
@@ -90,653 +97,575 @@ class SampleSocialIntegrationTest {
         mockWebServer = new MockWebServer();
         mockWebServer.start();
 
-        if (httpClientAdapter instanceof SpringRestClientHttpImpl springClient) {
-            springClient.setUrlRewriter(originalUrl -> {
-                try {
-                    URI uri = URI.create(originalUrl);
-                    String pathAndQuery = (uri.getRawPath() != null ? uri.getRawPath() : "")
-                            + (uri.getRawQuery() != null ? "?" + uri.getRawQuery() : "");
-                    return mockWebServer.url(pathAndQuery).toString();
-                } catch (Exception ex) {
-                    return originalUrl;
-                }
-            });
-        }
+        socialHttpClient.setUrlRewriter(originalUrl -> {
+            try {
+                URI uri = URI.create(originalUrl);
+                String pathAndQuery = (uri.getRawPath() != null ? uri.getRawPath() : "")
+                        + (uri.getRawQuery() != null ? "?" + uri.getRawQuery() : "");
+                return mockWebServer.url(pathAndQuery).toString();
+            } catch (Exception ex) {
+                return originalUrl;
+            }
+        });
     }
 
     @AfterEach
     void tearDown() throws IOException {
-        if (httpClientAdapter instanceof SpringRestClientHttpImpl springClient) {
-            springClient.setUrlRewriter(null);
-        }
+        socialHttpClient.setUrlRewriter(null);
         mockWebServer.shutdown();
         eventListener.reset();
         userDetailsService.reset();
+        configProvider.reset();
         TenantContextHolder.clear();
+        clearSaTokenLogin("USER");
+        clearSaTokenLogin("ADMIN");
+        clearSaTokenLogin("VIP");
     }
 
-    // ==================== 一、内置受管 SocialAuthController 端点验证 ====================
-
     @Test
-    @DisplayName("1. [内置端点] /auth/social/render/{appKey}: 生成第三方授权地址")
-    void test1_BuiltIn_RenderAuthorizeUrl() throws Exception {
-        MvcResult mvcResult = mockMvc.perform(get("/auth/social/render/github_app")
-                        .param("redirectUrl", "https://ateng.example.com/dashboard")
-                        .param("tenantId", "tenant_001"))
+    @DisplayName("1. [Exchange] 纯协议换码打通 GitHub / Gitee / 企微 / 钉钉 / 飞书 / 微信开放平台与 /providers")
+    void test1_Exchange_MainstreamSixPlatformsAndProviders() throws Exception {
+        mockMvc.perform(get("/sample/social/exchange/providers"))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.code").value(200))
+                .andExpect(jsonPath("$.data", hasItem("OIDC")))
+                .andExpect(jsonPath("$.data", hasItem("WECOM")))
+                .andExpect(jsonPath("$.data", hasItem("FEISHU")));
+
+        // 1.1 GitHub 纯换码 + StateContext 保留
+        MvcResult ghRender = mockMvc.perform(get("/sample/social/exchange/render/github_app")
+                        .param("redirectUrl", "https://ateng.example.com/home")
+                        .param("tenantId", "t_github"))
+                .andExpect(status().isOk())
                 .andReturn();
+        String ghState = extractQueryParam(extractDataText(ghRender), "state");
+        mockWebServer.enqueue(jsonOk("{\"access_token\":\"gh_tok\",\"token_type\":\"bearer\"}"));
+        mockWebServer.enqueue(jsonOk("{\"id\":1001,\"login\":\"ateng_normal\",\"name\":\"阿腾测试用户\"}"));
+        mockWebServer.enqueue(jsonOk("[{\"email\":\"ateng@example.com\",\"primary\":true,\"verified\":true}]"));
 
-        String content = mvcResult.getResponse().getContentAsString();
-        JsonNode root = objectMapper.readTree(content);
-        String authorizeUrl = root.get("data").asText();
+        mockMvc.perform(get("/sample/social/exchange/callback/github_app")
+                        .param("code", "gh_code_01")
+                        .param("state", ghState))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.socialUser.provider").value("GITHUB"))
+                .andExpect(jsonPath("$.data.socialUser.providerUserId").value("1001"))
+                .andExpect(jsonPath("$.data.socialUser.emailVerified").value(true))
+                .andExpect(jsonPath("$.data.stateContext.tenantId").value("t_github"));
 
-        assertThat(authorizeUrl)
-                .contains("github.com/login/oauth/authorize")
-                .contains("client_id=sample_github_client_id")
-                .contains("state=");
+        // 1.2 企业微信 WECOM（令牌缓存 + user_ticket 敏感详情）
+        MvcResult wecomRender = mockMvc.perform(get("/sample/social/exchange/render/wecom_app")
+                        .param("tenantId", "t_wecom"))
+                .andExpect(status().isOk())
+                .andReturn();
+        String wecomState = extractQueryParam(extractDataText(wecomRender), "state");
+        mockWebServer.enqueue(jsonOk("{\"errcode\":0,\"access_token\":\"wc_corp_tok\",\"expires_in\":7200}"));
+        mockWebServer.enqueue(jsonOk("{\"errcode\":0,\"userid\":\"wc_emp_01\",\"user_ticket\":\"wc_ticket_01\"}"));
+        mockWebServer.enqueue(jsonOk("{\"errcode\":0,\"name\":\"企微员工\",\"mobile\":\"13800138001\",\"email\":\"wc@corp.example.com\"}"));
+
+        mockMvc.perform(get("/sample/social/exchange/callback/wecom_app")
+                        .param("code", "wc_code_01")
+                        .param("state", wecomState))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.socialUser.provider").value("WECOM"))
+                .andExpect(jsonPath("$.data.socialUser.tenantScopeId").value("sample_wecom_corpid"))
+                .andExpect(jsonPath("$.data.socialUser.providerUserId").value("wc_emp_01"))
+                .andExpect(jsonPath("$.data.socialUser.scopedUserId").value("sample_wecom_corpid#wc_emp_01"))
+                .andExpect(jsonPath("$.data.socialUser.phone").value("13800138001"));
+
+        // 1.3 飞书 FEISHU（S256 PKCE + tenant_key）
+        MvcResult fsRender = mockMvc.perform(get("/sample/social/exchange/render/feishu_app")
+                        .param("tenantId", "t_feishu"))
+                .andExpect(status().isOk())
+                .andReturn();
+        String fsAuthUrl = extractDataText(fsRender);
+        assertThat(fsAuthUrl).contains("code_challenge_method=S256");
+        String fsState = extractQueryParam(fsAuthUrl, "state");
+        mockWebServer.enqueue(jsonOk("{\"code\":0,\"access_token\":\"fs_tok\",\"expires_in\":7200}"));
+        mockWebServer.enqueue(jsonOk("{\"code\":0,\"data\":{\"union_id\":\"fs_u_1\",\"open_id\":\"fs_o_1\",\"tenant_key\":\"fs_tk_01\",\"name\":\"飞书员工\"}}"));
+
+        mockMvc.perform(get("/sample/social/exchange/callback/feishu_app")
+                        .param("code", "fs_code_01")
+                        .param("state", fsState))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.socialUser.provider").value("FEISHU"))
+                .andExpect(jsonPath("$.data.socialUser.tenantScopeId").value("fs_tk_01"))
+                .andExpect(jsonPath("$.data.socialUser.providerUserId").value("fs_u_1"));
+
+        // 1.4 微信开放平台 WECHAT_OPEN & Gitee
+        MvcResult wxOpenRender = mockMvc.perform(get("/sample/social/exchange/render/wechat_open_app")).andReturn();
+        String wxOpenState = extractQueryParam(extractDataText(wxOpenRender), "state");
+        mockWebServer.enqueue(jsonOk("{\"access_token\":\"wx_tok\",\"openid\":\"wx_o_1\",\"unionid\":\"wx_u_1\"}"));
+        mockWebServer.enqueue(jsonOk("{\"openid\":\"wx_o_1\",\"unionid\":\"wx_u_1\",\"nickname\":\"开放平台用户\"}"));
+
+        mockMvc.perform(get("/sample/social/exchange/callback/wechat_open_app")
+                        .param("code", "wx_open_code")
+                        .param("state", wxOpenState))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.socialUser.provider").value("WECHAT_OPEN"))
+                .andExpect(jsonPath("$.data.socialUser.unionId").value("wx_u_1"));
+
+        MvcResult geRender = mockMvc.perform(get("/sample/social/exchange/render/gitee_app")).andReturn();
+        String geState = extractQueryParam(extractDataText(geRender), "state");
+        mockWebServer.enqueue(jsonOk("{\"access_token\":\"ge_tok\",\"refresh_token\":\"ge_ref\",\"expires_in\":86400}"));
+        mockWebServer.enqueue(jsonOk("{\"id\":8866,\"login\":\"ateng_gitee\",\"name\":\"阿腾Gitee\"}"));
+        mockWebServer.enqueue(jsonOk("[{\"email\":\"gitee@example.com\",\"state\":\"confirmed\",\"scope\":[\"primary\"]}]"));
+
+        mockMvc.perform(get("/sample/social/exchange/callback/gitee_app")
+                        .param("code", "ge_code")
+                        .param("state", geState))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.socialUser.provider").value("GITEE"))
+                .andExpect(jsonPath("$.data.socialUser.providerUserId").value("8866"));
     }
 
     @Test
-    @DisplayName("2. [内置端点] /auth/social/callback/{appKey}: Web 回调换码认证并签发登录会话")
-    void test2_BuiltIn_WebOAuth2LoginBoundUser() throws Exception {
-        String authorizeUrl = socialAuthTemplate.getAuthorizeUrl("github_app");
-        String state = extractQueryParam(authorizeUrl, "state");
+    @DisplayName("2. [Exchange] OIDC Discovery、真实 RSA 验签与未知 kid 轮换全流程")
+    void test2_Exchange_OidcWithRsaAndJwksRotation() throws Exception {
+        KeyPairGenerator gen = KeyPairGenerator.getInstance("RSA");
+        gen.initialize(2048);
+        KeyPair k1 = gen.generateKeyPair();
+        KeyPair k2 = gen.generateKeyPair();
 
-        mockWebServer.enqueue(new MockResponse()
-                .setResponseCode(200)
-                .setHeader("Content-Type", "application/json;charset=UTF-8")
-                .setBody("{\"access_token\":\"gh_token_1001\",\"token_type\":\"bearer\"}"));
-        mockWebServer.enqueue(new MockResponse()
-                .setResponseCode(200)
-                .setHeader("Content-Type", "application/json;charset=UTF-8")
-                .setBody("{\"id\":1001,\"login\":\"ateng_normal\",\"name\":\"阿腾测试用户\"}"));
+        String iss = "https://idp.ateng.example.com/realms/enterprise";
+        AtomicBoolean rotated = new AtomicBoolean(false);
+        Map<String, String> nonceHolder = new LinkedHashMap<>();
 
-        mockMvc.perform(get("/auth/social/callback/github_app")
-                        .param("code", "mock_oauth_code_1001")
-                        .param("state", state))
+        mockWebServer.setDispatcher(new Dispatcher() {
+            @Override
+            public MockResponse dispatch(RecordedRequest request) {
+                String path = request.getPath();
+                if ("/realms/enterprise/.well-known/openid-configuration".equals(path)) {
+                    return jsonOk("{\"issuer\":\"" + iss + "\","
+                            + "\"authorization_endpoint\":\"" + iss + "/protocol/openid-connect/auth\","
+                            + "\"token_endpoint\":\"" + iss + "/protocol/openid-connect/token\","
+                            + "\"userinfo_endpoint\":\"" + iss + "/protocol/openid-connect/userinfo\","
+                            + "\"jwks_uri\":\"" + iss + "/protocol/openid-connect/certs\","
+                            + "\"revocation_endpoint\":\"" + iss + "/protocol/openid-connect/revoke\"}");
+                }
+                if ("/realms/enterprise/protocol/openid-connect/token".equals(path)) {
+                    String activeKid = rotated.get() ? "oidc_rot_k2" : "oidc_k1";
+                    PrivateKey signKey = rotated.get() ? k2.getPrivate() : k1.getPrivate();
+                    long exp = Instant.now().getEpochSecond() + 600L;
+                    String idToken = signRs256Jwt(activeKid, Map.of(
+                            "iss", iss,
+                            "sub", "oidc_emp_9001",
+                            "aud", "sample_oidc_client_id",
+                            "exp", exp,
+                            "nonce", nonceHolder.get("nonce")
+                    ), signKey);
+                    return jsonOk("{\"access_token\":\"oidc_acc_01\",\"refresh_token\":\"oidc_ref_01\","
+                            + "\"expires_in\":3600,\"id_token\":\"" + idToken + "\"}");
+                }
+                if ("/realms/enterprise/protocol/openid-connect/certs".equals(path)) {
+                    RSAPublicKey pub = (RSAPublicKey) (rotated.get() ? k2.getPublic() : k1.getPublic());
+                    String kid = rotated.get() ? "oidc_rot_k2" : "oidc_k1";
+                    return jsonOk(toRsaJwksJson(kid, pub));
+                }
+                if ("/realms/enterprise/protocol/openid-connect/userinfo".equals(path)) {
+                    return jsonOk("{\"sub\":\"oidc_emp_9001\",\"preferred_username\":\"ateng_sso\","
+                            + "\"email\":\"sso@ateng.example.com\",\"email_verified\":true}");
+                }
+                return new MockResponse().setResponseCode(404);
+            }
+        });
+
+        MvcResult render1 = mockMvc.perform(get("/sample/social/exchange/render/oidc_keycloak_app")
+                        .param("tenantId", "ent_01"))
                 .andExpect(status().isOk())
-                .andExpect(jsonPath("$.code").value(200))
+                .andReturn();
+        String authUrl1 = extractDataText(render1);
+        nonceHolder.put("nonce", extractQueryParam(authUrl1, "nonce"));
+        String state1 = extractQueryParam(authUrl1, "state");
+
+        mockMvc.perform(get("/sample/social/exchange/callback/oidc_keycloak_app")
+                        .param("code", "oidc_code_1")
+                        .param("state", state1))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.socialUser.provider").value("OIDC"))
+                .andExpect(jsonPath("$.data.socialUser.tenantScopeId").value(iss))
+                .andExpect(jsonPath("$.data.socialUser.providerUserId").value("oidc_emp_9001"))
+                .andExpect(jsonPath("$.data.socialUser.emailVerified").value(true));
+
+        // 上游轮换至未知 kid=oidc_rot_k2，触发一次强制刷新后成功完成换码
+        rotated.set(true);
+        MvcResult render2 = mockMvc.perform(get("/sample/social/exchange/render/oidc_keycloak_app")).andReturn();
+        String authUrl2 = extractDataText(render2);
+        nonceHolder.put("nonce", extractQueryParam(authUrl2, "nonce"));
+        String state2 = extractQueryParam(authUrl2, "state");
+
+        mockMvc.perform(get("/sample/social/exchange/callback/oidc_keycloak_app")
+                        .param("code", "oidc_code_2")
+                        .param("state", state2))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.socialUser.providerUserId").value("oidc_emp_9001"));
+    }
+
+    @Test
+    @DisplayName("3. [OAuthLogin] 多 loginType 四级优先级隔离、白名单拦截 7008 与令牌续期/吊销")
+    void test3_OAuthLogin_MultiLoginTypeWhitelistAndLifecycle() throws Exception {
+        // 开放重定向白名单拦截 7008
+        mockMvc.perform(get("/sample/social/login/render/github_app")
+                        .param("redirectUrl", "https://evil.phishing.com/steal"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code").value(SocialResultCode.SOCIAL_REDIRECT_URI_INVALID.getCode()));
+
+        // 四级 loginType 优先级探测
+        mockMvc.perform(get("/sample/social/login/effective-login-type/github_app"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data").value("USER"));
+        mockMvc.perform(get("/sample/social/login/effective-login-type/dingtalk_app"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data").value("ADMIN"));
+        mockMvc.perform(get("/sample/social/login/effective-login-type/dingtalk_app").param("loginType", "VIP"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data").value("VIP"));
+
+        // 钉钉应用级 ADMIN 签发与参数覆盖 VIP 签发
+        String dtState1 = extractQueryParam(
+                extractDataText(mockMvc.perform(get("/sample/social/login/render/dingtalk_app")).andReturn()), "state");
+        mockWebServer.enqueue(jsonOk("{\"accessToken\":\"dt_t1\",\"refreshToken\":\"dt_r1\",\"expireIn\":7200}"));
+        mockWebServer.enqueue(jsonOk("{\"unionId\":\"dt_union_1001\",\"openId\":\"dt_open_1001\",\"nick\":\"阿腾钉钉\"}"));
+
+        mockMvc.perform(get("/sample/social/login/callback/dingtalk_app")
+                        .param("authCode", "dt_ac_1")
+                        .param("state", dtState1))
+                .andExpect(status().isOk())
                 .andExpect(jsonPath("$.data.state").value("LOGGED_IN"))
                 .andExpect(jsonPath("$.data.userId").value("user_bound_1001"))
-                .andExpect(jsonPath("$.data.socialUser.openId").value("1001"))
-                .andExpect(jsonPath("$.data.tokenInfo").isNotEmpty());
+                .andExpect(jsonPath("$.data.tokenInfo.loginType").value("ADMIN"));
+
+        String dtState2 = extractQueryParam(
+                extractDataText(mockMvc.perform(get("/sample/social/login/render/dingtalk_app")).andReturn()), "state");
+        mockWebServer.enqueue(jsonOk("{\"accessToken\":\"dt_t2\",\"refreshToken\":\"dt_r2\",\"expireIn\":7200}"));
+        mockWebServer.enqueue(jsonOk("{\"unionId\":\"dt_union_1001\",\"openId\":\"dt_open_1001\",\"nick\":\"阿腾钉钉\"}"));
+
+        mockMvc.perform(get("/sample/social/login/callback/dingtalk_app")
+                        .param("authCode", "dt_ac_2")
+                        .param("state", dtState2)
+                        .param("loginType", "VIP"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.tokenInfo.loginType").value("VIP"));
+
+        // Gitee refreshToken 与 GitHub 7011 不支持吊销拦截
+        mockWebServer.enqueue(jsonOk("{\"access_token\":\"ge_new_t\",\"refresh_token\":\"ge_new_r\",\"expires_in\":86400}"));
+        mockMvc.perform(post("/sample/social/login/refresh-token/gitee_app")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(
+                                SocialTokenRefreshRequest.builder().refreshToken("ge_old_r").build())))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.accessToken").value("ge_new_t"));
+
+        mockMvc.perform(post("/sample/social/login/revoke-token/github_app")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(
+                                SocialTokenRevokeRequest.builder().accessToken("gh_tok").build())))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code").value(SocialResultCode.SOCIAL_OPERATION_UNSUPPORTED.getCode()));
     }
 
     @Test
-    @DisplayName("3. [内置端点] /auth/social/bind/{appKey}: 两阶段绑定与阅后即焚防重放")
-    void test3_BuiltIn_TwoPhaseBindFlowAndReplayDefense() throws Exception {
+    @DisplayName("4. [AccountBind] 两阶段防重放 (7005)、直绑跨号冲突 (7007)、孤儿防卫 (7002) 与多 loginType 绑定列表")
+    void test4_AccountBind_FullLifecycleAndDefenses() throws Exception {
         String authorizeUrl = socialAuthTemplate.getAuthorizeUrl("github_app");
         String state = extractQueryParam(authorizeUrl, "state");
 
-        mockWebServer.enqueue(new MockResponse()
-                .setResponseCode(200)
-                .setHeader("Content-Type", "application/json;charset=UTF-8")
-                .setBody("{\"access_token\":\"gh_token_3003\",\"token_type\":\"bearer\"}"));
-        mockWebServer.enqueue(new MockResponse()
-                .setResponseCode(200)
-                .setHeader("Content-Type", "application/json;charset=UTF-8")
-                .setBody("{\"id\":3003,\"login\":\"new_registered_user\",\"name\":\"新注册用户\"}"));
+        mockWebServer.enqueue(jsonOk("{\"access_token\":\"gh_3003\",\"token_type\":\"bearer\"}"));
+        mockWebServer.enqueue(jsonOk("{\"id\":3003,\"login\":\"new_bind_user\",\"name\":\"新绑定用户\"}"));
+        mockWebServer.enqueue(jsonOk("[]"));
 
-        MvcResult callbackResult = mockMvc.perform(get("/auth/social/callback/github_app")
-                        .param("code", "mock_code_3003")
+        MvcResult loginResult = mockMvc.perform(get("/sample/social/login/callback/github_app")
+                        .param("code", "gh_c_3003")
                         .param("state", state))
                 .andExpect(status().isOk())
-                .andExpect(jsonPath("$.code").value(200))
                 .andExpect(jsonPath("$.data.state").value("REQUIRE_BIND"))
-                .andExpect(jsonPath("$.data.bindTicket").isNotEmpty())
                 .andReturn();
 
-        JsonNode callbackData = objectMapper.readTree(callbackResult.getResponse().getContentAsString()).get("data");
-        String bindTicket = callbackData.get("bindTicket").asText();
+        String bindTicket = objectMapper.readTree(loginResult.getResponse().getContentAsString())
+                .get("data").get("bindTicket").asText();
 
-        SocialBindRequest bindRequest = SocialBindRequest.builder()
+        SocialBindRequest bindReq = SocialBindRequest.builder()
                 .bindTicket(bindTicket)
                 .userId("user_brand_new_555")
+                .loginType("USER")
                 .deviceType("PC")
                 .build();
 
-        mockMvc.perform(post("/auth/social/bind/github_app")
+        mockMvc.perform(post("/sample/social/bind/two-phase/github_app")
                         .contentType(MediaType.APPLICATION_JSON)
-                        .content(objectMapper.writeValueAsString(bindRequest)))
+                        .content(objectMapper.writeValueAsString(bindReq)))
                 .andExpect(status().isOk())
-                .andExpect(jsonPath("$.code").value(200))
                 .andExpect(jsonPath("$.data.state").value("LOGGED_IN"))
                 .andExpect(jsonPath("$.data.userId").value("user_brand_new_555"));
 
-        // 对抗性防重放验证：重复核销已销毁的 bindTicket 必须被拦截阻断
-        mockMvc.perform(post("/auth/social/bind/github_app")
+        // 二次重放拦截 7005
+        mockMvc.perform(post("/sample/social/bind/two-phase/github_app")
                         .contentType(MediaType.APPLICATION_JSON)
-                        .content(objectMapper.writeValueAsString(bindRequest)))
+                        .content(objectMapper.writeValueAsString(bindReq)))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.code").value(SocialResultCode.SOCIAL_BIND_TICKET_INVALID.getCode()));
-    }
 
-    @Test
-    @DisplayName("4. [内置端点] /auth/social/direct-login/{appKey}: 微信小程序凭据直传换码")
-    void test4_BuiltIn_MiniProgramDirectLogin() throws Exception {
-        mockWebServer.enqueue(new MockResponse()
-                .setResponseCode(200)
-                .setHeader("Content-Type", "application/json;charset=UTF-8")
-                .setBody("{\"openid\":\"wx_open_mini_888\",\"session_key\":\"sess_888\"}"));
-
-        SocialDirectLoginRequest request = SocialDirectLoginRequest.builder()
-                .code("mock_js_code_888")
-                .deviceType("MINI_PROGRAM")
-                .build();
-
-        mockMvc.perform(post("/auth/social/direct-login/wechat_mp_app")
+        // 跨号抢占冲突 7007（wx_open_bound_1001 已被 user_bound_1001 绑定，user_attacker 直绑被拒）
+        mockWebServer.enqueue(jsonOk("{\"openid\":\"wx_open_bound_1001\",\"session_key\":\"sess_ok\"}"));
+        mockMvc.perform(post("/sample/social/bind/direct/wechat_mp_app")
                         .contentType(MediaType.APPLICATION_JSON)
-                        .content(objectMapper.writeValueAsString(request)))
+                        .content(objectMapper.writeValueAsString(
+                                SocialDirectBindRequest.builder().userId("user_attacker").code("wx_c_conflict").build())))
                 .andExpect(status().isOk())
-                .andExpect(jsonPath("$.code").value(200))
-                .andExpect(jsonPath("$.data.state").value("REQUIRE_BIND"))
-                .andExpect(jsonPath("$.data.bindTicket").isNotEmpty())
-                .andExpect(jsonPath("$.data.socialUser.openId").value("wx_open_mini_888"));
-    }
+                .andExpect(jsonPath("$.code").value(SocialResultCode.SOCIAL_ALREADY_BOUND.getCode()));
 
-    @Test
-    @DisplayName("5. [内置端点] /auth/social/unbind/{appKey}: 孤儿死号安全防卫与正常解绑")
-    void test5_BuiltIn_UnbindFlow() throws Exception {
-        // 5a. 孤儿账号解绑拦截
-        SocialUnbindRequest unbindRequest = SocialUnbindRequest.builder()
-                .userId("user_orphan_2002")
-                .build();
-
-        mockMvc.perform(post("/auth/social/unbind/github_app")
-                        .contentType(MediaType.APPLICATION_JSON)
-                        .content(objectMapper.writeValueAsString(unbindRequest)))
-                .andExpect(status().isOk())
-                .andExpect(jsonPath("$.code").value(SocialResultCode.SOCIAL_UNBIND_REJECTED.getCode()))
-                .andExpect(jsonPath("$.msg").value(containsString("防止账号孤儿化")));
-
-        assertThat(eventListener.getUnboundCount()).isEqualTo(0);
-
-        // 5b. 具备备用凭据的账号正常解绑
-        SocialUnbindRequest successUnbind = SocialUnbindRequest.builder()
-                .userId("user_bound_1001")
-                .build();
-
-        mockMvc.perform(post("/auth/social/unbind/github_app")
-                        .contentType(MediaType.APPLICATION_JSON)
-                        .content(objectMapper.writeValueAsString(successUnbind)))
-                .andExpect(status().isOk())
-                .andExpect(jsonPath("$.code").value(200));
-
-        assertThat(eventListener.getUnboundCount()).isEqualTo(1);
-    }
-
-    // ==================== 二、业务领域 1: SocialWebOAuthController 验证 ====================
-
-    @Test
-    @DisplayName("6. [WebOAuth] /sample/social/oauth/render/{appKey}: PC 扫码授权 URL 生成")
-    void test6_WebOAuth_RenderAuthorizeUrl() throws Exception {
-        mockMvc.perform(get("/sample/social/oauth/render/github_app")
-                        .param("redirectUrl", "https://ateng.example.com/welcome")
-                        .param("tenantId", "tenant_sample"))
-                .andExpect(status().isOk())
-                .andExpect(jsonPath("$.code").value(200))
-                .andExpect(jsonPath("$.data").value(containsString("github.com/login/oauth/authorize")))
-                .andExpect(jsonPath("$.data").value(containsString("state=")));
-    }
-
-    @Test
-    @DisplayName("7. [WebOAuth] /sample/social/oauth/render-whitelist: 开放重定向白名单校验双向验证")
-    void test7_WebOAuth_WhitelistDefense() throws Exception {
-        // 7a. 合法白名单域名 -> 成功生成
-        mockMvc.perform(get("/sample/social/oauth/render-whitelist")
-                        .param("redirectUrl", "https://ateng.example.com/dashboard"))
-                .andExpect(status().isOk())
-                .andExpect(jsonPath("$.code").value(200))
-                .andExpect(jsonPath("$.data").value(containsString("state=")));
-
-        // 7b. 非法外部钓鱼域名 -> 触发 7008 拦截
-        mockMvc.perform(get("/sample/social/oauth/render-whitelist")
-                        .param("redirectUrl", "https://malicious-evil.com/hack"))
-                .andExpect(status().isOk())
-                .andExpect(jsonPath("$.code").value(SocialResultCode.SOCIAL_REDIRECT_URI_INVALID.getCode()))
-                .andExpect(jsonPath("$.msg").value(containsString("不在允许的白名单列表中")));
-    }
-
-    @Test
-    @DisplayName("8. [WebOAuth] /sample/social/oauth/callback/{appKey}: Web 回调换码成功登入")
-    void test8_WebOAuth_CallbackLogin() throws Exception {
-        String authorizeUrl = socialAuthTemplate.getAuthorizeUrl("github_app");
-        String state = extractQueryParam(authorizeUrl, "state");
-
-        mockWebServer.enqueue(new MockResponse()
-                .setResponseCode(200)
-                .setHeader("Content-Type", "application/json;charset=UTF-8")
-                .setBody("{\"access_token\":\"gh_token_1001\",\"token_type\":\"bearer\"}"));
-        mockWebServer.enqueue(new MockResponse()
-                .setResponseCode(200)
-                .setHeader("Content-Type", "application/json;charset=UTF-8")
-                .setBody("{\"id\":1001,\"login\":\"ateng_normal\",\"name\":\"阿腾测试用户\"}"));
-
-        mockMvc.perform(get("/sample/social/oauth/callback/github_app")
-                        .param("code", "mock_oauth_code_web")
-                        .param("state", state))
-                .andExpect(status().isOk())
-                .andExpect(jsonPath("$.code").value(200))
-                .andExpect(jsonPath("$.data.state").value("LOGGED_IN"))
-                .andExpect(jsonPath("$.data.userId").value("user_bound_1001"));
-    }
-
-    @Test
-    @DisplayName("9. [WebOAuth] 令牌续期与授权吊销: /refresh-token 与 /revoke-token")
-    void test9_WebOAuth_RefreshTokenAndRevokeAuth() throws Exception {
-        // 9a. 令牌续期 (Baidu 平台模拟)
-        mockWebServer.enqueue(new MockResponse()
-                .setResponseCode(200)
-                .setHeader("Content-Type", "application/json;charset=UTF-8")
-                .setBody("{\"access_token\":\"baidu_new_access_token\",\"refresh_token\":\"baidu_new_refresh_token\",\"expires_in\":2592000}"));
-
-        SocialTokenRefreshRequest refreshRequest = SocialTokenRefreshRequest.builder()
-                .refreshToken("baidu_old_refresh_token")
-                .build();
-
-        mockMvc.perform(post("/sample/social/oauth/refresh-token/baidu_app")
-                        .contentType(MediaType.APPLICATION_JSON)
-                        .content(objectMapper.writeValueAsString(refreshRequest)))
-                .andExpect(status().isOk())
-                .andExpect(jsonPath("$.code").value(200))
-                .andExpect(jsonPath("$.data.accessToken").value("baidu_new_access_token"))
-                .andExpect(jsonPath("$.data.refreshToken").value("baidu_new_refresh_token"));
-
-        // 9b. 授权吊销 (Baidu 平台模拟)
-        mockWebServer.enqueue(new MockResponse()
-                .setResponseCode(200)
-                .setHeader("Content-Type", "application/json;charset=UTF-8")
-                .setBody("{\"result\":1}"));
-
-        SocialTokenRevokeRequest revokeRequest = SocialTokenRevokeRequest.builder()
-                .accessToken("baidu_new_access_token")
-                .build();
-
-        mockMvc.perform(post("/sample/social/oauth/revoke-token/baidu_app")
-                        .contentType(MediaType.APPLICATION_JSON)
-                        .content(objectMapper.writeValueAsString(revokeRequest)))
-                .andExpect(status().isOk())
-                .andExpect(jsonPath("$.code").value(200));
-    }
-
-    // ==================== 三、业务领域 2: SocialMiniProgramAuthController 验证 ====================
-
-    @Test
-    @DisplayName("10. [MiniApp] /sample/social/miniapp/direct-login/{appKey}: 小程序凭据直传登录")
-    void test10_MiniApp_DirectLogin() throws Exception {
-        mockWebServer.enqueue(new MockResponse()
-                .setResponseCode(200)
-                .setHeader("Content-Type", "application/json;charset=UTF-8")
-                .setBody("{\"openid\":\"wx_miniapp_open_777\",\"session_key\":\"sess_777\"}"));
-
-        SocialDirectLoginRequest request = SocialDirectLoginRequest.builder()
-                .code("mock_wx_js_code")
-                .deviceType("MINI_PROGRAM")
-                .build();
-
-        mockMvc.perform(post("/sample/social/miniapp/direct-login/wechat_mp_app")
-                        .contentType(MediaType.APPLICATION_JSON)
-                        .content(objectMapper.writeValueAsString(request)))
-                .andExpect(status().isOk())
-                .andExpect(jsonPath("$.code").value(200))
-                .andExpect(jsonPath("$.data.state").value("REQUIRE_BIND"))
-                .andExpect(jsonPath("$.data.bindTicket").isNotEmpty());
-    }
-
-    @Test
-    @DisplayName("11. [MiniApp] /sample/social/miniapp/auto-signup-login/{appKey}: 首次登录静默自动注册开户 (Auto-Signup)")
-    void test11_MiniApp_AutoSignUpLogin() throws Exception {
-        mockWebServer.enqueue(new MockResponse()
-                .setResponseCode(200)
-                .setHeader("Content-Type", "application/json;charset=UTF-8")
-                .setBody("{\"openid\":\"wx_auto_open_999\",\"session_key\":\"sess_auto_999\"}"));
-
-        SocialDirectLoginRequest request = SocialDirectLoginRequest.builder()
-                .code("mock_wx_auto_code")
-                .deviceType("MINI_PROGRAM")
-                .build();
-
-        // 调用开启了 auto-sign-up 的 wechat_auto_app
-        mockMvc.perform(post("/sample/social/miniapp/auto-signup-login/wechat_auto_app")
-                        .contentType(MediaType.APPLICATION_JSON)
-                        .content(objectMapper.writeValueAsString(request)))
-                .andExpect(status().isOk())
-                .andExpect(jsonPath("$.code").value(200))
-                .andExpect(jsonPath("$.data.state").value("LOGGED_IN"))
-                .andExpect(jsonPath("$.data.userId").value(containsString("auto_user_")))
-                .andExpect(jsonPath("$.data.socialUser.openId").value("wx_auto_open_999"))
-                .andExpect(jsonPath("$.data.tokenInfo").isNotEmpty());
-    }
-
-    // ==================== 四、业务领域 3: SocialAccountBindController 验证 ====================
-
-    @Test
-    @DisplayName("12. [AccountBind] /sample/social/bind/two-phase-bind/{appKey}: 两阶段绑定完成与登录")
-    void test12_AccountBind_TwoPhaseBind() throws Exception {
-        String authorizeUrl = socialAuthTemplate.getAuthorizeUrl("github_app");
-        String state = extractQueryParam(authorizeUrl, "state");
-
-        mockWebServer.enqueue(new MockResponse()
-                .setResponseCode(200)
-                .setHeader("Content-Type", "application/json;charset=UTF-8")
-                .setBody("{\"access_token\":\"gh_token_bind_888\",\"token_type\":\"bearer\"}"));
-        mockWebServer.enqueue(new MockResponse()
-                .setResponseCode(200)
-                .setHeader("Content-Type", "application/json;charset=UTF-8")
-                .setBody("{\"id\":88801,\"login\":\"bind_user_gh\",\"name\":\"绑定测试\"}"));
-
-        MvcResult callbackResult = mockMvc.perform(get("/sample/social/oauth/callback/github_app")
-                        .param("code", "mock_bind_code")
-                        .param("state", state))
-                .andExpect(status().isOk())
-                .andReturn();
-
-        JsonNode data = objectMapper.readTree(callbackResult.getResponse().getContentAsString()).get("data");
-        String bindTicket = data.get("bindTicket").asText();
-
-        SocialBindRequest bindRequest = SocialBindRequest.builder()
-                .bindTicket(bindTicket)
-                .userId("user_bind_target_01")
-                .deviceType("PC")
-                .build();
-
-        mockMvc.perform(post("/sample/social/bind/two-phase-bind/github_app")
-                        .contentType(MediaType.APPLICATION_JSON)
-                        .content(objectMapper.writeValueAsString(bindRequest)))
-                .andExpect(status().isOk())
-                .andExpect(jsonPath("$.code").value(200))
-                .andExpect(jsonPath("$.data.state").value("LOGGED_IN"))
-                .andExpect(jsonPath("$.data.userId").value("user_bind_target_01"));
-    }
-
-    @Test
-    @DisplayName("13. [AccountBind] /sample/social/bind/direct-bind/{appKey}: 个人中心已登录态直接绑定第三方账号")
-    void test13_AccountBind_DirectBind() throws Exception {
-        mockWebServer.enqueue(new MockResponse()
-                .setResponseCode(200)
-                .setHeader("Content-Type", "application/json;charset=UTF-8")
-                .setBody("{\"openid\":\"wx_direct_bind_open_123\",\"session_key\":\"sess_direct\"}"));
-
-        SocialDirectBindRequest directBindRequest = SocialDirectBindRequest.builder()
-                .userId("user_login_holder")
-                .code("wx_direct_js_code")
-                .build();
-
-        mockMvc.perform(post("/sample/social/bind/direct-bind/wechat_mp_app")
-                        .contentType(MediaType.APPLICATION_JSON)
-                        .content(objectMapper.writeValueAsString(directBindRequest)))
-                .andExpect(status().isOk())
-                .andExpect(jsonPath("$.code").value(200))
-                .andExpect(jsonPath("$.data.openId").value("wx_direct_bind_open_123"));
-    }
-
-    @Test
-    @DisplayName("14. [AccountBind] /sample/social/bind/conflict-check/{appKey}: 跨号抢占防卫拦截 (Conflict Check)")
-    void test14_AccountBind_ConflictCheck() throws Exception {
-        // 模拟第三方 openId 为 wx_open_bound_1001，该账号已在 SampleSocialUserDetailsService 中被 user_bound_1001 绑定
-        mockWebServer.enqueue(new MockResponse()
-                .setResponseCode(200)
-                .setHeader("Content-Type", "application/json;charset=UTF-8")
-                .setBody("{\"openid\":\"wx_open_bound_1001\",\"session_key\":\"sess_conflict\"}"));
-
-        // 用户 user_attacker 尝试绑定已被绑定的微信/社交账号
-        SocialDirectBindRequest conflictRequest = SocialDirectBindRequest.builder()
-                .userId("user_attacker")
-                .code("mock_conflict_code")
-                .build();
-
-        mockMvc.perform(post("/sample/social/bind/conflict-check/wechat_mp_app")
-                        .contentType(MediaType.APPLICATION_JSON)
-                        .content(objectMapper.writeValueAsString(conflictRequest)))
-                .andExpect(status().isOk())
-                .andExpect(jsonPath("$.code").value(SocialResultCode.SOCIAL_ALREADY_BOUND.getCode()))
-                .andExpect(jsonPath("$.msg").value(containsString("该第三方社交账号已被其他本地用户绑定")));
-    }
-
-    @Test
-    @DisplayName("15. [AccountBind] 孤儿防卫解绑与已绑定列表查询: /unbind 与 /bindings")
-    void test15_AccountBind_UnbindAndListBindings() throws Exception {
-        // 15a. 孤儿账号解绑拦截
-        SocialUnbindRequest unbindOrphan = SocialUnbindRequest.builder()
-                .userId("user_orphan_2002")
-                .build();
-
+        // 孤儿账号解绑拦截 7002
         mockMvc.perform(post("/sample/social/bind/unbind/github_app")
                         .contentType(MediaType.APPLICATION_JSON)
-                        .content(objectMapper.writeValueAsString(unbindOrphan)))
+                        .content(objectMapper.writeValueAsString(
+                                SocialUnbindRequest.builder().userId("user_orphan_2002").build())))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.code").value(SocialResultCode.SOCIAL_UNBIND_REJECTED.getCode()));
 
-        // 15b. 查询 user_bound_1001 已绑定社交账号列表
-        mockMvc.perform(get("/sample/social/bind/bindings")
-                        .param("userId", "user_bound_1001"))
+        // 已绑定账号列表查询
+        mockMvc.perform(get("/sample/social/bind/bindings").param("userId", "user_bound_1001"))
                 .andExpect(status().isOk())
-                .andExpect(jsonPath("$.code").value(200))
-                .andExpect(jsonPath("$.data", hasSize(2)));
+                .andExpect(jsonPath("$.data", hasSize(3)));
     }
 
-    // ==================== 五、业务领域 4: SocialMultiTenantConfigController 验证 ====================
-
     @Test
-    @DisplayName("16. [MultiTenant] /sample/social/tenant/app-config: SaaS 多租户动态应用配置提取与切源")
-    void test16_MultiTenant_DynamicAppConfig() throws Exception {
-        // 16a. 提取通过 SocialAppConfigProvider 动态生成的 tenant_saas_app
-        mockMvc.perform(get("/sample/social/tenant/app-config")
-                        .param("appKey", "tenant_saas_app"))
+    @DisplayName("5. [CustomProvider] 小程序直传与 7009 防卫、动态切源脱敏与代理热更新、企业 SSO 及领域事件")
+    void test5_CustomProvider_MiniAppTenantHotReloadAndSso() throws Exception {
+        // 小程序直传纯换码与自动开户
+        mockWebServer.enqueue(jsonOk("{\"openid\":\"wx_mp_ex_01\",\"session_key\":\"s1\"}"));
+        mockMvc.perform(post("/sample/social/custom/miniapp/direct-exchange/wechat_mp_app")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(
+                                SocialDirectLoginRequest.builder().code("wx_code_ex").build())))
                 .andExpect(status().isOk())
-                .andExpect(jsonPath("$.code").value(200))
-                .andExpect(jsonPath("$.data.appKey").value("tenant_saas_app"))
-                .andExpect(jsonPath("$.data.clientId").value("dynamic_saas_client_id"));
+                .andExpect(jsonPath("$.data.socialUser.providerUserId").value("wx_mp_ex_01"));
 
-        // 16b. 结合当前请求租户 tenant_saas_01 动态切源
-        mockMvc.perform(get("/sample/social/tenant/app-config")
+        mockWebServer.enqueue(jsonOk("{\"openid\":\"wx_mp_auto_01\",\"session_key\":\"s2\"}"));
+        mockMvc.perform(post("/sample/social/custom/miniapp/direct-login/wechat_auto_app")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(
+                                SocialDirectLoginRequest.builder().code("wx_code_auto").deviceType("MINI_PROGRAM").build())))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.state").value("LOGGED_IN"));
+
+        // 快照虚拟账号 7009 拦截
+        mockWebServer.enqueue(jsonOk("{\"openid\":\"wx_snap_01\",\"session_key\":\"s3\",\"is_snapshotuser\":1}"));
+        mockMvc.perform(post("/sample/social/custom/miniapp/direct-login/wechat_snapshot_guard_app")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(
+                                SocialDirectLoginRequest.builder().code("wx_snap_code").build())))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code").value(SocialResultCode.SOCIAL_SNAPSHOT_USER_REJECTED.getCode()));
+
+        // 多租户动态切源视图（严禁泄露 clientSecret）与代理超时指纹热更新
+        MvcResult viewResult = mockMvc.perform(get("/sample/social/custom/tenant/app-config")
                         .param("appKey", "saas_github")
                         .param("tenantId", "tenant_saas_01"))
                 .andExpect(status().isOk())
-                .andExpect(jsonPath("$.code").value(200))
-                .andExpect(jsonPath("$.data.appKey").value("saas_github"))
-                .andExpect(jsonPath("$.data.clientId").value("tenant_01_client_id"));
-    }
-
-    @Test
-    @DisplayName("17. [MultiTenant] /sample/social/tenant/verify-tenant-callback: 回调中多租户上下文自动恢复验证")
-    void test17_MultiTenant_VerifyTenantCallback() throws Exception {
-        StateContext context = StateContext.builder()
-                .tenantId("tenant_restored_888")
-                .redirectUrl("https://ateng.example.com/welcome")
-                .build();
-        String authorizeUrl = socialAuthTemplate.getAuthorizeUrl("github_app", context);
-        String state = extractQueryParam(authorizeUrl, "state");
-
-        mockWebServer.enqueue(new MockResponse()
-                .setResponseCode(200)
-                .setHeader("Content-Type", "application/json;charset=UTF-8")
-                .setBody("{\"access_token\":\"gh_token_tenant\",\"token_type\":\"bearer\"}"));
-        mockWebServer.enqueue(new MockResponse()
-                .setResponseCode(200)
-                .setHeader("Content-Type", "application/json;charset=UTF-8")
-                .setBody("{\"id\":1001,\"login\":\"ateng_normal\",\"name\":\"阿腾测试用户\"}"));
-
-        mockMvc.perform(get("/sample/social/tenant/verify-tenant-callback")
-                        .param("appKey", "github_app")
-                        .param("code", "mock_tenant_code")
-                        .param("state", state))
-                .andExpect(status().isOk())
-                .andExpect(jsonPath("$.code").value(200))
-                .andExpect(jsonPath("$.data").value("tenant_restored_888"));
-    }
-
-    @Test
-    @DisplayName("18. [MultiTenant] /sample/social/tenant/audit-events: 领域事件四件套审计流水查询")
-    void test18_MultiTenant_AuditEventsQuery() throws Exception {
-        // 先触发一次正常解绑产生审计事件
-        SocialUnbindRequest successUnbind = SocialUnbindRequest.builder()
-                .userId("user_bound_1001")
-                .build();
-
-        mockMvc.perform(post("/sample/social/bind/unbind/github_app")
-                        .contentType(MediaType.APPLICATION_JSON)
-                        .content(objectMapper.writeValueAsString(successUnbind)))
-                .andExpect(status().isOk());
-
-        // 查询审计事件记录
-        mockMvc.perform(get("/sample/social/tenant/audit-events"))
-                .andExpect(status().isOk())
-                .andExpect(jsonPath("$.code").value(200))
-                .andExpect(jsonPath("$.data", hasSize(1)))
-                .andExpect(jsonPath("$.data[0].eventType").value("UNBOUND"))
-                .andExpect(jsonPath("$.data[0].userId").value("user_bound_1001"))
-                .andExpect(jsonPath("$.data[0].appKey").value("github_app"));
-    }
-
-    @Test
-    @DisplayName("19. [WebOAuth] OAuth 2.1 PKCE 授权挑战、POST form_post 回调与 OIDC idToken 完整透传")
-    void test19_WebOAuth_PkceAuthorizeAndPostCallbackWithOidcIdToken() throws Exception {
-        MvcResult renderResult = mockMvc.perform(get("/sample/social/oauth/render-pkce/huawei_pkce_app")
-                        .param("redirectUrl", "https://ateng.example.com/pkce-done")
-                        .param("tenantId", "tenant_pkce_01"))
-                .andExpect(status().isOk())
-                .andExpect(jsonPath("$.code").value(200))
+                .andExpect(jsonPath("$.data.clientId").value("tenant_01_client_id"))
+                .andExpect(jsonPath("$.data.clientSecret").doesNotExist())
                 .andReturn();
+        assertThat(viewResult.getResponse().getContentAsString()).doesNotContain("tenant_01_client_secret");
 
-        String authorizeUrl = objectMapper.readTree(renderResult.getResponse().getContentAsString())
-                .get("data").asText();
-        assertThat(authorizeUrl)
-                .contains("code_challenge=")
-                .contains("code_challenge_method=S256")
-                .contains("state=");
+        mockMvc.perform(post("/sample/social/custom/tenant/update-network")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"appKey\":\"saas_github\",\"tenantId\":\"tenant_saas_01\","
+                                + "\"connectTimeoutSeconds\":12,\"readTimeoutSeconds\":20,"
+                                + "\"proxyHost\":\"127.0.0.1\",\"proxyPort\":18080}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.proxyHost").value("127.0.0.1"))
+                .andExpect(jsonPath("$.data.proxyPort").value(18080))
+                .andExpect(jsonPath("$.data.clientSecret").doesNotExist());
 
-        String state = extractQueryParam(authorizeUrl, "state");
+        // 自定义企业 SSO 与审计事件 sessionIssued 标记
+        String ssoAuthUrl = extractDataText(mockMvc.perform(get("/sample/social/custom/sso/render")
+                        .param("redirectUrl", "https://ateng.example.com/sso")
+                        .param("tenantId", "tenant_sso"))
+                .andExpect(status().isOk())
+                .andReturn());
+        String ssoState = extractQueryParam(ssoAuthUrl, "state");
 
-        // 构造模拟 OIDC JWT id_token (header.payload.signature)
-        String jwtHeader = Base64.getUrlEncoder().withoutPadding()
-                .encodeToString("{\"alg\":\"RS256\",\"typ\":\"JWT\"}".getBytes(StandardCharsets.UTF_8));
-        String jwtPayload = Base64.getUrlEncoder().withoutPadding()
-                .encodeToString("{\"sub\":\"hw_oidc_sub_9001\",\"name\":\"HuaweiPkceUser\",\"nickname\":\"华为PKCE用户\",\"picture\":\"https://avatar.example.com/hw.png\"}".getBytes(StandardCharsets.UTF_8));
-        String mockIdToken = jwtHeader + "." + jwtPayload + ".mock_sig";
+        mockWebServer.enqueue(jsonOk("{\"access_token\":\"sso_t\",\"expires_in\":3600,\"sub\":\"esso_u1\"}"));
+        mockWebServer.enqueue(jsonOk("{\"sub\":\"esso_u1\",\"username\":\"zhangsan_corp\",\"nickname\":\"张三\"}"));
+        mockMvc.perform(get("/sample/social/custom/sso/callback")
+                        .param("code", "sso_code")
+                        .param("state", ssoState))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.state").value("LOGGED_IN"));
 
-        mockWebServer.enqueue(new MockResponse()
-                .setResponseCode(200)
-                .setHeader("Content-Type", "application/json;charset=UTF-8")
-                .setBody("{\"access_token\":\"hw_access_pkce_01\",\"refresh_token\":\"hw_refresh_pkce_01\",\"expires_in\":3600,\"id_token\":\"" + mockIdToken + "\"}"));
+        mockMvc.perform(get("/sample/social/custom/audit-events"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data[?(@.eventType=='AUTHENTICATED')].details",
+                        hasItem(containsString("sessionIssued=true"))));
+    }
 
-        // 使用 POST form_post 方式回调换码
-        mockMvc.perform(post("/sample/social/oauth/callback/huawei_pkce_app")
-                        .contentType(MediaType.APPLICATION_FORM_URLENCODED)
-                        .param("code", "hw_pkce_auth_code_01")
+    @Test
+    @DisplayName("6. [BuiltIn] 内置 SocialAuthController /exchange/{appKey} 与 /callback/{appKey} 验证")
+    void test6_BuiltIn_ControllerExchangeAndCallback() throws Exception {
+        String state = extractQueryParam(extractDataText(
+                mockMvc.perform(get("/auth/social/render/github_app").param("tenantId", "t_builtin")).andReturn()), "state");
+        mockWebServer.enqueue(jsonOk("{\"access_token\":\"bi_t1\",\"token_type\":\"bearer\"}"));
+        mockWebServer.enqueue(jsonOk("{\"id\":1001,\"login\":\"ateng_normal\",\"name\":\"阿腾测试用户\"}"));
+        mockWebServer.enqueue(jsonOk("[]"));
+
+        mockMvc.perform(get("/auth/social/exchange/github_app")
+                        .param("code", "bi_code")
                         .param("state", state))
                 .andExpect(status().isOk())
-                .andExpect(jsonPath("$.code").value(200))
-                .andExpect(jsonPath("$.data.state").value("REQUIRE_BIND"))
-                .andExpect(jsonPath("$.data.socialUser.openId").value("hw_oidc_sub_9001"))
-                .andExpect(jsonPath("$.data.socialUser.nickname").value("华为PKCE用户"))
-                .andExpect(jsonPath("$.data.socialUser.rawToken.idToken").value(mockIdToken));
-
-        // 校验发往第三方 Token 端点的请求中携带了 PKCE code_verifier
-        String tokenRequestPath = mockWebServer.takeRequest().getPath();
-        assertThat(tokenRequestPath).contains("code_verifier=");
+                .andExpect(jsonPath("$.data.socialUser.providerUserId").value("1001"))
+                .andExpect(jsonPath("$.data.stateContext.tenantId").value("t_builtin"));
     }
 
     @Test
-    @DisplayName("20. [MiniApp] /sample/social/miniapp/qq-direct-login: QQ 小程序 code2Session 直传登录")
-    void test20_MiniApp_QqMiniProgramDirectLogin() throws Exception {
-        mockWebServer.enqueue(new MockResponse()
-                .setResponseCode(200)
-                .setHeader("Content-Type", "application/json;charset=UTF-8")
-                .setBody("{\"errcode\":0,\"errmsg\":\"ok\",\"session_key\":\"qq_sess_888\",\"openid\":\"qq_mini_openid_888\",\"unionid\":\"qq_union_888\"}"));
-
-        SocialDirectLoginRequest request = SocialDirectLoginRequest.builder()
-                .code("qq_js_code_888")
-                .deviceType("MINI_PROGRAM")
-                .build();
-
-        mockMvc.perform(post("/sample/social/miniapp/qq-direct-login")
-                        .contentType(MediaType.APPLICATION_JSON)
-                        .content(objectMapper.writeValueAsString(request)))
+    @DisplayName("7. [CallbackRedirectUri] 多域名按次覆写 callbackRedirectUri、换码一致回放、内置控制器与自定义 SSO 闭环")
+    void test7_CallbackRedirectUriOverrideEndToEnd() throws Exception {
+        // 7.1 多域名 SPA：站内相对深链 redirectUrl + 绝对 callbackRedirectUri 共存并在换码阶段一致回放
+        String spaCallbackUri = "https://tenant-a.example.com/oauth/callback";
+        MvcResult spaRender = mockMvc.perform(get("/sample/social/exchange/render/github_app")
+                        .param("redirectUrl", "/workspace/home")
+                        .param("tenantId", "t_spa")
+                        .param("callbackRedirectUri", spaCallbackUri))
                 .andExpect(status().isOk())
-                .andExpect(jsonPath("$.code").value(200))
-                .andExpect(jsonPath("$.data.state").value("REQUIRE_BIND"))
-                .andExpect(jsonPath("$.data.socialUser.source").value("QQ_MINI_PROGRAM"))
-                .andExpect(jsonPath("$.data.socialUser.openId").value("qq_mini_openid_888"))
-                .andExpect(jsonPath("$.data.socialUser.unionId").value("qq_union_888"));
-    }
-
-    @Test
-    @DisplayName("21. [MiniApp] /sample/social/miniapp/snapshot-guard-login: 微信快照页虚拟账号 7009 刚性阻断")
-    void test21_MiniApp_WeChatSnapshotUserRejection() throws Exception {
-        mockWebServer.enqueue(new MockResponse()
-                .setResponseCode(200)
-                .setHeader("Content-Type", "application/json;charset=UTF-8")
-                .setBody("{\"access_token\":\"wx_snap_tok\",\"refresh_token\":\"wx_snap_ref\",\"expires_in\":7200,\"openid\":\"wx_fake_snapshot_001\",\"scope\":\"snsapi_base\",\"is_snapshotuser\":1}"));
-
-        SocialDirectLoginRequest request = SocialDirectLoginRequest.builder()
-                .code("wx_snapshot_code_001")
-                .deviceType("MP_H5")
-                .build();
-
-        mockMvc.perform(post("/sample/social/miniapp/snapshot-guard-login")
-                        .contentType(MediaType.APPLICATION_JSON)
-                        .content(objectMapper.writeValueAsString(request)))
-                .andExpect(status().isOk())
-                .andExpect(jsonPath("$.code").value(SocialResultCode.SOCIAL_SNAPSHOT_USER_REJECTED.getCode()))
-                .andExpect(jsonPath("$.msg").value(containsString("快照虚拟账号")));
-    }
-
-    @Test
-    @DisplayName("22. [MultiTenant] 自定义企业 SSO 平台 (AuthSource 扩展源 ENTERPRISE_SSO) 动态接入与登录闭环")
-    void test22_MultiTenant_CustomEnterpriseSsoAuthSourceFlow() throws Exception {
-        MvcResult renderResult = mockMvc.perform(get("/sample/social/tenant/custom-source-render")
-                        .param("redirectUrl", "https://ateng.example.com/sso-home")
-                        .param("tenantId", "tenant_enterprise_01"))
-                .andExpect(status().isOk())
-                .andExpect(jsonPath("$.code").value(200))
                 .andReturn();
+        String spaAuthUrl = extractDataText(spaRender);
+        assertThat(spaAuthUrl)
+                .contains("redirect_uri=" + spaCallbackUri)
+                .doesNotContain("localhost:8080");
+        String spaState = extractQueryParam(spaAuthUrl, "state");
 
-        String authorizeUrl = objectMapper.readTree(renderResult.getResponse().getContentAsString())
-                .get("data").asText();
-        assertThat(authorizeUrl)
-                .startsWith("https://sso.ateng.example.com/oauth2/authorize")
-                .contains("client_id=enterprise_sso_client_id")
-                .contains("state=");
+        mockWebServer.enqueue(jsonOk("{\"access_token\":\"spa_tok\",\"token_type\":\"bearer\"}"));
+        mockWebServer.enqueue(jsonOk("{\"id\":1001,\"login\":\"ateng_normal\",\"name\":\"阿腾测试用户\"}"));
+        mockWebServer.enqueue(jsonOk("[]"));
 
-        String state = extractQueryParam(authorizeUrl, "state");
-
-        mockWebServer.enqueue(new MockResponse()
-                .setResponseCode(200)
-                .setHeader("Content-Type", "application/json;charset=UTF-8")
-                .setBody("{\"access_token\":\"esso_tok_001\",\"refresh_token\":\"esso_ref_001\",\"expires_in\":3600,\"id_token\":\"esso_jwt_id_token_001\",\"sub\":\"esso_emp_001\"}"));
-        mockWebServer.enqueue(new MockResponse()
-                .setResponseCode(200)
-                .setHeader("Content-Type", "application/json;charset=UTF-8")
-                .setBody("{\"sub\":\"esso_emp_001\",\"username\":\"zhangsan_corp\",\"nickname\":\"张三(企业内网)\",\"email\":\"zhangsan@ateng.example.com\"}"));
-
-        mockMvc.perform(get("/sample/social/tenant/custom-source-callback")
-                        .param("code", "esso_code_001")
-                        .param("state", state))
+        mockMvc.perform(get("/sample/social/exchange/callback/github_app")
+                        .param("code", "spa_code_01")
+                        .param("state", spaState))
                 .andExpect(status().isOk())
-                .andExpect(jsonPath("$.code").value(200))
+                .andExpect(jsonPath("$.data.stateContext.redirectUrl").value("/workspace/home"))
+                .andExpect(jsonPath("$.data.stateContext.callbackRedirectUri").value(spaCallbackUri))
+                .andExpect(jsonPath("$.data.stateContext.tenantId").value("t_spa"));
+
+        RecordedRequest ghTokenReq = mockWebServer.takeRequest();
+        assertThat(ghTokenReq.getBody().readUtf8())
+                .contains("redirect_uri=https%3A%2F%2Ftenant-a.example.com%2Foauth%2Fcallback");
+        mockWebServer.takeRequest();
+        mockWebServer.takeRequest();
+
+        // 7.2 内置控制器与 OAuthLogin 端点白名单校验与 7008 拦截
+        String builtInCallbackUri = "https://tenant-b.example.com/auth/cb";
+        String builtInAuthUrl = extractDataText(mockMvc.perform(get("/auth/social/render/github_app")
+                        .param("callbackRedirectUri", builtInCallbackUri))
+                .andExpect(status().isOk())
+                .andReturn());
+        assertThat(builtInAuthUrl).contains("redirect_uri=" + builtInCallbackUri);
+
+        mockMvc.perform(get("/auth/social/render/github_app")
+                        .param("callbackRedirectUri", "/relative/callback"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code").value(SocialResultCode.SOCIAL_REDIRECT_URI_INVALID.getCode()));
+
+        mockMvc.perform(get("/auth/social/render/github_app")
+                        .param("callbackRedirectUri", "https://evil.phishing.com/cb"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code").value(SocialResultCode.SOCIAL_REDIRECT_URI_INVALID.getCode()));
+
+        String loginRenderUrl = extractDataText(mockMvc.perform(get("/sample/social/login/render/github_app")
+                        .param("callbackRedirectUri", "https://tenant-c.example.com/login/cb"))
+                .andExpect(status().isOk())
+                .andReturn());
+        assertThat(loginRenderUrl).contains("redirect_uri=https://tenant-c.example.com/login/cb");
+
+        // 7.3 自定义企业 SSO SPI 继承 AbstractOAuth2Provider 实现 callbackRedirectUri 覆写与换码回放
+        String ssoCallbackUri = "https://sso-portal.example.com/sso/cb";
+        String ssoAuthUrl = extractDataText(mockMvc.perform(get("/sample/social/custom/sso/render")
+                        .param("redirectUrl", "/portal/home")
+                        .param("tenantId", "tenant_sso")
+                        .param("callbackRedirectUri", ssoCallbackUri))
+                .andExpect(status().isOk())
+                .andReturn());
+        assertThat(ssoAuthUrl).contains("redirect_uri=" + ssoCallbackUri);
+        String ssoState = extractQueryParam(ssoAuthUrl, "state");
+
+        mockWebServer.enqueue(jsonOk("{\"access_token\":\"sso_ov_t\",\"expires_in\":3600,\"sub\":\"esso_ov_u1\"}"));
+        mockWebServer.enqueue(jsonOk("{\"sub\":\"esso_ov_u1\",\"username\":\"lisi_corp\",\"nickname\":\"李四\"}"));
+        mockMvc.perform(get("/sample/social/custom/sso/callback")
+                        .param("code", "sso_ov_code")
+                        .param("state", ssoState))
+                .andExpect(status().isOk())
                 .andExpect(jsonPath("$.data.state").value("LOGGED_IN"))
-                .andExpect(jsonPath("$.data.userId").value(containsString("auto_user_")))
-                .andExpect(jsonPath("$.data.socialUser.source").value("ENTERPRISE_SSO"))
-                .andExpect(jsonPath("$.data.socialUser.openId").value("esso_emp_001"))
-                .andExpect(jsonPath("$.data.socialUser.rawToken.idToken").value("esso_jwt_id_token_001"))
-                .andExpect(jsonPath("$.data.stateContext.tenantId").value("tenant_enterprise_01"));
+                .andExpect(jsonPath("$.data.stateContext.redirectUrl").value("/portal/home"))
+                .andExpect(jsonPath("$.data.stateContext.callbackRedirectUri").value(ssoCallbackUri));
+
+        RecordedRequest ssoTokenReq = mockWebServer.takeRequest();
+        assertThat(ssoTokenReq.getBody().readUtf8())
+                .contains("redirect_uri=https%3A%2F%2Fsso-portal.example.com%2Fsso%2Fcb");
+        mockWebServer.takeRequest();
     }
 
-    private String extractQueryParam(String url, String paramName) {
-        int queryIdx = url.indexOf('?');
-        if (queryIdx < 0) {
+    private String extractDataText(MvcResult result) throws Exception {
+        JsonNode root = objectMapper.readTree(result.getResponse().getContentAsString());
+        return root.get("data").asText();
+    }
+
+    private static MockResponse jsonOk(String json) {
+        return new MockResponse()
+                .setResponseCode(200)
+                .setHeader("Content-Type", "application/json;charset=UTF-8")
+                .setBody(json);
+    }
+
+    private static String extractQueryParam(String url, String paramName) {
+        if (url == null || url.isBlank()) {
             return null;
         }
-        String query = url.substring(queryIdx + 1);
-        String[] pairs = query.split("[&?]");
-        for (String pair : pairs) {
-            String[] kv = pair.split("=");
-            if (kv.length >= 2 && kv[0].equals(paramName)) {
-                return kv[1];
+        String query = URI.create(url).getRawQuery();
+        if (query == null || query.isBlank()) {
+            return null;
+        }
+        for (String pair : query.split("&")) {
+            int eqIdx = pair.indexOf('=');
+            if (eqIdx > 0 && pair.substring(0, eqIdx).equals(paramName)) {
+                return pair.substring(eqIdx + 1);
             }
         }
         return null;
+    }
+
+    private static String signRs256Jwt(String kid, Map<String, Object> claims, PrivateKey privateKey) {
+        try {
+            Map<String, Object> header = Map.of("typ", "JWT", "alg", "RS256", "kid", kid);
+            String hEnc = CryptoUtil.encodeBase64Url(JsonUtil.toJsonString(header).getBytes(StandardCharsets.UTF_8));
+            String pEnc = CryptoUtil.encodeBase64Url(JsonUtil.toJsonString(claims).getBytes(StandardCharsets.UTF_8));
+            byte[] signingInput = (hEnc + "." + pEnc).getBytes(StandardCharsets.US_ASCII);
+            Signature sig = Signature.getInstance("SHA256withRSA");
+            sig.initSign(privateKey);
+            sig.update(signingInput);
+            return hEnc + "." + pEnc + "." + CryptoUtil.encodeBase64Url(sig.sign());
+        } catch (Exception ex) {
+            throw new IllegalStateException(ex);
+        }
+    }
+
+    private static String toRsaJwksJson(String kid, RSAPublicKey publicKey) {
+        byte[] nRaw = publicKey.getModulus().toByteArray();
+        byte[] n = (nRaw.length > 1 && nRaw[0] == 0) ? Arrays.copyOfRange(nRaw, 1, nRaw.length) : nRaw;
+        byte[] eRaw = publicKey.getPublicExponent().toByteArray();
+        byte[] e = (eRaw.length > 1 && eRaw[0] == 0) ? Arrays.copyOfRange(eRaw, 1, eRaw.length) : eRaw;
+        Map<String, Object> jwk = Map.of(
+                "kty", "RSA",
+                "kid", kid,
+                "alg", "RS256",
+                "use", "sig",
+                "n", CryptoUtil.encodeBase64Url(n),
+                "e", CryptoUtil.encodeBase64Url(e)
+        );
+        return JsonUtil.toJsonString(Map.of("keys", List.of(jwk)));
+    }
+
+    private static void clearSaTokenLogin(String loginType) {
+        try {
+            SaManager.getSaTokenDao().delete("satoken:" + loginType + ":session:user_bound_1001");
+            SaManager.getSaTokenDao().delete("satoken:" + loginType + ":session:user_brand_new_555");
+        } catch (Throwable ignored) {
+        }
     }
 }

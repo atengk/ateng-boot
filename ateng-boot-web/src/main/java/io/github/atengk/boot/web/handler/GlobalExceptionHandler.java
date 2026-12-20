@@ -1,9 +1,9 @@
 package io.github.atengk.boot.web.handler;
 
 import io.github.atengk.boot.core.code.CommonResultCode;
+import io.github.atengk.boot.core.code.IResultCode;
 import io.github.atengk.boot.core.exception.BusinessException;
 import io.github.atengk.boot.core.model.Result;
-import io.github.atengk.boot.core.util.JsonUtil;
 import io.github.atengk.boot.web.trace.TraceFilter;
 import io.github.atengk.boot.web.util.ServletUtil;
 import jakarta.servlet.http.HttpServletResponse;
@@ -11,9 +11,11 @@ import jakarta.validation.ConstraintViolation;
 import jakarta.validation.ConstraintViolationException;
 import lombok.extern.slf4j.Slf4j;
 import org.slf4j.MDC;
-import org.springframework.context.support.DefaultMessageSourceResolvable;
+import org.springframework.context.MessageSourceResolvable;
+import org.springframework.context.i18n.LocaleContextHolder;
 import org.springframework.core.annotation.AnnotationAwareOrderComparator;
 import org.springframework.http.converter.HttpMessageNotReadableException;
+import org.springframework.util.StringUtils;
 import org.springframework.validation.BindException;
 import org.springframework.validation.BindingResult;
 import org.springframework.web.HttpMediaTypeNotAcceptableException;
@@ -26,6 +28,7 @@ import org.springframework.web.context.request.async.AsyncRequestTimeoutExceptio
 import org.springframework.web.multipart.MaxUploadSizeExceededException;
 import org.springframework.web.multipart.MultipartException;
 import org.springframework.web.multipart.support.MissingServletRequestPartException;
+import org.springframework.web.server.ResponseStatusException;
 import org.springframework.web.servlet.resource.NoResourceFoundException;
 import org.springframework.web.util.DisconnectedClientHelper;
 
@@ -58,8 +61,24 @@ public class GlobalExceptionHandler {
 
     private static final int MAX_CAUSE_CHAIN_DEPTH = 32;
     private static final int MAX_ROOT_CAUSE_LOG_LENGTH = 256;
+    private static final String I18N_PREFIX = "i18n:";
+
+    private static final String KEY_PARAM_NOT_READABLE = "error.web.param.not_readable";
+    private static final String MSG_PARAM_NOT_READABLE = "请求参数反序列化失败，请检查 JSON 格式";
+    private static final String KEY_CLIENT_PARAM_INVALID = "error.web.param.invalid";
+    private static final String MSG_CLIENT_PARAM_INVALID = "请求参数非法或缺失";
+    private static final String KEY_MISSING_PART = "error.web.param.missing_part";
+    private static final String MSG_MISSING_PART_PREFIX = "缺少必要的文件或表单分片: ";
+    private static final String KEY_METHOD_NOT_ALLOWED = "error.web.method.not_allowed";
+    private static final String MSG_METHOD_NOT_ALLOWED_PREFIX = "请求方法不支持: ";
+    private static final String KEY_ASYNC_TIMEOUT = "error.web.async.timeout";
+    private static final String MSG_ASYNC_TIMEOUT = "异步请求处理超时";
+
+    private static final String KEY_MULTIPART_INVALID = "error.web.multipart.invalid";
     private static final String MSG_MULTIPART_INVALID = "文件上传请求格式不合法或内容解析失败";
+    private static final String KEY_MULTIPART_CLIENT_ABORT = "error.web.multipart.client_abort";
     private static final String MSG_MULTIPART_CLIENT_ABORT = "文件上传传输中断，请检查网络后重试";
+    private static final String KEY_MULTIPART_FILE_COUNT_EXCEEDED = "error.web.multipart.file_count_exceeded";
     private static final String MSG_MULTIPART_FILE_COUNT_EXCEEDED = "上传文件或表单分片数量超出限制";
 
     private static final Set<String> CLIENT_DISCONNECT_TYPE_NAMES = Set.of(
@@ -104,12 +123,22 @@ public class GlobalExceptionHandler {
     );
 
     private final List<GlobalExceptionCustomizer> customizers;
+    private final ErrorMessageResolver errorMessageResolver;
 
     public GlobalExceptionHandler() {
-        this(Collections.emptyList());
+        this(Collections.emptyList(), null);
+    }
+
+    public GlobalExceptionHandler(ErrorMessageResolver errorMessageResolver) {
+        this(Collections.emptyList(), errorMessageResolver);
     }
 
     public GlobalExceptionHandler(List<GlobalExceptionCustomizer> customizers) {
+        this(customizers, null);
+    }
+
+    public GlobalExceptionHandler(List<GlobalExceptionCustomizer> customizers,
+                                  ErrorMessageResolver errorMessageResolver) {
         if (customizers != null) {
             this.customizers = customizers.stream()
                     .sorted(AnnotationAwareOrderComparator.INSTANCE)
@@ -117,6 +146,7 @@ public class GlobalExceptionHandler {
         } else {
             this.customizers = Collections.emptyList();
         }
+        this.errorMessageResolver = errorMessageResolver;
     }
 
     private Result<?> tryCustomize(Throwable throwable) {
@@ -153,14 +183,30 @@ public class GlobalExceptionHandler {
         String effectiveTraceId = org.springframework.util.StringUtils.hasText(mdcTraceId) ? mdcTraceId : e.getTraceId();
         Result<?> customized = tryCustomize(e);
         if (customized != null) {
-            return applyFallbackTraceId(customized, mdcTraceId, e.getTraceId());
+            return finalizeErrorResult(applyFallbackTraceId(customized, mdcTraceId, e.getTraceId()));
         }
         if (e.getCause() != null) {
             log.error("[TraceId: {}] 业务因果异常中断: code={}, msg={}, cause: ", effectiveTraceId, e.getCode(), e.getMsg(), e);
         } else {
             log.info("业务逻辑中断: code={}, msg={}", e.getCode(), e.getMsg());
         }
-        return applyFallbackTraceId(Result.fail(e.getCode(), e.getMsg()), mdcTraceId, e.getTraceId());
+        String resolvedMsg = resolveBusinessExceptionMessage(e);
+        return finalizeErrorResult(applyFallbackTraceId(Result.fail(e.getCode(), resolvedMsg), mdcTraceId, e.getTraceId()));
+    }
+
+    private Result<?> finalizeErrorResult(Result<?> result) {
+        if (result == null) {
+            return null;
+        }
+        try {
+            if (ServletUtil.writeDirectJsonIfNonJsonNegotiation(
+                    result, TraceFilter.DEFAULT_HEADER, MDC.get(TraceFilter.MDC_TRACE_ID_KEY))) {
+                return null;
+            }
+        } catch (IOException ex) {
+            log.error("写入非 JSON 协商异常响应失败", ex);
+        }
+        return result;
     }
 
     private Result<?> applyFallbackTraceId(Result<?> result, String mdcTraceId, String exceptionTraceId) {
@@ -182,11 +228,11 @@ public class GlobalExceptionHandler {
     public Result<?> handleMethodArgumentNotValidException(MethodArgumentNotValidException e) {
         Result<?> customized = tryCustomize(e);
         if (customized != null) {
-            return customized;
+            return finalizeErrorResult(customized);
         }
         String errorMsg = extractBindingErrorMessage(e.getBindingResult());
         log.warn("参数校验未通过: {}", errorMsg);
-        return Result.fail(CommonResultCode.BAD_REQUEST.getCode(), errorMsg);
+        return finalizeErrorResult(Result.fail(CommonResultCode.BAD_REQUEST.getCode(), errorMsg));
     }
 
     /**
@@ -199,14 +245,14 @@ public class GlobalExceptionHandler {
     public Result<?> handleHandlerMethodValidationException(org.springframework.web.method.annotation.HandlerMethodValidationException e) {
         Result<?> customized = tryCustomize(e);
         if (customized != null) {
-            return customized;
+            return finalizeErrorResult(customized);
         }
         String errorMsg = e.getAllErrors().stream()
                 .findFirst()
-                .map(org.springframework.context.MessageSourceResolvable::getDefaultMessage)
-                .orElse(CommonResultCode.BAD_REQUEST.getMsg());
+                .map(this::resolveResolvableErrorMessage)
+                .orElseGet(() -> resolveResultCodeMessage(CommonResultCode.BAD_REQUEST));
         log.warn("方法参数校验未通过: {}", errorMsg);
-        return Result.fail(CommonResultCode.BAD_REQUEST.getCode(), errorMsg);
+        return finalizeErrorResult(Result.fail(CommonResultCode.BAD_REQUEST.getCode(), errorMsg));
     }
 
     /**
@@ -219,11 +265,11 @@ public class GlobalExceptionHandler {
     public Result<?> handleBindException(BindException e) {
         Result<?> customized = tryCustomize(e);
         if (customized != null) {
-            return customized;
+            return finalizeErrorResult(customized);
         }
         String errorMsg = extractBindingErrorMessage(e.getBindingResult());
         log.warn("表单参数绑定未通过: {}", errorMsg);
-        return Result.fail(CommonResultCode.BAD_REQUEST.getCode(), errorMsg);
+        return finalizeErrorResult(Result.fail(CommonResultCode.BAD_REQUEST.getCode(), errorMsg));
     }
 
     /**
@@ -236,14 +282,14 @@ public class GlobalExceptionHandler {
     public Result<?> handleConstraintViolationException(ConstraintViolationException e) {
         Result<?> customized = tryCustomize(e);
         if (customized != null) {
-            return customized;
+            return finalizeErrorResult(customized);
         }
         String errorMsg = e.getConstraintViolations().stream()
                 .findFirst()
-                .map(ConstraintViolation::getMessage)
-                .orElse(CommonResultCode.BAD_REQUEST.getMsg());
+                .map(this::resolveConstraintViolationMessage)
+                .orElseGet(() -> resolveResultCodeMessage(CommonResultCode.BAD_REQUEST));
         log.warn("方法级约束校验未通过: {}", errorMsg);
-        return Result.fail(CommonResultCode.BAD_REQUEST.getCode(), errorMsg);
+        return finalizeErrorResult(Result.fail(CommonResultCode.BAD_REQUEST.getCode(), errorMsg));
     }
 
     /**
@@ -256,10 +302,13 @@ public class GlobalExceptionHandler {
     public Result<?> handleHttpMessageNotReadableException(HttpMessageNotReadableException e) {
         Result<?> customized = tryCustomize(e);
         if (customized != null) {
-            return customized;
+            return finalizeErrorResult(customized);
         }
         log.warn("请求体反序列化失败: {}", e.getMessage());
-        return Result.fail(CommonResultCode.BAD_REQUEST.getCode(), "请求参数反序列化失败，请检查 JSON 格式");
+        return finalizeErrorResult(Result.fail(
+                CommonResultCode.BAD_REQUEST.getCode(),
+                resolveMessage(KEY_PARAM_NOT_READABLE, null, MSG_PARAM_NOT_READABLE)
+        ));
     }
 
     /**
@@ -276,10 +325,13 @@ public class GlobalExceptionHandler {
     public Result<?> handleClientParamMismatchException(Exception e) {
         Result<?> customized = tryCustomize(e);
         if (customized != null) {
-            return customized;
+            return finalizeErrorResult(customized);
         }
         log.warn("客户端请求参数非法或缺失: {}", e.getMessage());
-        return Result.fail(CommonResultCode.BAD_REQUEST.getCode(), "请求参数非法或缺失");
+        return finalizeErrorResult(Result.fail(
+                CommonResultCode.BAD_REQUEST.getCode(),
+                resolveMessage(KEY_CLIENT_PARAM_INVALID, null, MSG_CLIENT_PARAM_INVALID)
+        ));
     }
 
     /**
@@ -292,10 +344,13 @@ public class GlobalExceptionHandler {
     public Result<?> handleMissingServletRequestPartException(MissingServletRequestPartException e) {
         Result<?> customized = tryCustomize(e);
         if (customized != null) {
-            return customized;
+            return finalizeErrorResult(customized);
         }
         log.warn("缺少必要文件或表单分片: partName={}", e.getRequestPartName());
-        return Result.fail(CommonResultCode.BAD_REQUEST.getCode(), "缺少必要的文件或表单分片: " + e.getRequestPartName());
+        return finalizeErrorResult(Result.fail(
+                CommonResultCode.BAD_REQUEST.getCode(),
+                resolveMessage(KEY_MISSING_PART, new Object[]{e.getRequestPartName()}, MSG_MISSING_PART_PREFIX + e.getRequestPartName())
+        ));
     }
 
     /**
@@ -308,10 +363,13 @@ public class GlobalExceptionHandler {
     public Result<?> handleHttpRequestMethodNotSupportedException(HttpRequestMethodNotSupportedException e) {
         Result<?> customized = tryCustomize(e);
         if (customized != null) {
-            return customized;
+            return finalizeErrorResult(customized);
         }
         log.warn("HTTP 请求方法不支持: {}", e.getMethod());
-        return Result.fail(CommonResultCode.METHOD_NOT_ALLOWED.getCode(), "请求方法不支持: " + e.getMethod());
+        return finalizeErrorResult(Result.fail(
+                CommonResultCode.METHOD_NOT_ALLOWED.getCode(),
+                resolveMessage(KEY_METHOD_NOT_ALLOWED, new Object[]{e.getMethod()}, MSG_METHOD_NOT_ALLOWED_PREFIX + e.getMethod())
+        ));
     }
 
     /**
@@ -326,16 +384,17 @@ public class GlobalExceptionHandler {
     public Result<?> handleHttpMediaTypeNotAcceptableException(HttpMediaTypeNotAcceptableException e, HttpServletResponse response) {
         Result<?> customized = tryCustomize(e);
         Result<?> result = (customized != null) ? customized
-                : Result.fail(CommonResultCode.NOT_ACCEPTABLE.getCode(), CommonResultCode.NOT_ACCEPTABLE.getMsg());
+                : Result.fail(CommonResultCode.NOT_ACCEPTABLE.getCode(), resolveResultCodeMessage(CommonResultCode.NOT_ACCEPTABLE));
         log.warn("不接受的媒体类型: {}", e.getMessage());
         if (response != null && !response.isCommitted()) {
             try {
-                String traceId = MDC.get(TraceFilter.MDC_TRACE_ID_KEY);
-                if (org.springframework.util.StringUtils.hasText(traceId) && !response.containsHeader(TraceFilter.DEFAULT_HEADER)) {
-                    response.setHeader(TraceFilter.DEFAULT_HEADER, traceId);
-                }
-                response.setStatus(HttpServletResponse.SC_OK);
-                ServletUtil.writeJson(response, JsonUtil.toJsonString(result));
+                ServletUtil.writeDirectJson(
+                        ServletUtil.getRequest(),
+                        response,
+                        result,
+                        TraceFilter.DEFAULT_HEADER,
+                        MDC.get(TraceFilter.MDC_TRACE_ID_KEY)
+                );
                 return null;
             } catch (IOException ex) {
                 log.error("写入 406 JSON 响应失败", ex);
@@ -354,10 +413,13 @@ public class GlobalExceptionHandler {
     public Result<?> handleMaxUploadSizeExceededException(MaxUploadSizeExceededException e) {
         Result<?> customized = tryCustomize(e);
         if (customized != null) {
-            return customized;
+            return finalizeErrorResult(customized);
         }
         log.warn("上传文件大小超出限制: maxUploadSize={}", e.getMaxUploadSize());
-        return Result.fail(CommonResultCode.PAYLOAD_TOO_LARGE.getCode(), CommonResultCode.PAYLOAD_TOO_LARGE.getMsg());
+        return finalizeErrorResult(Result.fail(
+                CommonResultCode.PAYLOAD_TOO_LARGE.getCode(),
+                resolveResultCodeMessage(CommonResultCode.PAYLOAD_TOO_LARGE)
+        ));
     }
 
     /**
@@ -374,30 +436,34 @@ public class GlobalExceptionHandler {
     public Result<?> handleMultipartException(MultipartException e) {
         Result<?> customized = tryCustomize(e);
         if (customized != null) {
-            return customized;
+            return finalizeErrorResult(customized);
         }
 
         CauseChain causeChain = collectCauseChain(e);
         MultipartFailureKind failureKind = classifyMultipartFailure(e, causeChain);
-        return switch (failureKind) {
+        Result<?> result = switch (failureKind) {
             case SERVER_FAILURE -> {
                 String traceId = MDC.get(TraceFilter.MDC_TRACE_ID_KEY);
                 log.error("[TraceId: {}] 文件上传服务端异常: ", traceId, e);
-                yield Result.fail(CommonResultCode.INTERNAL_SERVER_ERROR.getCode(), CommonResultCode.INTERNAL_SERVER_ERROR.getMsg());
+                yield Result.fail(CommonResultCode.INTERNAL_SERVER_ERROR.getCode(), resolveResultCodeMessage(CommonResultCode.INTERNAL_SERVER_ERROR));
             }
             case CLIENT_DISCONNECTED -> {
                 log.warn("文件上传连接中断: rootCause={}", resolveRootCauseSummary(causeChain.causes()));
-                yield Result.fail(CommonResultCode.BAD_REQUEST.getCode(), MSG_MULTIPART_CLIENT_ABORT);
+                yield Result.fail(CommonResultCode.BAD_REQUEST.getCode(),
+                        resolveMessage(KEY_MULTIPART_CLIENT_ABORT, null, MSG_MULTIPART_CLIENT_ABORT));
             }
             case FILE_COUNT_EXCEEDED -> {
                 log.warn("上传文件或表单分片数量超出限制: rootCause={}", resolveRootCauseSummary(causeChain.causes()));
-                yield Result.fail(CommonResultCode.BAD_REQUEST.getCode(), MSG_MULTIPART_FILE_COUNT_EXCEEDED);
+                yield Result.fail(CommonResultCode.BAD_REQUEST.getCode(),
+                        resolveMessage(KEY_MULTIPART_FILE_COUNT_EXCEEDED, null, MSG_MULTIPART_FILE_COUNT_EXCEEDED));
             }
             case INVALID_FORMAT -> {
                 log.warn("文件上传请求解析失败: rootCause={}", resolveRootCauseSummary(causeChain.causes()));
-                yield Result.fail(CommonResultCode.BAD_REQUEST.getCode(), MSG_MULTIPART_INVALID);
+                yield Result.fail(CommonResultCode.BAD_REQUEST.getCode(),
+                        resolveMessage(KEY_MULTIPART_INVALID, null, MSG_MULTIPART_INVALID));
             }
         };
+        return finalizeErrorResult(result);
     }
 
     /**
@@ -410,10 +476,13 @@ public class GlobalExceptionHandler {
     public Result<?> handleHttpMediaTypeNotSupportedException(HttpMediaTypeNotSupportedException e) {
         Result<?> customized = tryCustomize(e);
         if (customized != null) {
-            return customized;
+            return finalizeErrorResult(customized);
         }
         log.warn("不支持的媒体类型: contentType={}", e.getContentType());
-        return Result.fail(CommonResultCode.UNSUPPORTED_MEDIA_TYPE.getCode(), CommonResultCode.UNSUPPORTED_MEDIA_TYPE.getMsg());
+        return finalizeErrorResult(Result.fail(
+                CommonResultCode.UNSUPPORTED_MEDIA_TYPE.getCode(),
+                resolveResultCodeMessage(CommonResultCode.UNSUPPORTED_MEDIA_TYPE)
+        ));
     }
 
     /**
@@ -426,10 +495,13 @@ public class GlobalExceptionHandler {
     public Result<?> handleAsyncRequestTimeoutException(AsyncRequestTimeoutException e) {
         Result<?> customized = tryCustomize(e);
         if (customized != null) {
-            return customized;
+            return finalizeErrorResult(customized);
         }
         log.warn("异步请求处理超时");
-        return Result.fail(CommonResultCode.SERVICE_UNAVAILABLE.getCode(), "异步请求处理超时");
+        return finalizeErrorResult(Result.fail(
+                CommonResultCode.SERVICE_UNAVAILABLE.getCode(),
+                resolveMessage(KEY_ASYNC_TIMEOUT, null, MSG_ASYNC_TIMEOUT)
+        ));
     }
 
     /**
@@ -442,10 +514,30 @@ public class GlobalExceptionHandler {
     public Result<?> handleNoResourceFoundException(NoResourceFoundException e) {
         Result<?> customized = tryCustomize(e);
         if (customized != null) {
-            return customized;
+            return finalizeErrorResult(customized);
         }
         log.debug("请求资源未找到: {}", e.getResourcePath());
-        return Result.fail(CommonResultCode.NOT_FOUND);
+        return finalizeErrorResult(Result.fail(
+                CommonResultCode.NOT_FOUND.getCode(),
+                resolveResultCodeMessage(CommonResultCode.NOT_FOUND)
+        ));
+    }
+
+    /**
+     * 放行 Spring Web 显式声明 HTTP 状态码的 {@link ResponseStatusException}
+     * 若存在 {@link GlobalExceptionCustomizer} 定制拦截则交由其接管；否则原样重抛，
+     * 由 Spring MVC {@code ResponseStatusExceptionResolver} 输出对应 HTTP 状态码（如 SSE 鉴权 401/403）。
+     *
+     * @param e HTTP 状态码异常
+     * @return 定制响应结果（未定制时直接重抛）
+     */
+    @ExceptionHandler(ResponseStatusException.class)
+    public Result<?> handleResponseStatusException(ResponseStatusException e) {
+        Result<?> customized = tryCustomize(e);
+        if (customized != null) {
+            return finalizeErrorResult(customized);
+        }
+        throw e;
     }
 
     /**
@@ -459,21 +551,174 @@ public class GlobalExceptionHandler {
     public Result<?> handleThrowable(Throwable e) {
         Result<?> customized = tryCustomize(e);
         if (customized != null) {
-            return customized;
+            return finalizeErrorResult(customized);
         }
         String traceId = MDC.get(TraceFilter.MDC_TRACE_ID_KEY);
         log.error("[TraceId: {}] 系统发生未处理异常: ", traceId, e);
-        return Result.fail(CommonResultCode.INTERNAL_SERVER_ERROR.getCode(), CommonResultCode.INTERNAL_SERVER_ERROR.getMsg());
+        return finalizeErrorResult(Result.fail(
+                CommonResultCode.INTERNAL_SERVER_ERROR.getCode(),
+                resolveResultCodeMessage(CommonResultCode.INTERNAL_SERVER_ERROR)
+        ));
     }
 
     private String extractBindingErrorMessage(BindingResult bindingResult) {
         if (bindingResult == null) {
-            return CommonResultCode.BAD_REQUEST.getMsg();
+            return resolveResultCodeMessage(CommonResultCode.BAD_REQUEST);
         }
         return bindingResult.getAllErrors().stream()
                 .findFirst()
-                .map(DefaultMessageSourceResolvable::getDefaultMessage)
-                .orElse(CommonResultCode.BAD_REQUEST.getMsg());
+                .map(this::resolveResolvableErrorMessage)
+                .orElseGet(() -> resolveResultCodeMessage(CommonResultCode.BAD_REQUEST));
+    }
+
+    private String resolveBusinessExceptionMessage(BusinessException e) {
+        String rawMsg = e.getMsg();
+        if (this.errorMessageResolver == null) {
+            return rawMsg;
+        }
+        String inlineKey = extractI18nInlineKey(rawMsg);
+        String explicitKey = StringUtils.hasText(e.getMessageKey()) ? e.getMessageKey() : null;
+        if (explicitKey == null && inlineKey == null && rawMsg != null && rawMsg.contains("{i18n:")) {
+            return resolveMessage(rawMsg, e.getArgs(), rawMsg);
+        }
+        // 防覆盖约定：业务方显式传入自定义动态文案（非 i18n: 前缀且未绑定 messageKey）时，保留原文防止误覆写
+        if (e.isCustomMessage() && explicitKey == null && inlineKey == null) {
+            return rawMsg;
+        }
+        String targetKey = explicitKey != null ? explicitKey : inlineKey;
+        if (!StringUtils.hasText(targetKey)) {
+            return rawMsg;
+        }
+        return resolveMessage(targetKey, e.getArgs(), rawMsg);
+    }
+
+    private String resolveResolvableErrorMessage(MessageSourceResolvable resolvable) {
+        if (resolvable == null) {
+            return resolveResultCodeMessage(CommonResultCode.BAD_REQUEST);
+        }
+        String defaultMsg = resolvable.getDefaultMessage();
+        if (this.errorMessageResolver == null) {
+            return StringUtils.hasText(defaultMsg) ? defaultMsg : resolveResultCodeMessage(CommonResultCode.BAD_REQUEST);
+        }
+        Locale locale = resolveCurrentLocale();
+        String inlineKey = extractI18nInlineKey(defaultMsg);
+        if (inlineKey != null) {
+            return resolveMessage(inlineKey, resolvable.getArguments(), defaultMsg, locale);
+        }
+        if (defaultMsg != null && defaultMsg.contains("{i18n:")) {
+            return resolveMessage(defaultMsg, resolvable.getArguments(), defaultMsg, locale);
+        }
+        String braceKey = extractCurlyBraceKey(defaultMsg);
+        if (braceKey != null) {
+            String resolved = resolveKeySafely(braceKey, resolvable.getArguments(), locale);
+            if (StringUtils.hasText(resolved)) {
+                return resolved;
+            }
+        }
+        try {
+            String resolved = this.errorMessageResolver.resolve(resolvable, defaultMsg, locale);
+            if (StringUtils.hasText(resolved)) {
+                return resolved;
+            }
+        } catch (Exception ex) {
+            log.warn("ErrorMessageResolver 解析校验错误消息异常", ex);
+        }
+        return StringUtils.hasText(defaultMsg) ? defaultMsg : resolveResultCodeMessage(CommonResultCode.BAD_REQUEST);
+    }
+
+    private String resolveConstraintViolationMessage(ConstraintViolation<?> violation) {
+        if (violation == null) {
+            return resolveResultCodeMessage(CommonResultCode.BAD_REQUEST);
+        }
+        String rawMessage = violation.getMessage();
+        if (this.errorMessageResolver == null) {
+            return StringUtils.hasText(rawMessage) ? rawMessage : resolveResultCodeMessage(CommonResultCode.BAD_REQUEST);
+        }
+        Locale locale = resolveCurrentLocale();
+        String inlineKey = extractI18nInlineKey(rawMessage);
+        if (inlineKey != null) {
+            return resolveMessage(inlineKey, null, rawMessage, locale);
+        }
+        if (rawMessage != null && rawMessage.contains("{i18n:")) {
+            return resolveMessage(rawMessage, null, rawMessage, locale);
+        }
+        String template = violation.getMessageTemplate();
+        String templateInlineKey = extractI18nInlineKey(template);
+        if (templateInlineKey != null) {
+            return resolveMessage(templateInlineKey, null, rawMessage, locale);
+        }
+        String braceKey = extractCurlyBraceKey(template);
+        if (braceKey != null) {
+            String resolved = resolveKeySafely(braceKey, null, locale);
+            if (StringUtils.hasText(resolved)) {
+                return resolved;
+            }
+        }
+        return StringUtils.hasText(rawMessage) ? rawMessage : resolveResultCodeMessage(CommonResultCode.BAD_REQUEST);
+    }
+
+    private String resolveResultCodeMessage(IResultCode resultCode) {
+        if (resultCode == null) {
+            return CommonResultCode.INTERNAL_SERVER_ERROR.getMsg();
+        }
+        return resolveMessage(resultCode.getMessageKey(), null, resultCode.getMsg());
+    }
+
+    private String resolveMessage(String messageKey, Object[] args, String defaultMessage) {
+        return resolveMessage(messageKey, args, defaultMessage, resolveCurrentLocale());
+    }
+
+    private String resolveMessage(String messageKey, Object[] args, String defaultMessage, Locale locale) {
+        if (this.errorMessageResolver == null || !StringUtils.hasText(messageKey)) {
+            return defaultMessage;
+        }
+        try {
+            String resolved = this.errorMessageResolver.resolve(messageKey, args, defaultMessage, locale);
+            return StringUtils.hasText(resolved) ? resolved : defaultMessage;
+        } catch (Exception ex) {
+            log.warn("ErrorMessageResolver 解析错误消息 [{}] 异常，回退默认文案", messageKey, ex);
+            return defaultMessage;
+        }
+    }
+
+    private String resolveKeySafely(String messageKey, Object[] args, Locale locale) {
+        if (this.errorMessageResolver == null || !StringUtils.hasText(messageKey)) {
+            return null;
+        }
+        try {
+            String resolved = this.errorMessageResolver.resolve(messageKey, args, null, locale);
+            return StringUtils.hasText(resolved) ? resolved : null;
+        } catch (Exception ex) {
+            log.warn("ErrorMessageResolver 解析消息键 [{}] 异常", messageKey, ex);
+            return null;
+        }
+    }
+
+    private String extractI18nInlineKey(String text) {
+        if (text != null && text.startsWith(I18N_PREFIX) && text.length() > I18N_PREFIX.length()) {
+            String key = text.substring(I18N_PREFIX.length()).trim();
+            return StringUtils.hasText(key) ? key : null;
+        }
+        return null;
+    }
+
+    private String extractCurlyBraceKey(String text) {
+        if (text == null || text.length() < 3 || !text.startsWith("{") || !text.endsWith("}")) {
+            return null;
+        }
+        String inner = text.substring(1, text.length() - 1).trim();
+        if (!StringUtils.hasText(inner) || inner.indexOf(' ') >= 0) {
+            return null;
+        }
+        return inner;
+    }
+
+    private Locale resolveCurrentLocale() {
+        try {
+            return LocaleContextHolder.getLocale();
+        } catch (Throwable ignored) {
+            return Locale.getDefault();
+        }
     }
 
     private CauseChain collectCauseChain(Throwable root) {
