@@ -5,6 +5,7 @@ import io.github.atengk.boot.wechat.mp.exception.WechatMpException;
 import io.github.atengk.boot.wechat.mp.exception.WechatMpResultCode;
 import io.github.atengk.boot.wechat.mp.http.WechatMpHttpClient;
 import io.github.atengk.boot.wechat.mp.http.WechatMpHttpResponse;
+import io.github.atengk.boot.wechat.mp.metrics.WechatMpMetricsRecorder;
 import io.github.atengk.boot.wechat.mp.model.WechatMpAppConfig;
 import io.github.atengk.boot.wechat.mp.model.WechatMpPhoneInfo;
 import io.github.atengk.boot.wechat.mp.model.WechatMpQrCodeRequest;
@@ -19,11 +20,13 @@ import io.github.atengk.boot.wechat.mp.token.WechatMpAccessTokenProvider;
 import org.springframework.http.HttpHeaders;
 import org.springframework.util.unit.DataSize;
 
+import java.time.Duration;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.Locale;
 import java.util.Map;
 import java.util.function.Function;
+import java.util.function.Supplier;
 
 /**
  * 微信小程序服务端编程式对称主门面
@@ -45,13 +48,15 @@ public class WechatMpTemplate {
     private final WechatMpHttpClient httpClient;
     private final WechatMpAccessTokenProvider accessTokenProvider;
     private final WechatMpProperties properties;
+    private final WechatMpMetricsRecorder metricsRecorder;
 
     public WechatMpTemplate(WechatMpConfigRegistry configRegistry, WechatMpHttpClient httpClient) {
         this(
                 configRegistry,
                 httpClient,
                 createDefaultTokenProvider(httpClient),
-                new WechatMpProperties()
+                new WechatMpProperties(),
+                WechatMpMetricsRecorder.noop()
         );
     }
 
@@ -59,6 +64,14 @@ public class WechatMpTemplate {
                             WechatMpHttpClient httpClient,
                             WechatMpAccessTokenProvider accessTokenProvider,
                             WechatMpProperties properties) {
+        this(configRegistry, httpClient, accessTokenProvider, properties, WechatMpMetricsRecorder.noop());
+    }
+
+    public WechatMpTemplate(WechatMpConfigRegistry configRegistry,
+                            WechatMpHttpClient httpClient,
+                            WechatMpAccessTokenProvider accessTokenProvider,
+                            WechatMpProperties properties,
+                            WechatMpMetricsRecorder metricsRecorder) {
         if (configRegistry == null || httpClient == null || accessTokenProvider == null) {
             throw new WechatMpException(WechatMpResultCode.CONFIG_INVALID,
                     "WechatMpConfigRegistry、WechatMpHttpClient 与 WechatMpAccessTokenProvider 不能为空");
@@ -67,6 +80,7 @@ public class WechatMpTemplate {
         this.httpClient = httpClient;
         this.accessTokenProvider = accessTokenProvider;
         this.properties = properties != null ? properties : new WechatMpProperties();
+        this.metricsRecorder = metricsRecorder != null ? metricsRecorder : WechatMpMetricsRecorder.noop();
     }
 
     // ==================== 访问令牌管理 ====================
@@ -75,28 +89,36 @@ public class WechatMpTemplate {
      * 获取默认小程序应用的有效访问令牌
      */
     public String getAccessToken() {
-        return accessTokenProvider.getAccessToken(configRegistry.resolveDefault());
+        WechatMpConfigRegistry.ResolvedConfig resolved = configRegistry.resolveDefaultWithSource();
+        return recordCall("getAccessToken", resolved.appSource(),
+                () -> accessTokenProvider.getAccessToken(resolved.config()));
     }
 
     /**
      * 获取指定小程序应用的有效访问令牌
      */
     public String getAccessToken(String appKey) {
-        return accessTokenProvider.getAccessToken(configRegistry.resolveRequired(appKey));
+        WechatMpConfigRegistry.ResolvedConfig resolved = configRegistry.resolveRequiredWithSource(appKey);
+        return recordCall("getAccessToken", resolved.appSource(),
+                () -> accessTokenProvider.getAccessToken(resolved.config()));
     }
 
     /**
      * 强制刷新默认小程序应用的访问令牌（受冷却窗口保护）
      */
     public String forceRefreshAccessToken() {
-        return accessTokenProvider.forceRefreshAccessToken(configRegistry.resolveDefault());
+        WechatMpConfigRegistry.ResolvedConfig resolved = configRegistry.resolveDefaultWithSource();
+        return recordCall("forceRefreshAccessToken", resolved.appSource(),
+                () -> accessTokenProvider.forceRefreshAccessToken(resolved.config()));
     }
 
     /**
      * 强制刷新指定小程序应用的访问令牌（受冷却窗口保护）
      */
     public String forceRefreshAccessToken(String appKey) {
-        return accessTokenProvider.forceRefreshAccessToken(configRegistry.resolveRequired(appKey));
+        WechatMpConfigRegistry.ResolvedConfig resolved = configRegistry.resolveRequiredWithSource(appKey);
+        return recordCall("forceRefreshAccessToken", resolved.appSource(),
+                () -> accessTokenProvider.forceRefreshAccessToken(resolved.config()));
     }
 
     // ==================== 核心强类型协议 ====================
@@ -106,7 +128,9 @@ public class WechatMpTemplate {
      */
     public WechatMpSessionResult code2Session(String jsCode) {
         validateJsCode(jsCode);
-        return executeCode2Session(configRegistry.resolveDefault(), jsCode);
+        WechatMpConfigRegistry.ResolvedConfig resolved = configRegistry.resolveDefaultWithSource();
+        return recordCall("code2Session", resolved.appSource(),
+                () -> executeCode2Session(resolved.config(), jsCode));
     }
 
     /**
@@ -114,7 +138,9 @@ public class WechatMpTemplate {
      */
     public WechatMpSessionResult code2Session(String appKey, String jsCode) {
         validateJsCode(jsCode);
-        return executeCode2Session(configRegistry.resolveRequired(appKey), jsCode);
+        WechatMpConfigRegistry.ResolvedConfig resolved = configRegistry.resolveRequiredWithSource(appKey);
+        return recordCall("code2Session", resolved.appSource(),
+                () -> executeCode2Session(resolved.config(), jsCode));
     }
 
     /**
@@ -122,7 +148,9 @@ public class WechatMpTemplate {
      */
     public WechatMpPhoneInfo getPhoneNumber(String phoneCode) {
         validatePhoneCode(phoneCode);
-        return executeGetPhoneNumber(configRegistry.resolveDefault(), phoneCode);
+        WechatMpConfigRegistry.ResolvedConfig resolved = configRegistry.resolveDefaultWithSource();
+        return recordCall("getPhoneNumber", resolved.appSource(),
+                () -> executeGetPhoneNumber(resolved.config(), phoneCode));
     }
 
     /**
@@ -130,7 +158,9 @@ public class WechatMpTemplate {
      */
     public WechatMpPhoneInfo getPhoneNumber(String appKey, String phoneCode) {
         validatePhoneCode(phoneCode);
-        return executeGetPhoneNumber(configRegistry.resolveRequired(appKey), phoneCode);
+        WechatMpConfigRegistry.ResolvedConfig resolved = configRegistry.resolveRequiredWithSource(appKey);
+        return recordCall("getPhoneNumber", resolved.appSource(),
+                () -> executeGetPhoneNumber(resolved.config(), phoneCode));
     }
 
     /**
@@ -138,7 +168,9 @@ public class WechatMpTemplate {
      */
     public WechatMpQrCodeResult getUnlimitedQrCode(WechatMpQrCodeRequest request) {
         requireQrCodeRequest(request);
-        return executeGetUnlimitedQrCode(configRegistry.resolveDefault(), request);
+        WechatMpConfigRegistry.ResolvedConfig resolved = configRegistry.resolveDefaultWithSource();
+        return recordCall("getUnlimitedQrCode", resolved.appSource(),
+                () -> executeGetUnlimitedQrCode(resolved.config(), request));
     }
 
     /**
@@ -146,7 +178,9 @@ public class WechatMpTemplate {
      */
     public WechatMpQrCodeResult getUnlimitedQrCode(String appKey, WechatMpQrCodeRequest request) {
         requireQrCodeRequest(request);
-        return executeGetUnlimitedQrCode(configRegistry.resolveRequired(appKey), request);
+        WechatMpConfigRegistry.ResolvedConfig resolved = configRegistry.resolveRequiredWithSource(appKey);
+        return recordCall("getUnlimitedQrCode", resolved.appSource(),
+                () -> executeGetUnlimitedQrCode(resolved.config(), request));
     }
 
     /**
@@ -154,7 +188,11 @@ public class WechatMpTemplate {
      */
     public void sendSubscribeMessage(WechatMpSubscribeMessageRequest request) {
         requireSubscribeRequest(request);
-        executeSendSubscribeMessage(configRegistry.resolveDefault(), request);
+        WechatMpConfigRegistry.ResolvedConfig resolved = configRegistry.resolveDefaultWithSource();
+        recordCall("sendSubscribeMessage", resolved.appSource(), () -> {
+            executeSendSubscribeMessage(resolved.config(), request);
+            return null;
+        });
     }
 
     /**
@@ -162,7 +200,11 @@ public class WechatMpTemplate {
      */
     public void sendSubscribeMessage(String appKey, WechatMpSubscribeMessageRequest request) {
         requireSubscribeRequest(request);
-        executeSendSubscribeMessage(configRegistry.resolveRequired(appKey), request);
+        WechatMpConfigRegistry.ResolvedConfig resolved = configRegistry.resolveRequiredWithSource(appKey);
+        recordCall("sendSubscribeMessage", resolved.appSource(), () -> {
+            executeSendSubscribeMessage(resolved.config(), request);
+            return null;
+        });
     }
 
     // ==================== 受管通用调用逃生舱 ====================
@@ -172,7 +214,9 @@ public class WechatMpTemplate {
      */
     public String postJsonWithAccessToken(String path, Object body) {
         validateEscapeHatchPath(path);
-        return executeEscapePost(configRegistry.resolveDefault(), path, body);
+        WechatMpConfigRegistry.ResolvedConfig resolved = configRegistry.resolveDefaultWithSource();
+        return recordCall("escapePost", resolved.appSource(),
+                () -> executeEscapePost(resolved.config(), path, body));
     }
 
     /**
@@ -180,7 +224,9 @@ public class WechatMpTemplate {
      */
     public String postJsonWithAccessToken(String appKey, String path, Object body) {
         validateEscapeHatchPath(path);
-        return executeEscapePost(configRegistry.resolveRequired(appKey), path, body);
+        WechatMpConfigRegistry.ResolvedConfig resolved = configRegistry.resolveRequiredWithSource(appKey);
+        return recordCall("escapePost", resolved.appSource(),
+                () -> executeEscapePost(resolved.config(), path, body));
     }
 
     /**
@@ -189,7 +235,9 @@ public class WechatMpTemplate {
     public String getWithAccessToken(String path, Map<String, String> queryParams) {
         validateEscapeHatchPath(path);
         validateEscapeHatchQuery(queryParams);
-        return executeEscapeGet(configRegistry.resolveDefault(), path, queryParams);
+        WechatMpConfigRegistry.ResolvedConfig resolved = configRegistry.resolveDefaultWithSource();
+        return recordCall("escapeGet", resolved.appSource(),
+                () -> executeEscapeGet(resolved.config(), path, queryParams));
     }
 
     /**
@@ -198,10 +246,12 @@ public class WechatMpTemplate {
     public String getWithAccessToken(String appKey, String path, Map<String, String> queryParams) {
         validateEscapeHatchPath(path);
         validateEscapeHatchQuery(queryParams);
-        return executeEscapeGet(configRegistry.resolveRequired(appKey), path, queryParams);
+        WechatMpConfigRegistry.ResolvedConfig resolved = configRegistry.resolveRequiredWithSource(appKey);
+        return recordCall("escapeGet", resolved.appSource(),
+                () -> executeEscapeGet(resolved.config(), path, queryParams));
     }
 
-    // ==================== 配置查询 ====================
+    // ==================== 配置查询与热驱逐 ====================
 
     /**
      * 按微信平台 AppId 反向解析可用应用配置
@@ -215,6 +265,34 @@ public class WechatMpTemplate {
      */
     public boolean hasApp(String appKey) {
         return configRegistry.hasApp(appKey);
+    }
+
+    /**
+     * 热驱逐指定 AppKey 的动态配置缓存并默认联动失效对应 AppId 的访问令牌
+     */
+    public void evictConfig(String appKey) {
+        configRegistry.evict(appKey, true);
+    }
+
+    /**
+     * 热驱逐指定 AppKey 的动态配置缓存（可选是否联动失效访问令牌）
+     */
+    public void evictConfig(String appKey, boolean evictAccessToken) {
+        configRegistry.evict(appKey, evictAccessToken);
+    }
+
+    /**
+     * 按微信平台 AppId 反向热驱逐动态配置缓存并默认联动失效访问令牌
+     */
+    public void evictByAppId(String appId) {
+        configRegistry.evictByAppId(appId, true);
+    }
+
+    /**
+     * 全量清空动态配置正负缓存（保留静态配置）
+     */
+    public void evictAllDynamicConfigs() {
+        configRegistry.evictAll();
     }
 
     // ==================== 内部执行逻辑 ====================
@@ -400,6 +478,27 @@ public class WechatMpTemplate {
         }
         DataSize size = properties.getQrcode().getMaxResponseSize();
         return (size != null && size.toBytes() > 0L) ? size.toBytes() : DEFAULT_MAX_QR_CODE_BYTES;
+    }
+
+    private <T> T recordCall(String operation, String appSource, Supplier<T> action) {
+        long startNanos = System.nanoTime();
+        String outcome = "success";
+        try {
+            return action.get();
+        } catch (WechatMpException ex) {
+            if (WechatMpResultCode.RATE_LIMITED.getCode().equals(ex.getCode())) {
+                outcome = "rate_limited";
+            } else {
+                outcome = "failure";
+            }
+            throw ex;
+        } catch (RuntimeException ex) {
+            outcome = "failure";
+            throw ex;
+        } finally {
+            Duration elapsed = Duration.ofNanos(Math.max(0L, System.nanoTime() - startNanos));
+            metricsRecorder.recordOperation(operation, outcome, appSource, elapsed);
+        }
     }
 
     private static WechatMpAccessTokenProvider createDefaultTokenProvider(WechatMpHttpClient httpClient) {
