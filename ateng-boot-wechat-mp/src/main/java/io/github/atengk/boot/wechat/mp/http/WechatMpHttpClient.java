@@ -17,6 +17,9 @@ import org.springframework.http.client.JdkClientHttpRequestFactory;
 import org.springframework.util.StringUtils;
 import org.springframework.web.client.RestClient;
 
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
 import java.net.Authenticator;
 import java.net.InetSocketAddress;
 import java.net.PasswordAuthentication;
@@ -26,6 +29,7 @@ import java.net.URLEncoder;
 import java.net.http.HttpClient;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.util.Locale;
 import java.util.Map;
 
 /**
@@ -45,6 +49,15 @@ public class WechatMpHttpClient {
     private static final int ERRCODE_SYSTEM_API_LIMIT = 45009;
     private static final int ERRCODE_API_MINUTE_LIMIT = 45011;
     private static final int ERRCODE_API_QUOTA_LIMIT = 40243;
+
+    /**
+     * 微信访问令牌失效/过期原生错误码集合
+     */
+    private static final int ERRCODE_INVALID_CREDENTIAL = 40001;
+    private static final int ERRCODE_INVALID_ACCESS_TOKEN = 40014;
+    private static final int ERRCODE_EXPIRED_ACCESS_TOKEN = 42001;
+
+    private static final int STREAM_BUFFER_SIZE = 8192;
 
     @Getter
     private final String apiBaseUrl;
@@ -80,6 +93,18 @@ public class WechatMpHttpClient {
     }
 
     /**
+     * 判断微信原生错误码是否属于访问令牌失效或过期错误
+     *
+     * @param errCode 微信原生 errcode
+     * @return 命中 40001/40014/42001 时返回 true
+     */
+    public static boolean isInvalidTokenErrCode(int errCode) {
+        return errCode == ERRCODE_INVALID_CREDENTIAL
+                || errCode == ERRCODE_INVALID_ACCESS_TOKEN
+                || errCode == ERRCODE_EXPIRED_ACCESS_TOKEN;
+    }
+
+    /**
      * 发起 GET 请求并解析微信 JSON 响应，自动拦截非零 {@code errcode}
      *
      * @param appKey            逻辑应用路由键
@@ -99,6 +124,89 @@ public class WechatMpHttpClient {
     }
 
     /**
+     * 发起 POST JSON 请求并解析微信 JSON 响应，自动拦截非零 {@code errcode}
+     *
+     * @param appKey            逻辑应用路由键
+     * @param path              以 '/' 开头的接口相对路径
+     * @param queryParams       查询参数（可为 null）
+     * @param requestBody       请求体对象（序列化为 JSON）
+     * @param businessErrorCode 业务错误默认映射状态码
+     * @param literalSecrets    需要严格脱敏的明文敏感串
+     * @return 解析后的 JSON 根节点
+     */
+    public JsonNode postJson(String appKey,
+                             String path,
+                             Map<String, String> queryParams,
+                             Object requestBody,
+                             IResultCode businessErrorCode,
+                             String... literalSecrets) {
+        String jsonBody = requestBody == null ? "{}"
+                : (requestBody instanceof String raw ? raw : JsonUtil.toJsonString(requestBody));
+        WechatMpHttpResponse response = executeRaw(appKey, HttpMethod.POST, path, queryParams, jsonBody, literalSecrets);
+        return parseAndVerifyWechatJson(appKey, path, response, businessErrorCode, literalSecrets);
+    }
+
+    /**
+     * 发起 GET 请求并校验证明 {@code errcode == 0} 后返回原始 UTF-8 响应文本
+     */
+    public String getJsonForRawString(String appKey,
+                                      String path,
+                                      Map<String, String> queryParams,
+                                      IResultCode businessErrorCode,
+                                      String... literalSecrets) {
+        WechatMpHttpResponse response = executeRaw(appKey, HttpMethod.GET, path, queryParams, null, literalSecrets);
+        parseAndVerifyWechatJson(appKey, path, response, businessErrorCode, literalSecrets);
+        return response.bodyAsUtf8();
+    }
+
+    /**
+     * 发起 POST JSON 请求并校验 {@code errcode == 0} 后返回原始 UTF-8 响应文本
+     */
+    public String postJsonForRawString(String appKey,
+                                       String path,
+                                       Map<String, String> queryParams,
+                                       Object requestBody,
+                                       IResultCode businessErrorCode,
+                                       String... literalSecrets) {
+        String jsonBody = requestBody == null ? "{}"
+                : (requestBody instanceof String raw ? raw : JsonUtil.toJsonString(requestBody));
+        WechatMpHttpResponse response = executeRaw(appKey, HttpMethod.POST, path, queryParams, jsonBody, literalSecrets);
+        parseAndVerifyWechatJson(appKey, path, response, businessErrorCode, literalSecrets);
+        return response.bodyAsUtf8();
+    }
+
+    /**
+     * 发起 POST JSON 请求并按最大字节上限有界流式读取二进制响应，同时执行 JSON/Text 与首非空白字节 '{' 双嗅探错误转译
+     *
+     * @param appKey            逻辑应用路由键
+     * @param path              相对路径
+     * @param queryParams       查询参数
+     * @param requestBody       JSON 请求体对象
+     * @param maxResponseBytes  允许读取的最大响应字节上限（超限立即中止读取）
+     * @param businessErrorCode 业务错误默认映射状态码
+     * @param literalSecrets    需要严格脱敏的明文敏感串
+     * @return 有界响应封装
+     */
+    public WechatMpHttpResponse postForBinary(String appKey,
+                                              String path,
+                                              Map<String, String> queryParams,
+                                              Object requestBody,
+                                              long maxResponseBytes,
+                                              IResultCode businessErrorCode,
+                                              String... literalSecrets) {
+        if (maxResponseBytes <= 0L) {
+            throw new WechatMpException(WechatMpResultCode.CONFIG_INVALID,
+                    "maxResponseBytes 必须大于 0");
+        }
+        String jsonBody = requestBody == null ? "{}"
+                : (requestBody instanceof String raw ? raw : JsonUtil.toJsonString(requestBody));
+        WechatMpHttpResponse response = executeRaw(
+                appKey, HttpMethod.POST, path, queryParams, jsonBody, maxResponseBytes, literalSecrets);
+        sniffBinaryErrorResponse(appKey, path, response, businessErrorCode, literalSecrets);
+        return response;
+    }
+
+    /**
      * 执行底层 HTTP 请求并返回原始响应（阻断 3xx 重定向且不泄露 Location）
      *
      * @param appKey         逻辑应用路由键
@@ -115,6 +223,16 @@ public class WechatMpHttpClient {
                                            Map<String, String> queryParams,
                                            String jsonBody,
                                            String... literalSecrets) {
+        return executeRaw(appKey, method, path, queryParams, jsonBody, -1L, literalSecrets);
+    }
+
+    private WechatMpHttpResponse executeRaw(String appKey,
+                                            HttpMethod method,
+                                            String path,
+                                            Map<String, String> queryParams,
+                                            String jsonBody,
+                                            long maxResponseBytes,
+                                            String... literalSecrets) {
         String targetUrl = buildTargetUrl(path, queryParams);
         String[] combinedSecrets = combineSecrets(literalSecrets, this.proxyPassword);
         try {
@@ -146,7 +264,9 @@ public class WechatMpHttpClient {
                     );
                 }
                 HttpHeaders headers = clientResponse.getHeaders();
-                byte[] bodyBytes = clientResponse.getBody().readAllBytes();
+                byte[] bodyBytes = maxResponseBytes > 0L
+                        ? readBoundedBytes(appKey, path, clientResponse.getBody(), maxResponseBytes)
+                        : clientResponse.getBody().readAllBytes();
                 return new WechatMpHttpResponse(statusCode, headers, bodyBytes);
             });
         } catch (WechatMpException ex) {
@@ -165,6 +285,92 @@ public class WechatMpHttpClient {
                     null
             );
         }
+    }
+
+    private byte[] readBoundedBytes(String appKey, String path, InputStream inputStream, long maxResponseBytes)
+            throws IOException {
+        ByteArrayOutputStream buffer = new ByteArrayOutputStream();
+        byte[] chunk = new byte[STREAM_BUFFER_SIZE];
+        long total = 0L;
+        int read;
+        while ((read = inputStream.read(chunk)) != -1) {
+            total += read;
+            if (total > maxResponseBytes) {
+                throw new WechatMpException(
+                        WechatMpResultCode.QRCODE_GENERATE_FAILED,
+                        "微信二进制响应体超过安全上限 [" + path + "]: maxBytes=" + maxResponseBytes,
+                        appKey,
+                        null,
+                        null
+                );
+            }
+            buffer.write(chunk, 0, read);
+        }
+        return buffer.toByteArray();
+    }
+
+    private void sniffBinaryErrorResponse(String appKey,
+                                          String path,
+                                          WechatMpHttpResponse response,
+                                          IResultCode businessErrorCode,
+                                          String... literalSecrets) {
+        String contentType = response.getHeaders().getFirst(HttpHeaders.CONTENT_TYPE);
+        String lowerType = contentType != null ? contentType.toLowerCase(Locale.ROOT) : "";
+        boolean textOrJsonType = lowerType.contains("application/json") || lowerType.contains("text/");
+        byte[] body = response.getBody();
+        boolean startsWithBrace = firstNonWhitespaceByte(body) == '{';
+        if (!textOrJsonType && !startsWithBrace) {
+            if (body.length == 0) {
+                throw new WechatMpException(businessErrorCode,
+                        "微信二进制接口返回空响应体 [" + path + "]", appKey, null, null);
+            }
+            return;
+        }
+        String text = response.bodyAsUtf8();
+        String[] combinedSecrets = combineSecrets(literalSecrets, this.proxyPassword);
+        try {
+            JsonNode root = JsonUtil.readTree(text);
+            if (root != null && root.isObject() && root.has("errcode")) {
+                int errCode = root.path("errcode").asInt(0);
+                if (errCode != 0) {
+                    throwMappedWechatError(appKey, path, root, errCode, businessErrorCode, combinedSecrets);
+                }
+            }
+            if (textOrJsonType) {
+                throw new WechatMpException(
+                        businessErrorCode,
+                        "微信二进制接口返回非图片载荷 [" + path + "], contentType=" + contentType,
+                        appKey,
+                        null,
+                        null
+                );
+            }
+        } catch (WechatMpException ex) {
+            throw ex;
+        } catch (Exception ex) {
+            if (textOrJsonType) {
+                String safeErr = WechatMpSanitizer.sanitizeMessage(ex.getMessage(), combinedSecrets);
+                throw new WechatMpException(
+                        businessErrorCode,
+                        "微信二进制接口返回异常文本体 [" + path + "]: " + safeErr,
+                        appKey,
+                        null,
+                        null
+                );
+            }
+        }
+    }
+
+    private static int firstNonWhitespaceByte(byte[] data) {
+        if (data == null) {
+            return -1;
+        }
+        for (byte b : data) {
+            if (b != ' ' && b != '\t' && b != '\r' && b != '\n') {
+                return b & 0xFF;
+            }
+        }
+        return -1;
     }
 
     private JsonNode parseAndVerifyWechatJson(String appKey,
@@ -209,21 +415,30 @@ public class WechatMpHttpClient {
         if (root.has("errcode")) {
             int errCode = root.path("errcode").asInt(0);
             if (errCode != 0) {
-                String safeErrMsg = WechatMpSanitizer.sanitizeMessage(
-                        root.path("errmsg").asText(""), combinedSecrets);
-                IResultCode mappedCode = isRateLimitedErrCode(errCode)
-                        ? WechatMpResultCode.RATE_LIMITED
-                        : businessErrorCode;
-                throw new WechatMpException(
-                        mappedCode,
-                        "微信接口返回错误 [" + path + "]: errcode=" + errCode + ", errmsg=" + safeErrMsg,
-                        appKey,
-                        errCode,
-                        safeErrMsg
-                );
+                throwMappedWechatError(appKey, path, root, errCode, businessErrorCode, combinedSecrets);
             }
         }
         return root;
+    }
+
+    private void throwMappedWechatError(String appKey,
+                                        String path,
+                                        JsonNode root,
+                                        int errCode,
+                                        IResultCode businessErrorCode,
+                                        String[] combinedSecrets) {
+        String safeErrMsg = WechatMpSanitizer.sanitizeMessage(
+                root.path("errmsg").asText(""), combinedSecrets);
+        IResultCode mappedCode = isRateLimitedErrCode(errCode)
+                ? WechatMpResultCode.RATE_LIMITED
+                : businessErrorCode;
+        throw new WechatMpException(
+                mappedCode,
+                "微信接口返回错误 [" + path + "]: errcode=" + errCode + ", errmsg=" + safeErrMsg,
+                appKey,
+                errCode,
+                safeErrMsg
+        );
     }
 
     private RestClient buildRestClient(Duration connectTimeout,
