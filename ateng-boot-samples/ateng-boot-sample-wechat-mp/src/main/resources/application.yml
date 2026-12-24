@@ -1,0 +1,65 @@
+server:
+  port: 8080
+
+spring:
+  application:
+    name: ateng-boot-sample-wechat-mp
+  config:
+    import: "optional:classpath:application-local.yml"
+
+ateng:
+  boot:
+    wechat:
+      mp:
+        enabled: true
+        default-app-key: mall
+        fallback-to-default: false
+        api-base-url: https://api.weixin.qq.com
+        connect-timeout: 5s
+        read-timeout: 10s
+        registry:
+          dynamic-cache-max-size: 256
+          dynamic-cache-ttl: 5m
+          negative-cache-ttl: 30s
+          evict-pub-sub-enabled: true
+          evict-topic: ateng:wechat:mp:config:evict
+        token:
+          use-stable-token: true
+          refresh-ahead: 5m
+          force-refresh-cooldown: 30s
+          redis-failure-cooldown: 5s
+          key-prefix: "ateng:wechat:mp:token:"
+          lock-timeout: 15s
+          lock-wait: 3s
+          max-in-memory-size: 1000
+          retry-on-invalid-token: true
+        qrcode:
+          max-response-size: 2MB
+        phone:
+          verify-watermark-app-id: true
+        apps:
+          mall:
+            app-id: wx_demo_mall_001
+            app-secret: DEMO_MALL_SECRET_DO_NOT_USE_IN_PROD
+            enabled: true
+
+---
+spring:
+  config:
+    activate:
+      on-profile: "!local"
+  autoconfigure:
+    exclude:
+      - org.springframework.boot.autoconfigure.data.redis.RedisAutoConfiguration
+      - org.springframework.boot.autoconfigure.data.redis.RedisRepositoriesAutoConfiguration
+
+---
+spring:
+  config:
+    activate:
+      on-profile: "local"
+  data:
+    redis:
+      host: ${REDIS_HOST:127.0.0.1}
+      port: ${REDIS_PORT:6379}
+      password: ${REDIS_PASSWORD:}
