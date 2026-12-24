@@ -237,6 +237,7 @@ public class AtengSaTokenAutoConfiguration implements SmartInitializingSingleton
         LoginHelper.setPrimaryLoginType(properties.getPrimaryLoginType());
         LoginHelper.setSuperAdminRoles(properties.getSuperAdminRoles());
         LoginHelper.setSuperAdminPermissions(properties.getSuperAdminPermissions());
+        warnIfRedundantAnonymousTenantHeaderConfig();
         if (properties.getOnlineSession() != null) {
             LoginHelper.setOnlineSessionMaxScanLimit(properties.getOnlineSession().getMaxScanLimit());
             LoginHelper.setOnlineSessionDefaultSortByLoginTimeDesc(
@@ -273,6 +274,25 @@ public class AtengSaTokenAutoConfiguration implements SmartInitializingSingleton
                 }
             }
         };
+    }
+
+    /**
+     * 检测到全局匿名租户头开关与路径白名单并存时输出启动期告警，防范将全局开关误用为前置总开关导致全路径放行
+     */
+    private void warnIfRedundantAnonymousTenantHeaderConfig() {
+        SaTokenProperties.TenantProperties tenantProps = properties != null ? properties.getTenant() : null;
+        if (tenantProps == null || !tenantProps.isAllowAnonymousHeader()) {
+            return;
+        }
+        List<String> paths = tenantProps.getAllowAnonymousHeaderPaths();
+        if (paths == null || paths.isEmpty()) {
+            return;
+        }
+        boolean hasEffectivePattern = paths.stream().anyMatch(p -> p != null && !p.isBlank());
+        if (hasEffectivePattern) {
+            log.warn("检测到 ateng.boot.satoken.tenant.allow-anonymous-header=true 与非空 allow-anonymous-header-paths ({}) 同时配置："
+                    + "二者为增量放行（OR）关系，全局开关已使全部匿名路径放行租户头解析；如需仅放行指定路径，请将 allow-anonymous-header 设为 false", paths);
+        }
     }
 
     @Override

@@ -36,6 +36,28 @@ public class TenantAndRouteGovernanceController {
     }
 
     /**
+     * C 端门店公开商品目录接口（演示 allow-anonymous-header=false 下由路径级白名单 allow-anonymous-header-paths 精准放行匿名 X-Tenant-Id）
+     *
+     * @return 当前线程上下文观测视图
+     */
+    @GetMapping("/public/storefront/catalog")
+    @Anonymous
+    public Result<GovernanceContextVO> getPublicStorefrontCatalog() {
+        return Result.success(snapshot("public-storefront-catalog"));
+    }
+
+    /**
+     * 管理端登录页公开元数据接口（虽为 @Anonymous 免登录，但未命中 allow-anonymous-header-paths 时须 Fail-Closed 忽略客户端 X-Tenant-Id）
+     *
+     * @return 当前线程上下文观测视图
+     */
+    @GetMapping("/admin/public/login-meta")
+    @Anonymous
+    public Result<GovernanceContextVO> getAdminLoginMeta() {
+        return Result.success(snapshot("admin-public-login-meta"));
+    }
+
+    /**
      * 管理端数据导出接口（未显式声明注解 type，演示按 login-type-routes 自动路由至 admin 体系、
      * DataPermissionContextHolder 超管桥接与平台超管 X-Tenant-Id 受控切租户）
      *

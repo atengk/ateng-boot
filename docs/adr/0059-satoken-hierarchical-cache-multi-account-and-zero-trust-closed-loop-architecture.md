@@ -165,6 +165,18 @@ flowchart TD
 - **OpenAPI 跨模块共存退让与独立模式幂等防重 (#1201)**：
   - `OpenApiConfiguration` 增加 `@ConditionalOnMissingClass("io.github.atengk.boot.openapi.autoconfigure.OpenApiAutoConfiguration")`，与 `ateng-boot-openapi` 共存时自动退让由 `SaTokenSecurityCustomizer` 唯一接管锁头消除双锁头冲突（权衡详参 [ADR-0068](./0068-openapi-full-scenario-hardening-and-security-governance-architecture.md)）；独立模式下 `SaTokenOpenApiCustomizer` 保持轻量定位并补齐 `SecurityScheme` 与 `SecurityRequirement` 幂等防重。
 
+### 12. 路径级匿名租户头白名单治理 (`tenant.allow-anonymous-header-paths`, #1286)
+- **增量放行（OR）与总开关收窄（AND）的安全权衡**：
+  - 在同时承载管理端与面向外部游客开放读接口的多账号服务中，匿名请求需要按路径精细放行 `X-Tenant-Id`，未命中路径保持默认 Fail-Closed；
+  - `SaTokenProperties.TenantProperties` 新增路径级白名单 `allowAnonymousHeaderPaths`（`List<String>`，默认空列表），在 `AtengSaTokenInterceptor` 中采用 `allowAnonymousHeader || matchesAllowAnonymousHeaderPath(...)` 增量放行语义，而非效仿 `allowSuperAdminSwitch` + `platformTenantIds` 的布尔总开关加列表收窄模式。此设计确保在生产环境将路径列表覆写为空 `[]` 时自动退回全拒绝（Fail-Closed），彻底避免总开关已开且列表被置空时意外演变为全路径 Fail-Open 放行；
+  - 为防范开发者误将 `allowAnonymousHeader=true` 当作前置总开关并与非空 `allowAnonymousHeaderPaths` 同时配置导致全局放行，自动装配启动期检测到二者同时生效时主动输出 `WARN` 提示；
+- **最小可审计信任面与正交边界**：
+  - 规则收敛为集中式 YAML `List<String>` AntPath 正向白名单（复用 `AntPathMatcher` 与 `normalizeRoutePattern` 归一化逻辑），不引入反向排除规则、HTTP Method 语法、`@Anonymous` 注解扩展属性或动态路径 SPI，防止高敏感信任边界分散到各业务 Controller 发生配置漂移；
+  - `allowAnonymousHeaderPaths` 与免登录白名单严格正交（命中该白名单绝不跳过 `check-login` 鉴权）；在请求通过鉴权且处于真实匿名态时，白名单匿名分支与 `check-login=false` 非白名单匿名分支对称生效；
+- **纵深防卫与 SPI 向后兼容**：
+  - 路径白名单匹配前对原始请求 URI 与 `lookupPath` 叠加路径遍历段（含 `..`、`%2e%2e`、矩阵参数 `;`、反斜杠及编码路径分隔符）Fail-Closed 拦截，防止通过畸形路径绕过边界裁剪；
+  - 完整保留 `hasAnyActiveLoginSession()` 跨账号活跃会话防绕过、租户格式合法性校验（非法格式 Fail-Fast 400）及 `TenantHeaderSwitchValidator` 四参函数式接口契约（校验拒绝 Fail-Fast 403，不破坏既有 Lambda 与 Bean 实现）。
+
 ---
 
 ## 后果与权衡 (Consequences & Trade-offs)

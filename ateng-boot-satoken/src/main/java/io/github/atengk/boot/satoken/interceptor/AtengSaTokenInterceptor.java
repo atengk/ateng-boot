@@ -30,6 +30,7 @@ import java.util.Collections;
 import java.util.Comparator;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.locks.ReentrantLock;
@@ -223,7 +224,7 @@ public class AtengSaTokenInterceptor extends SaInterceptor {
                 }
                 boolean loggedIn = syncContextIfLoggedIn(request, routeLoginType, routeLoginType != null);
                 if (!loggedIn) {
-                    applyAnonymousTenantHeaderIfAllowed(request, routeLoginType);
+                    applyAnonymousTenantHeaderIfAllowed(request, lookupPath, routeLoginType);
                 }
                 return true;
             }
@@ -265,7 +266,7 @@ public class AtengSaTokenInterceptor extends SaInterceptor {
             String syncPreferredType = routedOrDetectedLoginType != null ? routedOrDetectedLoginType : checkedLoginType;
             boolean loggedIn = syncContextIfLoggedIn(request, syncPreferredType, explicitTargetLoginType != null);
             if (!loggedIn) {
-                applyAnonymousTenantHeaderIfAllowed(request, explicitTargetLoginType);
+                applyAnonymousTenantHeaderIfAllowed(request, lookupPath, explicitTargetLoginType);
             }
             return true;
         } catch (Throwable ex) {
@@ -585,9 +586,24 @@ public class AtengSaTokenInterceptor extends SaInterceptor {
         syncDataPermissionSuperAdmin(superAdmin);
     }
 
-    private void applyAnonymousTenantHeaderIfAllowed(HttpServletRequest request, String routeLoginType) {
+    /**
+     * 判断指定请求路径是否命中路径级匿名租户头白名单 ({@code tenant.allow-anonymous-header-paths})
+     *
+     * @param lookupPath 请求路径
+     * @return true 表示命中白名单且不含路径遍历风险段
+     */
+    public boolean isAllowAnonymousHeaderPath(String lookupPath) {
+        return matchesAllowAnonymousHeaderPath(null, lookupPath, resolveTenantProperties());
+    }
+
+    private void applyAnonymousTenantHeaderIfAllowed(HttpServletRequest request, String lookupPath, String routeLoginType) {
         SaTokenProperties.TenantProperties tenantProps = resolveTenantProperties();
-        if (tenantProps == null || !tenantProps.isAllowAnonymousHeader()) {
+        if (tenantProps == null) {
+            return;
+        }
+        boolean allowed = tenantProps.isAllowAnonymousHeader()
+                || matchesAllowAnonymousHeaderPath(request, lookupPath, tenantProps);
+        if (!allowed) {
             return;
         }
         String headerTenantId = extractTenantHeader(request, tenantProps);
@@ -602,6 +618,61 @@ public class AtengSaTokenInterceptor extends SaInterceptor {
         }
         validateTenantHeaderFormatAndSwitch(headerTenantId, null, routeLoginType, true);
         TenantContextHolder.setTenantId(headerTenantId);
+    }
+
+    private boolean matchesAllowAnonymousHeaderPath(
+            HttpServletRequest request,
+            String lookupPath,
+            SaTokenProperties.TenantProperties tenantProps) {
+        if (!hasText(lookupPath) || tenantProps == null) {
+            return false;
+        }
+        List<String> allowedPaths = tenantProps.getAllowAnonymousHeaderPaths();
+        if (allowedPaths == null || allowedPaths.isEmpty()) {
+            return false;
+        }
+        String rawUri = request != null ? request.getRequestURI() : null;
+        if (containsPathTraversalRisk(rawUri) || containsPathTraversalRisk(lookupPath)) {
+            log.warn("拦截含路径遍历风险段的匿名租户头路径匹配: rawUri={}, lookupPath={}", rawUri, lookupPath);
+            return false;
+        }
+        for (String rawPattern : allowedPaths) {
+            String pattern = normalizeRoutePattern(rawPattern);
+            if (pattern != null && (pattern.equals(lookupPath) || pathMatcher.match(pattern, lookupPath))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean containsPathTraversalRisk(String path) {
+        if (path == null || path.isEmpty()) {
+            return false;
+        }
+        if (path.indexOf('\\') >= 0 || path.indexOf(';') >= 0) {
+            return true;
+        }
+        String lower = path.toLowerCase(Locale.ROOT);
+        if (lower.contains("%2f") || lower.contains("%5c")) {
+            return true;
+        }
+        int start = 0;
+        int length = lower.length();
+        while (start <= length) {
+            int end = lower.indexOf('/', start);
+            if (end < 0) {
+                end = length;
+            }
+            String segment = lower.substring(start, end);
+            if ("..".equals(segment)
+                    || "%2e%2e".equals(segment)
+                    || ".%2e".equals(segment)
+                    || "%2e.".equals(segment)) {
+                return true;
+            }
+            start = end + 1;
+        }
+        return false;
     }
 
     private boolean hasAnyActiveLoginSession() {

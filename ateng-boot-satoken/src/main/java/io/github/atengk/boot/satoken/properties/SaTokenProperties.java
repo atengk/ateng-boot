@@ -390,6 +390,16 @@ public class SaTokenProperties {
         private boolean allowAnonymousHeader = false;
 
         /**
+         * 允许未登录匿名请求通过请求头解析租户上下文的 AntPath 路径白名单（默认空列表，Fail-Closed）。
+         * <p>
+         * 与 {@link #allowAnonymousHeader} 为增量放行（OR）关系：当 {@code allowAnonymousHeader=false} 时，
+         * 仅命中该白名单且不含路径遍历段的真实匿名请求才解析 {@link #headerName} 并交由 {@code TenantHeaderSwitchValidator} 校验；
+         * 该配置与免登录白名单严格正交，命中本列表不会跳过 {@code check-login} 登录鉴权。
+         * </p>
+         */
+        private List<String> allowAnonymousHeaderPaths = new ArrayList<>();
+
+        /**
          * 是否允许平台超级管理员通过请求头受控临时切换租户上下文，默认 false
          */
         private boolean allowSuperAdminSwitch = false;

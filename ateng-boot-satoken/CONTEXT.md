@@ -5,7 +5,7 @@
 ## Language
 
 **AtengSaTokenInterceptor**:
-企业级双轨路由拦截器，深度承接 Sa-Token 路由匹配与白名单过滤（静态 YAML 白名单统一经由 `isWhitelisted` 短路放行，确保全量路径纳入拦截生命周期闭环），支持 `check-login=true` 严格模式下的多账号体系按路径路由（`interceptor.login-type-routes` 最精确 AntPath 优先）、多账号共享路径活跃体系探测（`interceptor.shared-login-type-paths`）与 `primary-login-type` 兜底校验（按 `自定义 auth > 规则 loginType > YAML 路由映射 > 共享路径探测/primary-login-type` 优先级解析），支持 YAML 静态路径权限规则（`interceptor.path-permissions`）优先回退 `DynamicPathPermissionProvider`；负责全链路请求级安全上下文生命周期管理：在 `preHandle`（含白名单分支）写入命中路由 `loginType`（`SaTokenRouteContextHolder`）、同步 `UserContextHolder`、执行安全可控的 `X-Tenant-Id` 请求头解析（普通用户严格防越权锁定会话租户，平台超管受控切换与匿名请求头解析均经格式校验与 `TenantHeaderSwitchValidator` SPI 门禁），并弱依赖同步 `DataPermissionBridge` 超管标记，在 `afterCompletion` 与异常退出路径确定性清空全部线程上下文，杜绝容器线程池复用串染。
+企业级双轨路由拦截器，深度承接 Sa-Token 路由匹配与白名单过滤（静态 YAML 白名单统一经由 `isWhitelisted` 短路放行，确保全量路径纳入拦截生命周期闭环），支持 `check-login=true` 严格模式下的多账号体系按路径路由（`interceptor.login-type-routes` 最精确 AntPath 优先）、多账号共享路径活跃体系探测（`interceptor.shared-login-type-paths`）与 `primary-login-type` 兜底校验（按 `自定义 auth > 规则 loginType > YAML 路由映射 > 共享路径探测/primary-login-type` 优先级解析），支持 YAML 静态路径权限规则（`interceptor.path-permissions`）优先回退 `DynamicPathPermissionProvider`；负责全链路请求级安全上下文生命周期管理：在 `preHandle`（含白名单分支）写入命中路由 `loginType`（`SaTokenRouteContextHolder`）、同步 `UserContextHolder`、执行安全可控的 `X-Tenant-Id` 请求头解析（普通用户严格防越权锁定会话租户，平台超管受控切换与匿名请求头解析——支持全局 `tenant.allow-anonymous-header` 或集中式路径级 AntPath 白名单 `tenant.allow-anonymous-header-paths` 增量放行，后者叠加路径遍历段 Fail-Closed 防卫并与免登录白名单正交——均经格式校验与 `TenantHeaderSwitchValidator` SPI 门禁），并弱依赖同步 `DataPermissionBridge` 超管标记，在 `afterCompletion` 与异常退出路径确定性清空全部线程上下文，杜绝容器线程池复用串染。
 _Avoid_: SaRouteInterceptor, SecurityFilter, AuthInterceptor
 
 **SaTokenRouteContextHolder**:
@@ -17,7 +17,7 @@ Sa-Token 鉴权注解多账号自动路由注册器，受控于 `interceptor.aut
 _Avoid_: AnnotationAspectOverride, StpAnnotationRouter
 
 **TenantHeaderSwitchValidator**:
-请求头租户解析与平台超管切换租户校验 SPI（`@ConditionalOnMissingBean` 默认放行），供业务层验证 `X-Tenant-Id` 目标租户存在性与启用状态，校验失败时阻断请求。
+请求头租户解析与平台超管切换租户校验 SPI（`@ConditionalOnMissingBean` 默认放行），在触发全局匿名开关（`tenant.allow-anonymous-header`）、路径级匿名租户头白名单（`tenant.allow-anonymous-header-paths`）或平台超管切换（`tenant.allow-super-admin-switch`）时，供业务层验证 `X-Tenant-Id` 目标租户存在性与启用状态，校验失败时阻断请求。
 _Avoid_: TenantSwitchFilter, TenantValidator
 
 **DataPermissionBridge**:

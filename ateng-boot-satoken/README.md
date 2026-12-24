@@ -23,7 +23,7 @@
 | **越权防御** | 多账号水平越权防御 | `@CheckDataOwner`<br>`DataOwnerProvider<T>`<br>`LoginHelper` | `data-owner.enabled` | `@CheckDataOwner(expr, type, provider, allowAdmin, message)`（未指定 `type` 时按 `SaTokenRouteContextHolder` -> `getActiveLoginType()` 对齐）/ `DataOwnerProvider.getOwnerId(id, loginType)` / `checkSelf*` / `isSelf*` / `isBelongsToTenant*` / `checkBelongsToTenant*` | `SaCheckDataOwnerAspectTest` / `AccessControlController` / `MultiAccountController` / `TenantAndRouteGovernanceController` |
 | **公开与白名单** | 多源免鉴权自动汇聚 | `@Anonymous`<br>`SaTokenWhitelistProvider`<br>`AnonymousUrlProcessor` | `white-list`<br>`interceptor.excludes` | 类/方法 `@Anonymous(boolean value = true)`（支持 `@Anonymous(true)` / `@Anonymous(false)`，扫描转译 `{id}`->`*`、`{*path}`->`**`）+ `SaTokenWhitelistProvider.getWhitelist()` + YAML 白名单统一经由拦截器短路放行并纳入清理闭环 | `AnonymousUrlProcessorTest` / `SaTokenTenantHeaderTest` / `PublicPortalController` |
 | **动态/静态路径权限** | 动态 SPI 与 YAML 路径规则管道 | `DynamicPathPermissionProvider`<br>`PathPermissionRule` | `interceptor.enabled`<br>`interceptor.check-login`<br>`interceptor.path-permissions`<br>`interceptor.shared-login-type-paths` | `PathPermissionRule.of(...)`（支持 `httpMethod`、`loginType`、`SaMode.AND / SaMode.OR`），优先匹配动态 SPI，未命中回退 YAML `path-permissions`；`shared-login-type-paths` 支持共享路径活跃体系探测放行 | `PathPermissionRuleTest` / `SaTokenPathPermissionsAndSharedRouteTest` / `PublicPortalController` / `TenantAndRouteGovernanceController` |
-| **路由拦截与注解路由** | 双轨守卫、注解自动路由与租户头治理 | `AtengSaTokenInterceptor`<br>`SaTokenWebMvcConfigurer`<br>`SaTokenRouteContextHolder`<br>`SaTokenAnnotationAutoRouteRegistrar`<br>`TenantHeaderSwitchValidator` | `interceptor.auto-route-annotation-type`<br>`interceptor.login-type-routes`<br>`interceptor.includes`<br>`interceptor.excludes`<br>`tenant.header-name`<br>`tenant.allow-anonymous-header`<br>`tenant.allow-super-admin-switch`<br>`tenant.platform-tenant-ids` | `preHandle`（含白名单）写入 `SaTokenRouteContextHolder`；替换 5 大 Sa-Token 注解处理器（天然覆盖 `@SaCheckOr`）并经 `LoginHelper.getStpLogic` 懒加载路由；普通已登录与跨端 Token 严格忽略 `X-Tenant-Id`，匿名/平台超管经格式校验与 `TenantHeaderSwitchValidator` SPI 门禁后注入，全链路上下文在 `afterCompletion` 与异常路径统一清理 | `AtengSaTokenInterceptorTest` / `SaTokenAnnotationAutoRouteTest` / `SaTokenTenantHeaderTest` / `TenantAndRouteGovernanceController` / `SampleSaTokenRouteAndTenantGovernanceIntegrationTest` |
+| **路由拦截与注解路由** | 双轨守卫、注解自动路由与租户头治理 | `AtengSaTokenInterceptor`<br>`SaTokenWebMvcConfigurer`<br>`SaTokenRouteContextHolder`<br>`SaTokenAnnotationAutoRouteRegistrar`<br>`TenantHeaderSwitchValidator` | `interceptor.auto-route-annotation-type`<br>`interceptor.login-type-routes`<br>`interceptor.includes`<br>`interceptor.excludes`<br>`tenant.header-name`<br>`tenant.allow-anonymous-header`<br>`tenant.allow-anonymous-header-paths`<br>`tenant.allow-super-admin-switch`<br>`tenant.platform-tenant-ids` | `preHandle`（含白名单）写入 `SaTokenRouteContextHolder`；替换 5 大 Sa-Token 注解处理器（天然覆盖 `@SaCheckOr`）并经 `LoginHelper.getStpLogic` 懒加载路由；`isAllowAnonymousHeaderPath(String)` 支持路径级匿名租户头 AntPath 增量放行与路径遍历防卫；普通已登录与跨端 Token 严格忽略 `X-Tenant-Id`，匿名/平台超管经格式校验与 `TenantHeaderSwitchValidator` SPI 门禁后注入，全链路上下文在 `afterCompletion` 与异常路径统一清理 | `AtengSaTokenInterceptorTest` / `SaTokenAnnotationAutoRouteTest` / `SaTokenTenantHeaderTest` / `TenantAndRouteGovernanceController` / `SampleSaTokenRouteAndTenantGovernanceIntegrationTest` / `SampleSaTokenAnonymousTenantPathIntegrationTest` |
 | **两级缓存** | 多账号与租户隔离权限缓存 | `CachedStpInterface`<br>`PermissionCacheService` | `permission-cache.enabled`<br>`permission-cache.timeout`<br>`permission-cache.empty-ttl`<br>`permission-cache.tenant-scoped` | 优先复用 `TwoLevelCacheManager`（64 条带锁），回退轻量 Redis+5s LRU 或有界内存 LRU；先经 `parseCompositeLoginId` 剥离纯净 `userId` 与归属 `tenantId`，DB 回源期间使用 `TenantContextHolder.runWithTenant(ownerTenantId, ...)` 压栈锁租户防切租户串库；对称支持 `user-roles` / `role-perms` / `user-perms` 多租户键隔离及 `(loginType, tenantId, id)` 全套刷新/淘汰重载 | `CachedStpInterfaceTest` / `TenantScopedRolePermissionCacheTest` / `PermissionCacheServiceTest` / `PermissionCacheController` / `SampleSaTokenTenantIsolationIntegrationTest` |
 | **权限 SPI** | 角色权限业务加载扩展 | `UserRolePermissionLoader`<br>`DefaultUserRolePermissionLoader` | - | `loadRolesByUserId(userId[, loginType[, tenantId]])` / `loadPermissionsByRole(roleCode[, loginType[, tenantId]])` / `loadDirectPermissionsByUserId(userId[, loginType[, tenantId]])`（默认实现兼容复合 `{tenantId}_{userId}` 会话回退） | `CachedStpInterfaceTest` / `DefaultUserRolePermissionLoaderTest` / `TenantScopedRolePermissionCacheTest` / `PermissionCacheController` |
 | **集群同步** | Pub/Sub 即时广播作废 | `SaTokenClusterBroadcaster`<br>`SaTokenClusterSyncListener`<br>`SaTokenClusterMessage` | `cluster-sync.enabled`<br>`cluster-sync.channel` | `broadcast(eventType, [loginType, [tenantId,]] targetKey[, extra])` / `getInstanceId()` / `processRemoteMessage(msg)`（支持角色/用户刷新与生命周期事件透传 `tenantId` 异地精准驱逐，携带 `instanceId` 自消费防卫丢弃） | `SaTokenClusterSyncTest` / `TenantScopedRolePermissionCacheTest` / `InternalClusterController` |
@@ -652,7 +652,9 @@ ateng:
       super-admin-permissions: [] # 显式配置空列表 [] 时禁用通配符（* / *:*:*）超管判定
       tenant:
         header-name: "X-Tenant-Id"          # 租户请求头名称 (默认: X-Tenant-Id)
-        allow-anonymous-header: true        # 是否允许白名单/未登录接口从请求头解析租户 (默认: false)
+        allow-anonymous-header: false       # 是否全局放行所有未登录接口解析租户头 (默认: false；推荐配合路径白名单按需放行)
+        allow-anonymous-header-paths:       # 路径级匿名租户头 AntPath 白名单（默认 []；与 allow-anonymous-header 为增量 OR 关系）
+          - "/sample/satoken/governance/public/storefront/**"
         allow-super-admin-switch: true      # 是否允许平台超管通过请求头受控切换租户视角 (默认: false)
         platform-tenant-ids:                # 平台超管自身所属租户白名单（为空时不额外限制超管自身所属租户）
           - "0"
@@ -666,12 +668,21 @@ ateng:
 public class TenantAndRouteGovernanceController {
 
     /**
-     * 匿名登录前租户配置读取接口（演示白名单匿名 X-Tenant-Id 解析与已登录防绕过）
+     * C 端门店公开商品目录接口（演示 allow-anonymous-header=false 下由路径级白名单 allow-anonymous-header-paths 精准放行匿名 X-Tenant-Id）
      */
-    @GetMapping("/public/tenant-config")
+    @GetMapping("/public/storefront/catalog")
     @Anonymous
-    public Result<GovernanceContextVO> getPublicTenantConfig() {
-        return Result.success(snapshot("public-tenant-config"));
+    public Result<GovernanceContextVO> getPublicStorefrontCatalog() {
+        return Result.success(snapshot("public-storefront-catalog"));
+    }
+
+    /**
+     * 管理端登录页公开元数据接口（虽为 @Anonymous 免登录，但未命中 allow-anonymous-header-paths 时须 Fail-Closed 忽略客户端 X-Tenant-Id）
+     */
+    @GetMapping("/admin/public/login-meta")
+    @Anonymous
+    public Result<GovernanceContextVO> getAdminLoginMeta() {
+        return Result.success(snapshot("admin-public-login-meta"));
     }
 
     /**
@@ -697,9 +708,10 @@ public class TenantAndRouteGovernanceController {
 ```
 
 #### 核心安全机制与边界防御
-1. **白名单闭环与防绕过**：`SaTokenWebMvcConfigurer` 不再向 Spring MVC 注册 `excludePathPatterns`，静态/注解白名单统一经过 `AtengSaTokenInterceptor.isWhitelisted` 短路放行并在 `afterCompletion` 清理；**普通已登录用户（及白名单路径下携带有效 Token 或跨端活跃会话的请求）绝对忽略 `X-Tenant-Id`**，强制锁定 `LoginHelper.getTenantId(loginType)`。
-2. **平台超管受控切换与 Fail-Fast**：仅当满足 `LoginHelper.isSuperAdmin(loginType)`、开启 `allow-super-admin-switch=true` 且（`platform-tenant-ids` 为空或命中平台租户白名单）时，方可解析 `X-Tenant-Id`；若目标租户格式非法或未通过 `TenantHeaderSwitchValidator` SPI 校验，拦截器直接 Fail-Fast 抛出 `BusinessException`（400/403）并清理上下文。
-3. **弱依赖数据权限桥接**：存在 `ateng-boot-mybatis-plus` 时，`MyBatisPlusDataPermissionBridge` 在 `preHandle` 先重置 `setSuperAdmin(false)` 再同步超管标记，在 `afterCompletion` 与异常路径确定性调用 `DataPermissionContextHolder.clear()`；未引入持久层模块时零 `ClassNotFoundException` 风险。
+1. **路径级匿名租户头精细放行与正交防线**：推荐保持 `allow-anonymous-header: false`，仅在 `allow-anonymous-header-paths` 中声明面向外部游客的公开读路径（如门店商品目录）；二者为增量放行（OR）关系，未命中路径默认 Fail-Closed 忽略 `X-Tenant-Id`（若同时开启 `allow-anonymous-header=true` 与非空路径白名单，自动装配启动期会输出 `WARN` 提示防范误配）。该白名单与免登录白名单严格正交（命中路径绝不跳过 `check-login`），并在白名单匿名分支与 `check-login=false` 非白名单匿名分支对称生效，同时对原始 URI 与 `lookupPath` 叠加 `..`、`%2e%2e`、`;`、`\`、`%2f`、`%5c` 路径遍历段 Fail-Closed 防卫。
+2. **白名单闭环与防绕过**：`SaTokenWebMvcConfigurer` 不再向 Spring MVC 注册 `excludePathPatterns`，静态/注解白名单统一经过 `AtengSaTokenInterceptor.isWhitelisted` 短路放行并在 `afterCompletion` 清理；**普通已登录用户（及白名单路径下携带有效 Token 或跨端活跃会话的请求）绝对忽略 `X-Tenant-Id`**，强制锁定 `LoginHelper.getTenantId(loginType)`。
+3. **平台超管受控切换与 Fail-Fast**：仅当满足 `LoginHelper.isSuperAdmin(loginType)`、开启 `allow-super-admin-switch=true` 且（`platform-tenant-ids` 为空或命中平台租户白名单）时，方可解析 `X-Tenant-Id`；若目标租户格式非法或未通过 `TenantHeaderSwitchValidator` SPI 校验，拦截器直接 Fail-Fast 抛出 `BusinessException`（400/403）并清理上下文。
+4. **弱依赖数据权限桥接**：存在 `ateng-boot-mybatis-plus` 时，`MyBatisPlusDataPermissionBridge` 在 `preHandle` 先重置 `setSuperAdmin(false)` 再同步超管标记，在 `afterCompletion` 与异常路径确定性调用 `DataPermissionContextHolder.clear()`；未引入持久层模块时零 `ClassNotFoundException` 风险。
 
 ---
 
@@ -1967,7 +1979,7 @@ public static class OpenApiConfiguration {
 | 扩展点 SPI / Bean | 默认实现 | 典型业务接管场景 |
 | :--- | :--- | :--- |
 | `UserRolePermissionLoader` | `DefaultUserRolePermissionLoader` | 从数据库 RBAC 表实时加载角色、权限码与用户直属权限；重写两参 `(id, loginType)` 与三参 `(userId/roleCode, loginType, tenantId)` 重载实现多账号与多租户隔离查询；DB 回源期间当前线程 `TenantContextHolder` 自动锁定主体归属租户 |
-| `TenantHeaderSwitchValidator` | 默认格式通过即放行（`@ConditionalOnMissingBean`） | 开启 `tenant.allow-anonymous-header` 或 `tenant.allow-super-admin-switch` 时校验目标 `X-Tenant-Id` 是否存在且启用，返回 `false` 直接 Fail-Fast 403 阻断 |
+| `TenantHeaderSwitchValidator` | 默认格式通过即放行（`@ConditionalOnMissingBean`） | 开启 `tenant.allow-anonymous-header`、命中 `tenant.allow-anonymous-header-paths` 或开启 `tenant.allow-super-admin-switch` 时校验目标 `X-Tenant-Id` 是否存在且启用，返回 `false` 直接 Fail-Fast 403 阻断 |
 | `DataPermissionBridge` | `MyBatisPlusDataPermissionBridge`（弱依赖） | 桥接或替换持久层数据权限超管上下文同步逻辑（`setSuperAdmin` / `clear`），无持久层依赖时保持静默安全 |
 | `DataOwnerProvider<T>` | `DefaultDataOwnerProvider` | 根据业务主键（如订单 ID、文件 ID）反查真实归属人 `userId`，支持接收 `loginType` 区分多端用户主键空间 |
 | `DynamicPathPermissionProvider` | 无（未注册自动跳过） | 从数据库菜单/接口表动态加载 `List<PathPermissionRule>`，支持 `AntPath`、`HTTP Method` 与可选 `loginType` |
@@ -2091,7 +2103,8 @@ public class DatabaseUserRolePermissionLoader implements UserRolePermissionLoade
 | `login-defense.ip-white-list` | `List<String>` | `["127.0.0.1", "0:0:0:0:0:0:0:1", "::1"]` | IP 防爆破豁免白名单（支持 CIDR） |
 | `data-owner.enabled` | `boolean` | `true` | `@CheckDataOwner` 水平越权防御切面开关 |
 | `tenant.header-name` | `String` | `"X-Tenant-Id"` | 匿名租户提示或受控跨租户切换请求头名称 |
-| `tenant.allow-anonymous-header` | `boolean` | `false` | 匿名请求未登录时是否允许按 `tenant.header-name` 绑定租户上下文 |
+| `tenant.allow-anonymous-header` | `boolean` | `false` | 匿名请求未登录时是否全局允许按 `tenant.header-name` 绑定租户上下文 |
+| `tenant.allow-anonymous-header-paths` | `List<String>` | `[]` | 路径级匿名租户头 AntPath 白名单（与 `allow-anonymous-header` 为增量 OR 关系；命中且无路径遍历段、无活跃会话时经格式与 SPI 校验后绑定租户，与免登录白名单严格正交） |
 | `tenant.allow-super-admin-switch` | `boolean` | `false` | 是否允许平台超管经由 `TenantHeaderSwitchValidator` 在请求头显式切换租户 |
 | `tenant.platform-tenant-ids` | `List<String>` | `[]` | 有权执行跨租户切换的平台级租户白名单（留空时仅要求超管身份） |
 | `online-session.max-scan-limit` | `int` | `2000` | 条件/排序分页检索在线会话单次最大安全扫描采样上限（替代旧硬编码 `500`） |
@@ -2193,6 +2206,7 @@ ateng:
       tenant:
         header-name: "X-Tenant-Id"
         allow-anonymous-header: false
+        allow-anonymous-header-paths: []
         allow-super-admin-switch: false
         platform-tenant-ids: []
       online-session:

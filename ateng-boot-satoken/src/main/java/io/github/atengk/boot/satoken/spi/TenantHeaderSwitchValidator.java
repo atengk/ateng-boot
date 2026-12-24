@@ -3,7 +3,8 @@ package io.github.atengk.boot.satoken.spi;
 /**
  * 请求头租户解析与平台超管切换租户校验 SPI
  * <p>
- * 当开启 {@code ateng.boot.satoken.tenant.allow-anonymous-header=true} 或
+ * 当开启 {@code ateng.boot.satoken.tenant.allow-anonymous-header=true}、命中路径级匿名租户头白名单
+ * {@code ateng.boot.satoken.tenant.allow-anonymous-header-paths} 或开启
  * {@code ateng.boot.satoken.tenant.allow-super-admin-switch=true} 时，
  * {@link io.github.atengk.boot.satoken.interceptor.AtengSaTokenInterceptor} 在通过前置格式合法性校验后，
  * 调用此 SPI 校验目标租户是否允许被匿名访问或平台超管临时切换（例如校验租户是否存在、是否处于启用状态）。
