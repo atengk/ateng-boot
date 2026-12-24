@@ -19,7 +19,10 @@ import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.springframework.boot.autoconfigure.AutoConfigurations;
 import org.springframework.boot.test.context.runner.ApplicationContextRunner;
+import org.springframework.data.redis.connection.RedisConnection;
 import org.springframework.data.redis.connection.RedisConnectionFactory;
+import org.springframework.data.redis.connection.Subscription;
+import org.springframework.data.redis.connection.SubscriptionListener;
 import org.springframework.data.redis.core.StringRedisTemplate;
 
 import java.io.OutputStream;
@@ -29,7 +32,10 @@ import java.util.Optional;
 import java.util.Set;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 /**
  * 可选 Redis Pub/Sub 集群驱逐装配与低基数 Micrometer 指标自动装配单元测试
@@ -65,7 +71,7 @@ class WechatMpMetricsAndClusterAutoConfigurationTest {
 
         contextRunner
                 .withBean(StringRedisTemplate.class, () -> mock(StringRedisTemplate.class))
-                .withBean(RedisConnectionFactory.class, () -> mock(RedisConnectionFactory.class))
+                .withBean(RedisConnectionFactory.class, WechatMpMetricsAndClusterAutoConfigurationTest::mockSubscribableConnectionFactory)
                 .withPropertyValues("ateng.boot.wechat.mp.registry.evict-pub-sub-enabled=false")
                 .run(ctx -> {
                     assertThat(ctx).hasSingleBean(LocalWechatMpConfigEvictBroadcaster.class);
@@ -75,12 +81,37 @@ class WechatMpMetricsAndClusterAutoConfigurationTest {
 
         contextRunner
                 .withBean(StringRedisTemplate.class, () -> mock(StringRedisTemplate.class))
-                .withBean(RedisConnectionFactory.class, () -> mock(RedisConnectionFactory.class))
+                .withBean(RedisConnectionFactory.class, WechatMpMetricsAndClusterAutoConfigurationTest::mockSubscribableConnectionFactory)
                 .run(ctx -> {
                     assertThat(ctx).hasSingleBean(RedisWechatMpConfigEvictBroadcaster.class);
                     assertThat(ctx).hasSingleBean(WechatMpConfigEvictBroadcaster.class);
                     assertThat(ctx).hasBean("wechatMpEvictRedisMessageListenerContainer");
                 });
+    }
+
+    private static RedisConnectionFactory mockSubscribableConnectionFactory() {
+        RedisConnectionFactory connectionFactory = mock(RedisConnectionFactory.class);
+        RedisConnection mockConnection = mock(RedisConnection.class);
+        Subscription mockSubscription = mock(Subscription.class);
+        when(connectionFactory.getConnection()).thenReturn(mockConnection);
+        when(mockConnection.getSubscription()).thenReturn(mockSubscription);
+        doAnswer(inv -> {
+            Object listener = inv.getArgument(0);
+            if (listener instanceof SubscriptionListener subListener) {
+                for (int i = 1; i < inv.getArguments().length; i++) {
+                    Object arg = inv.getArgument(i);
+                    if (arg instanceof byte[] channel) {
+                        subListener.onChannelSubscribed(channel, 1L);
+                    } else if (arg instanceof byte[][] channels) {
+                        for (byte[] channel : channels) {
+                            subListener.onChannelSubscribed(channel, 1L);
+                        }
+                    }
+                }
+            }
+            return null;
+        }).when(mockConnection).subscribe(any(), any());
+        return connectionFactory;
     }
 
     @Test

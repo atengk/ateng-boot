@@ -188,19 +188,13 @@ class WechatMpAccessTokenTest {
         mockServer.start();
 
         WechatMpAppConfig config = WechatMpAppConfig.of("main", "app-04", "sec-04");
-        WechatMpAccessTokenStore alwaysLockedStore = new InMemoryWechatMpAccessTokenStore(10) {
-            @Override
-            public String tryLock(String appId, Duration lockTimeout) {
-                return null;
-            }
-        };
 
-        // stable_token 非强刷模式：锁超时允许幂等兜底直连
+        // stable_token 非强刷模式：锁超时允许幂等兜底直连（独立存储实例防与后续用例串缓存）
         WechatMpProperties stableProps = baseProps(baseUrl(mockServer));
         stableProps.getToken().setUseStableToken(true);
         stableProps.getToken().setLockWait(Duration.ofMillis(40));
         DefaultWechatMpAccessTokenProvider stableProvider = new DefaultWechatMpAccessTokenProvider(
-                new WechatMpHttpClient(stableProps, false), alwaysLockedStore, stableProps);
+                new WechatMpHttpClient(stableProps, false), newAlwaysLockedStore(), stableProps);
         assertThat(stableProvider.getAccessToken(config)).isEqualTo("stable-1");
         assertThat(stableHits.get()).isEqualTo(1);
         // 强刷模式下锁超时抛 ACCESS_TOKEN_FETCH_FAILED
@@ -217,10 +211,19 @@ class WechatMpAccessTokenTest {
         assertThat(legacyOk.getAccessToken(config)).isEqualTo("legacy-1");
 
         DefaultWechatMpAccessTokenProvider legacyLocked = new DefaultWechatMpAccessTokenProvider(
-                new WechatMpHttpClient(legacyProps, false), alwaysLockedStore, legacyProps);
+                new WechatMpHttpClient(legacyProps, false), newAlwaysLockedStore(), legacyProps);
         assertThatThrownBy(() -> legacyLocked.getAccessToken(config))
                 .isInstanceOf(WechatMpException.class)
                 .extracting("code").isEqualTo(WechatMpResultCode.ACCESS_TOKEN_FETCH_FAILED.getCode());
+    }
+
+    private static WechatMpAccessTokenStore newAlwaysLockedStore() {
+        return new InMemoryWechatMpAccessTokenStore(10) {
+            @Override
+            public String tryLock(String appId, Duration lockTimeout) {
+                return null;
+            }
+        };
     }
 
     private static WechatMpProperties baseProps(String apiBaseUrl) {
