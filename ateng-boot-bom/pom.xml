@@ -237,6 +237,11 @@
                 <artifactId>ateng-boot-i18n</artifactId>
                 <version>${project.version}</version>
             </dependency>
+            <dependency>
+                <groupId>io.github.atengk</groupId>
+                <artifactId>ateng-boot-wechat-mp</artifactId>
+                <version>${project.version}</version>
+            </dependency>
             <!-- Milvus 官方原生 Java SDK -->
             <dependency>
                 <groupId>io.milvus</groupId>
