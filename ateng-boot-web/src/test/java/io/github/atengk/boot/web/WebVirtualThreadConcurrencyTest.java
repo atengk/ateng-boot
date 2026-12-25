@@ -216,7 +216,7 @@ class WebVirtualThreadConcurrencyTest {
         AtengGracefulShutdownHandler handler = new AtengGracefulShutdownHandler(webProperties, traceFilter);
         handler.start();
 
-        ExecutorService executor = createVirtualOrPlatformExecutor();
+        ExecutorService executor = createVirtualOrPlatformExecutor(2);
         try {
             CountDownLatch drainStarted = new CountDownLatch(1);
             Future<?> drainFuture = executor.submit(() -> {
@@ -246,7 +246,7 @@ class WebVirtualThreadConcurrencyTest {
     }
 
     private static void runConcurrently(int taskCount, IndexedTask task) throws Exception {
-        ExecutorService executor = createVirtualOrPlatformExecutor();
+        ExecutorService executor = createVirtualOrPlatformExecutor(taskCount);
         try {
             CountDownLatch ready = new CountDownLatch(taskCount);
             CountDownLatch start = new CountDownLatch(1);
@@ -255,17 +255,17 @@ class WebVirtualThreadConcurrencyTest {
                 final int index = i;
                 Callable<Object> callable = () -> {
                     ready.countDown();
-                    if (!start.await(5, TimeUnit.SECONDS)) {
+                    if (!start.await(10, TimeUnit.SECONDS)) {
                         throw new IllegalStateException("并发起跑栅栏超时");
                     }
                     return task.run(index);
                 };
                 futures.add(executor.submit(callable));
             }
-            assertThat(ready.await(5, TimeUnit.SECONDS)).isTrue();
+            assertThat(ready.await(10, TimeUnit.SECONDS)).isTrue();
             start.countDown();
             for (Future<Object> future : futures) {
-                future.get(10, TimeUnit.SECONDS);
+                future.get(15, TimeUnit.SECONDS);
             }
         } finally {
             executor.shutdownNow();
@@ -273,14 +273,15 @@ class WebVirtualThreadConcurrencyTest {
     }
 
     /**
-     * 兼容 JDK 17 字节码编译：JDK 21+ 运行时通过反射启用真实 Virtual Thread 执行器，JDK 17 平滑回退平台线程池
+     * 兼容 JDK 17 字节码编译：JDK 21+ 运行时通过反射启用真实 Virtual Thread 执行器，
+     * JDK 17 平滑回退为容量与 {@code concurrency} 对齐的平台线程池，避免线程池小于起跑栅栏数量时发生死锁
      */
-    private static ExecutorService createVirtualOrPlatformExecutor() {
+    private static ExecutorService createVirtualOrPlatformExecutor(int concurrency) {
         try {
             Method factory = Executors.class.getMethod("newVirtualThreadPerTaskExecutor");
             return (ExecutorService) factory.invoke(null);
         } catch (ReflectiveOperationException ignored) {
-            return Executors.newFixedThreadPool(32);
+            return Executors.newFixedThreadPool(Math.max(1, concurrency));
         }
     }
 }
