@@ -88,33 +88,26 @@ public final class StringUtil {
         int placeholderIndex;
 
         while ((placeholderIndex = template.indexOf(PLACEHOLDER, cursor)) != -1) {
-            // 检查转义符前缀（如 "\\{}"）
-            if (placeholderIndex > 0 && template.charAt(placeholderIndex - 1) == '\\') {
-                if (placeholderIndex > 1 && template.charAt(placeholderIndex - 2) == '\\') {
-                    // 转义反斜杠："\\\\{}" -> 输出一个 "\" 并继续替换 "{}"
-                    sb.append(template, cursor, placeholderIndex - 1);
-                    if (argIndex < args.length) {
-                        sb.append(args[argIndex++]);
-                    } else {
-                        sb.append(PLACEHOLDER);
-                    }
-                    cursor = placeholderIndex + 2;
-                } else {
-                    // 转义占位符："\\{}" -> 输出 "{}" 占位符字面量，不消耗参数
-                    sb.append(template, cursor, placeholderIndex - 1);
-                    sb.append(PLACEHOLDER);
-                    cursor = placeholderIndex + 2;
-                }
-            } else {
-                // 正常替换 "{}"
-                sb.append(template, cursor, placeholderIndex);
-                if (argIndex < args.length) {
-                    sb.append(args[argIndex++]);
-                } else {
-                    sb.append(PLACEHOLDER);
-                }
-                cursor = placeholderIndex + 2;
+            // 统计紧邻 "{}" 之前连续反斜杠数量的奇偶性（偶数个转义为反斜杠本身并替换占位符，奇数个则转义 "{}" 字面量）
+            int backslashCount = 0;
+            int pos = placeholderIndex - 1;
+            while (pos >= cursor && template.charAt(pos) == '\\') {
+                backslashCount++;
+                pos--;
             }
+            sb.append(template, cursor, placeholderIndex - backslashCount);
+            int literalBackslashes = backslashCount / 2;
+            for (int i = 0; i < literalBackslashes; i++) {
+                sb.append('\\');
+            }
+            if ((backslashCount & 1) == 1) {
+                sb.append(PLACEHOLDER);
+            } else if (argIndex < args.length) {
+                sb.append(args[argIndex++]);
+            } else {
+                sb.append(PLACEHOLDER);
+            }
+            cursor = placeholderIndex + 2;
         }
 
         sb.append(template.substring(cursor));
@@ -236,7 +229,7 @@ public final class StringUtil {
         }
         String s = str.toString();
         for (CharSequence search : searchStrs) {
-            if (search != null && s.contains(search)) {
+            if (search != null && search.length() > 0 && s.contains(search)) {
                 return true;
             }
         }

@@ -159,3 +159,5 @@ flowchart TD
    - 在平台线程下，导出的 Bean 是 `ThreadPoolTaskExecutor`；在虚拟线程下，导出的 Bean 是 `SimpleAsyncTaskExecutor`；
    - 二者均实现 Spring 的 `AsyncTaskExecutor`、`TaskExecutor` 与 JDK 的 `Executor` 接口；
    - 绝大多数业务代码通过 `@Async` 注解或按接口 `@Autowired Executor taskExecutor` 注入，完全无感兼容；若个别旧代码硬编码强类型注入具体类 `ThreadPoolTaskExecutor`，在开启虚拟线程时需微调为注入 `Executor` 抽象接口（已在文档中说明）。
+
+> **后续演进注记**：关于可观测虚拟线程执行器 `ObservableVirtualTaskExecutor`（实时上报虚拟线程活跃并发度）、上下文感知受管定时调度器 `AsyncExecutorFactory.createScheduledExecutor`、`AsyncProperties` Spring 原生校验及 `LocaleAsyncContextSnapshotProvider` 扩展，请参阅 [ADR-0122](./0122-core-security-concurrency-and-reliability-hardening-architecture.md)。

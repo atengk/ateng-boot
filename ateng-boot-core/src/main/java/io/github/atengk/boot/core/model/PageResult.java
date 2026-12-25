@@ -4,10 +4,12 @@ import com.fasterxml.jackson.annotation.JsonIgnore;
 import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
 import com.fasterxml.jackson.databind.annotation.JsonSerialize;
 import io.github.atengk.boot.core.jackson.NumericLongSerializer;
+import lombok.EqualsAndHashCode;
 import lombok.Getter;
 import lombok.Setter;
 import lombok.ToString;
 
+import java.io.Serial;
 import java.io.Serializable;
 import java.util.Collections;
 import java.util.List;
@@ -26,9 +28,11 @@ import java.util.stream.Collectors;
 @Getter
 @Setter
 @ToString
+@EqualsAndHashCode
 @JsonIgnoreProperties(ignoreUnknown = true)
 public class PageResult<T> implements Serializable {
 
+    @Serial
     private static final long serialVersionUID = 1L;
 
     /**
@@ -125,13 +129,55 @@ public class PageResult<T> implements Serializable {
     }
 
     /**
+     * 静态工厂方法：基于数据列表、总记录数与 PageQuery 构建 PageResult
+     *
+     * @param records 数据记录列表
+     * @param total   总记录数
+     * @param query   分页查询参数（为 null 时回退默认第 1 页、每页 10 条）
+     * @param <T>     数据泛型
+     * @return 分页结果实例
+     */
+    public static <T> PageResult<T> of(List<T> records, long total, PageQuery query) {
+        long current = query != null ? query.safeCurrent() : PageQuery.DEFAULT_CURRENT;
+        long size = query != null ? query.safeSize() : PageQuery.DEFAULT_SIZE;
+        return new PageResult<>(records, total, current, size);
+    }
+
+    /**
+     * 静态工厂方法：将完整内存列表封装为单页分页结果
+     *
+     * @param records 全部数据记录
+     * @param <T>     数据泛型
+     * @return 单页分页结果实例
+     */
+    public static <T> PageResult<T> ofSinglePage(List<T> records) {
+        List<T> safeRecords = records != null ? records : Collections.emptyList();
+        long total = safeRecords.size();
+        long size = total > 0 ? total : PageQuery.DEFAULT_SIZE;
+        return new PageResult<>(safeRecords, total, PageQuery.DEFAULT_CURRENT, size, total > 0 ? 1L : 0L);
+    }
+
+    /**
      * 静态工厂方法：构建默认空分页结果
      *
      * @param <T> 数据泛型
      * @return 空分页结果（records 为空集合，total 为 0）
      */
     public static <T> PageResult<T> empty() {
-        return new PageResult<>(Collections.emptyList(), 0L, 1L, 10L, 0L);
+        return new PageResult<>(Collections.emptyList(), 0L, PageQuery.DEFAULT_CURRENT, PageQuery.DEFAULT_SIZE, 0L);
+    }
+
+    /**
+     * 静态工厂方法：基于 PageQuery 构建空分页结果
+     *
+     * @param query 分页查询参数（为 null 时回退默认页码与容量）
+     * @param <T>   数据泛型
+     * @return 空分页结果
+     */
+    public static <T> PageResult<T> empty(PageQuery query) {
+        long current = query != null ? query.safeCurrent() : PageQuery.DEFAULT_CURRENT;
+        long size = query != null ? query.safeSize() : PageQuery.DEFAULT_SIZE;
+        return new PageResult<>(Collections.emptyList(), 0L, current, size, 0L);
     }
 
     /**
@@ -155,6 +201,9 @@ public class PageResult<T> implements Serializable {
      */
     public <R> PageResult<R> map(Function<? super T, ? extends R> mapper) {
         Objects.requireNonNull(mapper, "映射转换函数 mapper 不能为 null");
+        if (this.records == null || this.records.isEmpty()) {
+            return new PageResult<>(Collections.emptyList(), this.total, this.current, this.size, this.pages);
+        }
         List<R> mappedRecords = this.records.stream()
                 .map(mapper)
                 .collect(Collectors.toList());
@@ -201,7 +250,17 @@ public class PageResult<T> implements Serializable {
     }
 
     /**
-     * 计算总页数
+     * 当前分页结果集是否非空
+     *
+     * @return 当 records 包含至少一条记录时返回 true，否则返回 false
+     */
+    @JsonIgnore
+    public boolean isNotEmpty() {
+        return !isEmpty();
+    }
+
+    /**
+     * 计算总页数（采用防长整型加法溢出的无溢出公式）
      *
      * @param total 总记录数
      * @param size  每页大小
@@ -211,6 +270,6 @@ public class PageResult<T> implements Serializable {
         if (total <= 0 || size <= 0) {
             return 0L;
         }
-        return (total + size - 1) / size;
+        return (total - 1L) / size + 1L;
     }
 }

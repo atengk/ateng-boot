@@ -88,7 +88,15 @@ class MessageContextPropagatorTest {
         inboundHeaders.put(MessageHeaderConstants.IGNORE_TENANT, "true");
 
         try (MessageContextPropagator.ContextScope scope = MessageContextPropagator.activate(inboundHeaders)) {
-            // 验证激活态现场
+            // 验证激活态现场（默认 Fail-Closed：单参 activate 拒绝不受信任的入站 X-Ignore-Tenant 提权）
+            assertEquals("new-trace-999", MDC.get(MessageContextPropagator.MDC_TRACE_ID_KEY));
+            assertEquals("new-user-888", UserContextHolder.get());
+            assertEquals("new-tenant-777", TenantContextHolder.getTenantId());
+            assertFalse(TenantContextHolder.isIgnoreTenant());
+        }
+
+        // 显式授权可信通道激活 X-Ignore-Tenant，并在 close 后严格还原
+        try (MessageContextPropagator.ContextScope scope = MessageContextPropagator.activate(inboundHeaders, true)) {
             assertEquals("new-trace-999", MDC.get(MessageContextPropagator.MDC_TRACE_ID_KEY));
             assertEquals("new-user-888", UserContextHolder.get());
             assertEquals("new-tenant-777", TenantContextHolder.getTenantId());

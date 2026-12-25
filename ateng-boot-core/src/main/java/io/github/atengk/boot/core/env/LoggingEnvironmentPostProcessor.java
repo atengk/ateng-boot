@@ -1,11 +1,15 @@
 package io.github.atengk.boot.core.env;
 
+import io.github.atengk.boot.core.properties.LoggingProperties;
 import org.springframework.boot.SpringApplication;
+import org.springframework.boot.context.properties.bind.Binder;
 import org.springframework.boot.env.EnvironmentPostProcessor;
 import org.springframework.core.Ordered;
 import org.springframework.core.env.ConfigurableEnvironment;
 import org.springframework.core.env.MapPropertySource;
+import org.springframework.core.env.PropertySource;
 import org.springframework.util.ClassUtils;
+import org.springframework.util.unit.DataSize;
 
 import java.util.LinkedHashMap;
 import java.util.Map;
@@ -99,9 +103,13 @@ public class LoggingEnvironmentPostProcessor implements EnvironmentPostProcessor
             return;
         }
 
-        // 1. 日志引擎总开关校验（默认 true，为 false 时完全保留原生 Spring 裸行为）
-        Boolean loggingEnabled = environment.getProperty("ateng.boot.core.logging.enabled", Boolean.class, true);
-        if (Boolean.FALSE.equals(loggingEnabled)) {
+        // 1. 统一通过 Spring Binder 绑定宽松配置（支持驼峰、短横线、环境变量大写下划线与 DataSize）
+        Binder binder = Binder.get(environment);
+        LoggingProperties loggingProperties = binder
+                .bind("ateng.boot.core.logging", LoggingProperties.class)
+                .orElseGet(LoggingProperties::new);
+
+        if (!loggingProperties.isEnabled()) {
             return;
         }
 
@@ -111,29 +119,106 @@ public class LoggingEnvironmentPostProcessor implements EnvironmentPostProcessor
             return;
         }
 
-        // 3. 构建默认日志属性源
+        // 3. 构建默认日志属性源与规范化 Logback 参数
         Map<String, Object> defaults = new LinkedHashMap<>();
+        LoggingProperties.FileProperties fileProps = loggingProperties.getFile() != null
+                ? loggingProperties.getFile()
+                : new LoggingProperties.FileProperties();
+
+        String rawAppName = environment.getProperty("spring.application.name", "application");
+        defaults.put("ATENG_LOG_APP_NAME", sanitizeLogAppName(rawAppName));
+        String logPath = (fileProps.getPath() != null && !fileProps.getPath().isBlank()) ? fileProps.getPath().trim() : "logs";
+        defaults.put("ATENG_LOG_FILE_PATH", logPath);
+        defaults.put("ATENG_LOG_MAX_HISTORY", String.valueOf(Math.max(0, fileProps.getMaxHistory())));
+
+        DataSize maxFileSize = (fileProps.getMaxFileSize() != null && fileProps.getMaxFileSize().toBytes() > 0)
+                ? fileProps.getMaxFileSize()
+                : DataSize.ofMegabytes(100);
+        defaults.put("ATENG_LOG_MAX_FILE_SIZE", toLogbackFileSize(maxFileSize));
+
+        DataSize totalSizeCap = fileProps.getTotalSizeCap() != null
+                ? fileProps.getTotalSizeCap()
+                : DataSize.ofGigabytes(10);
+        defaults.put("ATENG_LOG_TOTAL_SIZE_CAP", toLogbackFileSize(totalSizeCap));
+        long totalCapBytes = Math.max(0L, totalSizeCap.toBytes());
+        if (totalCapBytes == 0L) {
+            defaults.put("ATENG_LOG_INFO_TOTAL_SIZE_CAP", "0");
+            defaults.put("ATENG_LOG_ERROR_TOTAL_SIZE_CAP", "0");
+        } else {
+            // 双文件模式下按 80% INFO / 20% ERROR 精确拆分总容量上限，确保双 Appender 合并磁盘占用绝不突破 totalSizeCap
+            long infoCapBytes = Math.max(1L, (totalCapBytes * 8L) / 10L);
+            long errorCapBytes = Math.max(1L, totalCapBytes - infoCapBytes);
+            defaults.put("ATENG_LOG_INFO_TOTAL_SIZE_CAP", toLogbackFileSize(DataSize.ofBytes(infoCapBytes)));
+            defaults.put("ATENG_LOG_ERROR_TOTAL_SIZE_CAP", toLogbackFileSize(DataSize.ofBytes(errorCapBytes)));
+        }
 
         // 3.1 检查是否开启磁盘文件持久化落盘
-        Boolean fileEnabled = environment.getProperty("ateng.boot.core.logging.file.enabled", Boolean.class, false);
-        if (Boolean.TRUE.equals(fileEnabled)) {
-            Boolean splitError = environment.getProperty("ateng.boot.core.logging.file.split-error", Boolean.class, true);
-            String configLocation = Boolean.TRUE.equals(splitError) ? CLASSPATH_LOGBACK_FILE : CLASSPATH_LOGBACK_FILE_SINGLE;
+        if (fileProps.isEnabled()) {
+            String configLocation = fileProps.isSplitError() ? CLASSPATH_LOGBACK_FILE : CLASSPATH_LOGBACK_FILE_SINGLE;
             defaults.put("logging.config", configLocation);
         }
-        Boolean cleanHistoryOnStart = environment.getProperty("ateng.boot.core.logging.file.clean-history-on-start", Boolean.class, false);
-        defaults.put("LOG_FILE_CLEAN_HISTORY_ON_START", String.valueOf(Boolean.TRUE.equals(cleanHistoryOnStart)));
+        defaults.put("LOG_FILE_CLEAN_HISTORY_ON_START", String.valueOf(fileProps.isCleanHistoryOnStart()));
 
         // 3.2 仅通过 Spring Boot 原生关联槽位注入 traceId（不覆写 console/file/dateformat 官方默认格式）
-        Boolean consoleEnabled = environment.getProperty("ateng.boot.core.logging.console.enabled", Boolean.class, true);
-        if (Boolean.TRUE.equals(consoleEnabled) && !hasCustomCorrelationPattern(environment)) {
+        boolean consoleEnabled = loggingProperties.getConsole() == null || loggingProperties.getConsole().isEnabled();
+        if (consoleEnabled && !hasCustomCorrelationPattern(environment)) {
             defaults.put("logging.pattern.correlation", DEFAULT_CORRELATION_PATTERN);
         }
 
-        // 4. 以最低优先级注入属性源
-        if (!environment.getPropertySources().contains(PROPERTY_SOURCE_NAME)) {
-            environment.getPropertySources().addLast(new MapPropertySource(PROPERTY_SOURCE_NAME, defaults));
+        // 4. 以最低优先级注入或刷新属性源（兼容 Spring Cloud 等多次环境刷新场景）
+        MapPropertySource propertySource = new MapPropertySource(PROPERTY_SOURCE_NAME, defaults);
+        if (environment.getPropertySources().contains(PROPERTY_SOURCE_NAME)) {
+            environment.getPropertySources().replace(PROPERTY_SOURCE_NAME, propertySource);
+        } else {
+            environment.getPropertySources().addLast(propertySource);
         }
+    }
+
+    /**
+     * 将 Spring {@link DataSize} 规范转换为 Logback {@code FileSize} 100% 兼容字符串
+     * （Logback 1.5 仅接受纯字节整数、KB、MB、GB，拒绝带 {@code B} 或 {@code TB} 后缀）
+     *
+     * @param dataSize 容量大小对象
+     * @return Logback 兼容容量表达式
+     */
+    static String toLogbackFileSize(DataSize dataSize) {
+        if (dataSize == null) {
+            return "0";
+        }
+        long bytes = Math.max(0L, dataSize.toBytes());
+        if (bytes == 0L) {
+            return "0";
+        }
+        long gb = 1024L * 1024L * 1024L;
+        long mb = 1024L * 1024L;
+        long kb = 1024L;
+        if (bytes % gb == 0) {
+            return (bytes / gb) + "GB";
+        }
+        if (bytes % mb == 0) {
+            return (bytes / mb) + "MB";
+        }
+        if (bytes % kb == 0) {
+            return (bytes / kb) + "KB";
+        }
+        return String.valueOf(bytes);
+    }
+
+    /**
+     * 清洗用于日志文件名的应用名，剔除路径分隔符、目录穿越片段与非法文件名字符
+     *
+     * @param rawAppName 原始应用名
+     * @return 安全文件名片段
+     */
+    static String sanitizeLogAppName(String rawAppName) {
+        if (rawAppName == null || rawAppName.isBlank()) {
+            return "application";
+        }
+        String sanitized = rawAppName.trim()
+                .replaceAll("[\\\\/:*?\"<>|\\s\\p{Cntrl}]+", "-")
+                .replace("..", "-")
+                .replaceAll("^-+|-+$", "");
+        return sanitized.isEmpty() ? "application" : sanitized;
     }
 
     /**
@@ -180,6 +265,14 @@ public class LoggingEnvironmentPostProcessor implements EnvironmentPostProcessor
      * @return true 表示已存在自定义关联日志格式，框架应跳过注入默认 {@code traceId} 格式
      */
     public static boolean hasCustomCorrelationPattern(ConfigurableEnvironment environment) {
-        return environment != null && environment.containsProperty("logging.pattern.correlation");
+        if (environment == null) {
+            return false;
+        }
+        for (PropertySource<?> ps : environment.getPropertySources()) {
+            if (!PROPERTY_SOURCE_NAME.equals(ps.getName()) && ps.containsProperty("logging.pattern.correlation")) {
+                return true;
+            }
+        }
+        return false;
     }
 }

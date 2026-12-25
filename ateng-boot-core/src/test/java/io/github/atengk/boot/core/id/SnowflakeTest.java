@@ -267,12 +267,20 @@ class SnowflakeTest {
     @Test
     @DisplayName("联动 NetUtil 过滤虚拟/忽略网卡并基于受信内网 IPv4 推导节点 ID")
     void shouldDeriveNodeIdsViaNetUtilAndSkipIgnoredInterfaces() {
-        // 排除全部网卡以跳过 MAC 分支，验证降级使用 NetUtil 首选 IP (10.88.99.7 -> datacenterId=99%32=3, workerId=7)
+        // 排除全部网卡以跳过 MAC 分支，验证降级使用 NetUtil 首选 IP 推导合法且确定性的节点 ID（混合 PID 与主机名抗容器撞号）
         NetUtil.configure("10.88.99.7", null, List.of("*"));
         assertEquals(0, NetUtil.getLocalMacBytes().length);
 
-        Snowflake snowflake = new Snowflake();
-        assertEquals(7L, snowflake.getWorkerId());
-        assertEquals(3L, snowflake.getDatacenterId());
+        Snowflake sf1 = new Snowflake();
+        Snowflake sf2 = new Snowflake();
+        assertTrue(sf1.getWorkerId() >= 0L && sf1.getWorkerId() <= 31L);
+        assertTrue(sf1.getDatacenterId() >= 0L && sf1.getDatacenterId() <= 31L);
+        assertEquals(sf1.getWorkerId(), sf2.getWorkerId());
+        assertEquals(sf1.getDatacenterId(), sf2.getDatacenterId());
+
+        // 切换首选 IP 后，推导的节点标识随 IP 变化（证明非固定常量）
+        NetUtil.configure("10.88.100.8", null, List.of("*"));
+        Snowflake sfOther = new Snowflake();
+        assertTrue(sfOther.getWorkerId() != sf1.getWorkerId() || sfOther.getDatacenterId() != sf1.getDatacenterId());
     }
 }

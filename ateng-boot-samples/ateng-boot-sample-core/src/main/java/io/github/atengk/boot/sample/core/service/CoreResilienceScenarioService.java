@@ -96,10 +96,10 @@ public class CoreResilienceScenarioService {
                 throw new IllegalStateException("下游服务暂时不可用，尝试序号: " + current);
             }
             log.info("调用成功，尝试序号: {}", current);
-            return "SUCCESS_AT_" + current;
+            return "GATEWAY_QUOTED_ATTEMPT_" + current;
         }, config, ex -> {
             log.warn("重试耗尽触发 Fallback 降级兜底: {}", ex.getMessage());
-            return "FALLBACK_VALUE";
+            return "LOCAL_CACHE_FALLBACK";
         });
     }
 
@@ -124,7 +124,7 @@ public class CoreResilienceScenarioService {
             if (current <= failAttempts) {
                 throw new IllegalStateException("线性重试尝试序号: " + current);
             }
-            return "LINEAR_SUCCESS_AT_" + current;
+            return "GATEWAY_LINEAR_ATTEMPT_" + current;
         }, config);
     }
 
@@ -255,19 +255,19 @@ public class CoreResilienceScenarioService {
                 .userName("张三")
                 .module("系统管理")
                 .operateType(OperateTypeEnum.INSERT)
-                .description("新增测试用户")
+                .description("新增企业运营账号")
                 .requestMethod("POST")
                 .requestUrl("/api/users")
                 .clientIp("127.0.0.1")
-                .operateLocation("本地测试")
-                .requestParams("{\"name\":\"test\"}")
+                .operateLocation("华东数据中心")
+                .requestParams("{\"account\":\"ops.admin\"}")
                 .responseResult("{\"code\":200}")
                 .status(0)
                 .costTime(15L)
                 .operateTime(LocalDateTime.now())
                 .build();
 
-        model.addExtra("env", "dev").addExtra("client", "JUnit5");
+        model.addExtra("env", "dev").addExtra("client", "AtengOpsConsole/2.0");
 
         log.info("OperateLogModel 构建成功: isSuccess={}, extraSize={}", model.isSuccess(), model.getExtra().size());
         return model;

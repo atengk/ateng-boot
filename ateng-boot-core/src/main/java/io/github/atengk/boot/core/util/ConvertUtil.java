@@ -2,28 +2,39 @@ package io.github.atengk.boot.core.util;
 
 import java.lang.reflect.Array;
 import java.math.BigDecimal;
+import java.math.BigInteger;
+import java.time.LocalDate;
+import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.Iterator;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Set;
 
 /**
  * 空安全与抗异常通用类型转换门面工具类
- * 防御任意非法类型格式与空指针输入，统一通过兜底值机制实现平滑类型转换，杜绝 ClassCastException 与 NumberFormatException
+ * 防御任意非法类型格式、精度丢失、溢出截断、大指数 DoS 与空指针输入，统一通过兜底值机制实现平滑类型转换
  *
  * @author Ateng
  * @since 2026-10-26
  */
 public final class ConvertUtil {
 
+    private static final BigDecimal LONG_MIN_BD = BigDecimal.valueOf(Long.MIN_VALUE);
+    private static final BigDecimal LONG_MAX_BD = BigDecimal.valueOf(Long.MAX_VALUE);
+    private static final BigDecimal INT_MIN_BD = BigDecimal.valueOf(Integer.MIN_VALUE);
+    private static final BigDecimal INT_MAX_BD = BigDecimal.valueOf(Integer.MAX_VALUE);
+    private static final int MAX_NUMERIC_STRING_LENGTH = 128;
+    private static final int MAX_DECIMAL_EXPONENT_MAGNITUDE = 1000;
+
     private ConvertUtil() {
     }
 
     /**
-     * 将对象安全转换为 Long，转换失败或输入为空时返回默认值
+     * 将对象安全转换为 Long，转换失败、数值溢出或输入为空时返回默认值
      *
      * @param value        待转换对象（支持 Number、String 等）
      * @param defaultValue 转换失败时的保底默认值
@@ -36,21 +47,49 @@ public final class ConvertUtil {
         if (value instanceof Long l) {
             return l;
         }
+        if (value instanceof Integer i) {
+            return i.longValue();
+        }
+        if (value instanceof Short s) {
+            return s.longValue();
+        }
+        if (value instanceof Byte b) {
+            return b.longValue();
+        }
+        if (value instanceof BigInteger bi) {
+            if (bi.compareTo(BigInteger.valueOf(Long.MIN_VALUE)) < 0
+                    || bi.compareTo(BigInteger.valueOf(Long.MAX_VALUE)) > 0) {
+                return defaultValue;
+            }
+            return bi.longValue();
+        }
+        if (value instanceof BigDecimal bd) {
+            return safeBigDecimalToLong(bd, defaultValue);
+        }
+        if (value instanceof Double d) {
+            if (!Double.isFinite(d) || d < Long.MIN_VALUE || d >= 9223372036854775808.0d) {
+                return defaultValue;
+            }
+            return d.longValue();
+        }
+        if (value instanceof Float f) {
+            if (!Float.isFinite(f) || f < Long.MIN_VALUE || f >= 9223372036854775808.0f) {
+                return defaultValue;
+            }
+            return f.longValue();
+        }
         if (value instanceof Number n) {
             return n.longValue();
         }
         String str = value.toString().trim();
-        if (str.isEmpty()) {
+        if (str.isEmpty() || str.length() > MAX_NUMERIC_STRING_LENGTH) {
             return defaultValue;
         }
         try {
             return Long.parseLong(str);
         } catch (NumberFormatException ignored) {
-            try {
-                return new BigDecimal(str).longValue();
-            } catch (Exception ex) {
-                return defaultValue;
-            }
+            BigDecimal bd = parseSafeBigDecimal(str);
+            return bd != null ? safeBigDecimalToLong(bd, defaultValue) : defaultValue;
         }
     }
 
@@ -65,7 +104,7 @@ public final class ConvertUtil {
     }
 
     /**
-     * 将对象安全转换为 Integer，转换失败或输入为空时返回默认值
+     * 将对象安全转换为 Integer，转换失败、数值溢出或输入为空时返回默认值
      *
      * @param value        待转换对象
      * @param defaultValue 保底默认值
@@ -78,21 +117,56 @@ public final class ConvertUtil {
         if (value instanceof Integer i) {
             return i;
         }
+        if (value instanceof Short s) {
+            return s.intValue();
+        }
+        if (value instanceof Byte b) {
+            return b.intValue();
+        }
+        if (value instanceof Long l) {
+            if (l < Integer.MIN_VALUE || l > Integer.MAX_VALUE) {
+                return defaultValue;
+            }
+            return l.intValue();
+        }
+        if (value instanceof BigInteger bi) {
+            if (bi.compareTo(BigInteger.valueOf(Integer.MIN_VALUE)) < 0
+                    || bi.compareTo(BigInteger.valueOf(Integer.MAX_VALUE)) > 0) {
+                return defaultValue;
+            }
+            return bi.intValue();
+        }
+        if (value instanceof BigDecimal bd) {
+            return safeBigDecimalToInt(bd, defaultValue);
+        }
+        if (value instanceof Double d) {
+            if (!Double.isFinite(d) || d < Integer.MIN_VALUE || d > Integer.MAX_VALUE) {
+                return defaultValue;
+            }
+            return d.intValue();
+        }
+        if (value instanceof Float f) {
+            if (!Float.isFinite(f) || f < Integer.MIN_VALUE || f > Integer.MAX_VALUE) {
+                return defaultValue;
+            }
+            return f.intValue();
+        }
         if (value instanceof Number n) {
-            return n.intValue();
+            long l = n.longValue();
+            if (l < Integer.MIN_VALUE || l > Integer.MAX_VALUE) {
+                return defaultValue;
+            }
+            return (int) l;
         }
         String str = value.toString().trim();
-        if (str.isEmpty()) {
+        if (str.isEmpty() || str.length() > MAX_NUMERIC_STRING_LENGTH) {
             return defaultValue;
         }
         try {
             return Integer.parseInt(str);
         } catch (NumberFormatException ignored) {
-            try {
-                return new BigDecimal(str).intValue();
-            } catch (Exception ex) {
-                return defaultValue;
-            }
+            BigDecimal bd = parseSafeBigDecimal(str);
+            return bd != null ? safeBigDecimalToInt(bd, defaultValue) : defaultValue;
         }
     }
 
@@ -118,17 +192,22 @@ public final class ConvertUtil {
             return defaultValue;
         }
         if (value instanceof Double d) {
-            return d;
+            return Double.isFinite(d) ? d : defaultValue;
+        }
+        if (value instanceof Float f) {
+            return Float.isFinite(f) ? f.doubleValue() : defaultValue;
         }
         if (value instanceof Number n) {
-            return n.doubleValue();
+            double d = n.doubleValue();
+            return Double.isFinite(d) ? d : defaultValue;
         }
         String str = value.toString().trim();
-        if (str.isEmpty()) {
+        if (str.isEmpty() || str.length() > MAX_NUMERIC_STRING_LENGTH) {
             return defaultValue;
         }
         try {
-            return Double.parseDouble(str);
+            double d = Double.parseDouble(str);
+            return Double.isFinite(d) ? d : defaultValue;
         } catch (NumberFormatException ignored) {
             return defaultValue;
         }
@@ -145,7 +224,7 @@ public final class ConvertUtil {
     }
 
     /**
-     * 将对象安全转换为 BigDecimal，转换失败或输入为空时返回默认值
+     * 将对象安全转换为 BigDecimal（对 Long/Integer/BigInteger 保持无损高精度，防御 NaN/Infinity 与大指数 DoS）
      *
      * @param value        待转换对象
      * @param defaultValue 保底默认值
@@ -158,18 +237,28 @@ public final class ConvertUtil {
         if (value instanceof BigDecimal bd) {
             return bd;
         }
+        if (value instanceof BigInteger bi) {
+            return new BigDecimal(bi);
+        }
+        if (value instanceof Long || value instanceof Integer || value instanceof Short || value instanceof Byte) {
+            return BigDecimal.valueOf(((Number) value).longValue());
+        }
+        if (value instanceof Double d) {
+            return Double.isFinite(d) ? BigDecimal.valueOf(d) : defaultValue;
+        }
+        if (value instanceof Float f) {
+            return Float.isFinite(f) ? new BigDecimal(Float.toString(f)) : defaultValue;
+        }
         if (value instanceof Number n) {
-            return BigDecimal.valueOf(n.doubleValue());
+            double d = n.doubleValue();
+            return Double.isFinite(d) ? BigDecimal.valueOf(d) : defaultValue;
         }
         String str = value.toString().trim();
-        if (str.isEmpty()) {
+        if (str.isEmpty() || str.length() > MAX_NUMERIC_STRING_LENGTH) {
             return defaultValue;
         }
-        try {
-            return new BigDecimal(str);
-        } catch (Exception ignored) {
-            return defaultValue;
-        }
+        BigDecimal parsed = parseSafeBigDecimal(str);
+        return parsed != null ? parsed : defaultValue;
     }
 
     /**
@@ -183,7 +272,7 @@ public final class ConvertUtil {
     }
 
     /**
-     * 将对象安全转换为 Boolean，支持 boolean/1/0/yes/no/true/false 智能解析
+     * 将对象安全转换为 Boolean，支持 boolean/非零数值/yes/no/true/false 智能解析
      *
      * @param value        待转换对象
      * @param defaultValue 保底默认值
@@ -196,10 +285,22 @@ public final class ConvertUtil {
         if (value instanceof Boolean b) {
             return b;
         }
-        if (value instanceof Number n) {
-            return n.intValue() != 0;
+        if (value instanceof BigDecimal bd) {
+            return bd.signum() != 0;
         }
-        String str = value.toString().trim().toLowerCase();
+        if (value instanceof BigInteger bi) {
+            return bi.signum() != 0;
+        }
+        if (value instanceof Double d) {
+            return Double.isFinite(d) ? (d != 0.0d) : defaultValue;
+        }
+        if (value instanceof Float f) {
+            return Float.isFinite(f) ? (f != 0.0f) : defaultValue;
+        }
+        if (value instanceof Number n) {
+            return n.longValue() != 0L;
+        }
+        String str = value.toString().trim().toLowerCase(Locale.ROOT);
         if (str.isEmpty()) {
             return defaultValue;
         }
@@ -218,6 +319,113 @@ public final class ConvertUtil {
      */
     public static Boolean toBoolean(Object value) {
         return toBoolean(value, null);
+    }
+
+    /**
+     * 通用强类型安全转换（支持基础包装类型、String、BigDecimal、Enum、LocalDate、LocalDateTime 与直接赋值类型）
+     *
+     * @param value      待转换对象
+     * @param targetType 目标类型 Class
+     * @param <T>        目标类型泛型
+     * @return 转换结果；无法转换或入参为空时返回 {@code null}
+     */
+    public static <T> T convert(Object value, Class<T> targetType) {
+        return convert(value, targetType, null);
+    }
+
+    /**
+     * 通用强类型安全转换（带兜底默认值）
+     *
+     * @param value        待转换对象
+     * @param targetType   目标类型 Class
+     * @param defaultValue 转换失败时的兜底值
+     * @param <T>          目标类型泛型
+     * @return 转换结果或默认值
+     */
+    @SuppressWarnings({"unchecked", "rawtypes"})
+    public static <T> T convert(Object value, Class<T> targetType, T defaultValue) {
+        if (value == null || targetType == null) {
+            return defaultValue;
+        }
+        if (targetType.isInstance(value)) {
+            return targetType.cast(value);
+        }
+        if (targetType == String.class) {
+            return (T) toStr(value, (String) defaultValue);
+        }
+        if (targetType == Integer.class || targetType == int.class) {
+            Integer res = toInt(value, null);
+            return res != null ? (T) res : defaultValue;
+        }
+        if (targetType == Long.class || targetType == long.class) {
+            Long res = toLong(value, null);
+            return res != null ? (T) res : defaultValue;
+        }
+        if (targetType == Double.class || targetType == double.class) {
+            Double res = toDouble(value, null);
+            return res != null ? (T) res : defaultValue;
+        }
+        if (targetType == BigDecimal.class) {
+            BigDecimal res = toBigDecimal(value, null);
+            return res != null ? (T) res : defaultValue;
+        }
+        if (targetType == Boolean.class || targetType == boolean.class) {
+            Boolean res = toBoolean(value, null);
+            return res != null ? (T) res : defaultValue;
+        }
+        if (targetType == LocalDate.class) {
+            try {
+                LocalDate parsed = DateTimeUtil.parseDate(value.toString());
+                return parsed != null ? (T) parsed : defaultValue;
+            } catch (Exception ignored) {
+                return defaultValue;
+            }
+        }
+        if (targetType == LocalDateTime.class) {
+            try {
+                LocalDateTime parsed = DateTimeUtil.parseDateTime(value.toString());
+                return parsed != null ? (T) parsed : defaultValue;
+            } catch (Exception ignored) {
+                return defaultValue;
+            }
+        }
+        if (targetType.isEnum()) {
+            String name = value.toString().trim();
+            for (Object constant : targetType.getEnumConstants()) {
+                if (((Enum<?>) constant).name().equalsIgnoreCase(name)) {
+                    return (T) constant;
+                }
+            }
+            return defaultValue;
+        }
+        return defaultValue;
+    }
+
+    private static BigDecimal parseSafeBigDecimal(String str) {
+        try {
+            BigDecimal bd = new BigDecimal(str);
+            int magnitude = bd.precision() - bd.scale();
+            if (Math.abs(magnitude) > MAX_DECIMAL_EXPONENT_MAGNITUDE || Math.abs(bd.scale()) > MAX_DECIMAL_EXPONENT_MAGNITUDE) {
+                return null;
+            }
+            return bd;
+        } catch (Exception ex) {
+            return null;
+        }
+    }
+
+    private static Long safeBigDecimalToLong(BigDecimal bd, Long defaultValue) {
+        if (bd == null || bd.compareTo(LONG_MIN_BD) < 0 || bd.compareTo(LONG_MAX_BD) > 0) {
+            return defaultValue;
+        }
+        return bd.longValue();
+    }
+
+    private static Integer safeBigDecimalToInt(BigDecimal bd, Integer defaultValue) {
+        if (bd == null || bd.compareTo(INT_MIN_BD) < 0 || bd.compareTo(INT_MAX_BD) > 0) {
+            return defaultValue;
+        }
+        return bd.intValue();
     }
 
     /**

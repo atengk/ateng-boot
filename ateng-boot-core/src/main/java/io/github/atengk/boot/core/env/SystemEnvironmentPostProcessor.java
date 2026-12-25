@@ -1,6 +1,7 @@
 package io.github.atengk.boot.core.env;
 
 import io.github.atengk.boot.core.properties.NetProperties;
+import io.github.atengk.boot.core.properties.SystemProperties;
 import io.github.atengk.boot.core.util.NetUtil;
 import org.springframework.boot.SpringApplication;
 import org.springframework.boot.context.properties.bind.Binder;
@@ -8,6 +9,7 @@ import org.springframework.boot.env.EnvironmentPostProcessor;
 import org.springframework.core.Ordered;
 import org.springframework.core.env.ConfigurableEnvironment;
 import org.springframework.core.env.MapPropertySource;
+import org.springframework.core.env.PropertySource;
 
 import java.time.ZoneId;
 import java.util.LinkedHashMap;
@@ -19,8 +21,9 @@ import java.util.TimeZone;
  * <p>
  * 在 Spring Boot 容器启动极早阶段按正交职责执行全局系统防卫：
  * 1. 优先独立绑定 {@code ateng.boot.core.net.*} 网络通信与网卡探测配置至 {@link NetUtil}（不受 {@code system.enabled} 开关影响）；
- * 2. 若 {@code ateng.boot.core.system.enabled=true}（默认）：强制开启 {@code java.awt.headless=true} 并注入 10 秒 JVM 默认连接与读取超时保底；
- * 3. 若 {@code ateng.boot.core.system.timezone-guard-enabled=true}（默认）：校准全局时区（默认 {@code Asia/Shanghai}）与系统字符集 {@code UTF-8}。
+ * 2. 若 {@code ateng.boot.core.system.enabled=true}（默认）：当未显式传入 {@code -Djava.awt.headless} 时开启无头模式，并注入 10 秒 JVM 默认连接与读取超时保底；
+ * 3. 若 {@code ateng.boot.core.system.timezone-guard-enabled=true}（默认）：校准全局时区（尊重显式配置或显式 {@code -Duser.timezone}，缺省回退 {@code Asia/Shanghai}），
+ *    不再在启动期无效覆写只读的 {@code file.encoding} 系统属性。
  * </p>
  *
  * @author Ateng
@@ -59,45 +62,50 @@ public class SystemEnvironmentPostProcessor implements EnvironmentPostProcessor,
             return;
         }
 
-        // 1. 优先独立绑定网络通信与网卡探测配置并同步至 NetUtil，不受 system.enabled 或 timezone-guard-enabled 开关制约
-        applyNetworkConfiguration(environment);
+        Binder binder = Binder.get(environment);
 
-        // 2. 系统增强总开关校验（默认 true，为 false 时跳过全部 JVM 系统属性防卫）
-        Boolean systemEnabled = environment.getProperty("ateng.boot.core.system.enabled", Boolean.class, true);
-        if (Boolean.FALSE.equals(systemEnabled)) {
+        // 1. 优先独立绑定网络通信与网卡探测配置并同步至 NetUtil，不受 system.enabled 或 timezone-guard-enabled 开关制约
+        applyNetworkConfiguration(binder);
+
+        // 2. 通过 Spring Binder 绑定系统防卫配置（完整支持宽松命名与环境变量）
+        SystemProperties systemProps = binder
+                .bind("ateng.boot.core.system", SystemProperties.class)
+                .orElseGet(SystemProperties::new);
+        if (!systemProps.isEnabled()) {
             return;
         }
 
-        // 3. 激活 Headless 模式与底层网络默认超时保底（10s）
+        // 3. 激活 Headless 模式与底层网络默认超时保底（10s），尊重用户显式 JVM 参数
         applyHeadlessAndNetworkTimeoutBaseline();
 
-        // 4. 时区与编码校准防卫子开关校验（默认 true，为 false 时仅跳过默认时区与 file.encoding 校准）
-        Boolean timezoneGuardEnabled = environment.getProperty("ateng.boot.core.system.timezone-guard-enabled", Boolean.class, true);
-        if (Boolean.FALSE.equals(timezoneGuardEnabled)) {
+        // 4. 时区校准防卫子开关校验（默认 true，为 false 时跳过默认时区校准）
+        if (!systemProps.isTimezoneGuardEnabled()) {
             return;
         }
 
-        // 5. 规范系统编码、校准目标时区并注入低优先级默认属性源
-        System.setProperty("file.encoding", "UTF-8");
-        String timezone = environment.getProperty("ateng.boot.core.system.timezone", String.class, DEFAULT_TIMEZONE);
-        applyTimezoneBaseline(timezone);
+        // 5. 校准目标时区（优先使用显式配置项，其次尊重显式 -Duser.timezone，缺省回退 Asia/Shanghai）
+        String targetTimezone = resolveEffectiveTimezone(environment, systemProps);
+        applyTimezoneBaseline(targetTimezone);
 
-        if (!environment.getPropertySources().contains(PROPERTY_SOURCE_NAME)) {
-            Map<String, Object> defaults = new LinkedHashMap<>();
-            defaults.put("ateng.boot.core.system.timezone", timezone);
-            defaults.put("user.timezone", timezone);
-            environment.getPropertySources().addLast(new MapPropertySource(PROPERTY_SOURCE_NAME, defaults));
+        Map<String, Object> defaults = new LinkedHashMap<>();
+        defaults.put("ateng.boot.core.system.timezone", targetTimezone);
+        defaults.put("user.timezone", targetTimezone);
+        MapPropertySource propertySource = new MapPropertySource(PROPERTY_SOURCE_NAME, defaults);
+        if (environment.getPropertySources().contains(PROPERTY_SOURCE_NAME)) {
+            environment.getPropertySources().replace(PROPERTY_SOURCE_NAME, propertySource);
+        } else {
+            environment.getPropertySources().addLast(propertySource);
         }
     }
 
     /**
      * 绑定网络通信配置并同步至 NetUtil
      *
-     * @param environment Spring 运行环境
+     * @param binder Spring 属性绑定器
      */
-    private void applyNetworkConfiguration(ConfigurableEnvironment environment) {
+    private void applyNetworkConfiguration(Binder binder) {
         try {
-            NetProperties netProperties = Binder.get(environment)
+            NetProperties netProperties = binder
                     .bind("ateng.boot.core.net", NetProperties.class)
                     .orElseGet(NetProperties::new);
             NetUtil.configure(
@@ -105,16 +113,18 @@ public class SystemEnvironmentPostProcessor implements EnvironmentPostProcessor,
                     netProperties.getPreferredNetworks(),
                     netProperties.getIgnoredInterfaces()
             );
-        } catch (Throwable ignored) {
-            // 防御配置绑定异常
+        } catch (Exception ex) {
+            System.err.println("[ATENG] Failed to bind ateng.boot.core.net properties: " + ex.getMessage());
         }
     }
 
     /**
-     * 应用 Headless 与底层网络超时保底基线
+     * 应用 Headless 与底层网络超时保底基线（仅在未显式指定对应 JVM 参数时设置默认值）
      */
     private void applyHeadlessAndNetworkTimeoutBaseline() {
-        System.setProperty("java.awt.headless", "true");
+        if (System.getProperty("java.awt.headless") == null) {
+            System.setProperty("java.awt.headless", "true");
+        }
 
         // 注入 JVM 底层网络连接与读取保底超时（防第三方无超时客户端无限挂起）
         if (System.getProperty("sun.net.client.defaultConnectTimeout") == null) {
@@ -123,6 +133,29 @@ public class SystemEnvironmentPostProcessor implements EnvironmentPostProcessor,
         if (System.getProperty("sun.net.client.defaultReadTimeout") == null) {
             System.setProperty("sun.net.client.defaultReadTimeout", DEFAULT_NETWORK_TIMEOUT_MS);
         }
+    }
+
+    private String resolveEffectiveTimezone(ConfigurableEnvironment environment, SystemProperties systemProps) {
+        boolean explicitConfig = hasUserProperty(environment, "ateng.boot.core.system.timezone");
+        if (explicitConfig && systemProps.getTimezone() != null && !systemProps.getTimezone().isBlank()) {
+            return systemProps.getTimezone().trim();
+        }
+        String explicitJvmTimezone = System.getProperty("user.timezone");
+        if (explicitJvmTimezone != null && !explicitJvmTimezone.isBlank()) {
+            return explicitJvmTimezone.trim();
+        }
+        return (systemProps.getTimezone() != null && !systemProps.getTimezone().isBlank())
+                ? systemProps.getTimezone().trim()
+                : DEFAULT_TIMEZONE;
+    }
+
+    private static boolean hasUserProperty(ConfigurableEnvironment environment, String key) {
+        for (PropertySource<?> ps : environment.getPropertySources()) {
+            if (!PROPERTY_SOURCE_NAME.equals(ps.getName()) && ps.containsProperty(key)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**
@@ -135,7 +168,7 @@ public class SystemEnvironmentPostProcessor implements EnvironmentPostProcessor,
             ZoneId zoneId = ZoneId.of(timezone);
             TimeZone.setDefault(TimeZone.getTimeZone(zoneId));
             System.setProperty("user.timezone", zoneId.getId());
-        } catch (Throwable ex) {
+        } catch (Exception ex) {
             System.err.println("[ATENG] Failed to configure system timezone [" + timezone + "]: " + ex.getMessage());
         }
     }

@@ -23,6 +23,7 @@ class UserContextHolderTest {
     @BeforeEach
     @AfterEach
     void cleanUp() {
+        UserContextHolder.setUserProvider(null);
         UserContextHolder.clear();
     }
 

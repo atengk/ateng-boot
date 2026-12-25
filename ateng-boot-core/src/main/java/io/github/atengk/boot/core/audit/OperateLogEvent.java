@@ -16,7 +16,10 @@ public class OperateLogEvent extends ApplicationEvent {
     private final OperateLogModel logModel;
 
     public OperateLogEvent(Object source, OperateLogModel logModel) {
-        super(source);
+        super(source != null ? source : OperateLogEvent.class);
+        if (logModel == null) {
+            throw new IllegalArgumentException("logModel 不能为空");
+        }
         this.logModel = logModel;
     }
 
@@ -27,5 +30,10 @@ public class OperateLogEvent extends ApplicationEvent {
      */
     public OperateLogModel getLogModel() {
         return logModel;
+    }
+
+    @Override
+    public String toString() {
+        return "OperateLogEvent{logModel=" + logModel + '}';
     }
 }

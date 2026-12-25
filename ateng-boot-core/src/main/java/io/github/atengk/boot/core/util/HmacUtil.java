@@ -89,7 +89,12 @@ public final class HmacUtil {
     public static String hmacSha256Hex(String data, String key) {
         Objects.requireNonNull(data, "待签名文本 data 不能为 null");
         Objects.requireNonNull(key, "签名密钥文本 key 不能为 null");
-        return hmacSha256Hex(data.getBytes(StandardCharsets.UTF_8), key.getBytes(StandardCharsets.UTF_8));
+        byte[] keyBytes = key.getBytes(StandardCharsets.UTF_8);
+        try {
+            return hmacSha256Hex(data.getBytes(StandardCharsets.UTF_8), keyBytes);
+        } finally {
+            Arrays.fill(keyBytes, (byte) 0);
+        }
     }
 
     /**
@@ -113,7 +118,12 @@ public final class HmacUtil {
     public static String hmacSha256Base64(String data, String key) {
         Objects.requireNonNull(data, "待签名文本 data 不能为 null");
         Objects.requireNonNull(key, "签名密钥文本 key 不能为 null");
-        return hmacSha256Base64(data.getBytes(StandardCharsets.UTF_8), key.getBytes(StandardCharsets.UTF_8));
+        byte[] keyBytes = key.getBytes(StandardCharsets.UTF_8);
+        try {
+            return hmacSha256Base64(data.getBytes(StandardCharsets.UTF_8), keyBytes);
+        } finally {
+            Arrays.fill(keyBytes, (byte) 0);
+        }
     }
 
     /**
@@ -214,6 +224,8 @@ public final class HmacUtil {
 
     /**
      * 使用 HMAC-SHA1 算法生成签名
+     * <p>
+     * <b>安全提示：</b>仅用于兼容存量协议（如 TOTP/OAuth 1.0），新协议请优先选用 {@link #hmacSha256} 或 {@link #hmacSm3}。
      *
      * @param data 待签名源数据
      * @param key  签名密钥字节数组
@@ -244,7 +256,12 @@ public final class HmacUtil {
     public static String hmacSha1Hex(String data, String key) {
         Objects.requireNonNull(data, "待签名文本 data 不能为 null");
         Objects.requireNonNull(key, "签名密钥文本 key 不能为 null");
-        return hmacSha1Hex(data.getBytes(StandardCharsets.UTF_8), key.getBytes(StandardCharsets.UTF_8));
+        byte[] keyBytes = key.getBytes(StandardCharsets.UTF_8);
+        try {
+            return hmacSha1Hex(data.getBytes(StandardCharsets.UTF_8), keyBytes);
+        } finally {
+            Arrays.fill(keyBytes, (byte) 0);
+        }
     }
 
     /**
@@ -268,11 +285,18 @@ public final class HmacUtil {
     public static String hmacSha1Base64(String data, String key) {
         Objects.requireNonNull(data, "待签名文本 data 不能为 null");
         Objects.requireNonNull(key, "签名密钥文本 key 不能为 null");
-        return hmacSha1Base64(data.getBytes(StandardCharsets.UTF_8), key.getBytes(StandardCharsets.UTF_8));
+        byte[] keyBytes = key.getBytes(StandardCharsets.UTF_8);
+        try {
+            return hmacSha1Base64(data.getBytes(StandardCharsets.UTF_8), keyBytes);
+        } finally {
+            Arrays.fill(keyBytes, (byte) 0);
+        }
     }
 
     /**
      * 使用 HMAC-MD5 算法生成签名
+     * <p>
+     * <b>安全提示：</b>MD5 属历史弱散列算法，仅用于兼容遗留接口，新协议请优先选用 {@link #hmacSha256} 或 {@link #hmacSm3}。
      *
      * @param data 待签名源数据
      * @param key  签名密钥字节数组
@@ -303,7 +327,12 @@ public final class HmacUtil {
     public static String hmacMd5Hex(String data, String key) {
         Objects.requireNonNull(data, "待签名文本 data 不能为 null");
         Objects.requireNonNull(key, "签名密钥文本 key 不能为 null");
-        return hmacMd5Hex(data.getBytes(StandardCharsets.UTF_8), key.getBytes(StandardCharsets.UTF_8));
+        byte[] keyBytes = key.getBytes(StandardCharsets.UTF_8);
+        try {
+            return hmacMd5Hex(data.getBytes(StandardCharsets.UTF_8), keyBytes);
+        } finally {
+            Arrays.fill(keyBytes, (byte) 0);
+        }
     }
 
     /**
@@ -327,7 +356,12 @@ public final class HmacUtil {
     public static String hmacMd5Base64(String data, String key) {
         Objects.requireNonNull(data, "待签名文本 data 不能为 null");
         Objects.requireNonNull(key, "签名密钥文本 key 不能为 null");
-        return hmacMd5Base64(data.getBytes(StandardCharsets.UTF_8), key.getBytes(StandardCharsets.UTF_8));
+        byte[] keyBytes = key.getBytes(StandardCharsets.UTF_8);
+        try {
+            return hmacMd5Base64(data.getBytes(StandardCharsets.UTF_8), keyBytes);
+        } finally {
+            Arrays.fill(keyBytes, (byte) 0);
+        }
     }
 
     // ==================== 纯 JDK 原生国密 HmacSM3 (RFC 2104) ====================
@@ -382,7 +416,12 @@ public final class HmacUtil {
     public static byte[] hmacSm3(String data, String key) {
         BusinessAssert.notNull(data, "HmacSM3 待签名文本 data 不能为 null");
         BusinessAssert.isTrue(key != null && !key.isEmpty(), "HmacSM3 签名密钥文本 key 不能为空");
-        return hmacSm3(data.getBytes(StandardCharsets.UTF_8), key.getBytes(StandardCharsets.UTF_8));
+        byte[] keyBytes = key.getBytes(StandardCharsets.UTF_8);
+        try {
+            return hmacSm3(data.getBytes(StandardCharsets.UTF_8), keyBytes);
+        } finally {
+            Arrays.fill(keyBytes, (byte) 0);
+        }
     }
 
     /**

@@ -5,13 +5,17 @@ import io.github.atengk.boot.core.jackson.NumericLongSerializer;
 import jakarta.validation.Valid;
 import jakarta.validation.constraints.Max;
 import jakarta.validation.constraints.Min;
+import jakarta.validation.constraints.Size;
+import lombok.EqualsAndHashCode;
 import lombok.Getter;
 import lombok.Setter;
 import lombok.ToString;
 
+import java.io.Serial;
 import java.io.Serializable;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Objects;
 
 /**
  * 分页查询参数基类
@@ -23,29 +27,52 @@ import java.util.List;
 @Getter
 @Setter
 @ToString
+@EqualsAndHashCode
 public class PageQuery implements Serializable {
 
+    @Serial
     private static final long serialVersionUID = 1L;
+
+    /**
+     * 默认起始页码
+     */
+    public static final long DEFAULT_CURRENT = 1L;
+
+    /**
+     * 默认每页记录条数
+     */
+    public static final long DEFAULT_SIZE = 10L;
+
+    /**
+     * 单页最大记录条数上限（防深分页与 OOM）
+     */
+    public static final long MAX_SIZE = 1000L;
+
+    /**
+     * 排序字段最大数量上限（防恶意大数组 ORDER BY DoS）
+     */
+    public static final int MAX_SORTS = 20;
 
     /**
      * 当前页码（从 1 开始，默认 1）
      */
     @Min(value = 1, message = "当前页码必须大于或等于 1")
     @JsonSerialize(using = NumericLongSerializer.class)
-    private long current = 1L;
+    private long current = DEFAULT_CURRENT;
 
     /**
      * 单页记录条数（默认 10）
      */
     @Min(value = 1, message = "单页条数必须大于或等于 1")
-    @Max(value = 1000, message = "单页条数最大不能超过 1000")
+    @Max(value = MAX_SIZE, message = "单页条数最大不能超过 1000")
     @JsonSerialize(using = NumericLongSerializer.class)
-    private long size = 10L;
+    private long size = DEFAULT_SIZE;
 
     /**
-     * 排序规则列表（支持多属性组合排序）
+     * 排序规则列表（支持多属性组合排序，最多 20 项）
      */
     @Valid
+    @Size(max = MAX_SORTS, message = "排序字段数量不能超过 20 个")
     private List<SortItem> sorts = new ArrayList<>();
 
     /**
@@ -83,7 +110,17 @@ public class PageQuery implements Serializable {
      * @param sorts 排序项列表
      */
     public void setSorts(List<SortItem> sorts) {
-        this.sorts = (sorts == null) ? new ArrayList<>() : new ArrayList<>(sorts);
+        if (sorts == null || sorts.isEmpty()) {
+            this.sorts = new ArrayList<>();
+            return;
+        }
+        List<SortItem> cleaned = new ArrayList<>(sorts.size());
+        for (SortItem item : sorts) {
+            if (item != null) {
+                cleaned.add(item);
+            }
+        }
+        this.sorts = cleaned;
     }
 
     /**
@@ -159,23 +196,29 @@ public class PageQuery implements Serializable {
      */
     public long safeSize() {
         if (this.size < 1L) {
-            return 10L;
+            return DEFAULT_SIZE;
         }
-        if (this.size > 1000L) {
-            return 1000L;
+        if (this.size > MAX_SIZE) {
+            return MAX_SIZE;
         }
         return this.size;
     }
 
     /**
-     * 原地将 current 与 size 修正为合法的安全区间值（支持链式调用）
-     * current 纠偏为 safeCurrent()，size 纠偏为 safeSize()
+     * 原地将 current、size 与 sorts 修正为合法的安全区间值（支持链式调用）
+     * current 纠偏为 safeCurrent()，size 纠偏为 safeSize()，过滤 sorts 中可能存在的 null 元素并截断超长排序项
      *
      * @return 当前 PageQuery 实例
      */
     public PageQuery normalize() {
         this.current = safeCurrent();
         this.size = safeSize();
+        if (this.sorts != null && !this.sorts.isEmpty()) {
+            this.sorts.removeIf(Objects::isNull);
+            if (this.sorts.size() > MAX_SORTS) {
+                this.sorts = new ArrayList<>(this.sorts.subList(0, MAX_SORTS));
+            }
+        }
         return this;
     }
 

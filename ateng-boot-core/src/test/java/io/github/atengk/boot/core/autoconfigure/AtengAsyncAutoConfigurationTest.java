@@ -512,6 +512,33 @@ class AtengAsyncAutoConfigurationTest {
         assertThat(afterCloseSnapshot.getExtension(testProvider)).isNull();
     }
 
+    @Test
+    @DisplayName("AsyncProperties 原生 Validator 应在 corePoolSize > maxPoolSize 或非法 concurrencyLimit 时启动期 Fail-Fast")
+    void shouldFailFastWhenAsyncPoolConfigurationInvalid() {
+        contextRunner.withPropertyValues(
+                "ateng.boot.async.core-pool-size=8",
+                "ateng.boot.async.max-pool-size=4"
+        ).run(context -> {
+            assertThat(context).hasFailed();
+            assertThat(context.getStartupFailure()).hasStackTraceContaining("maxPoolSize");
+        });
+
+        contextRunner.withPropertyValues(
+                "ateng.boot.async.pools.badPool.core-pool-size=6",
+                "ateng.boot.async.pools.badPool.max-pool-size=2"
+        ).run(context -> {
+            assertThat(context).hasFailed();
+            assertThat(context.getStartupFailure()).hasStackTraceContaining("maxPoolSize");
+        });
+
+        io.github.atengk.boot.core.properties.AsyncPoolProperties invalidVirtual =
+                new io.github.atengk.boot.core.properties.AsyncPoolProperties();
+        invalidVirtual.setConcurrencyLimit(-2);
+        assertThatThrownBy(() -> AsyncExecutorFactory.createVirtualExecutor("bad-vt", invalidVirtual))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("concurrencyLimit");
+    }
+
     static class TestSnapshotProvider implements AsyncContextSnapshotProvider {
         @Override
         public Object capture() {

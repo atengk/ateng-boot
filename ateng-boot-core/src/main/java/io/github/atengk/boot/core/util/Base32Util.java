@@ -267,7 +267,7 @@ public final class Base32Util {
     }
 
     /**
-     * 判断给定字符串是否为合法的 RFC 4648 Base32 编码
+     * 零分配判断给定字符串是否为合法的 RFC 4648 Base32 编码（不分配字节数组，不通过异常控制流）
      *
      * @param base32                    待检字符串
      * @param ignoreWhitespaceAndHyphen 是否忽略空白符与连字符 {@code '-'}
@@ -277,11 +277,46 @@ public final class Base32Util {
         if (base32 == null) {
             return false;
         }
-        try {
-            decode(base32, ignoreWhitespaceAndHyphen);
+        int len = base32.length();
+        if (len == 0) {
             return true;
-        } catch (IllegalArgumentException ignored) {
+        }
+        int dataChars = 0;
+        int padCount = 0;
+        boolean paddingStarted = false;
+        int lastVal = 0;
+        for (int i = 0; i < len; i++) {
+            char c = base32.charAt(i);
+            if (ignoreWhitespaceAndHyphen && (Character.isWhitespace(c) || c == '-')) {
+                continue;
+            }
+            if (c == PADDING_CHAR) {
+                paddingStarted = true;
+                padCount++;
+                continue;
+            }
+            if (paddingStarted || c >= 128 || DECODE_TABLE[c] < 0) {
+                return false;
+            }
+            lastVal = DECODE_TABLE[c];
+            dataChars++;
+        }
+        if (dataChars == 0) {
+            return padCount == 0;
+        }
+        int remainder = dataChars % 8;
+        int expectedPad = switch (remainder) {
+            case 0 -> 0;
+            case 2 -> 6;
+            case 4 -> 4;
+            case 5 -> 3;
+            case 7 -> 1;
+            default -> -1;
+        };
+        if (expectedPad < 0 || (padCount > 0 && padCount != expectedPad)) {
             return false;
         }
+        int trailingBits = (remainder * 5) % 8;
+        return trailingBits == 0 || (lastVal & ((1 << trailingBits) - 1)) == 0;
     }
 }

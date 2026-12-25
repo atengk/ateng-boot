@@ -74,10 +74,12 @@ public final class CollectionUtil {
             return Collections.emptyList();
         }
         int totalSize = list.size();
-        int capacity = (int) ((((long) totalSize) + batchSize - 1) / batchSize);
+        int capacity = (int) ((((long) totalSize) + batchSize - 1L) / batchSize);
         List<List<T>> partitions = new ArrayList<>(capacity);
-        for (int i = 0; i < totalSize; i += batchSize) {
-            partitions.add(list.subList(i, Math.min(i + batchSize, totalSize)));
+        for (int i = 0; i < totalSize; ) {
+            int end = (int) Math.min((long) i + batchSize, totalSize);
+            partitions.add(list.subList(i, end));
+            i = end;
         }
         return partitions;
     }

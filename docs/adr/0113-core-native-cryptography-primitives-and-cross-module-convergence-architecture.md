@@ -139,3 +139,5 @@ flowchart LR
   2. `RsaUtil.parsePrivateKey` 要求现代 PKCS#8 格式输入，外部传统 OpenSSL PKCS#1 私钥需在接入前完成格式转换；
   3. 修复 `CryptoUtil.SM4_CK[5..31]` 为 GB/T 32907-2016 标准轮常量以实现与 OpenSSL / BouncyCastle / RFC 8998 100% 互通；若升级前曾使用历史缺陷版本持久化过 SM4-CBC/ECB/GCM 静态密文（如 `ENC(SM4-CBC@...)`），升级后需按标准 SM4 重新生成密文；
   4. 本决策确立后，后续代码实施与 Sample-First 验证将严格按 `#1183` 与 `#1184` 验收清单推进。
+
+> **后续演进注记**：`PasswordUtil.DEFAULT_ITERATIONS` 进一步提升至 OWASP 2023+ 推荐基线 `600_000`，同时 `RsaUtil` 补齐模数位长/指数边界防卫与 RFC 7517/7638 JWK 导出/解析/Thumbprint 契约，详见 [ADR-0122](./0122-core-security-concurrency-and-reliability-hardening-architecture.md)。

@@ -53,4 +53,10 @@ public class BatchAndCacheVO implements Serializable {
      * 深度克隆后的脱敏对象敏感身份证号（内存真明文断言）
      */
     private String clonedPlaintextIdCard;
+
+    /**
+     * 经由 BatchSliceUtil.mapSlice 映射汇总后的批次摘要列表
+     */
+    @Builder.Default
+    private List<String> mappedSliceSummaries = Collections.emptyList();
 }

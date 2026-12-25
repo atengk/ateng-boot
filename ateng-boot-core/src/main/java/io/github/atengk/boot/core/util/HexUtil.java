@@ -65,7 +65,32 @@ public final class HexUtil {
         try {
             return LOWER_CASE_HEX_FORMAT.parseHex(cleanHex);
         } catch (IllegalArgumentException e) {
-            throw new IllegalArgumentException("无效的十六进制字符串: [" + hexString + "]", e);
+            throw new IllegalArgumentException("无效的十六进制字符串（长度: " + cleanHex.length() + "）", e);
         }
+    }
+
+    /**
+     * 零分配校验给定字符串是否为合法的偶数长度十六进制文本（允许前后空白）
+     *
+     * @param hexString 待校验字符串
+     * @return 合法非空十六进制文本返回 {@code true}，否则返回 {@code false}
+     */
+    public static boolean isValidHex(String hexString) {
+        if (hexString == null) {
+            return false;
+        }
+        String cleanHex = hexString.trim();
+        int len = cleanHex.length();
+        if (len == 0 || (len & 1) != 0) {
+            return false;
+        }
+        for (int i = 0; i < len; i++) {
+            char c = cleanHex.charAt(i);
+            boolean valid = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+            if (!valid) {
+                return false;
+            }
+        }
+        return true;
     }
 }

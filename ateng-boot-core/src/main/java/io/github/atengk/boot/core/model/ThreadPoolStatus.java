@@ -1,10 +1,13 @@
 package io.github.atengk.boot.core.model;
 
+import com.fasterxml.jackson.annotation.JsonIgnore;
 import com.fasterxml.jackson.databind.annotation.JsonSerialize;
 import io.github.atengk.boot.core.jackson.NumericLongSerializer;
 import org.springframework.core.task.SimpleAsyncTaskExecutor;
 import org.springframework.scheduling.concurrent.ThreadPoolTaskExecutor;
 
+import java.io.Serial;
+import java.io.Serializable;
 import java.util.Objects;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.ThreadPoolExecutor;
@@ -37,7 +40,10 @@ public record ThreadPoolStatus(
         boolean isSaturated,
         boolean virtual,
         int concurrencyLimit
-) {
+) implements Serializable {
+
+    @Serial
+    private static final long serialVersionUID = 1L;
 
     /**
      * 向后兼容的 8 参数构造函数（默认视为平台线程池，无虚拟线程限制）
@@ -80,6 +86,7 @@ public record ThreadPoolStatus(
      *
      * @return 若为虚拟线程执行器返回 true，平台线程池返回 false
      */
+    @JsonIgnore
     public boolean isVirtual() {
         return virtual;
     }
@@ -89,6 +96,7 @@ public record ThreadPoolStatus(
      *
      * @return 并发限制数；-1 表示无界限制
      */
+    @JsonIgnore
     public int getConcurrencyLimit() {
         return concurrencyLimit;
     }
@@ -112,8 +120,8 @@ public record ThreadPoolStatus(
         int remainingQueueCapacity = queue != null ? queue.remainingCapacity() : 0;
         long completedTaskCount = executor.getCompletedTaskCount();
 
-        // 当活跃线程数达到最大容量且等待队列已无剩余可用容量时，判定为处于饱和状态
-        boolean isSaturated = (activeCount >= maxPoolSize || poolSize >= maxPoolSize) && remainingQueueCapacity == 0;
+        // 当活跃线程数达到最大容量且等待队列已无剩余可用容量时判定饱和（避免 SynchronousQueue 在有空闲线程未回收时误判）
+        boolean isSaturated = activeCount >= maxPoolSize && remainingQueueCapacity == 0;
 
         return new ThreadPoolStatus(
                 corePoolSize,
@@ -184,14 +192,15 @@ public record ThreadPoolStatus(
     public static ThreadPoolStatus ofVirtual(SimpleAsyncTaskExecutor executor, int concurrencyLimit, int activeCount) {
         Objects.requireNonNull(executor, "executor 不能为空");
         int limit = concurrencyLimit >= 0 ? concurrencyLimit : executor.getConcurrencyLimit();
-        int maxPoolSize = limit > 0 ? limit : -1;
-        boolean isSaturated = limit > 0 && activeCount >= limit;
+        int safeActive = Math.max(0, activeCount);
+        int maxPoolSize = limit >= 0 ? limit : -1;
+        boolean isSaturated = limit >= 0 && safeActive >= limit;
 
         return new ThreadPoolStatus(
                 0,
                 maxPoolSize,
-                activeCount,
-                activeCount,
+                safeActive,
+                safeActive,
                 0,
                 0,
                 0L,

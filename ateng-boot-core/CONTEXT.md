@@ -41,7 +41,7 @@ _Avoid_: SessionContext, LocalUser, UserThreadLocal
 _Avoid_: UserContextCopy, UserStackSnapshot
 
 **AsyncContext**:
-抓取当前线程四维上下文快照（MDC 追踪、UserSnapshot、TenantSnapshot）及扩展 SPI 快照并在异步线程中对称恢复与清理的上下文装饰器。
+抓取当前线程核心四维上下文（MDC 追踪、UserSnapshot、TenantSnapshot）+ 可扩展上下文快照 SPI 并在异步线程中对称恢复与清理的上下文装饰器，提供 `capture()` / `ContextSnapshot#openScope()` 声明式作用域及幂等注册接口 `registerSnapshotProviderIfAbsent`。
 _Avoid_: ThreadLocalCopier, ContextPropagator
 
 **ContextCopyingTaskDecorator**:
@@ -65,7 +65,7 @@ _Avoid_: MaskUtil, DataMaskUtil, MaskingUtil
 _Avoid_: SnowflakeIdWorker, SequenceGenerator, SnowflakeGenerator
 
 **IdUtil**:
-全局分布式与高性能唯一 ID 生成及 Base62 短码编解码门面工具类，提供支持 Spring 容器 `@Bean Snowflake` 自动桥接同步（`setSnowflake` / `resetSnowflake`）的雪花 ID 生成与反解、极速无横线 UUID、轻量安全 NanoId 以及无锁 Base62 双向短码互转（`toBase62` / `fromBase62`）。
+全局分布式与高性能唯一 ID 生成及 Base62 短码编解码门面工具类，提供支持 Spring 容器 `@Bean Snowflake` 原子 CAS 桥接同步（`setSnowflake` / `resetSnowflakeIfSame` / `resetSnowflake`）的雪花 ID 生成与反解、RFC 9562 时间有序 `UUIDv7`（`uuidV7` / `simpleUuidV7`）、极速无横线 UUID、密码学安全短码（`secureNanoId`）与普通 NanoId 以及无锁 Base62 双向短码互转（`toBase62` / `fromBase62`）。
 _Avoid_: IdHelper, UuidUtil, IdentifierUtil, KeyUtil, Base62, ShortIdUtil, Base62Codec
 
 **CryptoUtil**:
@@ -77,7 +77,7 @@ _Avoid_: AesUtil, EncryptionUtil, EncryptUtil, Sm4Util
 _Avoid_: HashUtil, Md5Util, ShaUtil, Sm3Util
 
 **PasswordUtil**:
-纯 JDK 原生口令慢哈希与恒定时间校验工具类，基于 `PBKDF2WithHmacSHA256` 与密码学安全随机盐生成自描述存储串，并提供防时序攻击比对、面向“账号不存在”分支的恒定时间伪校验（`constantTimeDummyCheck`，固定返回 `false`）与迭代升级判定。
+纯 JDK 原生口令慢哈希与恒定时间校验工具类，基于 `PBKDF2WithHmacSHA256`（默认 OWASP 2023+ `600_000` 次迭代）与密码学安全随机盐生成自描述存储串，并提供防时序攻击比对、面向“账号不存在”分支的恒定时间伪校验（`constantTimeDummyCheck`，固定返回 `false`）与迭代升级判定。
 _Avoid_: PasswordEncoder, PwdUtil, BcryptUtil, PassUtil
 
 **TreeUtil**:
@@ -181,11 +181,15 @@ _Avoid_: FileHelper, IoHelper, PathUtil
 _Avoid_: AsyncConfig, ThreadPoolAutoConfiguration, VirtualThreadAutoConfiguration
 
 **AsyncExecutorFactory**:
-受管异步执行器装配工厂，根据执行模式（AUTO/PLATFORM/VIRTUAL）与配置属性创建并增强平台线程池（ThreadPoolTaskExecutor）或虚拟线程执行器（SimpleAsyncTaskExecutor）。
+受管异步执行器装配工厂，根据执行模式（AUTO/PLATFORM/VIRTUAL）与配置属性创建并增强平台线程池（`ThreadPoolTaskExecutor`）、可观测虚拟线程执行器（`ObservableVirtualTaskExecutor`）以及上下文感知受管定时调度器（`createScheduledExecutor`）。
 _Avoid_: ThreadPoolFactory, ExecutorBuilder, TaskExecutorFactory
 
+**ObservableVirtualTaskExecutor**:
+继承自 Spring `SimpleAsyncTaskExecutor` 的可观测虚拟线程任务执行器，以无锁原子计数器实时追踪活跃虚拟线程并发度，供 `AsyncUtil.getStatus` 与 `ThreadPoolStatus` 精准观测。
+_Avoid_: MonitoredVirtualExecutor, MetricsVirtualTaskExecutor
+
 **AsyncProperties**:
-受管异步执行器根级配置属性类，继承自 AsyncPoolProperties 并作为默认主线程池参数，同时通过 `pools` 字典统管下游多业务独立线程池配置。
+受管异步执行器根级配置属性类，继承自 `AsyncPoolProperties` 并实现 Spring 原生 `Validator`（零 JSR-303 提供者依赖），作为默认主线程池参数的同时通过 `pools` 字典统管下游多业务独立线程池配置。
 _Avoid_: ThreadPoolProperties, AsyncConfigProperties, MultiAsyncProperties
 
 **AsyncPoolProperties**:
@@ -242,20 +246,32 @@ _Avoid_: SqlAuditModel, SqlOperationModel, SqlRecord, DatabaseLogModel, SqlLogVO
 
 
 **DateTimeUtil**:
-纯 JDK 17 原生日期时间互转与跨度计算静态门面，提供 LocalDateTime、LocalDate、Date 与毫秒时间戳多向无损互转，绑定系统时区，支持天首天尾起止与任意 ChronoUnit / Duration / Period 时间跨度计算。
+纯 JDK 17 原生日期时间互转与跨度计算静态门面，提供 `LocalDateTime`、`LocalDate`、`Date` 与毫秒时间戳多向无损互转，绑定系统时区，支持 MySQL 安全的毫秒/秒级日尾（`endOfDayMillis` / `endOfDaySeconds`）、周/月/季/年起止边界与任意 `ChronoUnit` / `Duration` / `Period` 跨度及工作日推演。
 _Avoid_: DateUtil, TimeUtil, JodaTimeUtil
 
 **RandomUtil**:
-纯 JDK 17 原生高性能无锁安全随机工具类，基于 ThreadLocalRandom 提供定长纯数字验证码、数字字母混合随机串、闭区间随机数与列表安全抽样洗牌。
+纯 JDK 17 原生高性能随机工具类，同时提供基于 `ThreadLocalRandom` 的高吞吐抽样洗牌与基于 `SecureRandom` 的密码学安全随机串、纯数字验证码、随机十六进制与无填充 Base64Url 安全令牌（`secureRandom*` / `secureTokenBase64Url`）。
 _Avoid_: RandomHelper, SecureRandomUtil, MathRandom
 
 **MessageHeaderConstants**:
-收敛跨中间件（RabbitMQ、Kafka、RocketMQ、HTTP）的出入站消息头/用户属性标准键名常量件，统一定义全链路追踪标识（`X-Trace-Id`）、租户标识（`X-Tenant-Id`）、操作人标识（`X-User-Id`）与发送时间戳等核心元数据键名，杜绝各中间件子模块自立门户与命名漂移。
+收敛跨中间件（RabbitMQ、Kafka、RocketMQ、HTTP、TCP）的出入站消息头/用户属性标准键名常量件，统一定义全链路追踪标识（`X-Trace-Id`）、租户标识（`X-Tenant-Id`）、操作人标识（`X-User-Id`）、跳过租户标记（`X-Ignore-Tenant`）与发送时间戳等核心元数据键名，杜绝各中间件子模块自立门户与命名漂移。
 _Avoid_: MqHeaders, MqConstants, HeaderConsts, MessageHeaders
 
 **MessageContextPropagator**:
-跨进程与异步消息边界的五维上下文传播纯原生工具类，提供出站上下文快照抓取与统一注入、入站消息上下文自动提取还原、激活（activate）并返回 ContextScope 配合 try-with-resources 保证对称还原现场与彻底消除 ThreadLocal 泄漏。
+跨进程与异步消息边界的核心四维上下文（MDC、User、TenantId、IgnoreTenant）+ 可扩展上下文快照 SPI 传播工具类；出站捕获并注入消息头，入站默认对 `X-Ignore-Tenant: true` 采取 Fail-Closed 安全关闭策略（可由 `ateng.boot.core.context.allow-inbound-ignore-tenant` 或 `activate(headers, true)` 显式授权），返回 `ContextScope` 配合 `try-with-resources` 保证对称还原现场。
 _Avoid_: MqContextHelper, MessageTraceUtil, MqTraceFilter, ContextExtractor
+
+**ContextProperties**:
+跨线程与跨消息通道上下文安全治理嵌套配置属性类（`ateng.boot.core.context.*`），管控 `allow-inbound-ignore-tenant`（默认 `false` Fail-Closed）等上下文边界安全开关。
+_Avoid_: ContextSecurityProperties, PropagationProperties
+
+**ContextStackSupport**:
+包内共享的惰性 ThreadLocal 有界嵌套栈原语，统一收敛 `UserContextHolder` 与 `TenantContextHolder` 的压栈/出栈/空栈释放与 `MAX_STACK_DEPTH = 64` 深度溢出防卫。
+_Avoid_: ThreadLocalStack, NestedContextHelper
+
+**LocaleAsyncContextSnapshotProvider**:
+通过 `META-INF/services` 自动加载的国际化语种上下文异步快照 SPI 实现，自动透传并确定性还原 Spring `LocaleContextHolder` 语种及可选时区上下文，类路径无 `spring-context` 时安全降级为空操作。
+_Avoid_: LocalePropagator, I18nAsyncSnapshotProvider
 
 **ContextScope**:
 实现 `AutoCloseable` 的入站消息上下文激活作用域句柄，配合 `try-with-resources` 在消息消费结束时确定性还原 MDC、用户、租户、忽略租户标记及扩展 SPI 上下文现场。
@@ -290,7 +306,7 @@ _Avoid_: WindowLimiter, SlidingCounter, RateLimiterUtil
 _Avoid_: TimeWatcher, CostTimer, ProfilerUtil
 
 **NetUtil**:
-网络与内网通信地址识别通用工具类，提供多物理网卡内网非回环 IPv4 智能探测、本地空闲端口安全校验、远程服务端口连通性探针及零 DNS 阻塞的 SSRF 内网/保留地址段判定（`isInternalOrReservedAddress` / `isPublicAddress`，全覆盖 IPv4/IPv6/CGNAT/ULA/Benchmark 与 IPv4-mapped/NAT64/6to4 内嵌校验）。
+网络与内网通信地址识别通用工具类，提供多物理网卡内网非回环 IPv4 智能探测、本地空闲端口安全校验、远程服务端口连通性探针及零 DNS 阻塞的分级 SSRF 判定（`isInternalOrReservedAddress` / `isPublicAddress` / `isLoopbackOrWildcard` / `isPrivateNetwork` / `isMetadataOrSpecialReserved`，全覆盖 IPv4/IPv6/CGNAT/ULA/Benchmark 与 IPv4-mapped/NAT64/6to4 内嵌校验）。
 _Avoid_: NetworkUtil, IpUtil, PortUtil
 
 **ConvertUtil**:
@@ -314,8 +330,12 @@ _Avoid_: StrUtil, StringHelper, StringUtils
 _Avoid_: SpelHelper, ExpressionUtil, SpelParser
 
 **ConcurrentLruCache**:
-纯 JDK 17 原生零依赖的线程安全有界 LRU 缓存容器，杜绝无界内存泄露风险。
+纯 JDK 17 原生零依赖的线程安全有界 LRU 缓存容器，基于 `HashMap + 双向 LRU 链表 + ReentrantLock` 构建，采用 `System.nanoTime()` 单调时钟、按 Key 单飞（Single-Flight）锁外 `computeIfAbsent`、单条目独立 TTL 与锁外执行的 `EvictionListener`（`EvictionReason`），彻底杜绝无界内存泄漏与回调死锁风险。
 _Avoid_: LruCache, CacheUtil, SimpleLruMap
+
+**EvictionListener**:
+`ConcurrentLruCache` 的条目淘汰回调监听器函数式接口，保证在释放缓存内部锁后触发，携带键、值与 `EvictionReason`（`CAPACITY`/`EXPIRED`/`EXPLICIT`/`REPLACED`）。
+_Avoid_: CacheRemoveCallback, LruEvictHook
 
 **ResultCodeUtil**:
 全局状态码号段分配校验与元数据注册门面，规范微服务与各 Starter 的错误码分段契约。
@@ -342,7 +362,7 @@ _Avoid_: CrcUtil, HashCheckUtil, ChecksumHelper
 _Avoid_: RateLimiter, TokenLimiter, LeakyBucket
 
 **CoreProperties**:
-核心通用底座统一外置化配置属性类，统管雪花发号器、LRU 缓存默认容量与存活时间（CacheProperties）等强类型配置与生产默认值。
+核心通用底座统一外置化配置属性类，实现 Spring 原生 `Validator`（零 JSR-303 提供者依赖），统管雪花发号器、LRU 缓存（`CacheProperties`）、系统基线（`SystemProperties`）、日志引擎（`LoggingProperties`）、慢调用告警（`SlowAlertProperties`）、网络探测（`NetProperties`）与跨消息通道上下文安全策略（`ContextProperties`）。
 _Avoid_: AtengProperties, BaseProperties, FrameworkProperties
 
 **IBaseEnum**:
@@ -398,11 +418,11 @@ _Avoid_: MqSerializer, PayloadConverter, MessageCodec
 _Avoid_: JsonMqSerializer, JacksonMessageSerializer, DefaultPayloadCodec
 
 **BatchSliceUtil**:
-基于原生 subList 视图实现的零额外内存分配大批量列表分批切片与流式消费工具。
+基于原生 `subList` 视图实现的零额外内存分配大批量列表分批切片、流式消费（`forEachSlice`）与分批映射汇总（`mapSlice`）工具。
 _Avoid_: ListSplitter, BatchHelper, ChunkUtil
 
 **CidrMatcher**:
-纯 JDK 原生 IPv4/IPv6 地址与 CIDR 子网掩码位运算匹配器，内置反代端口剥离与防 DNS 阻塞数值校验。
+纯 JDK 原生 IPv4/IPv6 地址与 CIDR 子网掩码位运算匹配器，内置反代端口剥离、防 DNS 阻塞数值校验及 IPv4-mapped IPv6 与 IPv4 CIDR 双向等价匹配。
 _Avoid_: IpMatcher, SubnetUtil, IpWhitelistChecker
 
 **SystemEnvironmentPostProcessor**:
@@ -450,7 +470,7 @@ Twitter Snowflake 雪花发号器嵌套配置属性类，统管开关、工作�
 _Avoid_: IdGeneratorProperties, SnowflakeConfigProperties
 
 **SystemProperties**:
-系统基线与环境防卫嵌套配置属性类，定义总开关、时区校准开关及目标时区、慢 Bean 初始化诊断阈值与优雅停机耗时摘要开关。
+系统基线与环境防卫嵌套配置属性类，定义总开关、时区校准开关及目标时区、慢 Bean 初始化诊断阈值、优雅停机耗时摘要开关及受管临时目录清理/PID 隔离（`tempDirCleanupEnabled` / `tempDirIsolateByPid`）开关。
 _Avoid_: EnvGuardProperties, RuntimeProperties
 
 **SlowAlertAspect**:
@@ -494,8 +514,7 @@ _Avoid_: ClientInfoUtil, BrowserParser, UaDetector
 _Avoid_: ClientInfo, UserAgentVO, BrowserInfo, DeviceAgent
 
 **RsaUtil**:
-纯 JDK 原生 RSA 非对称加解密与数字签名原语门面，统一提供 2048/3072/4096 密钥对生成、X.509/PKCS#8 密钥解析与 PEM 编解码、单块 `RSA-OAEP-SHA256`（`MGF1-SHA256`）加解密、`SHA256withRSA` / `RSASSA-PSS` 签验，以及无符号大端序 Base64URL `n`/`e` 标准 RSA JWK 导出解析与 RFC 7638 SHA-256 `kid` Thumbprint 计算。
-_Avoid_: RsaHelper, RsaCryptoUtil, RsaCipherUtil, AsymmetricUtil
+纯 JDK 原生 RSA 非对称加解密与数字签名原语门面，统一提供 2048/3072/4096 密钥对生成、模数位长 `[2048, 8192]` 与奇数公钥指数安全校验、X.509/PKCS#8 密钥解析与 PEM 编解码、单块 `RSA-OAEP-SHA256`（`MGF1-SHA256`）加解密、`SHA256withRSA` / `RSASSA-PSS` 签验，以及无符号大端序 Base64URL `n`/`e` 标准 RSA JWK 导出解析与 RFC 7638 SHA-256 `kid` Thumbprint 计算。
 _Avoid_: RsaHelper, RsaCryptoUtil, RsaCipherUtil, AsymmetricUtil
 
 **Sm2Util**:

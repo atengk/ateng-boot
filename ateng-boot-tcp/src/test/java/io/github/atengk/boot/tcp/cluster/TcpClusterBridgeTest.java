@@ -1,6 +1,7 @@
 package io.github.atengk.boot.tcp.cluster;
 
 import io.github.atengk.boot.core.constant.MessageHeaderConstants;
+import io.github.atengk.boot.core.context.MessageContextPropagator;
 import io.github.atengk.boot.core.context.TenantContextHolder;
 import io.github.atengk.boot.core.context.UserContextHolder;
 import io.github.atengk.boot.core.util.JsonUtil;
@@ -40,6 +41,7 @@ class TcpClusterBridgeTest {
 
     @AfterEach
     void cleanupContext() {
+        MessageContextPropagator.setAllowInboundIgnoreTenant(false);
         MDC.clear();
         TenantContextHolder.clear();
         UserContextHolder.clear();
@@ -320,11 +322,22 @@ class TcpClusterBridgeTest {
         assertThat(observedTrace.get()).isEqualTo("trace-cluster-999");
         assertThat(observedTenant.get()).isEqualTo("tenant-alpha");
         assertThat(observedUser.get()).isEqualTo("user-admin-01");
-        assertThat(observedIgnore.get()).isTrue();
+        // 默认 Fail-Closed 忽略外部入站 X-Ignore-Tenant: true
+        assertThat(observedIgnore.get()).isFalse();
         assertThat(MDC.get("traceId")).isNull();
         assertThat(TenantContextHolder.getTenantId()).isNull();
         assertThat(TenantContextHolder.isIgnoreTenant()).isFalse();
         assertThat(UserContextHolder.get()).isNull();
+
+        // 场景 A2：显式开启可信入站开关后透传 X-Ignore-Tenant: true 并在处理完成后归零
+        MessageContextPropagator.setAllowInboundIgnoreTenant(true);
+        try {
+            bridge.onMessage(new DefaultMessage("test:ctx:topic".getBytes(StandardCharsets.UTF_8), wireJson.getBytes(StandardCharsets.UTF_8)), null);
+            assertThat(observedIgnore.get()).isTrue();
+            assertThat(TenantContextHolder.isIgnoreTenant()).isFalse();
+        } finally {
+            MessageContextPropagator.setAllowInboundIgnoreTenant(false);
+        }
 
         // 场景 B：有预设原始现场的工作线程，执行后精确恢复原始现场
         MDC.put("traceId", "prev-trace");

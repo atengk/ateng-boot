@@ -2,6 +2,8 @@ package io.github.atengk.boot.core.util;
 
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.Comparator;
+import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -73,30 +75,52 @@ public final class TreeUtil {
         Objects.requireNonNull(parentIdGetter, "parentIdGetter 提取函数不能为空");
         Objects.requireNonNull(childrenSetter, "childrenSetter 回写函数不能为空");
 
-        // 1. 第一遍扫描：按 parentId 将所有子节点归类至哈希表，保留原有相对次序（跳过 null 脏数据）
+        // 1. 第一遍扫描：按 parentId 将所有子节点归类至哈希表，保留原有相对次序（跳过 null 脏数据与自环节点）
         Map<ID, List<T>> parentChildrenMap = new LinkedHashMap<>();
         for (T node : list) {
             if (node == null) {
                 continue;
             }
+            ID id = idGetter.apply(node);
+            if (id == null) {
+                continue;
+            }
             ID parentId = parentIdGetter.apply(node);
+            if (Objects.equals(id, parentId)) {
+                // 跳过 id == parentId 的自环挂载，防止构建出无限递归树
+                continue;
+            }
             parentChildrenMap.computeIfAbsent(parentId, k -> new ArrayList<>()).add(node);
         }
 
-        // 2. 第二遍扫描：为每个节点精准挂载其对应的子节点列表（无子节点时回写空集合避免 NPE）
+        // 2. 第二遍扫描：为每个节点精准挂载独立子节点列表（跳过 id == null 防止误挂载所有根节点，并隔离重复 ID 列表共享）
         for (T node : list) {
             if (node == null) {
                 continue;
             }
             ID id = idGetter.apply(node);
-            List<T> children = parentChildrenMap.get(id);
-            childrenSetter.accept(node, children != null ? children : Collections.emptyList());
+            if (id == null) {
+                childrenSetter.accept(node, Collections.emptyList());
+                continue;
+            }
+            List<T> rawChildren = parentChildrenMap.get(id);
+            if (rawChildren == null || rawChildren.isEmpty()) {
+                childrenSetter.accept(node, Collections.emptyList());
+            } else {
+                List<T> isolated = new ArrayList<>(rawChildren.size());
+                for (T child : rawChildren) {
+                    if (child != node) {
+                        isolated.add(child);
+                    }
+                }
+                childrenSetter.accept(node, isolated.isEmpty() ? Collections.emptyList() : isolated);
+            }
         }
 
-        // 3. 提取根节点集合
+        // 3. 提取根节点集合（过滤 id == null 的脏节点）
         List<T> roots = new ArrayList<>();
         for (T node : list) {
-            if (node != null && rootPredicate.test(node)) {
+            if (node != null && idGetter.apply(node) != null && rootPredicate.test(node)) {
                 roots.add(node);
             }
         }
@@ -150,8 +174,9 @@ public final class TreeUtil {
         Objects.requireNonNull(childrenSetter, "childrenSetter 回写函数不能为空");
 
         List<T> filteredRoots = new ArrayList<>();
+        IdentityHashMap<T, Boolean> visiting = new IdentityHashMap<>();
         for (T root : roots) {
-            T filteredNode = filterNode(root, predicate, childrenGetter, childrenSetter);
+            T filteredNode = filterNode(root, predicate, childrenGetter, childrenSetter, visiting);
             if (filteredNode != null) {
                 filteredRoots.add(filteredNode);
             }
@@ -163,32 +188,101 @@ public final class TreeUtil {
             T node,
             java.util.function.Predicate<T> predicate,
             Function<T, List<T>> childrenGetter,
-            BiConsumer<T, List<T>> childrenSetter
+            BiConsumer<T, List<T>> childrenSetter,
+            IdentityHashMap<T, Boolean> visiting
     ) {
-        if (node == null) {
+        if (node == null || visiting.put(node, Boolean.TRUE) != null) {
             return null;
         }
-        List<T> rawChildren = childrenGetter.apply(node);
-        List<T> matchedChildren = new ArrayList<>();
-        if (rawChildren != null && !rawChildren.isEmpty()) {
-            for (T child : rawChildren) {
-                T matchedChild = filterNode(child, predicate, childrenGetter, childrenSetter);
-                if (matchedChild != null) {
-                    matchedChildren.add(matchedChild);
+        try {
+            List<T> rawChildren = childrenGetter.apply(node);
+            List<T> matchedChildren = new ArrayList<>();
+            if (rawChildren != null && !rawChildren.isEmpty()) {
+                for (T child : rawChildren) {
+                    T matchedChild = filterNode(child, predicate, childrenGetter, childrenSetter, visiting);
+                    if (matchedChild != null) {
+                        matchedChildren.add(matchedChild);
+                    }
                 }
             }
-        }
 
-        boolean selfMatches = predicate.test(node);
-        if (selfMatches || !matchedChildren.isEmpty()) {
-            childrenSetter.accept(node, matchedChildren);
-            return node;
+            boolean selfMatches = predicate.test(node);
+            if (selfMatches || !matchedChildren.isEmpty()) {
+                childrenSetter.accept(node, matchedChildren);
+                return node;
+            }
+            return null;
+        } finally {
+            visiting.remove(node);
         }
-        return null;
     }
 
     /**
-     * 将树形/森林嵌套结构反向展平为扁平列表（深度优先先序遍历）
+     * 递归对树形/森林各层级节点按指定比较器排序（内置环路保护，支持不可变子节点列表安全副本排序）
+     *
+     * @param roots          根节点集合
+     * @param comparator     节点排序比较器
+     * @param childrenGetter 子节点提取函数
+     * @param childrenSetter 子节点回写函数
+     * @param <T>            节点实体类型
+     * @return 排序后的新根节点列表；入参为空时返回空列表
+     */
+    public static <T> List<T> sort(
+            List<T> roots,
+            Comparator<? super T> comparator,
+            Function<T, List<T>> childrenGetter,
+            BiConsumer<T, List<T>> childrenSetter
+    ) {
+        if (roots == null || roots.isEmpty()) {
+            return Collections.emptyList();
+        }
+        Objects.requireNonNull(comparator, "comparator 比较器不能为空");
+        Objects.requireNonNull(childrenGetter, "childrenGetter 提取函数不能为空");
+        Objects.requireNonNull(childrenSetter, "childrenSetter 回写函数不能为空");
+
+        List<T> sortedRoots = new ArrayList<>(roots.size());
+        for (T root : roots) {
+            if (root != null) {
+                sortedRoots.add(root);
+            }
+        }
+        sortedRoots.sort(comparator);
+        IdentityHashMap<T, Boolean> visited = new IdentityHashMap<>();
+        for (T root : sortedRoots) {
+            sortRecursive(root, comparator, childrenGetter, childrenSetter, visited);
+        }
+        return sortedRoots;
+    }
+
+    private static <T> void sortRecursive(
+            T node,
+            Comparator<? super T> comparator,
+            Function<T, List<T>> childrenGetter,
+            BiConsumer<T, List<T>> childrenSetter,
+            IdentityHashMap<T, Boolean> visited
+    ) {
+        if (node == null || visited.put(node, Boolean.TRUE) != null) {
+            return;
+        }
+        List<T> rawChildren = childrenGetter.apply(node);
+        if (rawChildren == null || rawChildren.isEmpty()) {
+            return;
+        }
+        List<T> sortedChildren = new ArrayList<>(rawChildren.size());
+        for (T child : rawChildren) {
+            if (child != null) {
+                sortedChildren.add(child);
+            }
+        }
+        sortedChildren.sort(comparator);
+        childrenSetter.accept(node, sortedChildren);
+        for (T child : sortedChildren) {
+            sortRecursive(child, comparator, childrenGetter, childrenSetter, visited);
+        }
+    }
+
+    /**
+     * 将树形/森林嵌套结构反向展平为扁平列表（深度优先先序遍历，内置环路防卫杜绝 StackOverflowError）
      *
      * @param roots          根节点集合
      * @param childrenGetter 子节点提取函数
@@ -201,8 +295,9 @@ public final class TreeUtil {
         }
         Objects.requireNonNull(childrenGetter, "childrenGetter 提取函数不能为空");
         List<T> result = new ArrayList<>();
+        IdentityHashMap<T, Boolean> visited = new IdentityHashMap<>();
         for (T root : roots) {
-            flattenRecursive(root, childrenGetter, result);
+            flattenRecursive(root, childrenGetter, result, visited);
         }
         return result;
     }
@@ -219,21 +314,26 @@ public final class TreeUtil {
         return flatten(roots, childrenGetter);
     }
 
-    private static <T> void flattenRecursive(T node, Function<T, List<T>> childrenGetter, List<T> result) {
-        if (node == null) {
+    private static <T> void flattenRecursive(
+            T node,
+            Function<T, List<T>> childrenGetter,
+            List<T> result,
+            IdentityHashMap<T, Boolean> visited
+    ) {
+        if (node == null || visited.put(node, Boolean.TRUE) != null) {
             return;
         }
         result.add(node);
         List<T> children = childrenGetter.apply(node);
         if (children != null && !children.isEmpty()) {
             for (T child : children) {
-                flattenRecursive(child, childrenGetter, result);
+                flattenRecursive(child, childrenGetter, result, visited);
             }
         }
     }
 
     /**
-     * 在树形/森林结构中寻找满足断言的首个目标节点，并返回从根节点到该目标的完整链路路径（面包屑导航）
+     * 在树形/森林结构中寻找满足断言的首个目标节点，并返回从根节点到该目标的完整链路路径（面包屑导航，内置环路防卫）
      *
      * @param roots          根节点集合
      * @param predicate      目标节点匹配谓词
@@ -251,9 +351,10 @@ public final class TreeUtil {
         }
         Objects.requireNonNull(predicate, "predicate 判定断言不能为空");
         Objects.requireNonNull(childrenGetter, "childrenGetter 提取函数不能为空");
+        IdentityHashMap<T, Boolean> visiting = new IdentityHashMap<>();
         for (T root : roots) {
             List<T> path = new ArrayList<>();
-            if (findPathRecursive(root, predicate, childrenGetter, path)) {
+            if (findPathRecursive(root, predicate, childrenGetter, path, visiting)) {
                 return path;
             }
         }
@@ -264,29 +365,34 @@ public final class TreeUtil {
             T current,
             java.util.function.Predicate<T> predicate,
             Function<T, List<T>> childrenGetter,
-            List<T> path
+            List<T> path,
+            IdentityHashMap<T, Boolean> visiting
     ) {
-        if (current == null) {
+        if (current == null || visiting.put(current, Boolean.TRUE) != null) {
             return false;
         }
         path.add(current);
-        if (predicate.test(current)) {
-            return true;
-        }
-        List<T> children = childrenGetter.apply(current);
-        if (children != null && !children.isEmpty()) {
-            for (T child : children) {
-                if (findPathRecursive(child, predicate, childrenGetter, path)) {
-                    return true;
+        try {
+            if (predicate.test(current)) {
+                return true;
+            }
+            List<T> children = childrenGetter.apply(current);
+            if (children != null && !children.isEmpty()) {
+                for (T child : children) {
+                    if (findPathRecursive(child, predicate, childrenGetter, path, visiting)) {
+                        return true;
+                    }
                 }
             }
+            path.remove(path.size() - 1);
+            return false;
+        } finally {
+            visiting.remove(current);
         }
-        path.remove(path.size() - 1);
-        return false;
     }
 
     /**
-     * 提取树形/森林结构中的所有叶子节点（即无子节点或子节点列表为空的终端节点）
+     * 提取树形/森林结构中的所有叶子节点（即无子节点或子节点列表为空的终端节点，内置环路防卫）
      *
      * @param roots          根节点集合
      * @param childrenGetter 子节点提取函数
@@ -299,8 +405,9 @@ public final class TreeUtil {
         }
         Objects.requireNonNull(childrenGetter, "childrenGetter 提取函数不能为空");
         List<T> leaves = new ArrayList<>();
+        IdentityHashMap<T, Boolean> visited = new IdentityHashMap<>();
         for (T root : roots) {
-            getLeafNodesRecursive(root, childrenGetter, leaves);
+            getLeafNodesRecursive(root, childrenGetter, leaves, visited);
         }
         return leaves;
     }
@@ -308,9 +415,10 @@ public final class TreeUtil {
     private static <T> void getLeafNodesRecursive(
             T node,
             Function<T, List<T>> childrenGetter,
-            List<T> leaves
+            List<T> leaves,
+            IdentityHashMap<T, Boolean> visited
     ) {
-        if (node == null) {
+        if (node == null || visited.put(node, Boolean.TRUE) != null) {
             return;
         }
         List<T> children = childrenGetter.apply(node);
@@ -318,7 +426,7 @@ public final class TreeUtil {
             leaves.add(node);
         } else {
             for (T child : children) {
-                getLeafNodesRecursive(child, childrenGetter, leaves);
+                getLeafNodesRecursive(child, childrenGetter, leaves, visited);
             }
         }
     }

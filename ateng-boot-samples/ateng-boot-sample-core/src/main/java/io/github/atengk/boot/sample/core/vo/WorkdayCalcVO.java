@@ -41,4 +41,19 @@ public class WorkdayCalcVO implements Serializable {
      * 两日期之间的工作日跨度天数
      */
     private Long betweenDays;
+
+    /**
+     * 当日毫秒级截止时间（MySQL DATETIME(3) 安全，无 .999999 进位风险）
+     */
+    private String endOfDayMillis;
+
+    /**
+     * 当日秒级截止时间（MySQL DATETIME(0) 安全）
+     */
+    private String endOfDaySeconds;
+
+    /**
+     * 所属季度起止日期（YYYY-MM-DD ~ YYYY-MM-DD）
+     */
+    private String quarterRange;
 }

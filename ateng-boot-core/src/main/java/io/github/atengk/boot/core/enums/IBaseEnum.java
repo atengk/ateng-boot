@@ -1,5 +1,6 @@
 package io.github.atengk.boot.core.enums;
 
+import com.fasterxml.jackson.annotation.JsonIgnore;
 import io.github.atengk.boot.core.model.OptionItem;
 
 import java.io.Serializable;
@@ -15,7 +16,7 @@ import java.util.Objects;
  * @author Ateng
  * @since 2026-10-28
  */
-public interface IBaseEnum<T extends Serializable> {
+public interface IBaseEnum<T extends Serializable> extends Serializable {
 
     /**
      * 获取枚举状态码值
@@ -70,9 +71,11 @@ public interface IBaseEnum<T extends Serializable> {
 
     /**
      * 状态码别名方法，提供对 MyBatis-Plus IEnum 接口签名的天然兼容（零依赖引入）
+     * 标注 {@code @JsonIgnore} 避免按 OBJECT 形态序列化枚举时产生冗余 value 属性
      *
      * @return 状态码值
      */
+    @JsonIgnore
     default T getValue() {
         return getCode();
     }

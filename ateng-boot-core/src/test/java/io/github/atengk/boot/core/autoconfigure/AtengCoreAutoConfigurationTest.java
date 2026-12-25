@@ -37,6 +37,9 @@ class AtengCoreAutoConfigurationTest {
     @AfterEach
     void tearDown() {
         IdUtil.resetSnowflake();
+        SpringUtil.clear();
+        io.github.atengk.boot.core.diagnostic.SlowBeanDiagnosticPostProcessor.clearSlowBeans();
+        io.github.atengk.boot.core.context.MessageContextPropagator.setAllowInboundIgnoreTenant(false);
         SpelUtil.configureCache(1024, null);
         LambdaUtil.configureCache(1024, null);
         SpelUtil.clearCache();
@@ -248,6 +251,25 @@ class AtengCoreAutoConfigurationTest {
                     assertThat(event.getThresholdMs()).isEqualTo(20L);
                     assertThat(event.getArgsSummary()).contains("******").doesNotContain("topSecret999");
                 });
+    }
+
+    @Test
+    @DisplayName("上下文策略配置绑定与 Spring 原生属性校验 Fail-Fast：无需 JSR-303 提供者即可拦截至非法配置")
+    void shouldBindContextPolicyAndValidatePropertiesNatively() {
+        assertThat(io.github.atengk.boot.core.context.MessageContextPropagator.isAllowInboundIgnoreTenant()).isFalse();
+        contextRunner
+                .withPropertyValues("ateng.boot.core.context.allow-inbound-ignore-tenant=true")
+                .run(context -> {
+                    assertThat(context).hasNotFailed();
+                    assertThat(io.github.atengk.boot.core.context.MessageContextPropagator.isAllowInboundIgnoreTenant()).isTrue();
+                });
+        // 上下文关闭后 DisposableBean 自动复位为 Fail-Closed
+        assertThat(io.github.atengk.boot.core.context.MessageContextPropagator.isAllowInboundIgnoreTenant()).isFalse();
+
+        // 非法 workerId=99 在属性绑定阶段通过 Spring 原生 Validator 触发启动期 Fail-Fast
+        contextRunner
+                .withPropertyValues("ateng.boot.core.snowflake.worker-id=99")
+                .run(context -> assertThat(context).hasFailed());
     }
 
     static class SlowAlertSampleTarget {

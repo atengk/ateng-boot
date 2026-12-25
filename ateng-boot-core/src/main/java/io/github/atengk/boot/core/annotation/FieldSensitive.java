@@ -19,7 +19,7 @@ import java.lang.annotation.Target;
  * @author Ateng
  * @since 2026-10-17
  */
-@Target(ElementType.FIELD)
+@Target({ElementType.FIELD, ElementType.METHOD, ElementType.ANNOTATION_TYPE})
 @Retention(RetentionPolicy.RUNTIME)
 @Documented
 @JacksonAnnotationsInside
@@ -62,7 +62,7 @@ public @interface FieldSensitive {
     int keepTail() default 0;
 
     /**
-     * 自定义替换掩码字符，默认为 '*'
+     * 自定义替换掩码字符，默认为 '*'（仅在 {@link SensitiveType#CUSTOM} 与 {@link SensitiveType#KEEP_HEAD_TAIL} 规则下生效）
      *
      * @return 掩码字符
      */

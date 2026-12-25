@@ -14,7 +14,7 @@ import java.lang.annotation.Target;
  * @author Ateng
  * @since 2026-10-30
  */
-@Target({ElementType.METHOD, ElementType.TYPE})
+@Target({ElementType.METHOD, ElementType.TYPE, ElementType.ANNOTATION_TYPE})
 @Retention(RetentionPolicy.RUNTIME)
 @Documented
 public @interface SlowAlert {
@@ -34,16 +34,16 @@ public @interface SlowAlert {
     long threshold() default 0;
 
     /**
-     * 是否在告警日志中打印方法入参快照（默认 true）
+     * 是否在告警日志中打印方法入参快照（默认 true；受全局配置 {@code ateng.boot.core.slow-alert.include-args} 熔断约束，当全局关闭时强制不打印）
      *
-     * @return true 表示记录入参快照
+     * @return true 表示允许记录入参快照
      */
     boolean includeArgs() default true;
 
     /**
-     * 入参快照最大字符截断长度（默认 1024 字符 = 1KB，防大报文引发 OOM）
+     * 入参快照最大字符截断长度；小于等于 0 时回退使用全局配置 {@code ateng.boot.core.slow-alert.max-args-length}（默认 1024 字符 = 1KB，防大报文引发 OOM）
      *
-     * @return 最大截断长度
+     * @return 最大截断长度（0 表示沿用全局配置）
      */
-    int maxArgsLength() default 1024;
+    int maxArgsLength() default 0;
 }

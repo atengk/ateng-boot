@@ -2,7 +2,9 @@ package io.github.atengk.boot.core.util;
 
 import java.io.PrintWriter;
 import java.io.StringWriter;
+import java.util.ArrayDeque;
 import java.util.Collections;
+import java.util.Deque;
 import java.util.IdentityHashMap;
 import java.util.Set;
 
@@ -80,18 +82,50 @@ public final class ExceptionUtil {
     }
 
     /**
+     * 判定异常及其完整因果链（含 {@code cause} 与 {@code suppressed} 异常）中是否包含指定异常类型
+     * 内置循环引用检测，杜绝异常自引用导致无限遍历
+     *
+     * @param throwable 待检查的异常对象
+     * @param causeType 目标异常类型（及其子类均匹配）
+     * @return 若因果链中命中指定异常类型返回 true，否则返回 false
+     */
+    public static boolean isCausedBy(Throwable throwable, Class<? extends Throwable> causeType) {
+        if (throwable == null || causeType == null) {
+            return false;
+        }
+        Set<Throwable> visited = Collections.newSetFromMap(new IdentityHashMap<>());
+        Deque<Throwable> queue = new ArrayDeque<>();
+        visited.add(throwable);
+        queue.add(throwable);
+
+        while (!queue.isEmpty()) {
+            Throwable current = queue.poll();
+            if (causeType.isInstance(current)) {
+                return true;
+            }
+            Throwable cause = current.getCause();
+            if (cause != null && visited.add(cause)) {
+                queue.add(cause);
+            }
+            for (Throwable suppressed : current.getSuppressed()) {
+                if (suppressed != null && visited.add(suppressed)) {
+                    queue.add(suppressed);
+                }
+            }
+        }
+        return false;
+    }
+
+    /**
      * 将异常堆栈序列化为字符串并限制最大字符长度
-     * 超过指定长度时自动执行优雅截断并附加截断标记，防止堆栈过大撑爆日志采集或持久化数据库
+     * 超过指定长度时自动执行优雅截断并附加截断标记，且严格保证返回长度不超过 {@code maxLen}
      *
      * @param throwable 异常对象
-     * @param maxLen    最大保留字符数（必须大于 0）
+     * @param maxLen    最大保留字符数（小于等于 0 时返回空串）
      * @return 有界堆栈字符串
      */
     public static String stackTraceToString(Throwable throwable, int maxLen) {
-        if (throwable == null) {
-            return "";
-        }
-        if (maxLen <= 0) {
+        if (throwable == null || maxLen <= 0) {
             return "";
         }
 
@@ -99,8 +133,11 @@ public final class ExceptionUtil {
         if (fullTrace.length() <= maxLen) {
             return fullTrace;
         }
+        if (maxLen <= TRUNCATED_MARK.length()) {
+            return fullTrace.substring(0, maxLen);
+        }
 
-        int truncateAt = Math.max(0, maxLen - TRUNCATED_MARK.length());
+        int truncateAt = maxLen - TRUNCATED_MARK.length();
         return fullTrace.substring(0, truncateAt) + TRUNCATED_MARK;
     }
 }

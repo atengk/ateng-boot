@@ -5,6 +5,8 @@ import io.github.atengk.boot.core.code.IResultCode;
 import io.github.atengk.boot.core.enums.IBaseEnum;
 import io.github.atengk.boot.core.exception.BusinessException;
 import io.github.atengk.boot.core.model.OptionItem;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import java.io.Serializable;
 import java.util.ArrayList;
@@ -13,20 +15,30 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
-import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * 强类型通用枚举高速解析与选项转换工具门面
- * 基于并发安全内存缓存实现 O(1) 状态码查找、合法性校验、选项模型映射与多重格式兼容
+ * 基于 {@link ClassValue} 无锁抗类加载器泄漏缓存实现 O(1) 状态码/标签查找、合法性校验与防御性选项模型映射
  *
  * @author Ateng
  * @since 2026-10-28
  */
 public final class EnumUtil {
 
-    private static final Map<Class<?>, EnumMetadata<?, ?>> METADATA_CACHE = new ConcurrentHashMap<>(64);
+    private static final Logger log = LoggerFactory.getLogger(EnumUtil.class);
+
+    private static volatile ClassValue<EnumMetadata<?, ?>> metadataCache = createMetadataCache();
 
     private EnumUtil() {
+    }
+
+    private static ClassValue<EnumMetadata<?, ?>> createMetadataCache() {
+        return new ClassValue<>() {
+            @Override
+            protected EnumMetadata<?, ?> computeValue(Class<?> type) {
+                return buildMetadata(type);
+            }
+        };
     }
 
     /**
@@ -48,6 +60,28 @@ public final class EnumUtil {
         }
         @SuppressWarnings("unchecked")
         E value = (E) metadata.find(code);
+        return Optional.ofNullable(value);
+    }
+
+    /**
+     * 根据展示标签（{@link IBaseEnum#getLabel()}）反查对应的枚举实例（常用于导入与前端展示文本反解析）
+     *
+     * @param clazz 枚举类 Class
+     * @param label 展示标签文本（自动裁剪首尾空白）
+     * @param <E>   枚举类型
+     * @param <T>   状态码类型
+     * @return 包含枚举实例的 Optional，未找到时返回 Optional.empty()
+     */
+    public static <E extends Enum<E> & IBaseEnum<T>, T extends Serializable> Optional<E> fromLabel(Class<E> clazz, String label) {
+        if (clazz == null || label == null || label.isBlank()) {
+            return Optional.empty();
+        }
+        EnumMetadata<?, ?> metadata = getMetadata(clazz);
+        if (metadata == null) {
+            return Optional.empty();
+        }
+        @SuppressWarnings("unchecked")
+        E value = (E) metadata.findByLabel(label.trim());
         return Optional.ofNullable(value);
     }
 
@@ -174,14 +208,20 @@ public final class EnumUtil {
      */
     @SuppressWarnings("unchecked")
     public static List<OptionItem<Object>> toOptionsUntyped(Class<?> clazz) {
-        if (!isBaseEnumClass(clazz)) {
+        Class<?> enumClass = resolveEnumClass(clazz);
+        if (enumClass == null) {
             return Collections.emptyList();
         }
-        EnumMetadata<?, ?> metadata = getMetadata(clazz);
-        if (metadata == null) {
+        EnumMetadata<?, ?> metadata = getMetadata(enumClass);
+        if (metadata == null || metadata.options().isEmpty()) {
             return Collections.emptyList();
         }
-        return (List<OptionItem<Object>>) (List<?>) metadata.options();
+        // 每次返回防御性深拷贝 OptionItem，杜绝调用方原地修改 label/disabled 污染全局元数据缓存
+        List<OptionItem<Object>> copied = new ArrayList<>(metadata.options().size());
+        for (OptionItem<?> option : metadata.options()) {
+            copied.add((OptionItem<Object>) option.copy());
+        }
+        return Collections.unmodifiableList(copied);
     }
 
     /**
@@ -194,10 +234,11 @@ public final class EnumUtil {
      */
     @SuppressWarnings("unchecked")
     public static <E extends Enum<E> & IBaseEnum<T>, T extends Serializable> List<T> getAllCodes(Class<E> clazz) {
-        if (!isBaseEnumClass(clazz)) {
+        Class<?> enumClass = resolveEnumClass(clazz);
+        if (enumClass == null) {
             return Collections.emptyList();
         }
-        EnumMetadata<?, ?> metadata = getMetadata(clazz);
+        EnumMetadata<?, ?> metadata = getMetadata(enumClass);
         if (metadata == null) {
             return Collections.emptyList();
         }
@@ -205,40 +246,74 @@ public final class EnumUtil {
     }
 
     /**
-     * 清理所有枚举元数据缓存（主要用于热卸载或测试重置）
+     * 清理所有枚举元数据缓存（通过替换 ClassValue 实例实现零泄漏安全重置）
      */
     public static void clearCache() {
-        METADATA_CACHE.clear();
+        metadataCache = createMetadataCache();
     }
 
     private static boolean isBaseEnumClass(Class<?> clazz) {
-        return clazz != null && clazz.isEnum() && IBaseEnum.class.isAssignableFrom(clazz);
+        return resolveEnumClass(clazz) != null;
+    }
+
+    private static Class<?> resolveEnumClass(Class<?> clazz) {
+        if (clazz == null) {
+            return null;
+        }
+        Class<?> target = clazz;
+        if (!target.isEnum()) {
+            Class<?> superClass = target.getSuperclass();
+            if (superClass != null && superClass.isEnum()) {
+                target = superClass;
+            }
+        }
+        return (target.isEnum() && IBaseEnum.class.isAssignableFrom(target)) ? target : null;
     }
 
     private static EnumMetadata<?, ?> getMetadata(Class<?> clazz) {
-        return METADATA_CACHE.computeIfAbsent(clazz, EnumUtil::buildMetadata);
+        Class<?> enumClass = resolveEnumClass(clazz);
+        if (enumClass == null) {
+            return null;
+        }
+        return metadataCache.get(enumClass);
     }
 
     private static EnumMetadata<?, ?> buildMetadata(Class<?> clazz) {
-        if (!isBaseEnumClass(clazz)) {
+        Class<?> enumClass = resolveEnumClass(clazz);
+        if (enumClass == null) {
             return null;
         }
-        Object[] enumConstants = clazz.getEnumConstants();
+        Object[] enumConstants = enumClass.getEnumConstants();
         if (enumConstants == null || enumConstants.length == 0) {
-            return new EnumMetadata<>(Collections.emptyMap(), Collections.emptyMap(), Collections.emptyList(), Collections.emptyList());
+            return new EnumMetadata<>(
+                    Collections.emptyMap(),
+                    Collections.emptyMap(),
+                    Collections.emptyMap(),
+                    Collections.emptyList(),
+                    Collections.emptyList()
+            );
         }
 
         Map<Object, Object> codeMap = new HashMap<>(enumConstants.length);
         Map<String, Object> stringCodeMap = new HashMap<>(enumConstants.length);
+        Map<String, Object> labelMap = new HashMap<>(enumConstants.length);
         List<OptionItem<Object>> options = new ArrayList<>(enumConstants.length);
         List<Object> allCodes = new ArrayList<>(enumConstants.length);
 
         for (Object constant : enumConstants) {
             if (constant instanceof IBaseEnum<?> baseEnum) {
                 Object code = baseEnum.getCode();
-                codeMap.put(code, constant);
                 if (code != null) {
-                    stringCodeMap.put(String.valueOf(code), constant);
+                    Object previous = codeMap.putIfAbsent(code, constant);
+                    if (previous != null) {
+                        log.warn("枚举类 [{}] 存在重复编码 [{}]: {} 与 {}，按声明顺序保留前者",
+                                enumClass.getName(), code, previous, constant);
+                    }
+                    stringCodeMap.putIfAbsent(String.valueOf(code), constant);
+                }
+                String label = baseEnum.getLabel();
+                if (label != null && !label.isBlank()) {
+                    labelMap.putIfAbsent(label.trim(), constant);
                 }
                 @SuppressWarnings("unchecked")
                 OptionItem<Object> option = (OptionItem<Object>) baseEnum.toOption();
@@ -250,6 +325,7 @@ public final class EnumUtil {
         return new EnumMetadata<>(
                 Collections.unmodifiableMap(codeMap),
                 Collections.unmodifiableMap(stringCodeMap),
+                Collections.unmodifiableMap(labelMap),
                 Collections.unmodifiableList(options),
                 Collections.unmodifiableList(allCodes)
         );
@@ -258,6 +334,7 @@ public final class EnumUtil {
     private record EnumMetadata<E, T>(
             Map<Object, E> codeMap,
             Map<String, E> stringCodeMap,
+            Map<String, E> labelMap,
             List<OptionItem<T>> options,
             List<T> allCodes
     ) {
@@ -266,7 +343,15 @@ public final class EnumUtil {
             if (val != null) {
                 return val;
             }
-            return stringCodeMap.get(String.valueOf(code));
+            // 仅对字符序列与数字类型执行跨类型字符串兜底匹配（如 "1" <-> 1），防止无关枚举或布尔/复杂对象通过 String.valueOf 误命中
+            if (code instanceof CharSequence || code instanceof Number) {
+                return stringCodeMap.get(String.valueOf(code));
+            }
+            return null;
+        }
+
+        public E findByLabel(String label) {
+            return labelMap.get(label);
         }
 
         public boolean contains(Object code) {

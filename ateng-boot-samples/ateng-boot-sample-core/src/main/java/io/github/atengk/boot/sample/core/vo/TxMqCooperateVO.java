@@ -86,4 +86,24 @@ public class TxMqCooperateVO implements Serializable {
      * 作用域退出并对称还原后的 TraceId
      */
     private String restoredTraceId;
+
+    /**
+     * 默认 Fail-Closed 策略是否成功阻断未授权入站 X-Ignore-Tenant: true
+     */
+    private boolean inboundIgnoreTenantBlocked;
+
+    /**
+     * 显式局部授权 activate(headers, true) 是否成功激活并在退出后还原
+     */
+    private boolean trustedIgnoreTenantActivated;
+
+    /**
+     * 非致命异常白名单 registerTransient / unregisterTransient 对称覆写是否生效
+     */
+    private boolean transientWhitelistOverridden;
+
+    /**
+     * 跨中间件投递异常 MessageDeliveryException 封装的统一错误码
+     */
+    private Integer deliveryExceptionCode;
 }

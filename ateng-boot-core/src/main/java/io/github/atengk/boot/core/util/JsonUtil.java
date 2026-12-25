@@ -2,11 +2,14 @@ package io.github.atengk.boot.core.util;
 
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.core.type.TypeReference;
+import com.fasterxml.jackson.databind.AnnotationIntrospector;
 import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.JavaType;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.ObjectReader;
 import com.fasterxml.jackson.databind.introspect.Annotated;
+import com.fasterxml.jackson.databind.introspect.AnnotationIntrospectorPair;
 import com.fasterxml.jackson.databind.introspect.JacksonAnnotationIntrospector;
 import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
 import com.fasterxml.jackson.datatype.jsr310.deser.LocalDateDeserializer;
@@ -23,13 +26,18 @@ import io.github.atengk.boot.core.jackson.SensitiveJsonSerializer;
 
 import java.io.IOException;
 import java.io.InputStream;
+import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
+import java.time.Instant;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.LocalTime;
+import java.time.Period;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -37,6 +45,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.TimeZone;
+import java.util.UUID;
 
 /**
  * 纯原生高性能安全 JSON 序列化与反序列化静态门面
@@ -50,17 +59,24 @@ public final class JsonUtil {
     private static volatile ObjectMapper defaultMapper = createDefaultObjectMapper();
     private static volatile ObjectMapper longToStringMapper = createLongToStringObjectMapper();
     private static volatile ObjectMapper cloneMapper = createCloneObjectMapper();
+    private static volatile ObjectReader strictJsonReader = createStrictJsonReader(defaultMapper);
 
     private JsonUtil() {
     }
 
     /**
-     * 允许外部框架（如 Spring 容器启动后）动态刷新全局 ObjectMapper 委托实例
+     * 允许外部框架（如 Spring 容器启动后）动态刷新全局 ObjectMapper 委托实例，
+     * 并同步刷新内存克隆专用 Mapper（保留反脱敏内省器以严守内存真明文不变量）与严格 JSON 校验读取器
      *
      * @param customObjectMapper 定制的 ObjectMapper，若为 null 则重置为默认实例
      */
     public static void init(ObjectMapper customObjectMapper) {
-        defaultMapper = customObjectMapper != null ? customObjectMapper : createDefaultObjectMapper();
+        ObjectMapper effective = customObjectMapper != null ? customObjectMapper : createDefaultObjectMapper();
+        defaultMapper = effective;
+        strictJsonReader = createStrictJsonReader(effective);
+        cloneMapper = customObjectMapper != null
+                ? createCloneObjectMapperFrom(customObjectMapper)
+                : createCloneObjectMapper();
     }
 
     /**
@@ -68,7 +84,9 @@ public final class JsonUtil {
      * 与 {@link #init(ObjectMapper)} 对称使用，推荐在单元测试 {@code @AfterEach} 钩子中调用还原现场
      */
     public static void reset() {
-        defaultMapper = createDefaultObjectMapper();
+        ObjectMapper fresh = createDefaultObjectMapper();
+        defaultMapper = fresh;
+        strictJsonReader = createStrictJsonReader(fresh);
         longToStringMapper = createLongToStringObjectMapper();
         cloneMapper = createCloneObjectMapper();
     }
@@ -118,7 +136,19 @@ public final class JsonUtil {
         ObjectMapper mapper = new ObjectMapper();
         configureBaseFeatures(mapper);
         registerJavaTimeModule(mapper, false);
-        mapper.setAnnotationIntrospector(new JacksonAnnotationIntrospector() {
+        attachPlaintextCloneIntrospector(mapper);
+        return mapper;
+    }
+
+    private static ObjectMapper createCloneObjectMapperFrom(ObjectMapper source) {
+        ObjectMapper copied = source.copy();
+        attachPlaintextCloneIntrospector(copied);
+        return copied;
+    }
+
+    private static void attachPlaintextCloneIntrospector(ObjectMapper mapper) {
+        AnnotationIntrospector existing = mapper.getSerializationConfig().getAnnotationIntrospector();
+        AnnotationIntrospector antiSensitive = new JacksonAnnotationIntrospector() {
             @Override
             public Object findSerializer(Annotated a) {
                 Object serializer = super.findSerializer(a);
@@ -127,8 +157,27 @@ public final class JsonUtil {
                 }
                 return serializer;
             }
-        });
-        return mapper;
+        };
+        if (existing != null) {
+            AnnotationIntrospector filteredExisting = new AnnotationIntrospectorPair(antiSensitive, existing) {
+                @Override
+                public Object findSerializer(Annotated a) {
+                    Object primary = _primary.findSerializer(a);
+                    if (primary != null) {
+                        return SensitiveJsonSerializer.class.equals(primary) ? null : primary;
+                    }
+                    Object secondary = _secondary.findSerializer(a);
+                    return SensitiveJsonSerializer.class.equals(secondary) ? null : secondary;
+                }
+            };
+            mapper.setAnnotationIntrospector(filteredExisting);
+        } else {
+            mapper.setAnnotationIntrospector(antiSensitive);
+        }
+    }
+
+    private static ObjectReader createStrictJsonReader(ObjectMapper mapper) {
+        return mapper.reader().with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS);
     }
 
     private static void configureBaseFeatures(ObjectMapper mapper) {
@@ -369,7 +418,8 @@ public final class JsonUtil {
         Objects.requireNonNull(clazz, "列表元素类型 Class 不能为 null");
         try {
             JavaType javaType = defaultMapper.getTypeFactory().constructCollectionType(List.class, clazz);
-            return defaultMapper.readValue(json, javaType);
+            List<T> result = defaultMapper.readValue(json, javaType);
+            return result != null ? result : Collections.emptyList();
         } catch (JsonProcessingException e) {
             throw new IllegalArgumentException("JSON 反序列化列表失败: " + e.getMessage(), e);
         }
@@ -412,7 +462,8 @@ public final class JsonUtil {
         Objects.requireNonNull(valueClass, "Map 值类型 Class 不能为 null");
         try {
             JavaType javaType = defaultMapper.getTypeFactory().constructMapType(Map.class, keyClass, valueClass);
-            return defaultMapper.readValue(json, javaType);
+            Map<K, V> result = defaultMapper.readValue(json, javaType);
+            return result != null ? result : Collections.emptyMap();
         } catch (JsonProcessingException e) {
             throw new IllegalArgumentException("JSON 反序列化 Map 失败: " + e.getMessage(), e);
         }
@@ -520,19 +571,19 @@ public final class JsonUtil {
     }
 
     /**
-     * 判断给定字符串是否为合法的 JSON 格式（支持 JSON Object、JSON Array 或基础标量）
+     * 严格判断给定字符串是否为合法的单一 JSON 文档（启用 {@code FAIL_ON_TRAILING_TOKENS} 拦截尾随垃圾字符）
      *
      * @param json 待校验字符串
-     * @return 若是合法 JSON 则返回 true；若为 null、空白串或非法 JSON 格式则返回 false
+     * @return 若是合法 JSON 则返回 true；若为 null、空白串、含尾随非 JSON 字符或格式非法则返回 false
      */
     public static boolean isValidJson(String json) {
         if (json == null || json.isBlank()) {
             return false;
         }
         try {
-            defaultMapper.readTree(json);
+            strictJsonReader.readTree(json);
             return true;
-        } catch (Throwable e) {
+        } catch (Exception e) {
             return false;
         }
     }
@@ -583,30 +634,58 @@ public final class JsonUtil {
         if (source == null) {
             return null;
         }
+        return (T) deepCloneInternal(source, new IdentityHashMap<>());
+    }
+
+    private static Object deepCloneInternal(Object source, IdentityHashMap<Object, Boolean> visiting) {
+        if (source == null || isImmutableValue(source)) {
+            return source;
+        }
         try {
             if (source instanceof List<?> list) {
-                List<Object> copy = new ArrayList<>(list.size());
-                for (Object item : list) {
-                    copy.add(deepClone(item));
+                if (visiting.put(list, Boolean.TRUE) != null) {
+                    throw new IllegalArgumentException("对象深度克隆失败: 检测到集合循环引用");
                 }
-                return (T) copy;
+                try {
+                    List<Object> copy = new ArrayList<>(list.size());
+                    for (Object item : list) {
+                        copy.add(deepCloneInternal(item, visiting));
+                    }
+                    return copy;
+                } finally {
+                    visiting.remove(list);
+                }
             }
             if (source instanceof Set<?> set) {
-                Set<Object> copy = new LinkedHashSet<>(set.size());
-                for (Object item : set) {
-                    copy.add(deepClone(item));
+                if (visiting.put(set, Boolean.TRUE) != null) {
+                    throw new IllegalArgumentException("对象深度克隆失败: 检测到集合循环引用");
                 }
-                return (T) copy;
+                try {
+                    Set<Object> copy = new LinkedHashSet<>(set.size());
+                    for (Object item : set) {
+                        copy.add(deepCloneInternal(item, visiting));
+                    }
+                    return copy;
+                } finally {
+                    visiting.remove(set);
+                }
             }
             if (source instanceof Map<?, ?> map) {
-                Map<Object, Object> copy = new LinkedHashMap<>(map.size());
-                for (Map.Entry<?, ?> entry : map.entrySet()) {
-                    copy.put(deepClone(entry.getKey()), deepClone(entry.getValue()));
+                if (visiting.put(map, Boolean.TRUE) != null) {
+                    throw new IllegalArgumentException("对象深度克隆失败: 检测到 Map 循环引用");
                 }
-                return (T) copy;
+                try {
+                    Map<Object, Object> copy = new LinkedHashMap<>(map.size());
+                    for (Map.Entry<?, ?> entry : map.entrySet()) {
+                        copy.put(deepCloneInternal(entry.getKey(), visiting), deepCloneInternal(entry.getValue(), visiting));
+                    }
+                    return copy;
+                } finally {
+                    visiting.remove(map);
+                }
             }
             JsonNode node = cloneMapper.valueToTree(source);
-            return (T) cloneMapper.treeToValue(node, source.getClass());
+            return cloneMapper.treeToValue(node, source.getClass());
         } catch (JsonProcessingException e) {
             throw new IllegalArgumentException("对象深度克隆失败: " + e.getMessage(), e);
         } catch (Exception e) {
@@ -615,6 +694,23 @@ public final class JsonUtil {
             }
             throw new IllegalArgumentException("对象深度克隆失败: " + e.getMessage(), e);
         }
+    }
+
+    private static boolean isImmutableValue(Object value) {
+        return value instanceof String
+                || value instanceof Number
+                || value instanceof Boolean
+                || value instanceof Character
+                || value instanceof Enum<?>
+                || value instanceof UUID
+                || value instanceof LocalDate
+                || value instanceof LocalTime
+                || value instanceof LocalDateTime
+                || value instanceof Instant
+                || value instanceof Duration
+                || value instanceof Period
+                || value instanceof BigDecimal
+                || value instanceof BigInteger;
     }
 
     /**

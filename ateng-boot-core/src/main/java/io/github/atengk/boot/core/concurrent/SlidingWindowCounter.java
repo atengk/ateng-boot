@@ -2,22 +2,27 @@ package io.github.atengk.boot.core.concurrent;
 
 import java.time.Duration;
 import java.util.Objects;
-import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.atomic.LongAdder;
 import java.util.concurrent.locks.ReentrantLock;
 
 /**
  * 高性能单机内存滑动窗口计数器
- * 基于环形时间切片（Ring Slices）与原子累加器实现，无需依赖 Redis 等外部组件即可实现进程内精准平滑限流、防刷与告警去重
+ * 基于单调时钟（{@link System#nanoTime()}）、环形不可变桶切换（{@link AtomicReference}）与 {@link LongAdder} 实现，
+ * 免疫 NTP 墙上时钟跳变、无旧槽跨周期污染竞态，支持进程内精准平滑限流、防刷与告警去重
  *
  * @author Ateng
  * @since 2026-10-26
  */
 public class SlidingWindowCounter {
 
-    private final long windowMillis;
+    private static final long MAX_SAFE_WINDOW_NANOS = Long.MAX_VALUE / 4L;
+
+    private final Duration windowDuration;
+    private final long windowNanos;
     private final int sliceCount;
-    private final long sliceMillis;
+    private final long sliceNanos;
+    private final long baseNanos;
     private final Slice[] slices;
     private final ReentrantLock lock = new ReentrantLock();
 
@@ -31,7 +36,7 @@ public class SlidingWindowCounter {
     /**
      * 自定义窗口时长与切片数量构造滑动窗口计数器
      *
-     * @param windowDuration 窗口总时长
+     * @param windowDuration 窗口总时长（必须大于 0）
      * @param sliceCount     切片数量（必须大于 0）
      * @throws IllegalArgumentException 当参数非法时抛出
      */
@@ -44,9 +49,21 @@ public class SlidingWindowCounter {
             throw new IllegalArgumentException("sliceCount 必须大于 0");
         }
 
-        this.windowMillis = windowDuration.toMillis();
+        long rawNanos;
+        try {
+            rawNanos = windowDuration.toNanos();
+        } catch (ArithmeticException ex) {
+            rawNanos = MAX_SAFE_WINDOW_NANOS;
+        }
+        long clampedNanos = Math.min(rawNanos, MAX_SAFE_WINDOW_NANOS);
+        // 向上取整计算切片宽度，保证 sliceCount 个环形槽完整覆盖 windowNanos，杜绝高切片丢计数
+        long computedSliceNanos = Math.max(1L, (clampedNanos + sliceCount - 1L) / sliceCount);
+
+        this.windowDuration = windowDuration;
         this.sliceCount = sliceCount;
-        this.sliceMillis = Math.max(1, this.windowMillis / sliceCount);
+        this.sliceNanos = computedSliceNanos;
+        this.windowNanos = clampedNanos;
+        this.baseNanos = System.nanoTime();
 
         this.slices = new Slice[sliceCount];
         for (int i = 0; i < sliceCount; i++) {
@@ -74,11 +91,16 @@ public class SlidingWindowCounter {
         if (delta <= 0) {
             throw new IllegalArgumentException("delta 必须大于 0");
         }
-        long now = System.currentTimeMillis();
-        long bucketTime = now - (now % sliceMillis);
-        int index = (int) Math.floorMod(now / sliceMillis, sliceCount);
-        slices[index].add(bucketTime, delta);
-        return getCount(now);
+        lock.lock();
+        try {
+            long elapsed = elapsedNanos();
+            addToSlice(elapsed, delta);
+            return getCount(elapsed);
+        } finally {
+            if (lock.isHeldByCurrentThread()) {
+                lock.unlock();
+            }
+        }
     }
 
     /**
@@ -93,9 +115,9 @@ public class SlidingWindowCounter {
     }
 
     /**
-     * 尝试获取指定数量许可（限流门面）
+     * 尝试获取指定数量许可（限流门面，内置长整型防溢出判断）
      *
-     * @param delta     请求的许可数
+     * @param delta     请求的许可数（必须大于 0）
      * @param threshold 限流阈值
      * @return 若未超限则返回 true，否则返回 false
      * @throws IllegalArgumentException 当 delta <= 0 时抛出
@@ -104,14 +126,15 @@ public class SlidingWindowCounter {
         if (delta <= 0) {
             throw new IllegalArgumentException("delta 必须大于 0");
         }
+        if (threshold < delta) {
+            return false;
+        }
         lock.lock();
         try {
-            long now = System.currentTimeMillis();
-            long currentCount = getCount(now);
-            if (currentCount + delta <= threshold) {
-                long bucketTime = now - (now % sliceMillis);
-                int index = (int) Math.floorMod(now / sliceMillis, sliceCount);
-                slices[index].add(bucketTime, delta);
+            long elapsed = elapsedNanos();
+            long currentCount = getCount(elapsed);
+            if (currentCount <= threshold - delta) {
+                addToSlice(elapsed, delta);
                 return true;
             }
             return false;
@@ -128,7 +151,39 @@ public class SlidingWindowCounter {
      * @return 当前窗口有效计数
      */
     public long getCount() {
-        return getCount(System.currentTimeMillis());
+        return getCount(elapsedNanos());
+    }
+
+    /**
+     * 获取在给定阈值下当前窗口的剩余可用配额
+     *
+     * @param threshold 限流阈值
+     * @return 剩余可用配额（最小为 0）
+     */
+    public long getRemaining(long threshold) {
+        if (threshold <= 0L) {
+            return 0L;
+        }
+        long current = getCount();
+        return Math.max(0L, threshold - current);
+    }
+
+    /**
+     * 获取配置的窗口时长
+     *
+     * @return 窗口时长 Duration
+     */
+    public Duration getWindowDuration() {
+        return windowDuration;
+    }
+
+    /**
+     * 获取配置的环形时间切片数量
+     *
+     * @return 切片数
+     */
+    public int getSliceCount() {
+        return sliceCount;
     }
 
     /**
@@ -138,7 +193,7 @@ public class SlidingWindowCounter {
         lock.lock();
         try {
             for (Slice slice : slices) {
-                slice.reset(0);
+                slice.reset();
             }
         } finally {
             if (lock.isHeldByCurrentThread()) {
@@ -147,57 +202,61 @@ public class SlidingWindowCounter {
         }
     }
 
-    private long getCount(long now) {
-        long sum = 0;
+    private long elapsedNanos() {
+        return Math.max(0L, System.nanoTime() - baseNanos);
+    }
+
+    private void addToSlice(long elapsed, long delta) {
+        long bucketIndex = elapsed / sliceNanos;
+        long bucketStart = bucketIndex * sliceNanos;
+        int slot = (int) Math.floorMod(bucketIndex, sliceCount);
+        slices[slot].add(bucketStart, delta);
+    }
+
+    private long getCount(long elapsed) {
+        long sum = 0L;
         for (Slice slice : slices) {
-            sum += slice.getCount(now, windowMillis);
+            sum += slice.getCount(elapsed, windowNanos);
         }
         return sum;
     }
 
-    private static class Slice {
-        private final AtomicLong timestamp = new AtomicLong(0);
-        private final LongAdder counter = new LongAdder();
-        private final ReentrantLock sliceLock = new ReentrantLock();
+    private record Bucket(long bucketStartNanos, LongAdder counter) {
+    }
 
-        void add(long bucketTime, long delta) {
-            if (this.timestamp.get() == bucketTime) {
-                this.counter.add(delta);
-                return;
-            }
-            sliceLock.lock();
-            try {
-                if (this.timestamp.get() != bucketTime) {
-                    this.counter.reset();
-                    this.timestamp.set(bucketTime);
+    private static final class Slice {
+        private final AtomicReference<Bucket> ref = new AtomicReference<>();
+
+        void add(long bucketStartNanos, long delta) {
+            while (true) {
+                Bucket current = ref.get();
+                if (current != null && current.bucketStartNanos() == bucketStartNanos) {
+                    current.counter().add(delta);
+                    return;
                 }
-                this.counter.add(delta);
-            } finally {
-                if (sliceLock.isHeldByCurrentThread()) {
-                    sliceLock.unlock();
+                LongAdder fresh = new LongAdder();
+                fresh.add(delta);
+                Bucket next = new Bucket(bucketStartNanos, fresh);
+                if (ref.compareAndSet(current, next)) {
+                    return;
                 }
             }
         }
 
-        void reset(long newTimestamp) {
-            sliceLock.lock();
-            try {
-                this.counter.reset();
-                this.timestamp.set(newTimestamp);
-            } finally {
-                if (sliceLock.isHeldByCurrentThread()) {
-                    sliceLock.unlock();
-                }
-            }
+        void reset() {
+            ref.set(null);
         }
 
-        long getCount(long now, long windowMillis) {
-            long time = this.timestamp.get();
-            // 处于 [now - windowMillis, now] 范围内的切片属于有效窗口数据
-            if (time > 0 && (now - time) < windowMillis && (now - time) >= 0) {
-                return this.counter.sum();
+        long getCount(long elapsedNanos, long windowNanos) {
+            Bucket current = ref.get();
+            if (current == null) {
+                return 0L;
             }
-            return 0;
+            long age = elapsedNanos - current.bucketStartNanos();
+            if (age >= 0L && age < windowNanos) {
+                return current.counter().sum();
+            }
+            return 0L;
         }
     }
 }

@@ -2,8 +2,10 @@ package io.github.atengk.boot.core.util;
 
 import io.github.atengk.boot.core.model.Pair;
 
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 import java.util.Objects;
 import java.util.function.Supplier;
 
@@ -84,12 +86,28 @@ public class StopWatch {
         if (!this.running) {
             throw new IllegalStateException("秒表当前尚未启动，无法调用 stop()");
         }
-        long durationNanos = System.nanoTime() - this.startTimeNanos;
+        long durationNanos = Math.max(0L, System.nanoTime() - this.startTimeNanos);
         this.totalTimeNanos += durationNanos;
         this.lastTaskInfo = new TaskInfo(this.currentTaskName, durationNanos);
         this.taskList.add(this.lastTaskInfo);
         this.running = false;
         this.currentTaskName = null;
+    }
+
+    /**
+     * 重置秒表所有历史分段记录与累计耗时，便于复用实例
+     *
+     * @throws IllegalStateException 若秒表当前正处于运行状态
+     */
+    public void reset() {
+        if (this.running) {
+            throw new IllegalStateException("秒表正在运行中，请先调用 stop() 后再执行 reset()");
+        }
+        this.taskList.clear();
+        this.currentTaskName = null;
+        this.startTimeNanos = 0L;
+        this.lastTaskInfo = null;
+        this.totalTimeNanos = 0L;
     }
 
     /**
@@ -134,6 +152,16 @@ public class StopWatch {
     }
 
     /**
+     * 获取最近一个已完成任务分段的强类型耗时 Duration
+     *
+     * @return 耗时 Duration
+     * @throws IllegalStateException 若尚未执行过任何任务
+     */
+    public Duration getLastTaskDuration() {
+        return Duration.ofNanos(getLastTaskTimeNanos());
+    }
+
+    /**
      * 获取秒表累计总耗时（纳秒）
      *
      * @return 总耗时纳秒数
@@ -149,6 +177,15 @@ public class StopWatch {
      */
     public long getTotalTimeMillis() {
         return this.totalTimeNanos / 1_000_000L;
+    }
+
+    /**
+     * 获取秒表累计总耗时（强类型 Duration）
+     *
+     * @return 总耗时 Duration
+     */
+    public Duration getTotalTimeDuration() {
+        return Duration.ofNanos(this.totalTimeNanos);
     }
 
     /**
@@ -202,7 +239,7 @@ public class StopWatch {
             double percent = this.totalTimeNanos > 0
                     ? ((double) task.timeNanos() / (double) this.totalTimeNanos) * 100.0
                     : 0.0;
-            sb.append(String.format("%-10d %3.0f%%  %s\n", task.getTimeMillis(), percent, task.taskName()));
+            sb.append(String.format(Locale.ROOT, "%-10d %3.0f%%  %s\n", task.getTimeMillis(), percent, task.taskName()));
         }
         return sb.toString();
     }
@@ -217,7 +254,7 @@ public class StopWatch {
         Objects.requireNonNull(task, "task 不能为空");
         long start = System.nanoTime();
         task.run();
-        return (System.nanoTime() - start) / 1_000_000L;
+        return Math.max(0L, System.nanoTime() - start) / 1_000_000L;
     }
 
     /**
@@ -230,7 +267,7 @@ public class StopWatch {
         Objects.requireNonNull(task, "task 不能为空");
         long start = System.nanoTime();
         task.run();
-        return System.nanoTime() - start;
+        return Math.max(0L, System.nanoTime() - start);
     }
 
     /**
@@ -244,7 +281,7 @@ public class StopWatch {
         Objects.requireNonNull(task, "task 不能为空");
         long start = System.nanoTime();
         T result = task.get();
-        long elapsedMillis = (System.nanoTime() - start) / 1_000_000L;
+        long elapsedMillis = Math.max(0L, System.nanoTime() - start) / 1_000_000L;
         return Pair.of(result, elapsedMillis);
     }
 
@@ -259,7 +296,7 @@ public class StopWatch {
         Objects.requireNonNull(task, "task 不能为空");
         long start = System.nanoTime();
         T result = task.get();
-        long elapsedNanos = System.nanoTime() - start;
+        long elapsedNanos = Math.max(0L, System.nanoTime() - start);
         return Pair.of(result, elapsedNanos);
     }
 
@@ -287,6 +324,15 @@ public class StopWatch {
          */
         public double getTimeSeconds() {
             return (double) timeNanos / 1_000_000_000.0;
+        }
+
+        /**
+         * 获取强类型耗时 Duration
+         *
+         * @return 耗时 Duration
+         */
+        public Duration getDuration() {
+            return Duration.ofNanos(timeNanos);
         }
     }
 }

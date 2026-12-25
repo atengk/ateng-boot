@@ -46,8 +46,11 @@ public interface PipelineStage<C> {
      * @return 命名阶段实例
      */
     static <C> PipelineStage<C> of(String name, PipelineStage<C> stage) {
-        Objects.requireNonNull(name, "阶段名称 name 不能为 null");
+        if (name == null || name.isBlank()) {
+            throw new IllegalArgumentException("阶段名称 name 不能为空或空白");
+        }
         Objects.requireNonNull(stage, "阶段逻辑 stage 不能为 null");
+        String trimmedName = name.trim();
         return new PipelineStage<>() {
             @Override
             public boolean process(C context) throws Exception {
@@ -56,7 +59,7 @@ public interface PipelineStage<C> {
 
             @Override
             public String getName() {
-                return name;
+                return trimmedName;
             }
         };
     }
@@ -70,8 +73,11 @@ public interface PipelineStage<C> {
      * @return 命名断言阶段实例
      */
     static <C> PipelineStage<C> ofPredicate(String name, Predicate<C> predicate) {
-        Objects.requireNonNull(name, "阶段名称 name 不能为 null");
+        if (name == null || name.isBlank()) {
+            throw new IllegalArgumentException("阶段名称 name 不能为空或空白");
+        }
         Objects.requireNonNull(predicate, "谓词断言 predicate 不能为 null");
+        String trimmedName = name.trim();
         return new PipelineStage<>() {
             @Override
             public boolean process(C context) {
@@ -80,7 +86,7 @@ public interface PipelineStage<C> {
 
             @Override
             public String getName() {
-                return name;
+                return trimmedName;
             }
         };
     }
@@ -94,8 +100,11 @@ public interface PipelineStage<C> {
      * @return 命名消费阶段实例
      */
     static <C> PipelineStage<C> ofConsumer(String name, Consumer<C> consumer) {
-        Objects.requireNonNull(name, "阶段名称 name 不能为 null");
+        if (name == null || name.isBlank()) {
+            throw new IllegalArgumentException("阶段名称 name 不能为空或空白");
+        }
         Objects.requireNonNull(consumer, "消费动作 consumer 不能为 null");
+        String trimmedName = name.trim();
         return new PipelineStage<>() {
             @Override
             public boolean process(C context) {
@@ -105,7 +114,7 @@ public interface PipelineStage<C> {
 
             @Override
             public String getName() {
-                return name;
+                return trimmedName;
             }
         };
     }

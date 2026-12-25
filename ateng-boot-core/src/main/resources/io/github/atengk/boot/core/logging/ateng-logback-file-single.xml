@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<configuration scan="true" scanPeriod="60 seconds">
+<configuration>
 
     <include resource="io/github/atengk/boot/core/logging/ateng-logback-base.xml"/>
 

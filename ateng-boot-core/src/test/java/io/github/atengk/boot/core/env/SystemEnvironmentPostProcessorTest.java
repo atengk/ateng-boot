@@ -63,15 +63,21 @@ class SystemEnvironmentPostProcessorTest {
     }
 
     @Test
-    @DisplayName("默认情况下自动注入系统防卫基线与 Asia/Shanghai 时区")
+    @DisplayName("默认情况下自动注入系统防卫基线与 Asia/Shanghai 时区（不覆盖已显式设置的 JVM 启动参数与 file.encoding）")
     void shouldApplyDefaultsWhenEnabled() {
-        ConfigurableEnvironment environment = new StandardEnvironment();
+        System.clearProperty("user.timezone");
+        System.clearProperty("java.awt.headless");
+        System.clearProperty("sun.net.client.defaultConnectTimeout");
+        System.clearProperty("sun.net.client.defaultReadTimeout");
+        System.setProperty("file.encoding", "ISO-8859-1");
 
+        ConfigurableEnvironment environment = new StandardEnvironment();
         processor.postProcessEnvironment(environment, application);
 
         assertThat(TimeZone.getDefault().getID()).isEqualTo("Asia/Shanghai");
         assertThat(System.getProperty("user.timezone")).isEqualTo("Asia/Shanghai");
-        assertThat(System.getProperty("file.encoding")).isEqualTo("UTF-8");
+        // 不再徒劳覆写已在 JVM 启动后固化的 file.encoding
+        assertThat(System.getProperty("file.encoding")).isEqualTo("ISO-8859-1");
         assertThat(System.getProperty("java.awt.headless")).isEqualTo("true");
         assertThat(System.getProperty("sun.net.client.defaultConnectTimeout")).isEqualTo("10000");
         assertThat(System.getProperty("sun.net.client.defaultReadTimeout")).isEqualTo("10000");
@@ -79,6 +85,21 @@ class SystemEnvironmentPostProcessorTest {
         assertThat(environment.getPropertySources().contains(SystemEnvironmentPostProcessor.PROPERTY_SOURCE_NAME)).isTrue();
         assertThat(environment.getProperty("ateng.boot.core.system.timezone")).isEqualTo("Asia/Shanghai");
         assertThat(environment.getProperty("user.timezone")).isEqualTo("Asia/Shanghai");
+    }
+
+    @Test
+    @DisplayName("显式传入 -Duser.timezone 与 -Djava.awt.headless=false 时尊重用户配置而不强行覆写")
+    void shouldRespectExplicitJvmSystemProperties() {
+        System.setProperty("user.timezone", "UTC");
+        System.setProperty("java.awt.headless", "false");
+        TimeZone.setDefault(TimeZone.getTimeZone("UTC"));
+
+        ConfigurableEnvironment environment = new StandardEnvironment();
+        processor.postProcessEnvironment(environment, application);
+
+        assertThat(TimeZone.getDefault().getID()).isEqualTo("UTC");
+        assertThat(System.getProperty("user.timezone")).isEqualTo("UTC");
+        assertThat(System.getProperty("java.awt.headless")).isEqualTo("false");
     }
 
     @Test

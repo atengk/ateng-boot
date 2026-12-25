@@ -49,6 +49,10 @@ class CoreSecurityControllerTest {
                 .andExpect(jsonPath("$.data.simpleUuid", hasLength(32)))
                 .andExpect(jsonPath("$.data.uuid", hasLength(36)))
                 .andExpect(jsonPath("$.data.nanoId", hasLength(21)))
+                .andExpect(jsonPath("$.data.uuidV7", hasLength(36)))
+                .andExpect(jsonPath("$.data.simpleUuidV7", hasLength(32)))
+                .andExpect(jsonPath("$.data.secureNanoId", hasLength(21)))
+                .andExpect(jsonPath("$.data.secureToken", hasLength(32)))
                 .andExpect(jsonPath("$.data.dateTime", notNullValue()));
 
         mockMvc.perform(get("/sample/core/security/distributed-id"))
@@ -251,13 +255,13 @@ class CoreSecurityControllerTest {
                 .andExpect(jsonPath("$.code", is(200)))
                 .andExpect(jsonPath("$.success", is(true)))
                 .andExpect(jsonPath("$.data.username", is("alice.chen")))
-                .andExpect(jsonPath("$.data.encodedPassword", startsWith("$pbkdf2-sha256$310000$")))
-                .andExpect(jsonPath("$.data.secondEncodedPassword", startsWith("$pbkdf2-sha256$310000$")))
+                .andExpect(jsonPath("$.data.encodedPassword", startsWith("$pbkdf2-sha256$600000$")))
+                .andExpect(jsonPath("$.data.secondEncodedPassword", startsWith("$pbkdf2-sha256$600000$")))
                 .andExpect(jsonPath("$.data.saltUnique", is(true)))
                 .andExpect(jsonPath("$.data.matched", is(true)))
                 .andExpect(jsonPath("$.data.wrongPasswordRejected", is(true)))
                 .andExpect(jsonPath("$.data.legacyNeedsUpgrade", is(true)))
-                .andExpect(jsonPath("$.data.upgradedPassword", startsWith("$pbkdf2-sha256$310000$")))
+                .andExpect(jsonPath("$.data.upgradedPassword", startsWith("$pbkdf2-sha256$600000$")))
                 .andExpect(jsonPath("$.data.currentNeedsUpgrade", is(false)))
                 .andExpect(jsonPath("$.data.dummyCheckRejected", is(true)));
     }
@@ -309,7 +313,9 @@ class CoreSecurityControllerTest {
                 .andExpect(jsonPath("$.data.sm2DerVerified", is(true)))
                 .andExpect(jsonPath("$.data.sm2RawVerified", is(true)))
                 .andExpect(jsonPath("$.data.sm2UserIdIsolated", is(true)))
-                .andExpect(jsonPath("$.data.sm2TamperBlocked", is(true)));
+                .andExpect(jsonPath("$.data.sm2TamperBlocked", is(true)))
+                .andExpect(jsonPath("$.data.rsaJwkKid", hasLength(43)))
+                .andExpect(jsonPath("$.data.rsaJwkRoundTripValid", is(true)));
     }
 
     @Test

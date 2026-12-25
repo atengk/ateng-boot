@@ -17,7 +17,7 @@ import java.util.Map;
 
 /**
  * 结构化物理 SQL 操作审计日志元数据模型
- * 承载跨层（MyBatis 拦截器、异步线程池、事件总线、外部持久化 SPI）流转的 14 项核心 SQL 审计元数据契约
+ * 承载跨层（MyBatis 拦截器、异步线程池、事件总线、外部持久化 SPI）流转的 15 项核心 SQL 审计元数据契约
  *
  * @author Ateng
  * @since 2026-11-06
@@ -129,7 +129,13 @@ public class SqlLogModel implements Serializable {
         if (this.extra == null) {
             this.extra = new LinkedHashMap<>();
         }
-        this.extra.put(key, value);
+        try {
+            this.extra.put(key, value);
+        } catch (UnsupportedOperationException ex) {
+            Map<String, Object> mutable = new LinkedHashMap<>(this.extra);
+            mutable.put(key, value);
+            this.extra = mutable;
+        }
         return this;
     }
 }

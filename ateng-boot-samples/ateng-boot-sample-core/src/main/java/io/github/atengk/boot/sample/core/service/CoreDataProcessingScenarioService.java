@@ -54,6 +54,7 @@ import java.io.ByteArrayInputStream;
 import java.io.File;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
@@ -62,6 +63,8 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Collectors;
 
 /**
@@ -251,7 +254,7 @@ public class CoreDataProcessingScenarioService {
     public Pair<byte[], String> demonstrateFileAndStreamSafety(byte[] payload) {
         try {
             byte[] safeBytes = FileUtil.readNBytesSafe(new ByteArrayInputStream(payload), 1024);
-            File tempFile = FileUtil.createTempFile("sample-test-", ".txt");
+            File tempFile = FileUtil.createTempFile("settlement-export-", ".txt");
             log.info("FileUtil 安全流与临时文件: readLen={}, tempPath={}", safeBytes.length, tempFile.getAbsolutePath());
             return Pair.of(safeBytes, tempFile.getAbsolutePath());
         } catch (IOException e) {
@@ -550,6 +553,11 @@ public class CoreDataProcessingScenarioService {
 
         List<String> consumedOrders = new ArrayList<>();
         BatchSliceUtil.forEachSlice(orderCodes, sliceSize, consumedOrders::addAll);
+        List<String> mappedSliceSummaries = BatchSliceUtil.mapSlice(
+                orderCodes,
+                sliceSize,
+                batch -> List.of("BATCH(" + batch.size() + "):" + batch.get(0))
+        );
 
         // 2. 验证 MoreCollectors.distinctByKey 函数式去重与 toSafeMap 安全收集
         List<String> distinctOrders = orderCodes.stream()
@@ -559,8 +567,13 @@ public class CoreDataProcessingScenarioService {
         Map<String, Integer> safeMap = distinctOrders.stream()
                 .collect(MoreCollectors.toSafeMap(code -> code, String::length));
 
-        // 3. 验证 ConcurrentLruCache 纯原生有界 LRU 缓存演进（容量上限为 2，淘汰最久未访问租户）
-        ConcurrentLruCache<String, TenantQuotaVO> tenantCache = new ConcurrentLruCache<>(2);
+        // 3. 验证 ConcurrentLruCache 纯原生有界 LRU 缓存演进（容量上限为 2，带锁外 EvictionListener 与单条目 TTL + Single-Flight）
+        List<String> evictionRecords = new CopyOnWriteArrayList<>();
+        ConcurrentLruCache<String, TenantQuotaVO> tenantCache = new ConcurrentLruCache<>(
+                2,
+                Duration.ofMinutes(10),
+                (key, value, reason) -> evictionRecords.add(key + ":" + reason.name())
+        );
         // 初始写入两组租户配额条目
         tenantCache.put("tenant-standard-001", new TenantQuotaVO("tenant-standard-001", "标准企业租户", 200, 50));
         tenantCache.put("tenant-enterprise-002", new TenantQuotaVO("tenant-enterprise-002", "旗舰企业租户", 500, 120));
@@ -578,14 +591,29 @@ public class CoreDataProcessingScenarioService {
                 .build();
         tenantCache.put(request.getTenantId(), newTenant);
 
-        // 验证 tenant-enterprise-002 已被物理淘汰
+        // 验证 tenant-enterprise-002 已被物理淘汰且触发 CAPACITY 淘汰回调
         boolean isEvicted = !tenantCache.containsKey("tenant-enterprise-002");
+        boolean evictionEventRecorded = evictionRecords.contains("tenant-enterprise-002:CAPACITY");
 
-        // 原子计算 computeIfAbsent 写入
+        // 原子单飞计算 computeIfAbsent（独立条目 TTL，二次命中不重复执行加载器）
+        AtomicInteger singleFlightLoadCount = new AtomicInteger(0);
         TenantQuotaVO computedTenant = tenantCache.computeIfAbsent(
                 "tenant-computed-004",
-                id -> TenantQuotaVO.builder().tenantId(id).tenantName("动态计算算力租户").quotaLimit(800).usedQuota(0).build()
+                Duration.ofMinutes(5),
+                id -> {
+                    singleFlightLoadCount.incrementAndGet();
+                    return TenantQuotaVO.builder().tenantId(id).tenantName("动态计算算力租户").quotaLimit(800).usedQuota(0).build();
+                }
         );
+        tenantCache.computeIfAbsent(
+                "tenant-computed-004",
+                Duration.ofMinutes(5),
+                id -> {
+                    singleFlightLoadCount.incrementAndGet();
+                    return TenantQuotaVO.builder().tenantId(id).tenantName("不应重复加载").quotaLimit(800).usedQuota(0).build();
+                }
+        );
+        boolean singleFlightLoadedOnce = singleFlightLoadCount.get() == 1;
 
         TenantCacheStatusVO cacheStatusVO = TenantCacheStatusVO.builder()
                 .initialSize(initialCacheSize)
@@ -594,6 +622,8 @@ public class CoreDataProcessingScenarioService {
                 .evicted(isEvicted)
                 .computedTenant(computedTenant)
                 .currentCacheSize(tenantCache.size())
+                .evictionEventRecorded(evictionEventRecorded)
+                .singleFlightLoadedOnce(singleFlightLoadedOnce)
                 .build();
 
         // 4. 验证 JsonUtil.deepClone 纯内存真明文深度克隆（防掩码脏数据）
@@ -616,6 +646,7 @@ public class CoreDataProcessingScenarioService {
                 .cacheStatus(cacheStatusVO)
                 .clonedPlaintextPhone(cloned.getPhone())
                 .clonedPlaintextIdCard(cloned.getIdCard())
+                .mappedSliceSummaries(mappedSliceSummaries)
                 .build();
     }
 
@@ -666,6 +697,15 @@ public class CoreDataProcessingScenarioService {
             }
         }
 
+        // 验证 SpelUtil.EvaluationOptions 反 DoS 护栏（阻断 ReDoS matches 运算符）
+        boolean dosGuardBlocked = false;
+        try {
+            SpelUtil.evaluate("'aaaaaaaaaaaaaaaaaaaa!' matches '(a+)+$'", Collections.emptyMap(), Boolean.class, SpelUtil.EvaluationOptions.defaults());
+        } catch (Exception ex) {
+            dosGuardBlocked = true;
+            log.info("SpelUtil 反 DoS 护栏成功阻断高危 matches 表达式: {}", ex.getMessage());
+        }
+
         // 2. BeanUtil.copyIgnoreNull 局部非空增量合并
         SampleUserDTO mergedUser = null;
         if (request.getUser() != null) {
@@ -689,6 +729,9 @@ public class CoreDataProcessingScenarioService {
                 .workday(workday)
                 .plus3Workdays(plus3Workdays)
                 .betweenDays(betweenDays)
+                .endOfDayMillis(DateTimeUtil.endOfDayMillis(baseDate).toString())
+                .endOfDaySeconds(DateTimeUtil.endOfDaySeconds(baseDate).toString())
+                .quarterRange(DateTimeUtil.beginOfQuarter(baseDate) + " ~ " + DateTimeUtil.endOfQuarter(baseDate))
                 .build();
 
         // 5. ConvertUtil 安全数值容错转换
@@ -737,6 +780,7 @@ public class CoreDataProcessingScenarioService {
                 .tupleDemo(tupleDemo)
                 .spelCacheSize(SpelUtil.getCacheSize())
                 .lambdaCacheSize(LambdaUtil.getCacheSize())
+                .dosGuardBlocked(dosGuardBlocked)
                 .build();
     }
 

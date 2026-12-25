@@ -218,4 +218,29 @@ class CoreResilienceAndPipelineControllerTest {
                 .andExpect(jsonPath("$.data.terminatedStageName", containsString("库存")))
                 .andExpect(jsonPath("$.data.interruptReason", containsString("库存不足")));
     }
+
+    @Test
+    @DisplayName("8. 验证 Pipeline 阶段异常回调：定价阶段抛出运行时异常触发 PipelineErrorHandler 观测钩子")
+    void testOrderPipeline_ErrorHandlerInvoked() throws Exception {
+        OrderPipelineRequest request = OrderPipelineRequest.builder()
+                .orderNo("ORD202612250004")
+                .userId(1001L)
+                .orderAmount(new BigDecimal("200.00"))
+                .skuCode("SKU-8888")
+                .buyCount(2)
+                .availableStock(20)
+                .simulatePricingError(true)
+                .build();
+
+        mockMvc.perform(post("/sample/core/resilience/order-pipeline")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(request)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code", is(200)))
+                .andExpect(jsonPath("$.success", is(true)))
+                .andExpect(jsonPath("$.data.passed", is(false)))
+                .andExpect(jsonPath("$.data.terminatedStageName", containsString("营销优惠计算")))
+                .andExpect(jsonPath("$.data.errorHandlerInvoked", is(true)))
+                .andExpect(jsonPath("$.data.handledErrorMessage", containsString("营销定价引擎 RPC 超时")));
+    }
 }

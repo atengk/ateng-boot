@@ -264,7 +264,8 @@ class TcpAnnotationRouteIntegrationTest {
                 .containsEntry("traceId", "real-trace-001")
                 .containsEntry("tenantId", "real-tenant-99")
                 .containsEntry("userId", "real-user-42")
-                .containsEntry("ignoreTenant", true);
+                // 默认 Fail-Closed 拦截外部报文伪造的 X-Ignore-Tenant: true
+                .containsEntry("ignoreTenant", false);
 
         // 在业务线程池执行一次后续普通任务，确认工作线程四维上下文已清理无残留
         CountDownLatch cleanLatch = new CountDownLatch(1);

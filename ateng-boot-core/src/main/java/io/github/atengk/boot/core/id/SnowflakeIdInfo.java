@@ -3,6 +3,7 @@ package io.github.atengk.boot.core.id;
 import com.fasterxml.jackson.databind.annotation.JsonSerialize;
 import io.github.atengk.boot.core.jackson.NumericLongSerializer;
 
+import java.io.Serial;
 import java.io.Serializable;
 import java.time.Instant;
 import java.time.LocalDateTime;
@@ -31,4 +32,7 @@ public record SnowflakeIdInfo(
         @JsonSerialize(using = NumericLongSerializer.class) long sequence,
         @JsonSerialize(using = NumericLongSerializer.class) long epoch
 ) implements Serializable {
+
+    @Serial
+    private static final long serialVersionUID = 1L;
 }

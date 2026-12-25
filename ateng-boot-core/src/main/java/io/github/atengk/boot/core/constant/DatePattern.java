@@ -103,6 +103,21 @@ public final class DatePattern {
      */
     public static final DateTimeFormatter NORM_DATETIME_MS_FORMATTER = DateTimeFormatter.ofPattern(NORM_DATETIME_MS_PATTERN);
 
+    /**
+     * ISO 简易格式格式化器：yyyy-MM-dd'T'HH:mm:ss
+     */
+    public static final DateTimeFormatter UTC_SIMPLE_FORMATTER = DateTimeFormatter.ofPattern(UTC_SIMPLE_PATTERN);
+
+    /**
+     * UTC 标准格式格式化器：yyyy-MM-dd'T'HH:mm:ss'Z'
+     */
+    public static final DateTimeFormatter UTC_FORMATTER = DateTimeFormatter.ofPattern(UTC_PATTERN);
+
+    /**
+     * UTC 带毫秒标准格式格式化器：yyyy-MM-dd'T'HH:mm:ss.SSS'Z'
+     */
+    public static final DateTimeFormatter UTC_MS_FORMATTER = DateTimeFormatter.ofPattern(UTC_MS_PATTERN);
+
     private DatePattern() {
     }
 }

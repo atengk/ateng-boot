@@ -794,7 +794,8 @@ class SampleTcpWebControllerTest {
                 .andExpect(jsonPath("$.data.responseText", containsString("web-trace-555")))
                 .andExpect(jsonPath("$.data.responseText", containsString("web-tenant-666")))
                 .andExpect(jsonPath("$.data.responseText", containsString("web-user-777")))
-                .andExpect(jsonPath("$.data.responseText", containsString("\"ignoreTenant\":true")));
+                // 默认 Fail-Closed 拦截外部入站报文 X-Ignore-Tenant: true
+                .andExpect(jsonPath("$.data.responseText", containsString("\"ignoreTenant\":false")));
 
         // 验证动态 SPI 处理器运行期热插拔、四维上下文传递与安全注销
         DynamicRouteRequest dynRoute = DynamicRouteRequest.builder()

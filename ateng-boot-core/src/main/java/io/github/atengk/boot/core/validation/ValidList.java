@@ -28,7 +28,7 @@ import java.util.stream.Stream;
  * @author Ateng
  * @since 2026-10-17
  */
-public class ValidList<E> implements List<E>, Serializable {
+public class ValidList<E> implements List<E>, RandomAccess, Serializable {
 
     @Serial
     private static final long serialVersionUID = 1L;
@@ -36,29 +36,74 @@ public class ValidList<E> implements List<E>, Serializable {
     @Valid
     private final List<E> list;
 
+    /**
+     * 构造空的 ValidList 容器
+     */
     public ValidList() {
         this.list = new ArrayList<>();
     }
 
+    /**
+     * 构造指定初始容量的 ValidList 容器
+     *
+     * @param initialCapacity 初始容量（小于 0 时按 0 处理）
+     */
+    public ValidList(int initialCapacity) {
+        this.list = new ArrayList<>(Math.max(0, initialCapacity));
+    }
+
+    /**
+     * 基于已有集合构造 ValidList 容器
+     *
+     * @param collection 源集合（null 时构造空列表）
+     */
     public ValidList(Collection<? extends E> collection) {
         this.list = collection != null ? new ArrayList<>(collection) : new ArrayList<>();
     }
 
+    /**
+     * 创建空的 ValidList 容器
+     *
+     * @param <E> 元素类型
+     * @return 空 ValidList 实例
+     */
+    public static <E> ValidList<E> empty() {
+        return new ValidList<>();
+    }
+
+    /**
+     * 基于集合创建 ValidList 容器
+     *
+     * @param collection 源集合
+     * @param <E>        元素类型
+     * @return ValidList 实例
+     */
     public static <E> ValidList<E> of(Collection<? extends E> collection) {
         return new ValidList<>(collection);
     }
 
+    /**
+     * 基于变长元素数组创建 ValidList 容器
+     *
+     * @param elements 元素数组
+     * @param <E>      元素类型
+     * @return ValidList 实例
+     */
     @SafeVarargs
     public static <E> ValidList<E> of(E... elements) {
         if (elements == null || elements.length == 0) {
             return new ValidList<>();
         }
-        ValidList<E> validList = new ValidList<>();
+        ValidList<E> validList = new ValidList<>(elements.length);
         Collections.addAll(validList, elements);
         return validList;
     }
 
-    @Valid
+    /**
+     * 获取内部底层列表引用
+     *
+     * @return 底层 List 实例
+     */
     public List<E> getList() {
         return list;
     }
@@ -150,15 +195,18 @@ public class ValidList<E> implements List<E>, Serializable {
 
     @Override
     public boolean equals(Object o) {
-        if (this == o) return true;
-        if (o == null || getClass() != o.getClass()) return false;
-        ValidList<?> validList = (ValidList<?>) o;
-        return Objects.equals(list, validList.list);
+        if (this == o) {
+            return true;
+        }
+        if (!(o instanceof List<?>)) {
+            return false;
+        }
+        return list.equals(o);
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(list);
+        return list.hashCode();
     }
 
     @Override

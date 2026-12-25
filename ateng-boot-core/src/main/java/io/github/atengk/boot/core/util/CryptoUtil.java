@@ -34,6 +34,10 @@ public final class CryptoUtil {
     public static final int GCM_TAG_LENGTH = 128;
     public static final int DEFAULT_CBC_IV_SIZE = 16;
     public static final int DEFAULT_GCM_IV_SIZE = 12;
+    /**
+     * GCM 模式允许的最小 IV 字节长度（96 位，NIST SP 800-38D 安全基线）
+     */
+    public static final int MIN_GCM_IV_SIZE = DEFAULT_GCM_IV_SIZE;
 
     public static final int SM4_KEY_SIZE = 16;
     public static final int SM4_BLOCK_SIZE = 16;
@@ -237,10 +241,14 @@ public final class CryptoUtil {
         if (expected == null || actual == null) {
             return false;
         }
-        return MessageDigest.isEqual(
-                expected.getBytes(StandardCharsets.UTF_8),
-                actual.getBytes(StandardCharsets.UTF_8)
-        );
+        byte[] expectedBytes = expected.getBytes(StandardCharsets.UTF_8);
+        byte[] actualBytes = actual.getBytes(StandardCharsets.UTF_8);
+        try {
+            return MessageDigest.isEqual(expectedBytes, actualBytes);
+        } finally {
+            Arrays.fill(expectedBytes, (byte) 0);
+            Arrays.fill(actualBytes, (byte) 0);
+        }
     }
 
     // ==================== AES/CBC/PKCS5Padding ====================
@@ -273,6 +281,9 @@ public final class CryptoUtil {
 
     /**
      * AES/CBC/PKCS5Padding 解密（字节数组）
+     *
+     * <p><b>安全提示（防 Padding Oracle 攻击）：</b>CBC 模式不具备完整性认证，若暴露于网络接口，
+     * 严禁向调用方区分返回“填充错误”与“解密失败”，且应搭配 Encrypt-then-MAC 或迁移至 {@link #decryptGcmPacked}。</p>
      *
      * @param ciphertext 密文字节数组
      * @param key        AES 密钥（16/24/32 字节）
@@ -307,8 +318,13 @@ public final class CryptoUtil {
         if (plaintext == null) {
             return null;
         }
-        byte[] encrypted = encryptCbc(plaintext.getBytes(StandardCharsets.UTF_8), key, iv);
-        return encodeBase64(encrypted);
+        byte[] plainBytes = plaintext.getBytes(StandardCharsets.UTF_8);
+        try {
+            byte[] encrypted = encryptCbc(plainBytes, key, iv);
+            return encodeBase64(encrypted);
+        } finally {
+            Arrays.fill(plainBytes, (byte) 0);
+        }
     }
 
     /**
@@ -324,7 +340,13 @@ public final class CryptoUtil {
             return null;
         }
         byte[] decrypted = decryptCbc(decodeBase64(base64Ciphertext), key, iv);
-        return new String(decrypted, StandardCharsets.UTF_8);
+        try {
+            return decrypted != null ? new String(decrypted, StandardCharsets.UTF_8) : null;
+        } finally {
+            if (decrypted != null) {
+                Arrays.fill(decrypted, (byte) 0);
+            }
+        }
     }
 
     // ==================== AES/GCM/NoPadding ====================
@@ -334,7 +356,7 @@ public final class CryptoUtil {
      *
      * @param plaintext 明文字节数组
      * @param key       AES 密钥（16/24/32 字节）
-     * @param iv        初始向量（推荐 12 字节）
+     * @param iv        初始向量（不少于 12 字节，推荐 12 字节）
      * @param aad       附加认证数据（可为 null）
      * @return 包含认证 Tag 的密文字节数组；明文为 null 时返回 null
      * @throws IllegalStateException 底层密码引擎执行失败时抛出（保留原始 cause）
@@ -343,7 +365,7 @@ public final class CryptoUtil {
         if (plaintext == null) {
             return null;
         }
-        validateKeyAndIv(key, iv, -1);
+        validateAesGcmKeyAndIv(key, iv);
         try {
             return doGcmCipher(Cipher.ENCRYPT_MODE, plaintext, key, iv, aad);
         } catch (Exception e) {
@@ -356,7 +378,7 @@ public final class CryptoUtil {
      *
      * @param plaintext 明文字节数组
      * @param key       AES 密钥（16/24/32 字节）
-     * @param iv        初始向量（推荐 12 字节）
+     * @param iv        初始向量（不少于 12 字节，推荐 12 字节）
      * @return 密文字节数组
      */
     public static byte[] encryptGcm(byte[] plaintext, byte[] key, byte[] iv) {
@@ -368,7 +390,7 @@ public final class CryptoUtil {
      *
      * @param ciphertext 密文字节数组（末尾附带认证 Tag）
      * @param key        AES 密钥（16/24/32 字节）
-     * @param iv         初始向量（与加密时一致）
+     * @param iv         初始向量（与加密时一致，不少于 12 字节）
      * @param aad        附加认证数据（与加密时一致，可为 null）
      * @return 明文字节数组；密文为 null 时返回 null
      * @throws IllegalStateException 解密或认证 Tag 校验失败时抛出（保留原始 {@link AEADBadTagException} cause）
@@ -377,7 +399,7 @@ public final class CryptoUtil {
         if (ciphertext == null) {
             return null;
         }
-        validateKeyAndIv(key, iv, -1);
+        validateAesGcmKeyAndIv(key, iv);
         try {
             return doGcmCipher(Cipher.DECRYPT_MODE, ciphertext, key, iv, aad);
         } catch (Exception e) {
@@ -402,15 +424,20 @@ public final class CryptoUtil {
      *
      * @param plaintext 明文字符串（UTF-8）
      * @param key       AES 密钥（16/24/32 字节）
-     * @param iv        初始向量（推荐 12 字节）
+     * @param iv        初始向量（不少于 12 字节，推荐 12 字节）
      * @return Base64 编码密文
      */
     public static String encryptGcm(String plaintext, byte[] key, byte[] iv) {
         if (plaintext == null) {
             return null;
         }
-        byte[] encrypted = encryptGcm(plaintext.getBytes(StandardCharsets.UTF_8), key, iv);
-        return encodeBase64(encrypted);
+        byte[] plainBytes = plaintext.getBytes(StandardCharsets.UTF_8);
+        try {
+            byte[] encrypted = encryptGcm(plainBytes, key, iv);
+            return encodeBase64(encrypted);
+        } finally {
+            Arrays.fill(plainBytes, (byte) 0);
+        }
     }
 
     /**
@@ -426,7 +453,13 @@ public final class CryptoUtil {
             return null;
         }
         byte[] decrypted = decryptGcm(decodeBase64(base64Ciphertext), key, iv);
-        return new String(decrypted, StandardCharsets.UTF_8);
+        try {
+            return decrypted != null ? new String(decrypted, StandardCharsets.UTF_8) : null;
+        } finally {
+            if (decrypted != null) {
+                Arrays.fill(decrypted, (byte) 0);
+            }
+        }
     }
 
     /**
@@ -434,7 +467,7 @@ public final class CryptoUtil {
      *
      * @param plaintext 明文字符串（UTF-8）
      * @param key       AES 密钥（16/24/32 字节）
-     * @param iv        初始向量（推荐 12 字节）
+     * @param iv        初始向量（不少于 12 字节，推荐 12 字节）
      * @param aad       附加认证数据（可为 null）
      * @return Base64 编码密文；明文为 null 时返回 null
      * @throws BusinessException 加密失败时抛出（保留脱敏文案与原始 cause 链）
@@ -443,12 +476,15 @@ public final class CryptoUtil {
         if (plaintext == null) {
             return null;
         }
+        byte[] plainBytes = plaintext.getBytes(StandardCharsets.UTF_8);
         try {
-            byte[] encrypted = encryptGcm(plaintext.getBytes(StandardCharsets.UTF_8), key, iv, aad);
+            byte[] encrypted = encryptGcm(plainBytes, key, iv, aad);
             return encodeBase64(encrypted);
         } catch (Exception e) {
             Throwable rootCause = (e instanceof IllegalStateException && e.getCause() != null) ? e.getCause() : e;
             throw new BusinessException(CommonResultCode.BAD_REQUEST, "AES/GCM 加密执行失败", rootCause);
+        } finally {
+            Arrays.fill(plainBytes, (byte) 0);
         }
     }
 
@@ -458,7 +494,7 @@ public final class CryptoUtil {
      *
      * @param ciphertextBase64 Base64 编码密文
      * @param key              AES 密钥（16/24/32 字节）
-     * @param iv               初始向量（与加密时一致）
+     * @param iv               初始向量（与加密时一致，不少于 12 字节）
      * @param aad              附加认证数据（与加密时一致，可为 null）
      * @return UTF-8 明文字符串；密文为 null 时返回 null
      * @throws BusinessException 解密或认证校验失败时抛出（保留脱敏文案与原始 cause 链）
@@ -467,13 +503,18 @@ public final class CryptoUtil {
         if (ciphertextBase64 == null) {
             return null;
         }
+        byte[] decrypted = null;
         try {
             byte[] cipherBytes = decodeBase64(ciphertextBase64);
-            byte[] decrypted = decryptGcm(cipherBytes, key, iv, aad);
-            return new String(decrypted, StandardCharsets.UTF_8);
+            decrypted = decryptGcm(cipherBytes, key, iv, aad);
+            return decrypted != null ? new String(decrypted, StandardCharsets.UTF_8) : null;
         } catch (Exception e) {
             Throwable rootCause = (e instanceof IllegalStateException && e.getCause() != null) ? e.getCause() : e;
             throw new BusinessException(CommonResultCode.BAD_REQUEST, "AES/GCM 解密或认证校验失败", rootCause);
+        } finally {
+            if (decrypted != null) {
+                Arrays.fill(decrypted, (byte) 0);
+            }
         }
     }
 
@@ -570,7 +611,12 @@ public final class CryptoUtil {
         if (plaintext == null) {
             return null;
         }
-        return encodeBase64(encryptGcmPacked(plaintext.getBytes(StandardCharsets.UTF_8), key, aad));
+        byte[] plainBytes = plaintext.getBytes(StandardCharsets.UTF_8);
+        try {
+            return encodeBase64(encryptGcmPacked(plainBytes, key, aad));
+        } finally {
+            Arrays.fill(plainBytes, (byte) 0);
+        }
     }
 
     /**
@@ -660,6 +706,9 @@ public final class CryptoUtil {
     /**
      * SM4/CBC/PKCS7Padding 解密（字节数组）
      *
+     * <p><b>安全提示（防 Padding Oracle 攻击）：</b>CBC 模式不具备完整性认证，若暴露于网络接口，
+     * 严禁向调用方区分返回“填充错误”与“解密失败”，且应搭配 Encrypt-then-MAC 或迁移至 {@link #decryptSm4GcmPacked}。</p>
+     *
      * @param ciphertext 密文字节数组
      * @param key        SM4 密钥（必须为 16 字节）
      * @param iv         初始向量（必须为 16 字节）
@@ -713,8 +762,13 @@ public final class CryptoUtil {
         if (plaintext == null) {
             return null;
         }
-        byte[] encrypted = encryptSm4Cbc(plaintext.getBytes(StandardCharsets.UTF_8), key, iv);
-        return encodeBase64(encrypted);
+        byte[] plainBytes = plaintext.getBytes(StandardCharsets.UTF_8);
+        try {
+            byte[] encrypted = encryptSm4Cbc(plainBytes, key, iv);
+            return encodeBase64(encrypted);
+        } finally {
+            Arrays.fill(plainBytes, (byte) 0);
+        }
     }
 
     /**
@@ -730,7 +784,13 @@ public final class CryptoUtil {
             return null;
         }
         byte[] decrypted = decryptSm4Cbc(decodeBase64(base64Ciphertext), key, iv);
-        return new String(decrypted, StandardCharsets.UTF_8);
+        try {
+            return decrypted != null ? new String(decrypted, StandardCharsets.UTF_8) : null;
+        } finally {
+            if (decrypted != null) {
+                Arrays.fill(decrypted, (byte) 0);
+            }
+        }
     }
 
     /**
@@ -805,8 +865,13 @@ public final class CryptoUtil {
         if (plaintext == null) {
             return null;
         }
-        byte[] encrypted = encryptSm4Ecb(plaintext.getBytes(StandardCharsets.UTF_8), key);
-        return encodeBase64(encrypted);
+        byte[] plainBytes = plaintext.getBytes(StandardCharsets.UTF_8);
+        try {
+            byte[] encrypted = encryptSm4Ecb(plainBytes, key);
+            return encodeBase64(encrypted);
+        } finally {
+            Arrays.fill(plainBytes, (byte) 0);
+        }
     }
 
     /**
@@ -821,7 +886,13 @@ public final class CryptoUtil {
             return null;
         }
         byte[] decrypted = decryptSm4Ecb(decodeBase64(base64Ciphertext), key);
-        return new String(decrypted, StandardCharsets.UTF_8);
+        try {
+            return decrypted != null ? new String(decrypted, StandardCharsets.UTF_8) : null;
+        } finally {
+            if (decrypted != null) {
+                Arrays.fill(decrypted, (byte) 0);
+            }
+        }
     }
 
     // ==================== 国密 SM4/GCM/NoPadding 纯原生实现 (NIST SP 800-38D) ====================
@@ -966,8 +1037,13 @@ public final class CryptoUtil {
         if (plaintext == null) {
             return null;
         }
-        byte[] encrypted = encryptSm4Gcm(plaintext.getBytes(StandardCharsets.UTF_8), key, iv);
-        return encodeBase64(encrypted);
+        byte[] plainBytes = plaintext.getBytes(StandardCharsets.UTF_8);
+        try {
+            byte[] encrypted = encryptSm4Gcm(plainBytes, key, iv);
+            return encodeBase64(encrypted);
+        } finally {
+            Arrays.fill(plainBytes, (byte) 0);
+        }
     }
 
     /**
@@ -983,7 +1059,13 @@ public final class CryptoUtil {
             return null;
         }
         byte[] decrypted = decryptSm4Gcm(decodeBase64(base64Ciphertext), key, iv);
-        return new String(decrypted, StandardCharsets.UTF_8);
+        try {
+            return decrypted != null ? new String(decrypted, StandardCharsets.UTF_8) : null;
+        } finally {
+            if (decrypted != null) {
+                Arrays.fill(decrypted, (byte) 0);
+            }
+        }
     }
 
     /**
@@ -991,7 +1073,7 @@ public final class CryptoUtil {
      *
      * @param plaintext 明文字符串（UTF-8）
      * @param key       SM4 密钥（必须为 16 字节）
-     * @param iv        初始向量（推荐 12 字节）
+     * @param iv        初始向量（不少于 12 字节，推荐 12 字节）
      * @param aad       附加认证数据（可为 null）
      * @return Base64 编码密文；明文为 null 时返回 null
      * @throws BusinessException 加密失败时抛出（保留脱敏文案与原始 cause 链）
@@ -1000,12 +1082,15 @@ public final class CryptoUtil {
         if (plaintext == null) {
             return null;
         }
+        byte[] plainBytes = plaintext.getBytes(StandardCharsets.UTF_8);
         try {
-            byte[] encrypted = encryptSm4Gcm(plaintext.getBytes(StandardCharsets.UTF_8), key, iv, aad);
+            byte[] encrypted = encryptSm4Gcm(plainBytes, key, iv, aad);
             return encodeBase64(encrypted);
         } catch (Exception e) {
             Throwable rootCause = (e instanceof IllegalStateException && e.getCause() != null) ? e.getCause() : e;
             throw new BusinessException(CommonResultCode.BAD_REQUEST, "SM4/GCM 加密执行失败", rootCause);
+        } finally {
+            Arrays.fill(plainBytes, (byte) 0);
         }
     }
 
@@ -1015,7 +1100,7 @@ public final class CryptoUtil {
      *
      * @param ciphertextBase64 Base64 编码密文
      * @param key              SM4 密钥（必须为 16 字节）
-     * @param iv               初始向量（与加密时一致）
+     * @param iv               初始向量（与加密时一致，不少于 12 字节）
      * @param aad              附加认证数据（与加密时一致，可为 null）
      * @return UTF-8 明文字符串；密文为 null 时返回 null
      * @throws BusinessException 解密或认证校验失败时抛出（保留脱敏文案与原始 cause 链）
@@ -1024,13 +1109,18 @@ public final class CryptoUtil {
         if (ciphertextBase64 == null) {
             return null;
         }
+        byte[] decrypted = null;
         try {
             byte[] cipherBytes = decodeBase64(ciphertextBase64);
-            byte[] decrypted = decryptSm4Gcm(cipherBytes, key, iv, aad);
-            return new String(decrypted, StandardCharsets.UTF_8);
+            decrypted = decryptSm4Gcm(cipherBytes, key, iv, aad);
+            return decrypted != null ? new String(decrypted, StandardCharsets.UTF_8) : null;
         } catch (Exception e) {
             Throwable rootCause = (e instanceof IllegalStateException && e.getCause() != null) ? e.getCause() : e;
             throw new BusinessException(CommonResultCode.BAD_REQUEST, "SM4/GCM 解密或认证校验失败", rootCause);
+        } finally {
+            if (decrypted != null) {
+                Arrays.fill(decrypted, (byte) 0);
+            }
         }
     }
 
@@ -1126,7 +1216,12 @@ public final class CryptoUtil {
         if (plaintext == null) {
             return null;
         }
-        return encodeBase64(encryptSm4GcmPacked(plaintext.getBytes(StandardCharsets.UTF_8), key, aad));
+        byte[] plainBytes = plaintext.getBytes(StandardCharsets.UTF_8);
+        try {
+            return encodeBase64(encryptSm4GcmPacked(plainBytes, key, aad));
+        } finally {
+            Arrays.fill(plainBytes, (byte) 0);
+        }
     }
 
     /**
@@ -1164,8 +1259,9 @@ public final class CryptoUtil {
 
     private static void validateSm4GcmKeyAndIv(byte[] key, byte[] iv) {
         validateSm4KeyAndIv(key, null, false);
-        if (iv == null || iv.length == 0) {
-            throw new IllegalArgumentException("IV 初始向量不能为空");
+        if (iv == null || iv.length < MIN_GCM_IV_SIZE) {
+            int len = iv != null ? iv.length : 0;
+            throw new IllegalArgumentException("SM4/GCM 模式要求的 IV 初始向量长度不能少于 12 字节，实际为: " + len);
         }
     }
 
@@ -1229,14 +1325,18 @@ public final class CryptoUtil {
 
     private static void ghashDataBlocks(byte[] y, byte[] h, byte[] data, int dataLen) {
         byte[] block = new byte[SM4_BLOCK_SIZE];
-        int offset = 0;
-        while (offset < dataLen) {
-            int chunk = Math.min(SM4_BLOCK_SIZE, dataLen - offset);
+        try {
+            int offset = 0;
+            while (offset < dataLen) {
+                int chunk = Math.min(SM4_BLOCK_SIZE, dataLen - offset);
+                Arrays.fill(block, (byte) 0);
+                System.arraycopy(data, offset, block, 0, chunk);
+                xorBlock(y, block);
+                gf128MultiplyInPlace(y, h);
+                offset += chunk;
+            }
+        } finally {
             Arrays.fill(block, (byte) 0);
-            System.arraycopy(data, offset, block, 0, chunk);
-            xorBlock(y, block);
-            gf128MultiplyInPlace(y, h);
-            offset += chunk;
         }
     }
 
@@ -1431,6 +1531,14 @@ public final class CryptoUtil {
         if (key == null || (key.length != 16 && key.length != 24 && key.length != 32)) {
             int len = key != null ? key.length : 0;
             throw new IllegalArgumentException("AES 密钥字节长度必须为 16, 24 或 32（128/192/256 位），实际为: " + len);
+        }
+    }
+
+    private static void validateAesGcmKeyAndIv(byte[] key, byte[] iv) {
+        validateAesKey(key);
+        if (iv == null || iv.length < MIN_GCM_IV_SIZE) {
+            int len = iv != null ? iv.length : 0;
+            throw new IllegalArgumentException("AES/GCM 模式要求的 IV 初始向量长度不能少于 12 字节，实际为: " + len);
         }
     }
 

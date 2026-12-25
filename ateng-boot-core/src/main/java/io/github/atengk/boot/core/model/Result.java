@@ -9,13 +9,18 @@ import io.github.atengk.boot.core.code.CommonResultCode;
 import io.github.atengk.boot.core.code.IResultCode;
 import io.github.atengk.boot.core.exception.BusinessException;
 import io.github.atengk.boot.core.jackson.NumericLongSerializer;
-import lombok.AccessLevel;
+import lombok.EqualsAndHashCode;
 import lombok.Getter;
 import lombok.Setter;
 import lombok.ToString;
 import org.slf4j.MDC;
 
+import java.io.Serial;
 import java.io.Serializable;
+import java.util.Objects;
+import java.util.function.Consumer;
+import java.util.function.Function;
+import java.util.function.Supplier;
 
 /**
  * 统一 API 响应结果实体
@@ -27,9 +32,11 @@ import java.io.Serializable;
 @Getter
 @Setter
 @ToString
+@EqualsAndHashCode
 @JsonIgnoreProperties(ignoreUnknown = true)
 public class Result<T> implements Serializable {
 
+    @Serial
     private static final long serialVersionUID = 1L;
 
     /**
@@ -59,13 +66,6 @@ public class Result<T> implements Serializable {
     private long timestamp;
 
     /**
-     * 业务成功标识
-     */
-    @Setter(AccessLevel.NONE)
-    @JsonProperty("success")
-    private boolean success;
-
-    /**
      * 全链路追踪唯一标识
      */
     @JsonInclude(JsonInclude.Include.NON_NULL)
@@ -90,27 +90,36 @@ public class Result<T> implements Serializable {
         this.msg = msg;
         this.data = data;
         this.timestamp = System.currentTimeMillis();
-        this.success = isCodeSuccess(code);
         this.traceId = obtainMdcTraceId();
     }
 
     /**
-     * 判定当前响应状态码是否表征业务成功
+     * 判定当前响应状态码是否表征业务成功（以 code == 200 为单一真理源，杜绝反序列化状态漂移）
      *
      * @return 若状态码为 200 则返回 true，否则返回 false
      */
+    @JsonProperty(value = "success", access = JsonProperty.Access.READ_ONLY)
     public boolean isSuccess() {
         return isCodeSuccess(this.code);
     }
 
     /**
-     * 显式设置业务状态码并自动同步 success 标识
+     * 判定当前响应状态码是否表征业务失败
+     *
+     * @return 若非成功状态返回 true，否则返回 false
+     */
+    @JsonIgnore
+    public boolean isFail() {
+        return !isSuccess();
+    }
+
+    /**
+     * 显式设置业务状态码
      *
      * @param code 业务状态码
      */
     public void setCode(Integer code) {
         this.code = code;
-        this.success = isCodeSuccess(code);
     }
 
     /**
@@ -147,8 +156,8 @@ public class Result<T> implements Serializable {
      * @return 转换后的 Result 实例
      */
     @JsonIgnore
-    public <R> Result<R> map(java.util.function.Function<? super T, ? extends R> mapper) {
-        java.util.Objects.requireNonNull(mapper, "mapper 函数不能为空");
+    public <R> Result<R> map(Function<? super T, ? extends R> mapper) {
+        Objects.requireNonNull(mapper, "mapper 函数不能为空");
         if (!isSuccess()) {
             Result<R> failResult = Result.fail(this.code, this.msg);
             failResult.setTimestamp(this.timestamp);
@@ -161,14 +170,38 @@ public class Result<T> implements Serializable {
     }
 
     /**
+     * 函数式扁平映射：若当前响应成功且数据非空，直接返回 mapper 生成的新 Result；若失败则透传原错误状态码与 traceId
+     *
+     * @param mapper 返回 Result 的映射函数
+     * @param <R>    新数据泛型
+     * @return 扁平化后的 Result 实例
+     */
+    @JsonIgnore
+    public <R> Result<R> flatMap(Function<? super T, Result<R>> mapper) {
+        Objects.requireNonNull(mapper, "mapper 函数不能为空");
+        if (!isSuccess()) {
+            Result<R> failResult = Result.fail(this.code, this.msg);
+            failResult.setTimestamp(this.timestamp);
+            return failResult.traceId(this.traceId);
+        }
+        if (this.data == null) {
+            Result<R> emptyResult = new Result<>(this.code, this.msg, null);
+            emptyResult.setTimestamp(this.timestamp);
+            return emptyResult.traceId(this.traceId);
+        }
+        Result<R> next = mapper.apply(this.data);
+        return Objects.requireNonNull(next, "flatMap 映射结果不能为 null");
+    }
+
+    /**
      * 函数式观察：若当前响应成功且数据非空，执行消费者副作用并返回自身
      *
      * @param consumer 数据消费者
      * @return 当前 Result 实例
      */
     @JsonIgnore
-    public Result<T> peek(java.util.function.Consumer<? super T> consumer) {
-        java.util.Objects.requireNonNull(consumer, "consumer 不能为空");
+    public Result<T> peek(Consumer<? super T> consumer) {
+        Objects.requireNonNull(consumer, "consumer 不能为空");
         if (isSuccess() && this.data != null) {
             consumer.accept(this.data);
         }
@@ -182,10 +215,21 @@ public class Result<T> implements Serializable {
      * @return 当前 Result 实例
      */
     @JsonIgnore
-    public Result<T> ifSuccess(java.util.function.Consumer<? super T> consumer) {
-        java.util.Objects.requireNonNull(consumer, "consumer 不能为空");
-        if (isSuccess() && this.data != null) {
-            consumer.accept(this.data);
+    public Result<T> ifSuccess(Consumer<? super T> consumer) {
+        return peek(consumer);
+    }
+
+    /**
+     * 函数式条件执行：若当前响应表征成功（兼容 {@code Result<Void>} 无载荷成功响应），执行回调动作
+     *
+     * @param action 成功动作回调
+     * @return 当前 Result 实例
+     */
+    @JsonIgnore
+    public Result<T> ifSuccess(Runnable action) {
+        Objects.requireNonNull(action, "action 不能为空");
+        if (isSuccess()) {
+            action.run();
         }
         return this;
     }
@@ -197,8 +241,8 @@ public class Result<T> implements Serializable {
      * @return 当前 Result 实例
      */
     @JsonIgnore
-    public Result<T> ifFail(java.util.function.Consumer<Result<T>> consumer) {
-        java.util.Objects.requireNonNull(consumer, "consumer 不能为空");
+    public Result<T> ifFail(Consumer<Result<T>> consumer) {
+        Objects.requireNonNull(consumer, "consumer 不能为空");
         if (!isSuccess()) {
             consumer.accept(this);
         }
@@ -223,8 +267,8 @@ public class Result<T> implements Serializable {
      * @return 载荷数据或兜底供应结果
      */
     @JsonIgnore
-    public T orElseGet(java.util.function.Supplier<? extends T> supplier) {
-        java.util.Objects.requireNonNull(supplier, "supplier 不能为空");
+    public T orElseGet(Supplier<? extends T> supplier) {
+        Objects.requireNonNull(supplier, "supplier 不能为空");
         return (isSuccess() && this.data != null) ? this.data : supplier.get();
     }
 
@@ -248,10 +292,36 @@ public class Result<T> implements Serializable {
      * @throws X 当 isSuccess() 为 false 时抛出定制运行时异常
      */
     @JsonIgnore
-    public <X extends RuntimeException> T orElseThrow(java.util.function.Function<String, ? extends X> exceptionSupplier) {
-        java.util.Objects.requireNonNull(exceptionSupplier, "exceptionSupplier 不能为空");
+    public <X extends RuntimeException> T orElseThrow(Function<String, ? extends X> exceptionSupplier) {
+        Objects.requireNonNull(exceptionSupplier, "exceptionSupplier 不能为空");
         if (!isSuccess()) {
-            throw exceptionSupplier.apply(this.msg);
+            X ex = exceptionSupplier.apply(this.msg);
+            if (ex == null) {
+                throw new BusinessException(this.code, this.msg).withTraceId(this.traceId);
+            }
+            throw ex;
+        }
+        return this.data;
+    }
+
+    /**
+     * 获取数据载荷；若当前响应非成功状态，则由无参供应者生成并抛出定制运行时异常
+     * <p>与 {@link #orElseThrow(Function)} 命名区分，避免传入兼具无参与单参构造的方法引用（如 {@code IllegalStateException::new}）时产生重载歧义。</p>
+     *
+     * @param exceptionSupplier 异常供应者
+     * @param <X>               异常类型（约束为 RuntimeException 非受检异常）
+     * @return 业务载荷数据
+     * @throws X 当 isSuccess() 为 false 时抛出定制运行时异常
+     */
+    @JsonIgnore
+    public <X extends RuntimeException> T orElseThrowSupply(Supplier<? extends X> exceptionSupplier) {
+        Objects.requireNonNull(exceptionSupplier, "exceptionSupplier 不能为空");
+        if (!isSuccess()) {
+            X ex = exceptionSupplier.get();
+            if (ex == null) {
+                throw new BusinessException(this.code, this.msg).withTraceId(this.traceId);
+            }
+            throw ex;
         }
         return this.data;
     }
@@ -363,8 +433,9 @@ public class Result<T> implements Serializable {
      * @return 失败响应对象
      */
     public static <T> Result<T> fail(IResultCode resultCode, String customMsg) {
-        Integer code = resultCode != null ? resultCode.getCode() : CommonResultCode.INTERNAL_SERVER_ERROR.getCode();
-        return new Result<>(code, customMsg, null);
+        IResultCode effective = resultCode != null ? resultCode : CommonResultCode.INTERNAL_SERVER_ERROR;
+        String effectiveMsg = customMsg != null ? customMsg : effective.getMsg();
+        return new Result<>(effective.getCode(), effectiveMsg, null);
     }
 
     /**
@@ -430,7 +501,7 @@ public class Result<T> implements Serializable {
     private static String obtainMdcTraceId() {
         try {
             return MDC.get(MDC_TRACE_ID_KEY);
-        } catch (Throwable ignored) {
+        } catch (Exception | LinkageError ignored) {
             return null;
         }
     }

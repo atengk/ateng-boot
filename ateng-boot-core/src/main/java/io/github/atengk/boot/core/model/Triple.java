@@ -1,6 +1,11 @@
 package io.github.atengk.boot.core.model;
 
+import com.fasterxml.jackson.annotation.JsonIgnore;
+
+import java.io.Serial;
 import java.io.Serializable;
+import java.util.Objects;
+import java.util.function.Function;
 
 /**
  * 通用三元组不可变载体（基于 JDK 17 Record 原生实现）
@@ -17,6 +22,7 @@ import java.io.Serializable;
  */
 public record Triple<L, M, R>(L left, M middle, R right) implements Serializable {
 
+    @Serial
     private static final long serialVersionUID = 1L;
 
     /**
@@ -35,29 +41,68 @@ public record Triple<L, M, R>(L left, M middle, R right) implements Serializable
     }
 
     /**
-     * 获取左值（JavaBean 风格别名）
+     * 获取左值（JavaBean 风格别名，标注 @JsonIgnore 避免与 Record 组件重复序列化）
      *
      * @return 左值元素
      */
+    @JsonIgnore
     public L getLeft() {
         return left;
     }
 
     /**
-     * 获取中间值（JavaBean 风格别名）
+     * 获取中间值（JavaBean 风格别名，标注 @JsonIgnore 避免与 Record 组件重复序列化）
      *
      * @return 中间值元素
      */
+    @JsonIgnore
     public M getMiddle() {
         return middle;
     }
 
     /**
-     * 获取右值（JavaBean 风格别名）
+     * 获取右值（JavaBean 风格别名，标注 @JsonIgnore 避免与 Record 组件重复序列化）
      *
      * @return 右值元素
      */
+    @JsonIgnore
     public R getRight() {
         return right;
+    }
+
+    /**
+     * 函数式转换左值元素
+     *
+     * @param mapper 左值转换函数
+     * @param <NL>   新左值类型
+     * @return 转换后的新 Triple
+     */
+    public <NL> Triple<NL, M, R> mapLeft(Function<? super L, ? extends NL> mapper) {
+        Objects.requireNonNull(mapper, "mapper 不能为空");
+        return new Triple<>(mapper.apply(left), middle, right);
+    }
+
+    /**
+     * 函数式转换中间值元素
+     *
+     * @param mapper 中间值转换函数
+     * @param <NM>   新中间值类型
+     * @return 转换后的新 Triple
+     */
+    public <NM> Triple<L, NM, R> mapMiddle(Function<? super M, ? extends NM> mapper) {
+        Objects.requireNonNull(mapper, "mapper 不能为空");
+        return new Triple<>(left, mapper.apply(middle), right);
+    }
+
+    /**
+     * 函数式转换右值元素
+     *
+     * @param mapper 右值转换函数
+     * @param <NR>   新右值类型
+     * @return 转换后的新 Triple
+     */
+    public <NR> Triple<L, M, NR> mapRight(Function<? super R, ? extends NR> mapper) {
+        Objects.requireNonNull(mapper, "mapper 不能为空");
+        return new Triple<>(left, middle, mapper.apply(right));
     }
 }

@@ -38,4 +38,10 @@ public interface PipelineInterruptible {
     default void interrupt() {
         interrupt("Pipeline execution interrupted");
     }
+
+    /**
+     * 对称重置当前上下文的中断状态与中断原因（供上下文复用或子管道嵌套场景按需覆写）
+     */
+    default void resetInterrupt() {
+    }
 }

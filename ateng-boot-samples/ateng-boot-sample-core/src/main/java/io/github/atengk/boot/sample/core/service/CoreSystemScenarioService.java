@@ -182,9 +182,10 @@ public class CoreSystemScenarioService {
     public SlowAlertAndFileVO executeSlowAlertAndFile(SlowAlertAndFileRequest request) {
         StopWatch sw = new StopWatch("system-slow-and-file-" + request.getTaskId());
 
-        // 1. 慢方法触发与耗时度量
+        // 1. 慢方法触发与耗时度量（经由 Spring 代理触发 @SlowAlert 切面拦截与事件发布）
         sw.start("1.慢调用方法执行与脱敏告警");
-        long slowMethodCostMillis = processSlowComputation(request.getTaskId(), request.getSecretToken());
+        CoreSystemScenarioService proxy = selfProvider.getIfAvailable(() -> this);
+        long slowMethodCostMillis = proxy.processSlowComputation(request.getTaskId(), request.getSecretToken());
         sw.stop();
 
         // 2. 安全文件名清洗（防路径遍历）与受管目录定位
@@ -427,14 +428,20 @@ public class CoreSystemScenarioService {
         probeMatrix.put("8.8.8.8", NetUtil.isInternalOrReservedAddress("8.8.8.8"));
         probeMatrix.put("2001:4860:4860::8888", NetUtil.isInternalOrReservedAddress("2001:4860:4860::8888"));
 
-        log.info("SSRF 地址安全判定完成: target={}, internalOrReserved={}, publicAddress={}",
-                target, internalOrReserved, publicAddress);
+        Map<String, Boolean> tieredPolicyCheck = new LinkedHashMap<>();
+        tieredPolicyCheck.put("loopbackOrWildcard", NetUtil.isLoopbackOrWildcard(target));
+        tieredPolicyCheck.put("privateNetwork", NetUtil.isPrivateNetwork(target));
+        tieredPolicyCheck.put("metadataOrSpecialReserved", NetUtil.isMetadataOrSpecialReserved(target));
+
+        log.info("SSRF 地址安全判定完成: target={}, internalOrReserved={}, publicAddress={}, tiered={}",
+                target, internalOrReserved, publicAddress, tieredPolicyCheck);
 
         return SsrfAddressCheckVO.builder()
                 .targetAddress(target)
                 .internalOrReserved(internalOrReserved)
                 .publicAddress(publicAddress)
                 .probeMatrix(probeMatrix)
+                .tieredPolicyCheck(tieredPolicyCheck)
                 .build();
     }
 }

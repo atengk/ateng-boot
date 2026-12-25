@@ -88,29 +88,35 @@ public class CoreContextScenarioService {
      * @return 异步工作线程内部抓取到的上下文镜像
      */
     public CompletableFuture<Map<String, String>> propagateContextAsync(String traceId, String userId, String tenantId) {
-        // 1. 在主调用线程注入四维上下文
+        String prevTraceId = MDC.get("traceId");
+        String prevUserId = UserContextHolder.getUserId();
+        String prevTenantId = TenantContextHolder.getTenantId();
+        // 1. 在主调用线程注入四维上下文，提交后立即在 finally 恢复调用线程现场
         MDC.put("traceId", traceId);
         UserContextHolder.setUserId(userId);
         TenantContextHolder.setTenantId(tenantId);
+        try {
+            // 2. 调度受管 taskExecutor 线程池执行（由 ContextCopyingTaskDecorator 同步捕获快照）
+            return CompletableFuture.supplyAsync(() -> {
+                // 工作线程中自动还原四维上下文
+                String asyncTraceId = MDC.get("traceId");
+                String asyncUserId = UserContextHolder.getUserId();
+                String asyncTenantId = TenantContextHolder.getTenantId();
+                boolean asyncIgnore = TenantContextHolder.isIgnoreTenant();
 
-        // 2. 调度受管 taskExecutor 线程池执行（由 ContextCopyingTaskDecorator 自动包装）
-        return CompletableFuture.supplyAsync(() -> {
-            // 工作线程中自动还原四维上下文
-            String asyncTraceId = MDC.get("traceId");
-            String asyncUserId = UserContextHolder.getUserId();
-            String asyncTenantId = TenantContextHolder.getTenantId();
-            boolean asyncIgnore = TenantContextHolder.isIgnoreTenant();
+                log.info("异步工作线程捕获四维上下文: traceId={}, userId={}, tenantId={}, ignoreTenant={}",
+                        asyncTraceId, asyncUserId, asyncTenantId, asyncIgnore);
 
-            log.info("异步工作线程捕获四维上下文: traceId={}, userId={}, tenantId={}, ignoreTenant={}",
-                    asyncTraceId, asyncUserId, asyncTenantId, asyncIgnore);
-
-            return Map.of(
-                    "traceId", asyncTraceId != null ? asyncTraceId : "",
-                    "userId", asyncUserId != null ? asyncUserId : "",
-                    "tenantId", asyncTenantId != null ? asyncTenantId : "",
-                    "ignoreTenant", String.valueOf(asyncIgnore)
-            );
-        }, taskExecutor);
+                return Map.of(
+                        "traceId", asyncTraceId != null ? asyncTraceId : "",
+                        "userId", asyncUserId != null ? asyncUserId : "",
+                        "tenantId", asyncTenantId != null ? asyncTenantId : "",
+                        "ignoreTenant", String.valueOf(asyncIgnore)
+                );
+            }, taskExecutor);
+        } finally {
+            restoreCallerContext(prevTraceId, prevUserId, prevTenantId);
+        }
     }
 
     /**
@@ -177,28 +183,52 @@ public class CoreContextScenarioService {
      * @return 异步工作线程内部抓取到的上下文镜像
      */
     public CompletableFuture<Map<String, String>> executeWithAsyncUtil(String traceId, String userId, String tenantId) {
+        String prevTraceId = MDC.get("traceId");
+        String prevUserId = UserContextHolder.getUserId();
+        String prevTenantId = TenantContextHolder.getTenantId();
         MDC.put("traceId", traceId);
         UserContextHolder.setUserId(userId);
         TenantContextHolder.setTenantId(tenantId);
+        try {
+            return AsyncUtil.supply("export", () -> {
+                String currentThread = Thread.currentThread().getName();
+                String asyncTraceId = MDC.get("traceId");
+                String asyncUserId = UserContextHolder.getUserId();
+                String asyncTenantId = TenantContextHolder.getTenantId();
+                boolean asyncIgnore = TenantContextHolder.isIgnoreTenant();
 
-        return AsyncUtil.supply("export", () -> {
-            String currentThread = Thread.currentThread().getName();
-            String asyncTraceId = MDC.get("traceId");
-            String asyncUserId = UserContextHolder.getUserId();
-            String asyncTenantId = TenantContextHolder.getTenantId();
-            boolean asyncIgnore = TenantContextHolder.isIgnoreTenant();
+                log.info("AsyncUtil 异步调度成功 [thread={}, traceId={}, userId={}, tenantId={}, ignoreTenant={}]",
+                        currentThread, asyncTraceId, asyncUserId, asyncTenantId, asyncIgnore);
 
-            log.info("AsyncUtil 异步调度成功 [thread={}, traceId={}, userId={}, tenantId={}, ignoreTenant={}]",
-                    currentThread, asyncTraceId, asyncUserId, asyncTenantId, asyncIgnore);
+                return Map.of(
+                        "threadName", currentThread,
+                        "traceId", asyncTraceId != null ? asyncTraceId : "",
+                        "userId", asyncUserId != null ? asyncUserId : "",
+                        "tenantId", asyncTenantId != null ? asyncTenantId : "",
+                        "ignoreTenant", String.valueOf(asyncIgnore)
+                );
+            });
+        } finally {
+            restoreCallerContext(prevTraceId, prevUserId, prevTenantId);
+        }
+    }
 
-            return Map.of(
-                    "threadName", currentThread,
-                    "traceId", asyncTraceId != null ? asyncTraceId : "",
-                    "userId", asyncUserId != null ? asyncUserId : "",
-                    "tenantId", asyncTenantId != null ? asyncTenantId : "",
-                    "ignoreTenant", String.valueOf(asyncIgnore)
-            );
-        });
+    private void restoreCallerContext(String prevTraceId, String prevUserId, String prevTenantId) {
+        if (prevTraceId == null) {
+            MDC.remove("traceId");
+        } else {
+            MDC.put("traceId", prevTraceId);
+        }
+        if (prevUserId == null) {
+            UserContextHolder.clear();
+        } else {
+            UserContextHolder.setUserId(prevUserId);
+        }
+        if (prevTenantId == null) {
+            TenantContextHolder.clear();
+        } else {
+            TenantContextHolder.setTenantId(prevTenantId);
+        }
     }
 
     /**

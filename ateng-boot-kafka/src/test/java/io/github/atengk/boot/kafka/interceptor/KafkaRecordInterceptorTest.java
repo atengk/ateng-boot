@@ -29,6 +29,7 @@ class KafkaRecordInterceptorTest {
 
     @AfterEach
     void tearDown() {
+        MessageContextPropagator.setAllowInboundIgnoreTenant(false);
         MDC.clear();
         TenantContextHolder.clear();
         UserContextHolder.clear();
@@ -52,10 +53,10 @@ class KafkaRecordInterceptorTest {
         ConsumerRecord<Object, Object> intercepted = interceptor.intercept(record);
         assertThat(intercepted).isSameAs(record);
 
-        // 验证当前线程四维上下文已成功激活
+        // 验证当前线程四维上下文已成功激活（默认 Fail-Closed 忽略入站 X-Ignore-Tenant: true）
         assertThat(MDC.get(MessageContextPropagator.MDC_TRACE_ID_KEY)).isEqualTo("trace-custom-999");
         assertThat(TenantContextHolder.getTenantId()).isEqualTo("tenant-test-88");
-        assertThat(TenantContextHolder.isIgnoreTenant()).isTrue();
+        assertThat(TenantContextHolder.isIgnoreTenant()).isFalse();
         assertThat(UserContextHolder.get()).isEqualTo("user-admin-01");
 
         // 3. 模拟消费成功回调
@@ -69,6 +70,17 @@ class KafkaRecordInterceptorTest {
         assertThat(TenantContextHolder.getTenantId()).isNull();
         assertThat(TenantContextHolder.isIgnoreTenant()).isFalse();
         assertThat(UserContextHolder.get()).isNull();
+
+        // 5. 显式开启可信入站开关后验证 X-Ignore-Tenant 激活与确定性清理
+        MessageContextPropagator.setAllowInboundIgnoreTenant(true);
+        try {
+            interceptor.intercept(record);
+            assertThat(TenantContextHolder.isIgnoreTenant()).isTrue();
+            interceptor.afterRecord(record, null);
+            assertThat(TenantContextHolder.isIgnoreTenant()).isFalse();
+        } finally {
+            MessageContextPropagator.setAllowInboundIgnoreTenant(false);
+        }
     }
 
     @Test

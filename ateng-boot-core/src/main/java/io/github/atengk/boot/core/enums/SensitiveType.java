@@ -79,7 +79,7 @@ public enum SensitiveType {
     UNIFIED_CREDIT_CODE(DesensitizeUtil::unifiedCreditCode),
 
     /**
-     * 密钥 / AccessToken（如：sk-p****************def）
+     * 密钥 / AccessToken（如：sk-p****************cdef）
      */
     SECRET_KEY(DesensitizeUtil::secretKey),
 
@@ -87,6 +87,11 @@ public enum SensitiveType {
      * 护照号码（如：E1****678）
      */
     PASSPORT(DesensitizeUtil::passport),
+
+    /**
+     * 全量掩码（所有字符均替换为掩码字符，适用于高敏令牌或不可暴露任意位置的敏感串）
+     */
+    ALL_MASK(null),
 
     /**
      * 首尾保留掩码（由 keepHead、keepTail 与 maskChar 决定，超长防御原样返回）
@@ -137,6 +142,7 @@ public enum SensitiveType {
         return switch (this) {
             case CUSTOM -> DesensitizeUtil.mask(value, startInclude, endExclude, maskChar);
             case KEEP_HEAD_TAIL -> DesensitizeUtil.maskKeepHeadTail(value, keepHead, keepTail, maskChar);
+            case ALL_MASK -> DesensitizeUtil.mask(value, 0, value.length(), maskChar);
             default -> maskFunction != null ? maskFunction.apply(value) : value;
         };
     }

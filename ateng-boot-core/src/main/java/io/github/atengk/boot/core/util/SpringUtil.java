@@ -1,45 +1,76 @@
 package io.github.atengk.boot.core.util;
 
 import org.springframework.beans.BeansException;
+import org.springframework.beans.factory.DisposableBean;
 import org.springframework.beans.factory.config.BeanFactoryPostProcessor;
 import org.springframework.beans.factory.config.ConfigurableListableBeanFactory;
 import org.springframework.context.ApplicationContext;
 import org.springframework.context.ApplicationContextAware;
 import org.springframework.context.ApplicationEvent;
+import org.springframework.context.ConfigurableApplicationContext;
 import org.springframework.core.env.Environment;
 
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 
 /**
  * Spring 容器与上下文全局静态门面
- * 支持在非受管 Bean、静态工具类或跨线程闭包中安全获取 Spring Bean、环境变量与发布事件
+ * 支持在非受管 Bean、静态工具类或跨线程闭包中安全获取 Spring Bean、环境变量与发布事件；
+ * 实现 {@link DisposableBean} 仅在容器销毁时精准清理自身绑定的上下文引用，避免多上下文场景误清
  *
  * @author Ateng
  * @since 2026-10-17
  */
-public class SpringUtil implements ApplicationContextAware, BeanFactoryPostProcessor {
+public class SpringUtil implements ApplicationContextAware, BeanFactoryPostProcessor, DisposableBean {
 
     private static volatile ApplicationContext applicationContext;
     private static volatile ConfigurableListableBeanFactory beanFactory;
 
+    private volatile ApplicationContext ownContext;
+    private volatile ConfigurableListableBeanFactory ownBeanFactory;
+
     @Override
     public void setApplicationContext(ApplicationContext context) throws BeansException {
+        this.ownContext = context;
         SpringUtil.applicationContext = context;
+        if (context instanceof ConfigurableApplicationContext configurable) {
+            ConfigurableListableBeanFactory factory = configurable.getBeanFactory();
+            this.ownBeanFactory = factory;
+            SpringUtil.beanFactory = factory;
+        }
     }
 
     @Override
     public void postProcessBeanFactory(ConfigurableListableBeanFactory factory) throws BeansException {
+        this.ownBeanFactory = factory;
         SpringUtil.beanFactory = factory;
     }
 
+    @Override
+    public void destroy() {
+        if (this.ownContext != null && SpringUtil.applicationContext == this.ownContext) {
+            SpringUtil.applicationContext = null;
+        }
+        if (this.ownBeanFactory != null && SpringUtil.beanFactory == this.ownBeanFactory) {
+            SpringUtil.beanFactory = null;
+        }
+        this.ownContext = null;
+        this.ownBeanFactory = null;
+    }
+
     /**
-     * 手动静态注入 ApplicationContext（便于非 SpringBoot 环境、轻量单测或独立上下文场景绑定）
+     * 手动静态注入 ApplicationContext（便于非 SpringBoot 环境、轻量单测或独立上下文场景绑定，并同步关联 BeanFactory）
      *
      * @param context Spring 上下文对象
      */
     public static void setContext(ApplicationContext context) {
         SpringUtil.applicationContext = context;
+        if (context instanceof ConfigurableApplicationContext configurable) {
+            SpringUtil.beanFactory = configurable.getBeanFactory();
+        } else if (context == null) {
+            SpringUtil.beanFactory = null;
+        }
     }
 
     /**
@@ -51,12 +82,19 @@ public class SpringUtil implements ApplicationContextAware, BeanFactoryPostProce
     }
 
     /**
-     * 检查 Spring 容器是否已初始化并注入 SpringUtil
+     * 检查 Spring 容器是否已初始化且处于活跃状态
      *
-     * @return 若已初始化则返回 true，否则返回 false
+     * @return 若容器已注入且活跃则返回 true，否则返回 false
      */
     public static boolean isInitialized() {
-        return applicationContext != null;
+        ApplicationContext ctx = applicationContext;
+        if (ctx == null) {
+            return false;
+        }
+        if (ctx instanceof ConfigurableApplicationContext configurable) {
+            return configurable.isActive();
+        }
+        return true;
     }
 
     /**
@@ -264,10 +302,13 @@ public class SpringUtil implements ApplicationContextAware, BeanFactoryPostProce
         String[] profiles = getActiveProfiles();
         if (profiles != null) {
             for (String profile : profiles) {
-                if (profile != null && (profile.equalsIgnoreCase(profilePrefix)
-                        || profile.toLowerCase().startsWith(profilePrefix + "-")
-                        || profile.toLowerCase().startsWith(profilePrefix + "_"))) {
-                    return true;
+                if (profile != null) {
+                    String lower = profile.toLowerCase(Locale.ROOT);
+                    if (lower.equals(profilePrefix)
+                            || lower.startsWith(profilePrefix + "-")
+                            || lower.startsWith(profilePrefix + "_")) {
+                        return true;
+                    }
                 }
             }
         }
@@ -285,19 +326,29 @@ public class SpringUtil implements ApplicationContextAware, BeanFactoryPostProce
     }
 
     /**
-     * 获取当前应用服务端口（server.port）
+     * 获取当前应用服务端口（优先读取运行期实际监听端口 {@code local.server.port}，其次读取 {@code server.port}，未配置或非正数时保底返回 8080）
      *
-     * @return 配置的端口号，未配置或配置非法时保底返回 8080
+     * @return 生效端口号
      */
     public static int getServerPort() {
-        String portStr = getProperty("server.port");
-        if (portStr != null && !portStr.isBlank()) {
-            try {
-                return Integer.parseInt(portStr.trim());
-            } catch (NumberFormatException ignored) {
-            }
+        int localPort = parsePositivePort(getProperty("local.server.port"));
+        if (localPort > 0) {
+            return localPort;
         }
-        return 8080;
+        int serverPort = parsePositivePort(getProperty("server.port"));
+        return serverPort > 0 ? serverPort : 8080;
+    }
+
+    private static int parsePositivePort(String portStr) {
+        if (portStr == null || portStr.isBlank()) {
+            return -1;
+        }
+        try {
+            int port = Integer.parseInt(portStr.trim());
+            return (port >= 1 && port <= 65535) ? port : -1;
+        } catch (NumberFormatException ignored) {
+            return -1;
+        }
     }
 
     /**

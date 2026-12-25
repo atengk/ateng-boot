@@ -268,13 +268,13 @@ class CoreSecurityScenarioServiceTest {
         PasswordCheckVO vo = securityScenarioService.verifyPasswordLifecycle(request);
 
         assertThat(vo.getUsername()).isEqualTo("alice.chen");
-        assertThat(vo.getEncodedPassword()).startsWith("$pbkdf2-sha256$310000$");
-        assertThat(vo.getSecondEncodedPassword()).startsWith("$pbkdf2-sha256$310000$");
+        assertThat(vo.getEncodedPassword()).startsWith("$pbkdf2-sha256$600000$");
+        assertThat(vo.getSecondEncodedPassword()).startsWith("$pbkdf2-sha256$600000$");
         assertThat(vo.isSaltUnique()).isTrue();
         assertThat(vo.isMatched()).isTrue();
         assertThat(vo.isWrongPasswordRejected()).isTrue();
         assertThat(vo.isLegacyNeedsUpgrade()).isTrue();
-        assertThat(vo.getUpgradedPassword()).startsWith("$pbkdf2-sha256$310000$");
+        assertThat(vo.getUpgradedPassword()).startsWith("$pbkdf2-sha256$600000$");
         assertThat(vo.isCurrentNeedsUpgrade()).isFalse();
         assertThat(vo.isDummyCheckRejected()).isTrue();
 
@@ -312,6 +312,8 @@ class CoreSecurityScenarioServiceTest {
         assertThat(vo.isSm2RawVerified()).isTrue();
         assertThat(vo.isSm2UserIdIsolated()).isTrue();
         assertThat(vo.isSm2TamperBlocked()).isTrue();
+        assertThat(vo.getRsaJwkKid()).hasSize(43);
+        assertThat(vo.isRsaJwkRoundTripValid()).isTrue();
 
         assertThatThrownBy(() -> securityScenarioService.verifyAsymmetricCrypto(null))
                 .isInstanceOf(BusinessException.class);
