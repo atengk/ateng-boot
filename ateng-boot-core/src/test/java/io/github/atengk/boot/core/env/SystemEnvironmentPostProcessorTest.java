@@ -10,6 +10,7 @@ import org.springframework.core.env.ConfigurableEnvironment;
 import org.springframework.core.env.StandardEnvironment;
 import org.springframework.mock.env.MockEnvironment;
 
+import java.util.List;
 import java.util.TimeZone;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -88,14 +89,31 @@ class SystemEnvironmentPostProcessorTest {
     }
 
     @Test
+    @DisplayName("未显式传入 -Duser.timezone 时，即使 JDK 已将容器默认 Etc/UTC 回填至 user.timezone 系统属性，仍将其校准为 Asia/Shanghai")
+    void shouldCalibrateContainerDefaultUtcTimezoneToAsiaShanghai() {
+        System.setProperty("user.timezone", "Etc/UTC");
+        TimeZone.setDefault(TimeZone.getTimeZone("Etc/UTC"));
+
+        SystemEnvironmentPostProcessor containerProcessor = new SystemEnvironmentPostProcessor(List::of);
+        ConfigurableEnvironment environment = new StandardEnvironment();
+        containerProcessor.postProcessEnvironment(environment, application);
+
+        assertThat(TimeZone.getDefault().getID()).isEqualTo("Asia/Shanghai");
+        assertThat(System.getProperty("user.timezone")).isEqualTo("Asia/Shanghai");
+        assertThat(environment.getProperty("ateng.boot.core.system.timezone")).isEqualTo("Asia/Shanghai");
+    }
+
+    @Test
     @DisplayName("显式传入 -Duser.timezone 与 -Djava.awt.headless=false 时尊重用户配置而不强行覆写")
     void shouldRespectExplicitJvmSystemProperties() {
         System.setProperty("user.timezone", "UTC");
         System.setProperty("java.awt.headless", "false");
         TimeZone.setDefault(TimeZone.getTimeZone("UTC"));
 
+        SystemEnvironmentPostProcessor explicitProcessor =
+                new SystemEnvironmentPostProcessor(() -> List.of("-Xmx512m", "-Duser.timezone=UTC"));
         ConfigurableEnvironment environment = new StandardEnvironment();
-        processor.postProcessEnvironment(environment, application);
+        explicitProcessor.postProcessEnvironment(environment, application);
 
         assertThat(TimeZone.getDefault().getID()).isEqualTo("UTC");
         assertThat(System.getProperty("user.timezone")).isEqualTo("UTC");

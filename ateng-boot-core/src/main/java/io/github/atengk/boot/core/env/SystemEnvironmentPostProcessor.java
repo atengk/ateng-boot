@@ -11,10 +11,14 @@ import org.springframework.core.env.ConfigurableEnvironment;
 import org.springframework.core.env.MapPropertySource;
 import org.springframework.core.env.PropertySource;
 
+import java.lang.management.ManagementFactory;
 import java.time.ZoneId;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.TimeZone;
+import java.util.function.Supplier;
 
 /**
  * 核心系统基线与运行环境后处理器
@@ -50,6 +54,26 @@ public class SystemEnvironmentPostProcessor implements EnvironmentPostProcessor,
      * 执行优先级：低于大部分配置加载器，以便用户配置优先
      */
     public static final int ORDER = Ordered.LOWEST_PRECEDENCE - 5;
+
+    private static final String JVM_TIMEZONE_ARG_PREFIX = "-Duser.timezone=";
+
+    private final Supplier<List<String>> jvmInputArgsSupplier;
+
+    /**
+     * 默认无参构造器（供 Spring Boot {@code EnvironmentPostProcessor} 机制反射装配）
+     */
+    public SystemEnvironmentPostProcessor() {
+        this(() -> ManagementFactory.getRuntimeMXBean().getInputArguments());
+    }
+
+    /**
+     * 可注入 JVM 启动参数源的包内构造器（便于单测精准模拟 {@code -Duser.timezone=...}）
+     *
+     * @param jvmInputArgsSupplier JVM 启动参数列表提供者
+     */
+    SystemEnvironmentPostProcessor(Supplier<List<String>> jvmInputArgsSupplier) {
+        this.jvmInputArgsSupplier = Objects.requireNonNull(jvmInputArgsSupplier, "jvmInputArgsSupplier 不能为 null");
+    }
 
     @Override
     public int getOrder() {
@@ -140,13 +164,32 @@ public class SystemEnvironmentPostProcessor implements EnvironmentPostProcessor,
         if (explicitConfig && systemProps.getTimezone() != null && !systemProps.getTimezone().isBlank()) {
             return systemProps.getTimezone().trim();
         }
-        String explicitJvmTimezone = System.getProperty("user.timezone");
-        if (explicitJvmTimezone != null && !explicitJvmTimezone.isBlank()) {
-            return explicitJvmTimezone.trim();
+        // 仅尊重显式传入的 JVM 启动参数 -Duser.timezone=...；
+        // 不读取 System.getProperty("user.timezone")，避免 HotSpot 在早期调用 TimeZone.getDefault() 后将容器默认 Etc/UTC 回填进系统属性导致误跳过校准
+        String explicitJvmTimezone = resolveExplicitJvmTimezoneArg();
+        if (explicitJvmTimezone != null) {
+            return explicitJvmTimezone;
         }
         return (systemProps.getTimezone() != null && !systemProps.getTimezone().isBlank())
                 ? systemProps.getTimezone().trim()
                 : DEFAULT_TIMEZONE;
+    }
+
+    private String resolveExplicitJvmTimezoneArg() {
+        List<String> inputArgs = jvmInputArgsSupplier.get();
+        if (inputArgs == null || inputArgs.isEmpty()) {
+            return null;
+        }
+        String resolved = null;
+        for (String arg : inputArgs) {
+            if (arg != null && arg.startsWith(JVM_TIMEZONE_ARG_PREFIX)) {
+                String value = arg.substring(JVM_TIMEZONE_ARG_PREFIX.length()).trim();
+                if (!value.isEmpty()) {
+                    resolved = value;
+                }
+            }
+        }
+        return resolved;
     }
 
     private static boolean hasUserProperty(ConfigurableEnvironment environment, String key) {

@@ -12,6 +12,8 @@ import io.github.atengk.boot.core.util.SpringUtil;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.condition.EnabledForJreRange;
+import org.junit.jupiter.api.condition.JRE;
 import org.slf4j.MDC;
 import org.springframework.boot.SpringApplication;
 import org.springframework.boot.autoconfigure.AutoConfigurations;
@@ -84,15 +86,27 @@ class DynamicAsyncPoolRegistrarTest {
     }
 
     @Test
-    @DisplayName("虚拟线程执行器拒绝非法 concurrencyLimit=0 并实时追踪活跃并发计数")
-    void shouldRejectZeroConcurrencyLimitAndTrackVirtualActiveCount() throws Exception {
-        AsyncPoolProperties invalid = new AsyncPoolProperties();
-        invalid.setMode(AsyncExecutionMode.VIRTUAL);
-        invalid.setConcurrencyLimit(0);
-        assertThatThrownBy(() -> AsyncExecutorFactory.createVirtualExecutor("bad", invalid))
+    @DisplayName("虚拟线程执行器前置拒绝非法 concurrencyLimit（0 与小于 -1），不依赖 JDK 21 运行时")
+    void shouldRejectInvalidVirtualConcurrencyLimit() {
+        AsyncPoolProperties zeroLimit = new AsyncPoolProperties();
+        zeroLimit.setMode(AsyncExecutionMode.VIRTUAL);
+        zeroLimit.setConcurrencyLimit(0);
+        assertThatThrownBy(() -> AsyncExecutorFactory.createVirtualExecutor("bad-zero", zeroLimit))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("concurrencyLimit");
 
+        AsyncPoolProperties negativeLimit = new AsyncPoolProperties();
+        negativeLimit.setMode(AsyncExecutionMode.VIRTUAL);
+        negativeLimit.setConcurrencyLimit(-2);
+        assertThatThrownBy(() -> AsyncExecutorFactory.createVirtualExecutor("bad-neg", negativeLimit))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("concurrencyLimit");
+    }
+
+    @Test
+    @EnabledForJreRange(min = JRE.JAVA_21)
+    @DisplayName("JDK 21+ 虚拟线程执行器实时追踪活跃并发计数并在任务结束后归零")
+    void shouldTrackVirtualActiveCountOnJdk21() throws Exception {
         AsyncPoolProperties valid = new AsyncPoolProperties();
         valid.setMode(AsyncExecutionMode.VIRTUAL);
         valid.setConcurrencyLimit(4);
