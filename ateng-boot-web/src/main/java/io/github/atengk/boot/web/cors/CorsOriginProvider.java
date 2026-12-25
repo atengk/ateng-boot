@@ -6,6 +6,7 @@ package io.github.atengk.boot.web.cors;
  * @author Ateng
  * @since 2026-10-16
  */
+@FunctionalInterface
 public interface CorsOriginProvider {
 
     /**

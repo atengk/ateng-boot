@@ -49,11 +49,12 @@ public class RedisCaptchaStore implements CaptchaStore {
         if (ttl == null || ttl.isZero() || ttl.isNegative()) {
             throw new IllegalArgumentException("captcha ttl must be positive");
         }
+        Duration effectiveTtl = ttl.toMillis() < 1L ? Duration.ofMillis(1L) : ttl;
         try {
-            redisTemplate.opsForValue().set(key, answer, ttl);
+            redisTemplate.opsForValue().set(key, answer, effectiveTtl);
         } catch (Exception ex) {
             throw new BusinessException(CommonResultCode.INTERNAL_SERVER_ERROR.getCode(),
-                    "Redis captcha save failed: " + ex.getMessage(), ex);
+                    "Redis 图形验证码保存失败", ex);
         }
     }
 
@@ -64,7 +65,7 @@ public class RedisCaptchaStore implements CaptchaStore {
             return redisTemplate.execute(getAndDeleteScript, Collections.singletonList(key));
         } catch (Exception ex) {
             throw new BusinessException(CommonResultCode.INTERNAL_SERVER_ERROR.getCode(),
-                    "Redis captcha getAndDelete failed: " + ex.getMessage(), ex);
+                    "Redis 图形验证码核验读取失败", ex);
         }
     }
 
@@ -75,7 +76,7 @@ public class RedisCaptchaStore implements CaptchaStore {
             redisTemplate.delete(key);
         } catch (Exception ex) {
             throw new BusinessException(CommonResultCode.INTERNAL_SERVER_ERROR.getCode(),
-                    "Redis captcha delete failed: " + ex.getMessage(), ex);
+                    "Redis 图形验证码删除失败", ex);
         }
     }
 }

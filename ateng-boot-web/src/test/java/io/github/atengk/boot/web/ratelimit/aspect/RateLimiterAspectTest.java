@@ -87,7 +87,8 @@ class RateLimiterAspectTest {
                 .isInstanceOf(BusinessException.class)
                 .hasMessageContaining("访问过于频繁");
 
-        assertThat(response.getHeader("Retry-After")).isEqualTo("60");
+        // 连续令牌桶 2 permits / 60s -> 下一枚令牌精确等待 ~30s（不再盲目硬编码整窗 60s）
+        assertThat(response.getHeader("Retry-After")).isEqualTo("30");
     }
 
     @Test
@@ -264,8 +265,8 @@ class RateLimiterAspectTest {
         when(signature.getMethod()).thenReturn(defaultMethod);
         when(signature.getName()).thenReturn("limitedMethod");
         customAspect.around(joinPoint, defaultMethod.getAnnotation(RateLimiter.class));
-        org.mockito.Mockito.verify(spyStore).tryAcquire(
-                org.mockito.ArgumentMatchers.startsWith("gw:rl:default:"),
+        org.mockito.Mockito.verify(spyStore).tryAcquireWithResult(
+                org.mockito.ArgumentMatchers.startsWith("gw:rl:default:GET:"),
                 anyLong(), anyLong(), any());
 
         // 2. 注解显式指定自定义 prefix 时，覆盖全局 keyPrefix
@@ -274,8 +275,8 @@ class RateLimiterAspectTest {
         when(signature.getName()).thenReturn("customPrefixMethod");
         when(joinPoint.getArgs()).thenReturn(new Object[0]);
         customAspect.around(joinPoint, customMethod.getAnnotation(RateLimiter.class));
-        org.mockito.Mockito.verify(spyStore).tryAcquire(
-                org.mockito.ArgumentMatchers.startsWith("custom_rl:default:"),
+        org.mockito.Mockito.verify(spyStore).tryAcquireWithResult(
+                org.mockito.ArgumentMatchers.startsWith("custom_rl:default:GET:"),
                 anyLong(), anyLong(), any());
     }
 
@@ -314,7 +315,7 @@ class RateLimiterAspectTest {
                 .isInstanceOf(BusinessException.class);
         assertThat(resp3.getHeader(RateLimiterAspect.HEADER_RATE_LIMIT)).isEqualTo("2");
         assertThat(resp3.getHeader(RateLimiterAspect.HEADER_RATE_LIMIT_REMAINING)).isEqualTo("0");
-        assertThat(resp3.getHeader("Retry-After")).isEqualTo("60");
+        assertThat(resp3.getHeader("Retry-After")).isEqualTo("30");
 
         // 2. includeHeaders = false：放行和阻断均不输出 X-RateLimit-* 响应头（阻断仅输出 Retry-After）
         io.github.atengk.boot.web.ratelimit.properties.RateLimiterProperties disabledProps =
@@ -333,7 +334,7 @@ class RateLimiterAspectTest {
         RequestContextHolder.setRequestAttributes(new ServletRequestAttributes(new MockHttpServletRequest("GET", "/api/hdr-off"), resp5));
         assertThatThrownBy(() -> disabledAspect.around(joinPoint, rateLimiter))
                 .isInstanceOf(BusinessException.class);
-        assertThat(resp5.getHeader("Retry-After")).isEqualTo("60");
+        assertThat(resp5.getHeader("Retry-After")).isEqualTo("30");
         assertThat(resp5.getHeader(RateLimiterAspect.HEADER_RATE_LIMIT)).isNull();
         assertThat(resp5.getHeader(RateLimiterAspect.HEADER_RATE_LIMIT_REMAINING)).isNull();
     }
@@ -527,13 +528,13 @@ class RateLimiterAspectTest {
                 .extracting("code")
                 .isEqualTo(500);
 
-        // 6. 校验生成的键前缀携带小写头名
-        org.mockito.Mockito.verify(spyStore, org.mockito.Mockito.atLeastOnce()).tryAcquire(
-                eq("rate_limit:header:x-app-key:app_alpha"), anyLong(), anyLong(), any());
-        org.mockito.Mockito.verify(spyStore, org.mockito.Mockito.atLeastOnce()).tryAcquire(
-                eq("rate_limit:header:x-tenant-key:app_alpha"), anyLong(), anyLong(), any());
-        org.mockito.Mockito.verify(spyStore, org.mockito.Mockito.atLeastOnce()).tryAcquire(
-                eq("rate_limit:header:x-app-key:anonymous_ip:198.51.100.10"), anyLong(), anyLong(), any());
+        // 6. 校验生成的键前缀默认按接口路由隔离并携带小写头名
+        org.mockito.Mockito.verify(spyStore, org.mockito.Mockito.atLeastOnce()).tryAcquireWithResult(
+                eq("rate_limit:header:GET:/api/open:x-app-key:app_alpha"), anyLong(), anyLong(), any());
+        org.mockito.Mockito.verify(spyStore, org.mockito.Mockito.atLeastOnce()).tryAcquireWithResult(
+                eq("rate_limit:header:GET:/api/open:x-tenant-key:app_alpha"), anyLong(), anyLong(), any());
+        org.mockito.Mockito.verify(spyStore, org.mockito.Mockito.atLeastOnce()).tryAcquireWithResult(
+                eq("rate_limit:header:GET:/api/open:x-app-key:anonymous_ip:198.51.100.10"), anyLong(), anyLong(), any());
     }
 
     @Test
@@ -556,8 +557,8 @@ class RateLimiterAspectTest {
         dirtyReq.addHeader("X-App-Key", "  partner:01\r\n  ");
         RequestContextHolder.setRequestAttributes(new ServletRequestAttributes(dirtyReq, new MockHttpServletResponse()));
         spyAspect.around(joinPoint, appKeyAnn);
-        org.mockito.Mockito.verify(spyStore).tryAcquire(
-                eq("rate_limit:header:x-app-key:partner_01"), anyLong(), anyLong(), any());
+        org.mockito.Mockito.verify(spyStore).tryAcquireWithResult(
+                eq("rate_limit:header:GET:/api/open:x-app-key:partner_01"), anyLong(), anyLong(), any());
 
         // 超长（>64 字符）头值折叠为 sha256:<hex>
         String longValue = "app_" + "x".repeat(100);
@@ -566,8 +567,8 @@ class RateLimiterAspectTest {
         RequestContextHolder.setRequestAttributes(new ServletRequestAttributes(longReq, new MockHttpServletResponse()));
         spyAspect.around(joinPoint, appKeyAnn);
         String expectedHash = io.github.atengk.boot.core.util.DigestUtil.sha256Hex(longValue);
-        org.mockito.Mockito.verify(spyStore).tryAcquire(
-                eq("rate_limit:header:x-app-key:sha256:" + expectedHash), anyLong(), anyLong(), any());
+        org.mockito.Mockito.verify(spyStore).tryAcquireWithResult(
+                eq("rate_limit:header:GET:/api/open:x-app-key:sha256:" + expectedHash), anyLong(), anyLong(), any());
     }
 
     @Test
@@ -589,7 +590,7 @@ class RateLimiterAspectTest {
         req1.addHeader("X-App-Key", "fn-app");
         RequestContextHolder.setRequestAttributes(new ServletRequestAttributes(req1, new MockHttpServletResponse()));
         assertThat(spyAspect.around(joinPoint, fnMethod.getAnnotation(RateLimiter.class))).isEqualTo("ok");
-        org.mockito.Mockito.verify(spyStore).tryAcquire(eq("rate_limit:default:/api/spel:fn-app"), anyLong(), anyLong(), any());
+        org.mockito.Mockito.verify(spyStore).tryAcquireWithResult(eq("rate_limit:default:GET:/api/spel:fn-app"), anyLong(), anyLong(), any());
 
         // 2. #headers['x-app-key'] 大小写不敏感只读 Map
         Method mapMethod = SampleService.class.getMethod("spelHeadersMapMethod");
@@ -598,7 +599,7 @@ class RateLimiterAspectTest {
         req2.addHeader("X-App-Key", "map-app");
         RequestContextHolder.setRequestAttributes(new ServletRequestAttributes(req2, new MockHttpServletResponse()));
         assertThat(spyAspect.around(joinPoint, mapMethod.getAnnotation(RateLimiter.class))).isEqualTo("ok");
-        org.mockito.Mockito.verify(spyStore).tryAcquire(eq("rate_limit:default:/api/spel-map:map-app"), anyLong(), anyLong(), any());
+        org.mockito.Mockito.verify(spyStore).tryAcquireWithResult(eq("rate_limit:default:GET:/api/spel-map:map-app"), anyLong(), anyLong(), any());
 
         // 3. 若方法参数本身命名为 headers，绝不被 #headers Map 覆写，且 #header(...) 仍可用
         Method shadowMethod = SampleService.class.getMethod("spelParamShadowMethod", String.class);
@@ -608,6 +609,7 @@ class RateLimiterAspectTest {
         req3.addHeader("X-App-Key", "hdrVal");
         RequestContextHolder.setRequestAttributes(new ServletRequestAttributes(req3, new MockHttpServletResponse()));
         assertThat(spyAspect.around(joinPoint, shadowMethod.getAnnotation(RateLimiter.class))).isEqualTo("ok");
-        org.mockito.Mockito.verify(spyStore).tryAcquire(eq("rate_limit:default:/api/spel-shadow:bizParamValue:hdrVal"), anyLong(), anyLong(), any());
+        // SpEL 动态键值中的冒号按安全键值段规则清洗为下划线防键名注入
+        org.mockito.Mockito.verify(spyStore).tryAcquireWithResult(eq("rate_limit:default:GET:/api/spel-shadow:bizParamValue_hdrVal"), anyLong(), anyLong(), any());
     }
 }

@@ -86,7 +86,7 @@ class RedisCaptchaStoreTest {
 
         assertThatThrownBy(() -> store.getAndDelete("captcha:err"))
                 .isInstanceOf(BusinessException.class)
-                .hasMessageContaining("Redis captcha getAndDelete failed")
+                .hasMessage("Redis 图形验证码核验读取失败")
                 .hasCauseInstanceOf(RuntimeException.class)
                 .extracting("code")
                 .isEqualTo(CommonResultCode.INTERNAL_SERVER_ERROR.getCode());

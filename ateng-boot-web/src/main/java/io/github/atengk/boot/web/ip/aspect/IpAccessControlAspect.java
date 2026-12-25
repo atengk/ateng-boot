@@ -16,12 +16,14 @@ import org.aspectj.lang.annotation.Around;
 import org.aspectj.lang.annotation.Aspect;
 import org.aspectj.lang.annotation.Pointcut;
 import org.aspectj.lang.reflect.MethodSignature;
+import org.springframework.aop.support.AopUtils;
 import org.springframework.core.Ordered;
-import org.springframework.core.annotation.AnnotationUtils;
+import org.springframework.core.annotation.AnnotatedElementUtils;
 import org.springframework.util.StringUtils;
 
 import java.lang.reflect.Method;
 import java.util.Arrays;
+import java.util.List;
 
 /**
  * 声明式 @IpAccessControl AOP 拦截切面
@@ -69,8 +71,11 @@ public class IpAccessControlAspect implements Ordered {
         String clientIp = IpUtil.getClientIpWithDefaultFallback(request, properties.getTrustedProxies());
 
         IpAccessMode mode = effectiveAnnotation.mode();
-        String[] rules = effectiveAnnotation.rules();
-        boolean matched = IpUtil.isInRange(clientIp, rules);
+        String[] annotatedRules = effectiveAnnotation.rules();
+        List<String> effectiveRules = (annotatedRules != null && annotatedRules.length > 0)
+                ? Arrays.asList(annotatedRules)
+                : (properties.getRules() != null ? properties.getRules() : List.of());
+        boolean matched = IpUtil.isInRange(clientIp, effectiveRules);
 
         boolean blocked = false;
         if (mode == IpAccessMode.WHITE_LIST) {
@@ -87,7 +92,7 @@ public class IpAccessControlAspect implements Ordered {
 
         if (blocked) {
             HttpServletResponse response = ServletUtil.getResponse();
-            if (response != null) {
+            if (response != null && !response.isCommitted()) {
                 response.setHeader(IpAccessControlFilter.DENIED_HEADER, IpAccessControlFilter.DENIED_REASON);
                 if (effectiveAnnotation.httpStatus403() || properties.isHttpStatus403()) {
                     response.setStatus(HttpServletResponse.SC_FORBIDDEN);
@@ -108,7 +113,7 @@ public class IpAccessControlAspect implements Ordered {
             }
 
             log.warn("IpAccessControlAspect blocked request from IP [{}] on [{}] (mode={}, rules={})",
-                    clientIp, location, mode, Arrays.toString(rules));
+                    sanitizeLogValue(clientIp), sanitizeLogValue(location), mode, effectiveRules);
 
             throw new BusinessException(CommonResultCode.FORBIDDEN.getCode(), message);
         }
@@ -118,12 +123,19 @@ public class IpAccessControlAspect implements Ordered {
 
     private IpAccessControl resolveAnnotation(ProceedingJoinPoint joinPoint) {
         MethodSignature signature = (MethodSignature) joinPoint.getSignature();
-        Method method = signature.getMethod();
-        IpAccessControl methodAnnotation = AnnotationUtils.findAnnotation(method, IpAccessControl.class);
+        Class<?> targetClass = joinPoint.getTarget() != null ? joinPoint.getTarget().getClass() : signature.getDeclaringType();
+        Method specificMethod = AopUtils.getMostSpecificMethod(signature.getMethod(), targetClass);
+        IpAccessControl methodAnnotation = AnnotatedElementUtils.findMergedAnnotation(specificMethod, IpAccessControl.class);
         if (methodAnnotation != null) {
             return methodAnnotation;
         }
-        Class<?> targetClass = joinPoint.getTarget() != null ? joinPoint.getTarget().getClass() : signature.getDeclaringType();
-        return AnnotationUtils.findAnnotation(targetClass, IpAccessControl.class);
+        return targetClass != null ? AnnotatedElementUtils.findMergedAnnotation(targetClass, IpAccessControl.class) : null;
+    }
+
+    private static String sanitizeLogValue(String value) {
+        if (value == null || value.isEmpty()) {
+            return "";
+        }
+        return value.replace('\r', '_').replace('\n', '_');
     }
 }

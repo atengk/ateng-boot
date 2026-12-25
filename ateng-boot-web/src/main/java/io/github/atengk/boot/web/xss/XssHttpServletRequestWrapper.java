@@ -58,7 +58,11 @@ public class XssHttpServletRequestWrapper extends HttpServletRequestWrapper {
             this.cleanHeaders = true;
             Set<String> excludes = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
             if (properties.getExcludeHeaders() != null) {
-                excludes.addAll(properties.getExcludeHeaders());
+                for (String header : properties.getExcludeHeaders()) {
+                    if (StringUtils.hasText(header)) {
+                        excludes.add(header.trim());
+                    }
+                }
             }
             if (extraExcludeHeaders != null) {
                 for (String extra : extraExcludeHeaders) {

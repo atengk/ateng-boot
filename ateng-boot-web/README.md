@@ -8,32 +8,32 @@
 
 | 特性分类 | 特性名称 | 核心门面 / 注解 / SPI | 关键配置项 (`ateng.boot.*`) | 关键 API 签名 / 核心行为 | 锚定验证源头 (*Test / Sample) |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **Web 全局开关** | Web 模块总控自动装配 | `WebProperties`, `AtengWebAutoConfiguration` | `ateng.boot.web.enabled` | 总体开关控制所有 Web 过滤器、Jackson 定制与增强切面是否自动装配（默认 `true`） | `AtengWebAutoConfigurationTest.java` |
-| **链路追踪** | HTTP 链路追踪过滤器与门面 | `TraceFilter`, `TraceUtil` | `ateng.boot.web.trace.enabled`, `header` (或 `header-name`), `max-length` | `TraceUtil.getTraceId()`, `setTraceId(id)`, `clear()`, `TraceFilter.getActiveRequestCount()`；校验入站 `X-Trace-Id`（长度上限 `max-length: 64` 与安全字符集 `[a-zA-Z0-9._:-]` 防日志注入，非法时生成安全 UUID）；排除 `/pre-stop`、`/actuator/pre-stop` 与 `mvc-endpoint-path` 避免在途自计数阻塞；MDC `traceId` 注入并在 `finally` 严格清理 | `TraceFilterTest.java`, `TraceUtilTest.java`, `WebObservabilityAndAuditControllerTest.java` |
-| **全局异常防御** | 全局统一异常拦截、跨进程 `traceId` 兜底回填与生产脱敏 | `GlobalExceptionHandler`, `GlobalExceptionCustomizer` | - | 挂载 `GlobalExceptionCustomizer` SPI 链式定制，拦截 `BusinessException`（双模因果堆栈，本地 MDC 为空时自动由 `ex.getTraceId()` 兜底回填 `Result.traceId`）、`MethodArgumentNotValidException`、`HandlerMethodValidationException`、`BindException`、`ConstraintViolationException`、`MultipartException`（保留 `MaxUploadSizeExceededException` `413` 最高优先级，按 `cause` 链区分客户端畸形/断连/分片超限 `400` 与服务端配置/存储故障 `500`）及 400/404/405/406/413/415/503/500 精细化转译与生产脱敏 | `GlobalExceptionHandlerTest.java`, `WebContractSampleControllerTest.java`, `WebExceptionSampleControllerTest.java`, `WebMultipartExceptionSampleTest.java` |
-| **精度与时间规范** | 53 位雪花精度防截断、上下文数值保真、`BigDecimal` 平铺与时间序列化 | `JacksonCustomizer` | `ateng.boot.web.long-to-string`, `jackson.write-big-decimal-as-plain` | 委托 Core `ContextualLongToStringSerializer` 默认将 `Long`/`BigInteger` 序列化为 String，同时响应 `@JsonFormat(shape = NUMBER / NUMBER_INT)` 与 `NumericLongSerializer`（`Result.timestamp`、`PageResult` 等）输出 JSON `number`；`BigDecimal` 启用 `WRITE_BIGDECIMAL_AS_PLAIN`，标准 `yyyy-MM-dd HH:mm:ss` 格式化，不覆盖原生 `ObjectMapper` | `JacksonCustomizerTest.java`, `WebContractAndExceptionControllerTest.java`, `WebContractSampleControllerTest.java` |
-| **接口审计日志** | 声明式接口耗时审计与安全防 OOM | `@WebLog`, `WebLogAspect` | `ateng.boot.web.log.enabled`, `default-exclude-params` | `@WebLog(value, printParams, printResult, printCostTime, excludeParams)`（默认关闭 `enabled: false` 按需开启），自动合并全局 11 项默认敏感基线 `default-exclude-params`（嵌套对象/集合忽略大小写递归替换为 `[EXCLUDED]`），大文件 Multipart 自动占位防 OOM | `WebLogAspectTest.java`, `WebObservabilityAndAuditControllerTest.java` |
-| **动态 CORS 跨域** | 动态跨域来源校验与凭证安全反射 | `CorsOriginProvider`, `DefaultCorsOriginProvider`, `DynamicCorsConfigurationSource` | `ateng.boot.web.cors.enabled`, `allowed-origins`, `allowed-methods`, `allowed-headers`, `allow-credentials`, `allow-localhost`, `exposed-headers`, `max-age` | 基于配置属性通配或 `CorsOriginProvider.isAllowed(origin)` SPI 动态扩展校验 Origin，安全反射并支持凭据传输（Cookie），放行本地 localhost 调试 | `DynamicCorsTest.java`, `WebSecurityAndSignControllerTest.java` |
-| **自适应限流防刷** | 三级自适应令牌桶与多维限流 | `@RateLimiter`, `LimitType`, `RateLimiterStore`, `InMemoryRateLimiterStore`, `RedisRateLimiterStore`, `RedissonRateLimiterStore`, `RateLimiterProperties` | `ateng.boot.web.ratelimit.enabled`, `key-prefix`, `fail-open`, `include-headers`, `idle-ttl`, `min-idle-ttl`, `in-memory.max-capacity`, `in-memory.clean-interval` | `@RateLimiter(count, time, timeUnit, limitType, headerName, key, prefix, message)`，`RateLimiterStore.tryAcquire(key, count, time, unit)`、`getAvailablePermits(key, count, time, unit)` 与 `reset(key)` 对称状态管理与只读剩余许可探针；`RedissonRateLimiterStore` 在 `tryAcquire` 后按 `max(window * 2, minIdleTtl)`（默认保底 `60s`，`idle-ttl: 0s` 可禁用）异步刷新空闲 TTL 并隔离续期异常；默认 `include-headers: true` 回写 `X-RateLimit-Limit` / `X-RateLimit-Remaining`；支持默认/IP/用户/租户（`LimitType.TENANT`）/指定请求头（`LimitType.HEADER`，空白 `headerName` 抛 500、特殊字符清洗、超 64 字符 SHA-256 折叠、缺失按 `anonymous_ip:{ip}` 兜底）多维限流及 SpEL `#header(name)` / 非覆写只读 `#headers`；`fail-open` 默认 `false` 严格透传异常，设为 `true` 时后端故障降级回退单机 `InMemoryRateLimiterStore`；`ReentrantLock` 杜绝虚拟线程 Carrier Pinning | `RateLimiterAspectTest.java`, `AtengRateLimiterAutoConfigurationTest.java`, `InMemoryRateLimiterStoreTest.java`, `RedisRateLimiterStoreTest.java`, `RedissonRateLimiterStoreTest.java`, `WebTrafficGovernanceControllerTest.java`, `WebTenantRateLimiterSampleTest.java` |
-| **自适应防重幂等** | 三级自适应防重幂等引擎 | `@Idempotent`, `IdempotentKeyStore`, `InMemoryIdempotentKeyStore`, `RedisIdempotentKeyStore`, `RedissonIdempotentKeyStore`, `IdempotentProperties` | `ateng.boot.web.idempotent.enabled`, `key-prefix`, `fail-open`, `in-memory.max-capacity`, `in-memory.clean-interval` | `@Idempotent(key, prefix, timeout, timeUnit, message, delKeyOnException)`，`IdempotentKeyStore.tryLock(key, timeout, unit)`、`unlock(key)` 与 `isLocked(key)` 对称状态探针；支持 SpEL 动态提取业务键、自动防抖、业务异常释放；`fail-open` 默认 `false` 严格透传异常，设为 `true` 时后端故障降级回退单机 `InMemoryIdempotentKeyStore`；`ReentrantLock` 杜绝虚拟线程 Carrier Pinning | `IdempotentAspectTest.java`, `AtengIdempotentAutoConfigurationTest.java`, `InMemoryIdempotentKeyStoreTest.java`, `WebTrafficGovernanceControllerTest.java` |
-| **纯 JDK 图形验证码** | 零字体依赖 SVG/PNG 生成与一次一密受管核验 | `CaptchaTemplate`, `CaptchaResult`, `CaptchaType`, `CaptchaCharType`, `CaptchaRendererType`, `CaptchaStore`, `InMemoryCaptchaStore`, `RedisCaptchaStore`, `RedissonCaptchaStore`, `CaptchaRenderer`, `SvgCaptchaRenderer`, `PngCaptchaRenderer`, `CaptchaProperties`, `AtengCaptchaAutoConfiguration` | `ateng.boot.web.captcha.enabled`, `key-prefix`, `renderer`, `type`, `char-type`, `length`, `math-operators`, `width`, `height`, `expire`, `ignore-case`, `noise-line-count`, `noise-dot-count`, `fail-open`, `in-memory.max-capacity`, `in-memory.clean-interval` | `CaptchaTemplate.generate()`, `generate(CaptchaType)`, `verify(key, code)`, `verifyOrThrow(key, code)`, `invalidate(key)`；`CaptchaStore.save(key, answer, ttl)`, `getAndDelete(key)`, `delete(key)`；`CaptchaRenderer.render(displayText, properties)`；默认零系统字体依赖 `SvgCaptchaRenderer`（纯 `<path>` 轮廓无 `<text>` 防直读），可切 `PngCaptchaRenderer`；支持 `CHAR`（默认剔除 `0/O/o/1/I/l`）与 `MATH`；核验严格一次一密（无论成败原子 `getAndDelete` 销毁）；Redisson $\rightarrow$ Redis $\rightarrow$ InMemory 三级自适应存储，`fail-open` 默认 `false` | `CaptchaTemplateTest.java`, `AtengCaptchaAutoConfigurationTest.java`, `InMemoryCaptchaStoreTest.java`, `RedisCaptchaStoreTest.java`, `RedissonCaptchaStoreTest.java`, `SvgCaptchaRendererTest.java`, `PngCaptchaRendererTest.java`, `WebCaptchaControllerTest.java`, `WebCaptchaPngSampleTest.java` |
-| **云原生优雅停机** | K8s 就绪探针排空与在途请求感知 | `AtengGracefulShutdownHandler`, `DrainResult`, `PreStopEndpoint`, `PreStopController` | `ateng.boot.web.shutdown.enabled`, `drain-timeout`, `quiet-period`, `poll-interval`, `smart-lifecycle-enabled`, `actuator-endpoint-enabled`, `mvc-endpoint-enabled`, `mvc-endpoint-path` | `drain()`, `isDrained()`, `getInFlightRequestCount()`, 翻转 `ReadinessState.REFUSING_TRAFFIC`，两阶段自适应排空（先等待 `quiet-period` 保障路由传播，未配置时等价 `drain-timeout: 10s`；剩余窗口按 `poll-interval: 100ms` 轮询探测在途归零即提前退出），统计并返回 `inFlightRequestsAtStart` / `inFlightRequestsRemaining` 在途请求快照，`AtomicBoolean` 状态机排空幂等，支持 `/actuator/pre-stop` 与 `/pre-stop` 双模端点及 `SmartLifecycle` 兜底 | `AtengGracefulShutdownHandlerTest.java`, `PreStopEndpointTest.java`, `PreStopControllerTest.java`, `AtengGracefulShutdownAutoConfigurationTest.java`, `WebCloudLifecycleControllerTest.java` |
-| **慢请求主动告警** | 长耗时慢请求性能主动告警与长连接放行 | `SlowRequestFilter`, `SlowRequestProperties` | `ateng.boot.web.slow-request.enabled`, `threshold`, `exclude-urls`, `skip-download-responses`, `skip-content-types` | 请求出口处计算总耗时，超过阈值（强类型 Duration）输出包含 TraceId、URI、Method、耗时与 ClientIp 的 `[SLOW_REQUEST]` 格式化 WARN 日志，自动放行 WebSocket、SSE、异步挂起请求及附件下载（`Content-Disposition: attachment` 与 Excel/Word/CSV/PDF/ZIP/TAR/GZIP 导出流），且校验失败回落 JSON 时不被 `Accept` 遮蔽告警，支持 Ant 路径白名单与 `skip-content-types` 扩展 | `SlowRequestFilterTest.java`, `SlowRequestMockMvcTest.java`, `AtengWebAutoConfigurationTest.java`, `WebObservabilityAndAuditControllerTest.java` |
-| **结构化操作审计** | 企业级操作审计切面与存储解耦 SPI | `@OperateLog`, `OperateLogAspect`, `OperateLogStorageProvider`, `DefaultOperateLogStorageProvider`, `OperateLogUrlStrategy`, `OperateLogUrlContext`, `OperateLogUrlCustomizer`, `OperateLogModel`, `OperateLogEvent` | `ateng.boot.web.operate-log.enabled`, `default-exclude-params`, `collect-user-agent`, `parse-user-agent`, `user-agent-max-length`, `url-strategy`, `template-urls` | `@OperateLog(value, module, title, type, description, saveParams, saveResult, excludeParams, urlStrategy)`；`OperateLogUrlStrategy`（`DEFAULT` / `RAW_URI` / `BEST_MATCHING_PATTERN`）；`OperateLogUrlCustomizer.customize(OperateLogUrlContext)` 与 `OperateLogUrlContext(request, method, operateLog, effectiveStrategy, rawUri, bestMatchingPattern, resolvedUrl)`；异步派发前在请求线程同步过滤控制字符并限长采集 `User-Agent`（委托 Core `UserAgentUtil` 解析 `browser`/`os`），支持按四阶优先级（方法显式策略 > 类级显式策略 > `template-urls` Ant 规则 > 全局 `url-strategy`，默认 `RAW_URI`）切换路由模板并挂载 `@Order` 链式 `OperateLogUrlCustomizer` Fail-Safe 定制及控制字符净化；关联线程上下文与合并 11 项默认敏感基线递归掩码，出参自动联动 `@FieldSensitive` 视图脱敏，支持 `OperateLogStorageProvider.store(logModel)` 与 `OperateLogEvent` 事件广播 | `OperateLogAspectTest.java`, `OperateLogAutoConfigurationTest.java`, `WebObservabilityAndAuditControllerTest.java` |
-| **请求体可重读管道** | 通用请求体重复多次读取与载荷防爆管道 | `ContentCachingFilter`, `CachedBodyHttpServletRequest` | `ateng.boot.web.body-cache.max-body-size`, `sign.enabled`, `payload-log.enabled` | 自动包装 POST/PUT/PATCH 请求为可重复读包装器，支持多次重复消费输入流；单次超限（DataSize）快速失败并优雅降级输出 HTTP 200 + Result 413 JSON 报文并回写 `X-Trace-Id`；自动跳过表单与文件上传 | `ContentCachingFilterTest.java`, `ContentCachingAutoConfigurationTest.java`, `ContentCachingMockMvcTest.java`, `WebObservabilityAndAuditControllerTest.java` |
-| **载荷采样日志** | HTTP 请求/响应双向安全采样与截断防 OOM | `PayloadLoggingFilter` | `ateng.boot.web.payload-log.enabled`, `max-payload-size`, `exclude-urls` | 请求出口处单行聚合输出包含 TraceId、Method、URI、Status、Cost、ReqBody 与 RespBody 的 `[HTTP_PAYLOAD]` 日志，内建 MIME 过滤（`isBinaryOrMultipart` 覆盖 Office `.xlsx`/`.xls`/`.docx`/`.doc`、CSV、PDF 与压缩归档并同步保障 `@ApiEncrypt` 透传）、凭据正则掩码（`***`）、强类型截断（默认 4KB）、状态自适应提升（>= 400 提升为 WARN）并在 `finally` 确定性执行 `copyBodyToResponse()` | `PayloadLoggingFilterTest.java`, `PayloadLoggingMockMvcTest.java`, `WebObservabilityAndAuditControllerTest.java` |
-| **双向加签验签** | API 报文防篡改防重放与开放平台多应用鉴权引擎 | `@ApiSign`, `ScopeMode`, `SignAlgorithm`, `ApiSigner`, `HmacSha256Signer`, `RsaSigner`, `Sm2Signer`, `SignKeyProvider`, `SignAppPrincipal`, `DefaultSignKeyProvider`, `SignCanonicalUtil`, `ContentCachingFilter`, `CachedBodyHttpServletRequest` | `ateng.boot.web.sign.enabled`, `algorithm`, `app-id`, `allow-default-fallback`, `require-nonce-store`, `secret-key`, `public-key`, `private-key`, `rsa-public-key`, `rsa-private-key`, `sm2-public-key`, `sm2-private-key`, `expire`, `max-body-size`, `header-app-id`(`app-id-header`), `header-timestamp`(`timestamp-header`), `header-nonce`(`nonce-header`), `header-signature`(`signature-header`), `nonce-prefix`, `fail-open` | `@ApiSign(verifyRequest, signResponse, expireSeconds, message, algorithm, scopes, scopeMode)` 支持多应用 `SignKeyProvider#getPrincipal(appId)` SPI（启停/过期/IP 白名单 403 拦截、主备双密钥平滑轮换、通配 Scope `ALL/ANY` 校验、`VERIFIED_PRINCIPAL_ATTRIBUTE` 与 `TenantContextHolder`/`UserContextHolder` 单次透传含 Encrypt-then-Sign）、防默认回退 401（`allow-default-fallback=false`）、强制 Nonce 500（`require-nonce-store=true`）、注解级多算法共存、Nonce 防重放及 Fail-Closed 出站主密钥加签 | `ApiSignAspectTest.java`, `ApiSignerTest.java`, `Sm2SignerTest.java`, `SignCanonicalUtilTest.java`, `AtengApiSignAutoConfigurationTest.java`, `ApiCryptoFilterMockMvcTest.java`, `WebSecurityAndSignControllerTest.java`, `WebOpenPlatformSignControllerTest.java`, `WebSecuritySignRsaSampleTest.java`, `WebSecuritySignSm2SampleTest.java` |
-| **传输层混合加解密** | API 请求/响应体混合加解密与 Encrypt-then-Sign 协同 | `@ApiDecrypt`, `@ApiEncrypt`, `CryptoAlgorithm`, `CryptoResponseKeyMode`, `CryptoProperties`, `CryptoKeyVersionProperties`, `ApiCryptoFilter`, `DecryptedBodyHttpServletRequest`, `ApiCryptoResponseWrapper`, `ApiEncryptedPayload`, `ApiCipherInput`, `ApiCipherResult`, `ApiCryptoContext`, `ApiCipher`, `RsaAesGcmApiCipher`, `Sm2Sm4GcmApiCipher`, `ApiCryptoKeyProvider`, `DefaultApiCryptoKeyProvider`, `AtengApiCryptoAutoConfiguration` | `ateng.boot.web.crypto.enabled`, `algorithm`, `response-key-mode`, `app-id`, `active-key-id`, `max-body-size`, `bind-aad`, `use-http-status`, `server-private-key`, `server-public-key`, `client-public-key`, `rsa-server-private-key`, `rsa-server-public-key`, `rsa-client-public-key`, `sm2-server-private-key`, `sm2-server-public-key`, `sm2-client-public-key`, `keys.*`, `header-app-id`, `header-encrypt-key`, `header-encrypt-iv`, `header-key-id`, `header-encrypt-alg` | `@ApiDecrypt(enabled, algorithm, required, message)` 与 `@ApiEncrypt(enabled, algorithm, keyMode, encryptError, message)` 支持独立与 `@ApiSign` Encrypt-then-Sign 组合（先验明密文签名防 DoS、解密后消费 `@RequestBody`/`@Valid`/`@Idempotent`/XSS，出站密文加密后延迟回签）；支持默认 `CLIENT_PUBLIC_KEY` 与面向纯 Web SPA 无静态私钥的 `REQUEST_SESSION_KEY`（复用请求会话密钥 + 全新随机 IV + 省略 `X-Encrypt-Key` + 无体 `GET` `X-Encrypt-Key` 握手 + 栈帧局部抹零 + `ApiCipher` 向后兼容 `default` SPI）；支持纯 JDK 17 `RSA_AES_GCM` 与国密 `SM2_SM4_GCM`、`bind-aad` 防替换及多版本 `keyId` 轮换 | `RsaAesGcmApiCipherTest.java`, `Sm2Sm4GcmApiCipherTest.java`, `DefaultApiCryptoKeyProviderTest.java`, `AtengApiCryptoAutoConfigurationTest.java`, `ApiCryptoFilterMockMvcTest.java`, `WebSecurityCryptoSampleTest.java` (`POST /sample/web/crypto/rsa/payment`, `/sm2/archive`, `/mixed/transfer`, `/spa/checkout`, `GET /report`, `GET /spa/profile`) |
-| **安全响应头防御** | 等保三级基线安全响应头注入与容器指纹剥离 | `SecurityHeadersFilter`, `SecurityHeadersProperties` | `ateng.boot.web.security-headers.enabled`, `content-type-options`, `frame-options`, `xss-protection`, `referrer-policy`, `content-security-policy`, `permissions-policy`, `remove-server-header` | 注入 `X-Content-Type-Options: nosniff`、`X-Frame-Options: SAMEORIGIN`、`X-XSS-Protection: 1; mode=block`、`Referrer-Policy: strict-origin-when-cross-origin` 等基准头，剥离容器 `Server` 头，`containsHeader` 守卫防覆盖 | `SecurityHeadersFilterTest.java`, `AtengWebAutoConfigurationTest.java`, `WebSecurityHeadersAndEtagSampleTest.java` |
-| **ETag 协商缓存** | 基于浅层哈希的内容协商缓存与 304 节省带宽 | `ShallowEtagHeaderFilter`, `EtagProperties` | `ateng.boot.web.etag.enabled`, `write-weak-etag` | 条件自动装配 Spring 原生 `ShallowEtagHeaderFilter`，自动计算内容摘要并生成 `ETag` 响应头，配合 `If-None-Match` 返回 `304 Not Modified` 节省网络带宽 | `AtengWebAutoConfigurationTest.java`, `WebSecurityHeadersAndEtagSampleTest.java` |
-| **XSS 安全清洗与放行** | 双轨无害化清洗与字段级富文本放行 | `XssFilter`, `XssHttpServletRequestWrapper`, `XssCleaner`, `XssMode`, `XssStringDeserializer`, `@XssIgnore` | `ateng.boot.web.xss.enabled`, `mode`, `clean-headers`, `exclude-headers`, `exclude-urls` | `XssCleaner.clean(value)`, `escape(value)`, `strip(value)`，支持 `XssMode.ESCAPE`（默认 HTML 转义）与 `STRIP`（标签剔除与 `javascript:`/`vbscript:` 伪协议剥离）；拦截 Query/Form 表单参数与请求头（`getHeader`/`getHeaders`），并在 `@ApiSign` 激活时自动合并有效签名请求头豁免（不篡改原 `XssProperties`）；`XssStringDeserializer` 拦截 JSON 请求体；通过 `@XssIgnore` 声明式在字段或类级别豁免富文本 | `XssCleanerTest.java`, `XssFilterTest.java`, `XssHttpServletRequestWrapperTest.java`, `XssStringDeserializerTest.java`, `AtengWebAutoConfigurationTest.java`, `WebXssSampleControllerTest.java`, `WebXssStripModeSampleTest.java`, `WebXssHeaderCleanSampleTest.java` |
-| **IP 访问控制防火墙** | 声明式 IP 防火墙与 CIDR 子网判定 | `@IpAccessControl`, `IpAccessMode`, `IpAccessControlFilter`, `IpAccessControlAspect`, `IpAccessControlProperties` | `ateng.boot.web.trusted-proxies`, `ip-access-control.enabled`, `trusted-proxies`, `http-status-403`, `default-denied-message`, `mode`, `rules`, `filter.enabled`, `filter.mode`, `filter.rules`, `filter.url-patterns`, `filter.exclude-urls` | `@IpAccessControl(mode, rules, message, httpStatus403)`，单 IP 与 IPv4/IPv6 CIDR 子网位运算判定，白名单/黑名单双模，全局与模块 `trusted-proxies` 去重合并并逆向清洗 XFF 防伪造，方法级切面与 URL 路径级过滤器双重防线，默认 HTTP 200 + Result 403 + `X-Denied-Reason: IP_BLOCKED` | `IpUtilTest.java`, `IpAccessControlFilterTest.java`, `IpAccessControlAspectTest.java`, `WebIpAccessSampleControllerTest.java`, `WebIpAccessFilterSampleTest.java` |
-| **客户端 IP 提取** | 多级反向代理穿透与 CIDR 判定 | `IpUtil` | `ateng.boot.web.trusted-proxies`, `ateng.boot.web.ip-access-control.trusted-proxies` | `IpUtil.getClientIp()`, `getClientIp(request)`, `getClientIp(trustedProxies)`, `getClientIp(request, trustedProxies)`, `getClientIpWithDefaultFallback(request, preferredTrustedProxies)`, `getDefaultTrustedProxies()`, `setDefaultTrustedProxies(trustedProxies)`, `resetDefaultTrustedProxies()`, `mergeTrustedProxies(primary, secondary)`, `configureDefaultTrustedProxies(primary, secondary)`, `normalizeIp(ip)`, `isValidIp(ip)`, `isInRange(ip, cidrOrIp)`, `isInRange(ip, Collection<String>)`, `isInRange(ip, String...)`；默认授信本地环回（`127.0.0.1`, `::1`）并在启动期同步至静态门面防 XFF 伪造，纯 JDK 原生无 DNS 依赖 CIDR 判定 | `IpUtilTest.java`, `WebRoutingAndUtilityControllerTest.java` |
-| **Servlet 上下文与下载** | 上下文安全门面与 RFC 6266 文件下载 | `ServletUtil` | - | `ServletUtil.getRequest()`, `getResponse()`, `getHeader(name)`, `getHeader(request, name)`, `getUserAgent([request])`（`HEADER_USER_AGENT`）, `getCookieValue(name)`, `getCookieValue(request, name)`, `getCookie(request, name)`, `isJsonRequest(request)`, `isAjaxRequest(request)`, `writeJson(response, json)`, `writeJson(response, status, object)`, `setDownloadHeader(response, filename[, contentType])`, `writeDownload(response, filename, bytes/stream)`, `matchesAnyPath(request, patterns)`，RFC 6266 双重编码彻底杜绝浏览器乱码 | `ServletUtilTest.java`, `WebRoutingAndUtilityControllerTest.java` |
-| **声明式 API 多版本分流** | 路径前缀与请求头双模版本控制 | `@ApiVersion`, `ApiVersionCondition`, `ApiVersionRequestMappingHandlerMapping`, `ApiVersionProperties` | `ateng.boot.web.api-version.enabled`, `default-version`, `header`, `path-prefix-enabled` | `@ApiVersion(value, number)` 支持 Controller 类或方法标注，URL 路径前缀（`/v{version}/`）与请求头（`X-API-Version`）双向自动分流，缺省默认版本回退与方法级覆盖类级 | `ApiVersionConditionTest.java`, `ApiVersionRequestMappingHandlerMappingTest.java`, `WebVersionSampleControllerTest.java` |
-| **枚举字典与反序列化** | 启动期枚举扫描注册表、三阶只读 HTTP 字典端点、自主接管开关与 Jackson 强类型双向反序列化器 | `EnumDictionaryRegistry`, `EnumDictionaryController`, `EnumDictionaryProperties`, `EnumNamingStrategy`, `BaseEnumDeserializer`, `AtengEnumDictionaryAutoConfiguration` | `ateng.boot.web.enum.enabled`, `endpoint-enabled`, `path-prefix`, `naming-strategy`, `scan-packages` | `EnumDictionaryRegistry.scanAndRegister/register/getOptions/getBatchOptions/getAllOptions/contains/getEnumClass/getAliases`；`GET {prefix}` 全量目录索引; `GET {prefix}/{name}` 单枚举查询; `POST/GET {prefix}/batch` 批量聚合; `endpoint-enabled=false` 时仅装配注册表交由上游自行接管路由与权限; 别名冲突启动期 Fail-Fast; i18n 多语言透明适配 (`enum.{SimpleName}.{NAME}`) 与平滑回退; `BaseEnumDeserializer` 自动拦截数字 code、字符串 code 与常量名精准反序列化为 `IBaseEnum` 实例 | `EnumDictionaryTest.java`, `EnumDictionaryI18nTest.java`, `BaseEnumDeserializerTest.java`, `WebEnumSampleControllerTest.java`, `WebEnumEndpointDisabledSampleTest.java` |
-| **启动一体化就绪卡片** | 启动完成规整 ASCII 欢迎卡片与在线文档直达 | `ApplicationReadyCardListener`, `ApplicationReadyEvent` | `ateng.boot.web.ready-card.enabled` | 容器启动就绪输出一体化 ASCII 卡片，依托 Core `VersionUtil` 动态解析 `ateng-boot` 真实发行版本（未打包场景优雅省略版本后缀），自适应探测 Local/Network 访问地址、Swagger/SpringDoc 接口文档、运行环境、进程 PID、JVM 堆内存与秒级启动耗时 | `ApplicationReadyCardListenerTest.java`, `WebReadyCardSampleTest.java` |
-| **生产环境高危安全防呆** | 生产环境高危配置主动探测与启动防呆自检 | `ProductionSanityChecker`, `ApplicationReadyEvent` | `ateng.boot.web.sanity-check.enabled` | 生产环境 (`prod`/`production`/`prod-*`/`prod_*`，忽略大小写) 启动就绪安全防呆自检，前置扫描并告警 Swagger/Knife4j 文档公网暴露、HTTP Payload 全量双向采样日志、H2 控制台暴露、SMS（纯 DB `SmsChannelProvider` 豁免默认 `mock` 静默回退，精准拦截显式 `mock`、`allow-mock-in-prod` 与 `sandbox.enabled`/`log-only`）以及邮件服务沙箱（`ateng.boot.mail.sandbox.enabled`/`log-only`）风险，输出高危安全告警日志 | `ProductionSanityCheckerTest.java`, `WebReadyCardSampleTest.java`, `WebProductionSanitySampleTest.java`, `WebCloudLifecycleControllerTest.java` |
+| **Web 全局总控与属性校验** | 10 路防御性自动装配与零 `hibernate-validator` 启动期 Fail-Fast | `WebProperties`, `AtengWebAutoConfiguration`, `AtengIdempotentAutoConfiguration`, `AtengRateLimiterAutoConfiguration`, `AtengApiSignAutoConfiguration`, `AtengApiCryptoAutoConfiguration`, `AtengGracefulShutdownAutoConfiguration`, `AtengIpAccessControlAutoConfiguration`, `AtengApiVersionAutoConfiguration`, `AtengEnumDictionaryAutoConfiguration`, `AtengCaptchaAutoConfiguration` | `ateng.boot.web.enabled` 及全量 7 大 `*Properties` | 总体开关控制所有过滤器、Jackson 定制与切面装配（默认 `true`）；7 大 `*Properties` 全部实现纯 Spring 原生 `org.springframework.validation.Validator`（无 `@Validated`，零 `hibernate-validator` 依赖），启动期阻断负超时、超限载荷、CRLF 头注入、非法 CIDR 与 `allow-credentials=true` 配通配符等高危配置 | `AtengWebAutoConfigurationTest.java`, `WebPropertiesValidationTest.java`, `WebFilterChainIntegrationTest.java` |
+| **链路追踪** | HTTP 链路追踪过滤器、W3C 透传与门面 | `TraceFilter`, `TraceUtil` | `ateng.boot.web.trace.enabled`, `header` (`header-name`), `max-length`, `accept-w3c-traceparent`, `reuse-existing-mdc` | `TraceUtil.getTraceId()`, `setTraceId(id)`, `clear()`, `TraceFilter.getActiveRequestCount()`；校验入站 `X-Trace-Id`（长度上限 `64` 与安全字符集 `[a-zA-Z0-9._:-]` 防日志注入）、按需提取 W3C `traceparent` 与复用上游 MDC（默认均 `true`），排除 `/pre-stop` 等控制面自计数，并在 `finally` 确定性清理 | `TraceFilterTest.java`, `TraceUtilTest.java`, `WebFilterChainIntegrationTest.java`, `WebObservabilityAndAuditControllerTest.java` |
+| **全局异常防御** | 全局统一异常拦截、结构化字段明细、跨进程 `traceId` 回填与生产脱敏 | `GlobalExceptionHandler`, `GlobalExceptionCustomizer`, `ErrorMessageResolver`, `FieldValidationError` | `ateng.boot.web.exception.use-http-status`, `include-validation-details` | 挂载 `GlobalExceptionCustomizer` SPI 链与 `ErrorMessageResolver` 国际化文案解析 SPI；放行 JVM 致命错误（`VirtualMachineError`/`LinkageError`）；原样放行 `ResponseStatusException`（先走 SPI，未接管则保留声明 HTTP 状态码不降级 500）；支持 `include-validation-details=true` 返回 `List<FieldValidationError>` 与 `use-http-status=true` 映射物理状态码；客户端断连降噪为 DEBUG；`BusinessException` 因果堆栈双模与跨进程 `traceId` 回填；`MultipartException` 三轨分级（413/400/500）及非 JSON Accept 直写兜底 | `GlobalExceptionHandlerTest.java`, `WebContractSampleControllerTest.java`, `WebExceptionSampleControllerTest.java`, `WebMultipartExceptionSampleTest.java`, `WebHardenedFeaturesSampleTest.java` |
+| **精度与时间规范** | 53 位雪花精度防截断、`BigDecimal` 平铺、ISO-8601 与强类型枚举模块 | `JacksonCustomizer`, `BaseEnumDeserializer` | `ateng.boot.web.long-to-string`, `jackson.write-big-decimal-as-plain` | `ORDER = -100` 优先级挂载 `Jackson2ObjectMapperBuilderCustomizer` 并通过 `postConfigurer` 注册 `AtengBaseEnumModule`（防止被 Spring Boot `ORDER = 0` 标准定制器覆盖）；委托 Core `ContextualLongToStringSerializer` 与 `@JsonFormat(shape = NUMBER)` 数值保真；`BigDecimal` 启用 `WRITE_BIGDECIMAL_AS_PLAIN`；支持 `yyyy-MM-dd HH:mm:ss` 与 ISO-8601 `T` 双格式反序列化、`Map<IBaseEnum, V>` 键反序列化、整型 32 位溢出守卫与自动退让用户自定义 `@JsonCreator` | `JacksonCustomizerTest.java`, `BaseEnumDeserializerTest.java`, `WebContractSampleControllerTest.java` |
+| **接口审计日志** | 声明式接口耗时审计、长度截断与安全防 OOM | `@WebLog`, `WebLogAspect`, `AuditParamSanitizer` | `ateng.boot.web.log.enabled`, `default-exclude-params`, `max-param-length`, `max-result-length` | `@WebLog(value, printParams, printResult, printCostTime, excludeParams)`（默认关闭按需开启），合并全局 14 项默认敏感基线递归掩码为 `[EXCLUDED]`，入出参分别按 `max-param-length`/`max-result-length`（默认 `4096`）截断，大文件 `MultipartFile` 自动占位防 OOM | `WebLogAspectTest.java`, `WebObservabilityAndAuditControllerTest.java` |
+| **动态 CORS 跨域** | 精确 URI 跨域来源校验与凭证安全反射 | `CorsOriginProvider`, `DefaultCorsOriginProvider`, `DynamicCorsConfigurationSource` | `ateng.boot.web.cors.enabled`, `allowed-origins`, `allowed-methods`, `allowed-headers`, `allow-credentials`, `allow-localhost`, `exposed-headers`, `max-age` | 基于严格 `scheme + host + port` 解析校验 Origin（彻底拦截 `https://localhost.attacker.com`、`userinfo@trusted.com` 与 `null`），`allow-credentials=true` 启动期禁配 `*`/`null`；按名称 `@ConditionalOnMissingBean(name = "corsConfigurationSource")` 防 `mvcHandlerMappingIntrospector` 遮蔽；支持 `CorsOriginProvider.isAllowed(origin)` SPI 接管 | `DynamicCorsTest.java`, `WebSecurityAdversarialHardeningTest.java`, `WebSecurityAndSignControllerTest.java`, `WebHardenedFeaturesSampleTest.java` |
+| **自适应限流防刷** | 三级自适应多规则令牌桶与原子配额响应头 | `@RateLimiter`, `@RateLimiters`, `LimitType`, `RateLimitResult`, `RateLimiterStore`, `InMemoryRateLimiterStore`, `RedisRateLimiterStore`, `RedissonRateLimiterStore`, `RateLimiterProperties` | `ateng.boot.web.ratelimit.enabled`, `key-prefix`, `fail-open`, `include-headers`, `use-http-status`, `idle-ttl`, `min-idle-ttl`, `in-memory.max-capacity`, `in-memory.clean-interval` | `@RateLimiter(count, time, timeUnit, limitType, headerName, key, prefix, message, globalScope)` 支持 `@Repeatable` / `@RateLimiters` 多规则叠加（同维度重复基础键自动附加规则槽位后缀防桶覆盖）；`RateLimiterStore` 新增单次原子 `tryAcquireWithResult(...)` 返回 `RateLimitResult`（精确 `remaining`/`retryAfterMillis`）与对称 `getAvailablePermits`/`reset`；默认键纳入 HTTP Method（`rate_limit:<type>:<METHOD>:<pattern>`，可设 `globalScope=true` 跨路由共享）；SpEL `#header`/`#headers` 强制过滤 `Authorization`/`Cookie`；支持 `use-http-status=true` 物理 429；单机存储采用 `System.nanoTime()`、`ReentrantLock` 与 `AtomicBoolean` 单并发淘汰门闩 | `RateLimiterAspectTest.java`, `AtengRateLimiterAutoConfigurationTest.java`, `InMemoryRateLimiterStoreTest.java`, `RedisRateLimiterStoreTest.java`, `RedissonRateLimiterStoreTest.java`, `WebVirtualThreadConcurrencyTest.java`, `WebTrafficGovernanceControllerTest.java`, `WebTenantRateLimiterSampleTest.java`, `WebHardenedFeaturesSampleTest.java` |
+| **自适应防重幂等** | 三级自适应防重幂等、`ownerToken` 原子释锁与 `Idempotency-Key` | `@Idempotent`, `IdempotentKeyStore`, `InMemoryIdempotentKeyStore`, `RedisIdempotentKeyStore`, `RedissonIdempotentKeyStore`, `IdempotentProperties` | `ateng.boot.web.idempotent.enabled`, `key-prefix`, `fail-open`, `in-memory.max-capacity`, `in-memory.clean-interval` | `@Idempotent(key, header, headerRequired, prefix, timeout, timeUnit, message, delKeyOnException, delKeyOnSuccess)` 支持标准 `Idempotency-Key` 请求头与成功即释互斥模式；`IdempotentKeyStore` 新增 `supportsOwnerToken()` / `tryLock(key, ownerToken, ...)` / `unlock(key, ownerToken)` 持有者原子释锁（防超时后跨请求误删新锁）；SpEL 收敛 Core `SpelUtil` 只读沙箱；自动指纹克隆非脱敏 `ObjectMapper`（显式 `StringSerializer` 阻断 `@FieldSensitive` 脱敏碰撞）；单机存储基于 `System.nanoTime()` + `ReentrantLock` | `IdempotentAspectTest.java`, `AtengIdempotentAutoConfigurationTest.java`, `InMemoryIdempotentKeyStoreTest.java`, `WebVirtualThreadConcurrencyTest.java`, `WebTrafficGovernanceControllerTest.java`, `WebHardenedFeaturesSampleTest.java` |
+| **纯 JDK 图形验证码** | 零字体依赖仿射抖动 SVG/PNG、场景/租户隔离与受限重试 | `CaptchaTemplate`, `CaptchaResult`, `CaptchaType`, `CaptchaCharType`, `CaptchaRendererType`, `CaptchaStore`, `InMemoryCaptchaStore`, `RedisCaptchaStore`, `RedissonCaptchaStore`, `CaptchaRenderer`, `SvgCaptchaRenderer`, `PngCaptchaRenderer`, `CaptchaProperties`, `AtengCaptchaAutoConfiguration` | `ateng.boot.web.captcha.enabled`, `key-prefix`, `renderer`, `type`, `char-type`, `length`, `math-operators`, `width`, `height`, `expire`, `ignore-case`, `tenant-isolated`, `max-attempts`, `noise-line-count`, `noise-dot-count`, `fail-open`, `in-memory.max-capacity`, `in-memory.clean-interval` | `CaptchaTemplate.generate([type], [scene])`, `verify([scene], key, code)`, `verifyOrThrow([scene], key, code)`, `invalidate([scene], key)`；CSPRNG Key + 业务 `scene` 与 `tenant-isolated` 键空间隔离 + `max-attempts`（1~10）受限重试；`SvgCaptchaRenderer` 对字符轮廓叠加随机仿射缩放/旋转/微位移抖动防模板匹配且不含 `<text>`；`InMemoryCaptchaStore` 迁至 Core `ConcurrentLruCache`（O(1) LRU + 单调时钟 + `ReentrantLock` 零 Pinning）；Redisson/Redis/InMemory 三级自适应 | `CaptchaTemplateTest.java`, `AtengCaptchaAutoConfigurationTest.java`, `InMemoryCaptchaStoreTest.java`, `RedisCaptchaStoreTest.java`, `RedissonCaptchaStoreTest.java`, `SvgCaptchaRendererTest.java`, `PngCaptchaRendererTest.java`, `WebVirtualThreadConcurrencyTest.java`, `WebCaptchaControllerTest.java`, `WebCaptchaPngSampleTest.java`, `WebHardenedFeaturesSampleTest.java` |
+| **云原生优雅停机** | K8s 就绪探针排空、最小权限访问守卫与并发排空同步 | `AtengGracefulShutdownHandler`, `DrainResult`, `PreStopEndpoint`, `PreStopController`, `PreStopAccessGuard` | `ateng.boot.web.shutdown.enabled`, `drain-timeout`, `quiet-period`, `poll-interval`, `smart-lifecycle-enabled`, `actuator-endpoint-enabled`, `mvc-endpoint-enabled`, `mvc-endpoint-path`, `allowed-ips`, `token`, `allow-get-trigger` | `drain()`, `isDrained()`, `getInFlightRequestCount()`；`PreStopAccessGuard` 仅基于直连 `remoteAddr`（绝不读 XFF，默认仅 `127.0.0.1`/`::1`）与恒定时间 `X-Pre-Stop-Token` 鉴权；`GET /pre-stop` 默认只读返回状态快照（`allow-get-trigger=false`），仅 `POST` 触发摘流排空；内部 `CountDownLatch` 同步并发 `drain()` 与 `SmartLifecycle#stop()`；无 `TraceFilter` 时保守等满排空窗口 | `AtengGracefulShutdownHandlerTest.java`, `PreStopEndpointTest.java`, `PreStopControllerTest.java`, `AtengGracefulShutdownAutoConfigurationTest.java`, `WebSecurityAdversarialHardeningTest.java`, `WebCloudLifecycleControllerTest.java` |
+| **慢请求主动告警** | 单调时钟慢请求告警、领域事件与长连接/导出流放行 | `SlowRequestFilter`, `SlowRequestEvent`, `SlowRequestProperties` | `ateng.boot.web.slow-request.enabled`, `threshold`, `exclude-urls`, `skip-download-responses`, `skip-content-types` | 基于单调时钟 `System.nanoTime()` 统计请求总耗时，超阈值输出 `[SLOW_REQUEST]` 格式化 WARN 日志并发布不可变 `SlowRequestEvent` 事件供外部监控订阅；自动放行 WebSocket/SSE/异步挂起与附件/Office/CSV/PDF/压缩包导出流，校验失败回落 JSON 时不被 `Accept` 遮蔽 | `SlowRequestFilterTest.java`, `SlowRequestMockMvcTest.java`, `AtengWebAutoConfigurationTest.java`, `WebObservabilityAndAuditControllerTest.java` |
+| **结构化操作审计** | 企业级操作审计切面、四维上下文透传与存储解耦 SPI | `@OperateLog`, `OperateLogAspect`, `OperateLogStorageProvider`, `DefaultOperateLogStorageProvider`, `OperateLogUrlStrategy`, `OperateLogUrlContext`, `OperateLogUrlCustomizer`, `OperateLogModel`, `OperateLogEvent` | `ateng.boot.web.operate-log.enabled`, `default-exclude-params`, `collect-user-agent`, `parse-user-agent`, `user-agent-max-length`, `url-strategy`, `template-urls`, `max-param-length`, `max-result-length`, `max-error-msg-length`, `filter-result-sensitive-params`, `sync-fallback-on-reject` | `@OperateLog(value, module, title, type, description, saveParams, saveResult, excludeParams, urlStrategy)`；四阶优先级路由模板采集 + `@Order` 链式 `OperateLogUrlCustomizer` Fail-Safe 定制；依托 Core `AsyncContext.ContextSnapshot#openScope()` 零残留透传四维上下文；支持入参/出参/错误消息截断上限、出参敏感键过滤开关与异步队列拒收降级策略 | `OperateLogAspectTest.java`, `OperateLogAutoConfigurationTest.java`, `WebObservabilityAndAuditControllerTest.java` |
+| **请求体可重读管道** | 通用请求体可重读包装与 413 载荷防爆屏障 | `ContentCachingFilter`, `CachedBodyHttpServletRequest`, `ContentCachingCondition` | `ateng.boot.web.body-cache.enabled`, `max-body-size`, `exclude-urls`, `use-http-status`, `sign.enabled`, `payload-log.enabled` | 支持显式 `body-cache.enabled=true` 或开启签名/载荷日志时按需装配；自动包装 POST/PUT/PATCH/DELETE 请求为 `CachedBodyHttpServletRequest`，跳过 `exclude-urls` 与表单/文件上传；超限快速失败输出 Result 413（支持 `use-http-status=true` 物理 413）并回写 `X-Trace-Id` | `ContentCachingFilterTest.java`, `ContentCachingAutoConfigurationTest.java`, `ContentCachingMockMvcTest.java`, `WebFilterChainIntegrationTest.java`, `WebObservabilityAndAuditControllerTest.java` |
+| **载荷采样日志** | 直通旁路双向报文安全采样、自定义掩码与防 OOM | `PayloadLoggingFilter`, `BoundedPayloadCaptureResponseWrapper` | `ateng.boot.web.payload-log.enabled`, `max-payload-size`, `exclude-urls`, `sensitive-fields` | 采用 `BoundedPayloadCaptureResponseWrapper`（`ReentrantLock` 零 Pinning）直通底层流并旁路捕获至多 `max-payload-size` 字节，探测到二进制/导出流/SSE/`Content-Disposition: attachment` 立即停捕，彻底杜绝大文件 OOM 与 SSE 阻塞；支持 `sensitive-fields` 扩展 JSON/Form/XML 凭据正则掩码 | `PayloadLoggingFilterTest.java`, `PayloadLoggingMockMvcTest.java`, `WebFilterChainIntegrationTest.java`, `WebObservabilityAndAuditControllerTest.java` |
+| **双向加签验签** | API 防篡改防重放、V1/V2 规范串与开放平台多应用鉴权 | `@ApiSign`, `ScopeMode`, `SignAlgorithm`, `SignCanonicalVersion`, `ApiSigner`, `HmacSha256Signer`, `RsaSigner`, `Sm2Signer`, `SignKeyProvider`, `SignAppPrincipal`, `DefaultSignKeyProvider`, `SignCanonicalUtil` | `ateng.boot.web.sign.enabled`, `algorithm`, `app-id`, `allow-default-fallback`, `require-nonce-store`, `expire`, `future-skew`, `canonical-version`, `apps.<appId>.*`, `secret-key`, `public-key`, `private-key`, `rsa-*`, `sm2-*`, `max-body-size`, `header-*`, `nonce-prefix`, `fail-open` | 切面提权至 `@Order(150)`（先于限流与幂等）；支持 `SignCanonicalVersion.V1` 与 `V2`（绑定 `appId` + RFC 3986 编码）；入站**先验签后原子扣减 Nonce** 防伪造耗尽 DoS，Nonce TTL 覆盖 `expire + futureSkew + 5s`；支持 `DELETE` 带体摘要、未 XSS 转义原始 Query、`forward` Scope 复检、`ResponseEntity`/`String`/`byte[]`/`@JsonView` 回签与 `sign.apps.<appId>` 静态多应用配置；未知 `appId` 严格 Fail-Closed；HMAC 委托 Core `HmacUtil`，RSA/SM2 密钥缓存采用 Core `ConcurrentLruCache(256)` | `ApiSignAspectTest.java`, `ApiSignerTest.java`, `Sm2SignerTest.java`, `SignCanonicalUtilTest.java`, `AtengApiSignAutoConfigurationTest.java`, `ApiCryptoFilterMockMvcTest.java`, `WebSecurityAdversarialHardeningTest.java`, `WebSecurityAndSignControllerTest.java`, `WebOpenPlatformSignControllerTest.java`, `WebSecuritySignRsaSampleTest.java`, `WebSecuritySignSm2SampleTest.java` |
+| **传输层混合加解密** | AEAD 混合加解密、STRICT AAD、方向密钥派生与 Encrypt-then-Sign | `@ApiDecrypt`, `@ApiEncrypt`, `CryptoAlgorithm`, `CryptoResponseKeyMode`, `CryptoAadMode`, `CryptoProperties`, `CryptoAppProperties`, `CryptoKeyVersionProperties`, `ApiCryptoFilter`, `DecryptedBodyHttpServletRequest`, `ApiCryptoResponseWrapper`, `ApiEncryptedPayload`, `ApiCipherInput`, `ApiCipherResult`, `ApiCryptoContext`, `ApiCipher`, `RsaAesGcmApiCipher`, `Sm2Sm4GcmApiCipher`, `ApiCryptoKeyProvider`, `DefaultApiCryptoKeyProvider` | `ateng.boot.web.crypto.enabled`, `algorithm`, `response-key-mode`, `app-id`, `active-key-id`, `max-body-size`, `bind-aad`, `aad-mode`, `allow-client-algorithm-override`, `derive-direction-keys`, `use-http-status`, `apps.<appId>.*`, `keys.*`, `rsa-*`, `sm2-*`, `header-*` | 纯 JDK 17 `RSA_AES_GCM` 与直调 Core `Sm2Util`/`CryptoUtil` 的 `SM2_SM4_GCM`；400 客户端解密错误统一折叠防 Padding/Length Oracle；默认禁用客户端 `X-Encrypt-Alg` 降级覆盖；支持 `CryptoAadMode.STRICT`（无歧义定长前缀绑定方向/方法/路径/应用/版本/算法）；`REQUEST_SESSION_KEY` 支持 `derive-direction-keys=true`（Core `HkdfUtil` 派生独立入出站密钥 + `respIv != reqIv`）；路由预索引 + 自动禁用 ETag + `Content-Length` 同步 + `clearSensitiveBody()` 抹零 + 响应包装器中途透传无损刷出 | `RsaAesGcmApiCipherTest.java`, `Sm2Sm4GcmApiCipherTest.java`, `DefaultApiCryptoKeyProviderTest.java`, `AtengApiCryptoAutoConfigurationTest.java`, `ApiCryptoFilterMockMvcTest.java`, `WebSecurityAdversarialHardeningTest.java`, `WebSecurityCryptoSampleTest.java` |
+| **安全响应头防御** | OWASP 2024+ 安全响应头前置注入与容器指纹剥离 | `SecurityHeadersFilter`, `SecurityHeadersProperties` | `ateng.boot.web.security-headers.enabled`, `content-type-options`, `frame-options`, `xss-protection`, `referrer-policy`, `content-security-policy`, `permissions-policy`, `strict-transport-security`, `cross-origin-opener-policy`, `cross-origin-resource-policy`, `cross-origin-embedder-policy`, `remove-server-header`, `remove-powered-by-header`, `exclude-urls` | 优先级前移至 `HIGHEST_PRECEDENCE + 5` 覆盖 403/413/CORS 等全部早退响应；默认 `X-XSS-Protection: 0`（OWASP 2024+ 基线）；扩展 HSTS/COOP/CORP/COEP 选配头与剥离 `Server`/`X-Powered-By`；`containsHeader` 守卫防覆盖并支持 `exclude-urls` | `SecurityHeadersFilterTest.java`, `AtengWebAutoConfigurationTest.java`, `WebFilterChainIntegrationTest.java`, `WebSecurityHeadersAndEtagSampleTest.java` |
+| **ETag 协商缓存** | 基于浅层哈希的内容协商缓存与 304 节省带宽 | `ShallowEtagHeaderFilter`, `EtagProperties` | `ateng.boot.web.etag.enabled`, `write-weak-etag` | 条件自动装配 Spring 原生 `ShallowEtagHeaderFilter`，配合 `If-None-Match` 返回 `304 Not Modified`；对 `@ApiEncrypt` 加密路由自动禁用防密文缓存冲突 | `AtengWebAutoConfigurationTest.java`, `WebSecurityHeadersAndEtagSampleTest.java` |
+| **XSS 安全清洗与放行** | 线性状态机无害化清洗、MVC 边界隔离与富文本豁免 | `XssFilter`, `XssHttpServletRequestWrapper`, `XssCleaner`, `XssMode`, `XssStringDeserializer`, `@XssIgnore` | `ateng.boot.web.xss.enabled`, `mode`, `clean-headers`, `exclude-headers`, `exclude-urls` | `XssCleaner.clean(value)`, `escape(value)`, `strip(value)` 升级线性多轮收敛状态机（上限 6 轮防嵌套 DoS，彻底剔除带空格闭合标签/`--!>`/XML PI/CDATA/未闭合 `<`/`data:`/实体编码伪协议）；`XssStringDeserializer` 隔离注册于 MVC `MappingJackson2HttpMessageConverter` 绝不污染 Core `JsonUtil`；自动豁免 `@ApiSign` 生效签名头与 `@XssIgnore` 字段/类 | `XssCleanerTest.java`, `XssFilterTest.java`, `XssHttpServletRequestWrapperTest.java`, `XssStringDeserializerTest.java`, `AtengWebAutoConfigurationTest.java`, `WebSecurityAdversarialHardeningTest.java`, `WebXssSampleControllerTest.java`, `WebXssStripModeSampleTest.java`, `WebXssHeaderCleanSampleTest.java` |
+| **IP 访问控制防火墙** | 声明式 IP 防火墙与纯字节零 DNS CIDR 判定 | `@IpAccessControl`, `IpAccessMode`, `IpAccessControlFilter`, `IpAccessControlAspect`, `IpAccessControlProperties` | `ateng.boot.web.trusted-proxies`, `ip-access-control.enabled`, `trusted-proxies`, `http-status-403`, `default-denied-message`, `mode`, `rules`, `filter.*` | `@IpAccessControl(mode, rules, message, httpStatus403)`；方法级切面（`@Order(100)`）与 URL 路径级过滤器（`+10`）双重防线；委托 Core `CidrMatcher` 纯字节零 DNS 匹配 IPv4/IPv6 CIDR；默认 HTTP 200 + Result 403 + `X-Denied-Reason: IP_BLOCKED` | `IpUtilTest.java`, `IpAccessControlFilterTest.java`, `IpAccessControlAspectTest.java`, `WebIpAccessSampleControllerTest.java`, `WebIpAccessFilterSampleTest.java` |
+| **客户端 IP 提取** | 多行 XFF 逆向清洗、RFC 7239 选配解析与 IPv4-mapped IPv6 解包 | `IpUtil` | `ateng.boot.web.trusted-proxies`, `trusted-forward-headers`, `trust-rfc-forwarded-header`, `ip-access-control.trusted-proxies` | `getClientIp([request], [trustedProxies])`, `getClientIpUnchecked(...)`, `getClientIpWithDefaultFallback(...)`, `getDefaultTrustedProxies()`, `setDefaultTrustedProxies(...)`, `resetDefaultTrustedProxies()`, `getDefaultTrustedForwardHeaders()`, `configureDefaultForwardHeaders(...)`, `mergeTrustedProxies(...)`, `configureDefaultTrustedProxies(...)`, `normalizeIp(ip)`, `isValidIp(ip)`, `isInRange(...)`；合并多行同名转发头、支持 RFC 7239 `Forwarded`、自动解包 `::ffff:a.b.c.d` 与剥离 Zone ID/端口，空代理列表 Fail-Closed 直取 `remoteAddr` | `IpUtilTest.java`, `WebSecurityAdversarialHardeningTest.java`, `WebRoutingAndUtilityControllerTest.java` |
+| **Servlet 上下文与下载** | 路径防绕过规范化、在线预览与 RFC 6266 下载 | `ServletUtil` | - | `getRequest()`, `getResponse()`, `getHeader(...)`, `getUserAgent([request])`, `getCookie(...)`（RFC 6265 精确大小写）, `getCookieIgnoreCase(...)`, `getCookieValue(...)`, `isJsonRequest(...)`, `isAjaxRequest(...)`, `writeJson(...)`, `setDownloadHeader(...)`, `setInlineHeader(...)`, `writeDownload(...)`, `writeInline(...)`, `normalizePath(rawPath)`, `resolveNormalizedPath(request)`, `matchesAnyPath(...)`, `requiresDirectJsonResponse(...)`, `writeDirectJsonIfNonJsonNegotiation(...)`, `writeDirectJson(...)`；下载异常确定性关流并复用 Core `FileUtil` 清洗文件名 | `ServletUtilTest.java`, `WebRoutingAndUtilityControllerTest.java` |
+| **声明式 API 多版本分流** | 语义化多版本路由、兼容模式与 RFC 8594 废弃响应头 | `@ApiVersion`, `ApiVersionMatchMode`, `ApiVersionCondition`, `ApiVersionRequestMappingHandlerMapping`, `ApiVersionDeprecationInterceptor`, `ApiVersionProperties` | `ateng.boot.web.api-version.enabled`, `default-version`, `header`, `path-prefix-enabled`, `match-mode`, `keep-unprefixed-path`, `path-placeholder` | `@ApiVersion(value, number, deprecated, sunset)` 支持多段语义版本号等价（`"1" == "1.0"`）、`EXACT`/`COMPATIBLE` 向下兼容择优、畸形长 Header 零异常安全拒绝、`{version}` 占位符展开与 `keep-unprefixed-path` 控制；`ApiVersionDeprecationInterceptor` 自动注入 RFC 8594 `Deprecation: true` 与 `Sunset` 响应头 | `ApiVersionConditionTest.java`, `ApiVersionRequestMappingHandlerMappingTest.java`, `WebVersionSampleControllerTest.java`, `WebHardenedFeaturesSampleTest.java` |
+| **枚举字典与反序列化** | 启动期枚举注册表、有界 LRU 多语言缓存与三阶只读端点 | `EnumDictionaryRegistry`, `EnumDictionaryController`, `EnumDictionaryRefreshEvent`, `EnumDictionaryProperties`, `EnumNamingStrategy`, `BaseEnumDeserializer`, `AtengEnumDictionaryAutoConfiguration` | `ateng.boot.web.enum.enabled`, `endpoint-enabled`, `path-prefix`, `naming-strategy`, `scan-packages`, `max-batch-size`, `cache-control` | `scanAndRegister()`, `register(clazz)`, `getOptions(name[, locale])`, `getBatchOptions(names[, locale])`, `getAllOptions([locale])`, `clearLocalizedCache([locale])`, `contains(name)`, `getEnumClass(name)`, `getAliases()`；Core `ConcurrentLruCache(64)` 防 `Accept-Language` 投毒、`OptionItem#copy()` 防御副本、拒绝保留别名 `batch`、自动监听 `EnumDictionaryRefreshEvent` 与 `I18nMessageRefreshEvent` 刷新缓存；批量接口强校验 `max-batch-size`（默认 50）并输出 `Vary: Accept-Language` 与可选 `Cache-Control` | `EnumDictionaryTest.java`, `EnumDictionaryI18nTest.java`, `BaseEnumDeserializerTest.java`, `WebEnumSampleControllerTest.java`, `WebEnumEndpointDisabledSampleTest.java`, `WebHardenedFeaturesSampleTest.java` |
+| **启动一体化就绪卡片** | 启动完成规整 ASCII 欢迎卡片与在线文档直达 | `ApplicationReadyCardListener`, `DocDetectionHelper`, `ApplicationReadyEvent` | `ateng.boot.web.ready-card.enabled` | 容器就绪输出一体化 ASCII 卡片，依托 Core `VersionUtil` 动态解析版本与 `NetUtil` 解析内网 IP，自适应探测 SpringDoc/Knife4j/Swagger 文档地址、进程 PID、堆内存与启动耗时 | `ApplicationReadyCardListenerTest.java`, `WebReadyCardSampleTest.java` |
+| **生产环境高危安全防呆** | 生产环境高危配置主动巡检与严重项 Fail-Fast 阻断 | `ProductionSanityChecker`, `ApplicationReadyEvent` | `ateng.boot.web.sanity-check.enabled`, `fail-on-critical`, `production-profiles` | 在生产 Profile（默认 `prod`/`production`/`prod-*`/`prod_*`，支持 `production-profiles` 自定义）下巡检 Swagger/Knife4j、Payload 日志、H2 控制台、SMS Mock/沙箱与邮件沙箱风险；配置 `fail-on-critical: true` 时遇严重风险项抛异常阻断启动 | `ProductionSanityCheckerTest.java`, `WebReadyCardSampleTest.java`, `WebProductionSanitySampleTest.java`, `WebCloudLifecycleControllerTest.java` |
 
 ---
 
@@ -115,16 +115,16 @@ public class QuickStartController {
 
 ```mermaid
 flowchart TD
-    Client(["HTTP Client"]) --> TraceFilter["1. TraceFilter<br>(HIGHEST_PRECEDENCE + 0)<br>MDC traceId 注入、在途计数与回写"]
-    TraceFilter --> IpFilter["2. IpAccessControlFilter<br>(HIGHEST_PRECEDENCE + 10)<br>路径级 IP/CIDR 白黑名单防火墙与受信代理清洗"]
-    IpFilter --> CorsFilter["3. CorsFilter<br>(HIGHEST_PRECEDENCE + 20)<br>DynamicCorsConfigurationSource 动态跨域"]
-    CorsFilter --> CacheFilter["4. ContentCachingFilter<br>(HIGHEST_PRECEDENCE + 30)<br>请求体可重复读包装与 413 超限优雅降级"]
-    CacheFilter --> PayloadFilter["5. PayloadLoggingFilter<br>(HIGHEST_PRECEDENCE + 40)<br>双向报文安全采样与凭据打码"]
-    PayloadFilter --> SlowFilter["6. SlowRequestFilter<br>(HIGHEST_PRECEDENCE + 50)<br>长耗时慢请求耗时主动告警与长连接放行"]
-    SlowFilter --> SecurityFilter["7. SecurityHeadersFilter<br>(HIGHEST_PRECEDENCE + 60)<br>等保三级安全头注入与指纹剥离"]
-    SecurityFilter --> EtagFilter["8. ShallowEtagHeaderFilter<br>(HIGHEST_PRECEDENCE + 70)<br>ETag 协商缓存与 304 节省带宽"]
-    EtagFilter --> XssFilter["9. XssFilter<br>(HIGHEST_PRECEDENCE + 80)<br>XSS 跨站脚本双轨无害化清洗与请求头清洗"]
-    XssFilter --> ApiCryptoFilter["10. ApiCryptoFilter<br>(HIGHEST_PRECEDENCE + 90)<br>按需解析 HandlerMethod 执行混合加解密与 Encrypt-then-Sign"]
+    Client(["HTTP Client"]) --> TraceFilter["1. TraceFilter<br>(HIGHEST_PRECEDENCE + 0)<br>无锁 MDC traceId / W3C traceparent 与在途计数"]
+    TraceFilter --> SecurityFilter["2. SecurityHeadersFilter<br>(HIGHEST_PRECEDENCE + 5)<br>OWASP 2024+ 安全头注入与指纹剥离 (覆盖 403/413/CORS)"]
+    SecurityFilter --> IpFilter["3. IpAccessControlFilter<br>(HIGHEST_PRECEDENCE + 10)<br>路径级 IP/CIDR 白黑名单防火墙与受信代理清洗"]
+    IpFilter --> CorsFilter["4. CorsFilter<br>(HIGHEST_PRECEDENCE + 20)<br>DynamicCorsConfigurationSource 精确 URI 跨域"]
+    CorsFilter --> CacheFilter["5. ContentCachingFilter<br>(HIGHEST_PRECEDENCE + 30)<br>请求体可重复读包装与 413 超限屏障"]
+    CacheFilter --> PayloadFilter["6. PayloadLoggingFilter<br>(HIGHEST_PRECEDENCE + 40)<br>BoundedPayloadCaptureResponseWrapper 直通旁路采样"]
+    PayloadFilter --> SlowFilter["7. SlowRequestFilter<br>(HIGHEST_PRECEDENCE + 50)<br>nanoTime 慢请求告警与 SlowRequestEvent"]
+    SlowFilter --> EtagFilter["8. ShallowEtagHeaderFilter<br>(HIGHEST_PRECEDENCE + 70)<br>ETag 协商缓存 (@ApiEncrypt 自动禁用)"]
+    EtagFilter --> XssFilter["9. XssFilter<br>(HIGHEST_PRECEDENCE + 80)<br>线性状态机 XSS 清洗与框架头自动豁免"]
+    XssFilter --> ApiCryptoFilter["10. ApiCryptoFilter<br>(HIGHEST_PRECEDENCE + 90)<br>路由预索引 + 密文前置验签 + AEAD 混合加解密"]
     ApiCryptoFilter --> Dispatcher["Spring MVC DispatcherServlet"]
 ```
 
@@ -135,13 +135,13 @@ flowchart TD
 ```mermaid
 flowchart TD
     Dispatcher["Spring MVC HandlerMapping"] --> IpAspect["1. @IpAccessControl (@Order 100)<br>方法级 IP/CIDR 精准拦截"]
-    IpAspect --> RateAspect["2. @RateLimiter (@Order 200)<br>三级自适应令牌桶防刷限流与 reset 重置"]
-    RateAspect --> IdempAspect["3. @Idempotent (@Order 300)<br>三级自适应防重幂等与 isLocked 状态探针"]
-    IdempAspect --> SignAspect["4. @ApiSign (@Order 400)<br>防篡改防重放验签与双向加签"]
-    SignAspect --> AuditAspect["5. @OperateLog (@Order 500)<br>结构化操作审计与出参动态脱敏"]
-    AuditAspect --> LogAspect["6. @WebLog (@Order 600)<br>轻量接口调用耗时与出入参日志"]
+    IpAspect --> SignAspect["2. @ApiSign (@Order 150)<br>防篡改防重放 (先验签后原子扣减 Nonce)"]
+    SignAspect --> RateAspect["3. @RateLimiter / @RateLimiters (@Order 200)<br>多规则自适应令牌桶、槽位隔离与原子配额头"]
+    RateAspect --> IdempAspect["4. @Idempotent (@Order 300)<br>ownerToken 原子释锁与 Idempotency-Key 防重"]
+    IdempAspect --> AuditAspect["5. @OperateLog (@Order 500)<br>结构化操作审计、路由模板与出参动态脱敏"]
+    AuditAspect --> LogAspect["6. @WebLog (@Order 600)<br>轻量接口调用耗时与默认敏感基线"]
     LogAspect --> TargetAction["Controller 业务方法执行"]
-    TargetAction --> ExceptionHandler["全局异常处理器 GlobalExceptionHandler<br>(因果链追踪、生产脱敏与 SPI 扩展)"]
+    TargetAction --> ExceptionHandler["全局异常处理器 GlobalExceptionHandler<br>(因果链追踪、结构化字段明细、生产脱敏与 SPI 扩展)"]
 ```
 
 ### 2.3 四大核心设计不变量
@@ -350,10 +350,11 @@ ateng:
 ```
 
 #### 核心机制
-- 挂载 `Jackson2ObjectMapperBuilderCustomizer`，委托 Core `ContextualLongToStringSerializer` 在序列化时默认将 `Long`、`long`、`BigInteger` 自动转为 `String` 输出；
+- 以 `ORDER = -100` 挂载 `Jackson2ObjectMapperBuilderCustomizer`（保障应用 `spring.jackson.time-zone` 覆写默认 GMT+8），通过 `postConfigurer` 追加注册 `AtengBaseEnumModule`（防止被 Spring Boot `ORDER = 0` 标准定制器覆盖），委托 Core `ContextualLongToStringSerializer` 在序列化时默认将 `Long`、`long`、`BigInteger` 转为 `String` 输出；
 - **非主键数值保真例外机制**：支持在业务字段标注 `@JsonFormat(shape = JsonFormat.Shape.NUMBER)` 或 `NUMBER_INT` 覆写全局转串策略；Core 契约字段（`Result.timestamp`、`PageResult.{total,size,current,pages}`、`PageQuery.{current,size}`、`OperateLogModel.costTime` 等）标注 `@JsonSerialize(using = NumericLongSerializer.class)`，始终输出 JSON `number`；
 - 基于 `ateng.boot.web.jackson.write-big-decimal-as-plain`（默认 `true`）启用 `JsonGenerator.Feature.WRITE_BIGDECIMAL_AS_PLAIN`，确保如 `new BigDecimal("1E+7")` 输出为 `10000000` 而非科学计数法；
-- 统一格式化时间类型：`LocalDateTime` (`yyyy-MM-dd HH:mm:ss`)、`LocalDate` (`yyyy-MM-dd`)、`LocalTime` (`HH:mm:ss`)；
+- 统一格式化时间类型：`LocalDateTime`（序列化 `yyyy-MM-dd HH:mm:ss`，反序列化兼容标准空格与 ISO-8601 `T` 格式）、`LocalDate`（`yyyy-MM-dd`）、`LocalTime`（`HH:mm:ss`）；
+- **强类型枚举反序列化加固**：支持 `Map<IBaseEnum, V>` 键反序列化，严格校验数字整型范围防止 32 位截断溢出，自动退让用户自定义 `@JsonCreator`（保留 `OperateTypeEnum` 严格 Web 兼容行为）；
 - **坚决不覆盖底座 `ObjectMapper` Bean**，完美保留下游 Spring Boot 原生定制链条。
 
 #### 1:1 实测业务代码范式
@@ -424,14 +425,28 @@ public Result<DateTimeDemoVO> getDateTimeDemo() {
 
 ### 3.3 全局异常防御体系与因果堆栈双模治理
 
+#### 专属 YAML 配置片段
+```yaml
+ateng:
+  boot:
+    web:
+      exception:
+        # 异常响应是否映射真实物理 HTTP 状态码（默认 false 遵循 ADR-0004 HTTP 200 + Result.code；设为 true 输出 400/404/413/415/500 等）
+        use-http-status: false
+        # JSR-303 参数校验失败时是否在 Result.data 中返回结构化字段明细 List<FieldValidationError>（默认 false）
+        include-validation-details: false
+```
+
 #### 核心机制与异常边界
 1. **业务受控异常双模治理与跨进程 `traceId` 兜底回填 (`BusinessException`)**：
    - **无 `cause` 异常**：属于前置常规业务阻断，记录 INFO 级别日志，返回业务错误码与提示，无须打印巨幅堆栈；
    - **有 `cause` 异常**：属于底层驱动或依赖异常转译，记录 ERROR 级别日志并打印完整因果链调用栈与 `traceId`，对外返回受管提示；
    - **跨进程 `traceId` 兜底回填**：处理 `BusinessException`（含 `GlobalExceptionCustomizer` 定制分支）时优先保留当前线程 MDC `traceId`；若本地 MDC 为空（如非 Web 或脱钩线程）且 `ex.getTraceId()` 非空，自动回填至 `Result.traceId` 与 `[TraceId: {}]` 错误日志。
-2. **JSR-303 参数校验失败**：
-   - 统一拦截 `MethodArgumentNotValidException`、`HandlerMethodValidationException`（Spring 6.1+）、`ConstraintViolationException` 与 `BindException`，自动提取首个不合规字段的友好提示返回 HTTP 200 + Code 400。
-3. **精细化 Web 传输层协议异常拦截**：
+2. **JSR-303 参数校验失败与结构化明细 (`FieldValidationError`)**：
+   - 统一拦截 `MethodArgumentNotValidException`、`HandlerMethodValidationException`（Spring 6.1+）、`ConstraintViolationException` 与 `BindException`，提取首个不合规字段的友好提示（可挂载 `ErrorMessageResolver` SPI 透明接管国际化文案解析）；开启 `include-validation-details: true` 时在 `Result.data` 中同步返回 `List<FieldValidationError>`（`field` + `message`）。
+3. **精细化 Web 传输层协议异常拦截与原生状态放行**：
+   - **`ResponseStatusException` 优先放行**：先交由 `GlobalExceptionCustomizer` SPI 处理，未接管时原样重抛保留声明的 HTTP 状态码（如 404），不吞并降级为 500 未知异常；
+   - **JVM 致命错误放行与断连降噪**：遇到 `VirtualMachineError` / `LinkageError` 等 JVM 致命错误直接重抛拒绝吞咽；客户端中途断连（`AsyncRequestNotUsableException` / `ClientAbortException`）降噪记录 DEBUG 静默返回，防止刷屏告警；
    - `MaxUploadSizeExceededException` $\rightarrow$ 413 "上传文件大小超出限制"（作为 `MultipartException` 子类，优先命中并保持最高匹配优先级）；
    - `MultipartException` $\rightarrow$ 先探测 `GlobalExceptionCustomizer` SPI，再按原因链执行白名单三轨分级防卫：
      - **非 multipart 请求 / 缺失或非法 boundary / 截断畸形流**：记录精简 `WARN` 摘要，返回 `400` `"文件上传请求格式不合法或内容解析失败"`；
@@ -491,6 +506,12 @@ public Result<Void> triggerAsyncTimeout() {
 @PostMapping("/error/upload-param")
 public Result<String> uploadFileByParam(@RequestParam("file") MultipartFile file) {
     return Result.success(file.getOriginalFilename());
+}
+
+// 7. Spring 标准 ResponseStatusException（先走 SPI，未接管时原样放行保留 HTTP 404 状态码不降级 500）
+@GetMapping("/error/status-not-found")
+public Result<Void> triggerResponseStatusNotFound() {
+    throw new ResponseStatusException(HttpStatus.NOT_FOUND, "指定业务单据不存在");
 }
 ```
 
@@ -632,6 +653,10 @@ ateng:
         path-prefix: /api/system/enums
         # 枚举命名策略（LOWER_CAMEL_CASE / SNAKE_CASE / ORIGINAL，默认 LOWER_CAMEL_CASE）
         naming-strategy: LOWER_CAMEL_CASE
+        # 批量查询接口单次最大允许的枚举别名数量上限（默认 50，防恶意超大批量查询）
+        max-batch-size: 50
+        # 枚举字典只读接口可选 Cache-Control 响应头（默认 null 不写入，示例："public, max-age=300"）
+        cache-control: null
         # 枚举扫描包路径（支持同时扫描业务枚举包与底座核心枚举包）
         scan-packages:
           - io.github.atengk.boot.sample.web.enums
@@ -639,10 +664,10 @@ ateng:
 ```
 
 #### 核心机制与五维生产模型
-- **启动期白名单扫描与 Fail-Fast 阻断**：严格依据 `scan-packages` 白名单扫描，绝不运行时任意类反射；启动期发现同名或别名碰撞立即终止应用启动；
-- **只读不可变预热与零 GC 分配**：预编译构建为不可变 Map，运行时提供 $O(1)$ 无锁纯内存检索，零锁争用与零瞬态垃圾对象；
+- **启动期白名单扫描、保留词防护与 Fail-Fast 阻断**：严格依据 `scan-packages` 白名单扫描，绝不运行时任意类反射；启动期自动拦截同名/别名碰撞及保留路径别名 `"batch"` 冲突并立即终止启动；
+- **有界 LRU 多语言缓存与防御性副本**：底层切换 Core `ConcurrentLruCache(64)` 缓存按 `Locale` 维度的本地化视图（彻底防伪造 `Accept-Language` 引发内存投毒 OOM），对外统一派发 `OptionItem#copy()` 防御性副本防调用方篡改共享内存；支持通过 `clearLocalizedCache([locale])` 主动刷新，并自动监听 `EnumDictionaryRefreshEvent` 与 `I18nMessageRefreshEvent` 动态清理缓存；
 - **三阶只读 HTTP 端点与上游自主接管开关 (`endpoint-enabled`)**：
-  - 默认（`endpoint-enabled: true`）自动注册 `EnumDictionaryController`：单枚举查询 `GET /api/system/enums/{name}`、批量聚合查询 `POST/GET /api/system/enums/batch`、全量目录检索 `GET /api/system/enums`；
+  - 默认（`endpoint-enabled: true`）自动注册 `EnumDictionaryController`：单枚举查询 `GET /api/system/enums/{name}`、批量聚合查询 `POST/GET /api/system/enums/batch`（强校验 `max-batch-size`，默认上限 50）、全量目录检索 `GET /api/system/enums`；全部响应自动写入 `Vary: Accept-Language` 及可选 `Cache-Control`；
   - 当需要将接口路由、Sa-Token 细粒度权限控制（如 `@SaCheckPermission`）或按租户/角色裁剪完全交由上游工程处理时，可配置 `ateng.boot.web.enum.endpoint-enabled: false` 物理关闭内置控制器，容器仍保留 `EnumDictionaryRegistry` 供上游 Controller 注入复用；
 - **Jackson 强类型双向反序列化**：自动装配 `BaseEnumDeserializer`，Controller DTO 可直接声明强类型枚举字段（如 `private UserStatusEnum status;`），前端无论传入数字 `1`、字符串 `"1"` 还是常量名 `"ACTIVE"`（大小写不敏感），均能精准自动映射为枚举实例；
 - **多语言 (i18n) 透明适配与平滑回退**：弱依赖接入 Spring `MessageSource` 与 `LocaleContextHolder`，自动按 `enum.{SimpleName}.{NAME}` 规则提取当前请求区域设置文案；未配置国际化时平滑回退为枚举自带的 `getLabel()`。
@@ -754,6 +779,16 @@ public Result<Map<String, List<OptionItem<Object>>>> getCustomEnumCatalog(
     }
     return Result.success(registry.getBatchOptions(names));
 }
+
+// 主动刷新枚举字典本地化 LRU 缓存（供动态文案刷新运维联动）
+@PostMapping("/enums/refresh-cache")
+public Result<String> refreshEnumLocalizedCache() {
+    EnumDictionaryRegistry registry = enumDictionaryRegistryProvider.getIfAvailable();
+    if (registry != null) {
+        registry.clearLocalizedCache();
+    }
+    return Result.success("REFRESHED");
+}
 ```
 
 #### 真实 HTTP 响应报文验证
@@ -860,10 +895,14 @@ ateng:
         header: X-Trace-Id
         # 入站追踪标识最大允许长度（默认 64；超长或含非法字符时重生成安全 UUID 防日志注入）
         max-length: 64
+        # 未携带自定义 Trace 头时是否解析标准 W3C traceparent 请求头中的 32 位 TraceId（默认 true）
+        accept-w3c-traceparent: true
+        # 当 Micrometer / OpenTelemetry 等上游已填充 MDC traceId 时是否直接复用（默认 true）
+        reuse-existing-mdc: true
 ```
 
 #### 核心机制与全链路流转
-- **入口安全校验与自洽生成**：提取入站请求头 `X-Trace-Id` 并严格校验长度不超过 `max-length`（默认 `64`）且仅含安全字符集 `[a-zA-Z0-9._:-]`（防御 CRLF 日志注入与超长载荷）；若缺失或非法，则基于无锁 `IdUtil.fastSimpleUUID()` 自动重新生成 32 位安全 UUID；
+- **入口安全校验、W3C 兼容与自洽生成**：优先按 `reuse-existing-mdc`（默认 `true`）复用上游 Micrometer/OTel MDC；否则提取入站请求头 `X-Trace-Id`（若缺失且 `accept-w3c-traceparent: true` 则解析 W3C `traceparent` 中的 32 位 TraceId），并严格校验长度不超过 `max-length`（默认 `64`）且仅含安全字符集 `[a-zA-Z0-9._:-]`（防御 CRLF 日志注入与超长载荷）；非法或缺失时基于无锁 `IdUtil.fastSimpleUUID()` 自动重新生成 32 位安全 UUID；
 - **MDC 注入与响应头回写**：将合法 TraceId 注入 SLF4J MDC `traceId`，并在 HTTP 响应头自动回写 `X-Trace-Id`，便于前端与网关协同溯源；
 - **控制面与在途自计数隔离**：自动排除优雅停机控制面端点（`/pre-stop`、`/actuator/pre-stop` 及自定义 `mvc-endpoint-path`）的在途请求自计数，防止 `preStop` 请求本身导致 `TraceFilter.getActiveRequestCount()` 永久不为零；
 - **确定性出口现场清理**：在 `TraceFilter` 的 `finally` 块中严格执行 `TraceUtil.clear()`（MDC 现场清空），杜绝 Servlet 容器线程池内存泄露或跨请求污染；
@@ -924,15 +963,21 @@ ateng:
   boot:
     web:
       body-cache:
+        # 是否显式独立启用请求体可重读缓存过滤器（默认 false；开启 API 签名或 Payload 采样日志时也会按需自动启用）
+        enabled: false
         # 单次请求体最大缓存与重读容量限制（超限快速失败截断防 OOM，默认 2MB）
         max-body-size: 2MB
+        # 跳过请求体缓存的 Ant 路径白名单（如大文件回调或流式上传路径）
+        exclude-urls: []
+        # 超限 413 降级时是否输出物理 HTTP 413 状态码（默认 false 输出 HTTP 200 + Result 413）
+        use-http-status: false
 ```
 
 #### 核心机制
-- **按需条件装配**：仅在开启 API 加签验签或 Payload 采样日志时激活，关闭时零包装开销；
-- **安全可重读包装**：自动将 POST/PUT/PATCH 请求升级为 `CachedBodyHttpServletRequest`，支持多次重复调用 `getInputStream()`；
-- **智能跳过与载荷截断**：自动跳过 `multipart/form-data` 文件上传与普通表单；
-- **413 优雅降级与快速失败屏障**：单次请求体超出 `max-body-size`（强类型 DataSize）时抛出 `PAYLOAD_TOO_LARGE` (413) 业务异常；`ContentCachingFilter` 就近拦截，回写 `X-Trace-Id` 标头并通过 `ServletUtil.writeJson` 直接输出 HTTP 200 + Result 413 JSON 报文并关闭流，杜绝大载荷击穿应用层与打爆堆内存。
+- **按需条件装配 (`ContentCachingCondition`)**：在显式开启 `body-cache.enabled=true`，或开启 API 加签验签 / Payload 采样日志时自动激活，关闭时零包装开销；
+- **安全可重读包装**：自动将 POST/PUT/PATCH/DELETE 请求升级为 `CachedBodyHttpServletRequest`，支持多次重复调用 `getInputStream()`；
+- **智能跳过与载荷截断**：自动跳过 `exclude-urls`、`multipart/form-data` 文件上传与普通表单；
+- **413 快速失败屏障**：单次请求体超出 `max-body-size`（强类型 DataSize）时抛出 `PAYLOAD_TOO_LARGE` (413) 业务异常；`ContentCachingFilter` 就近拦截，回写 `X-Trace-Id` 标头并通过 `ServletUtil.writeJson` 输出 Result 413（支持 `use-http-status=true` 输出物理 HTTP 413）并关闭流，杜绝大载荷击穿应用层与打爆堆内存。
 
 #### 1:1 实测业务代码范式
 ```java
@@ -997,26 +1042,28 @@ ateng:
         exclude-urls:
           - "/actuator/**"
           - "/sample/web/observability/payload-excluded"
+        # 额外自定义敏感脱敏字段名列表（与内置 password/token/secret 等合并，对 JSON/Form/XML 均执行掩码）
+        sensitive-fields: []
 ```
 
 #### 核心机制
+- **直通旁路响应捕获 (`BoundedPayloadCaptureResponseWrapper`)**：彻底告别全量内存缓冲，所有 `OutputStream`/`PrintWriter` 写流与 `flush` 零延迟直通底层响应；内部采用 `ReentrantLock`（零虚拟线程 Carrier Pinning）旁路捕获至多 `max-payload-size` 字节，彻底消除大文件下载 OOM 与 SSE 实时流阻断；
 - **单行聚合日志**：在请求出口处单行聚合输出包含 `traceId`、`method`、`uri`、`status`、`cost`、`reqBody` 与 `respBody` 的 `[HTTP_PAYLOAD]` 日志；
-- **二进制与导出流防 OOM 透传**：`PayloadLoggingFilter.isBinaryOrMultipart` 自动过滤 `multipart/*`、音视频图片、`text/event-stream`、`application/octet-stream`、Office（`.xlsx` / `.xls` / `.docx` / `.doc`）、CSV（`text/csv` / `application/csv`）、PDF 与压缩归档响应，日志以 `[BINARY_STREAM]` 占位，同时联动 `@ApiEncrypt`（`ApiCryptoResponseWrapper`）直接透传导出流避免加密破坏文件；
-- **凭据正则掩码**：内建高性能正则过滤器，对 JSON、表单及 XML 格式中的 `password`、`pwd`、`secret`、`token`、`authorization` 等凭据自动打码替换为 `***`；
-- **强类型截断防爆**：超出 `max-payload-size`（默认 4KB）的超长报文自动截断并追加 `... [TRUNCATED]` 标识；
-- **状态码自适应提升**：正常请求输出 INFO 级别日志；状态码 $\ge 400$ 自动提升为 WARN 级别；并在 `finally` 中确定性调用 `responseWrapper.copyBodyToResponse()`，杜绝丢包。
+- **二进制与导出流智能停捕**：`PayloadLoggingFilter.isBinaryOrMultipart` 自动过滤 `multipart/*`、音视频图片、`text/event-stream`、`application/octet-stream`、Office（`.xlsx` / `.xls` / `.docx` / `.doc`）、CSV、PDF、压缩归档及 `Content-Disposition: attachment` 响应，探测即停捕并以 `[BINARY_STREAM]` 占位，同时联动 `@ApiEncrypt`（`ApiCryptoResponseWrapper`）直接透传导出流避免加密破坏文件；
+- **凭据正则掩码**：内建高性能正则过滤器（并叠加 `sensitive-fields` 自定义字段），对 JSON、表单及 XML 格式中的 `password`、`pwd`、`secret`、`token`、`authorization` 等凭据自动打码替换为 `***`；
+- **强类型截断与状态自适应提升**：超出 `max-payload-size`（默认 4KB）自动追加 `... [TRUNCATED]`；正常请求输出 INFO 级别，状态码 $\ge 400$ 自动提升为 WARN 级别。
 
 #### 1:1 实测业务代码范式
 ```java
-// 1. 业务回显端点（自动触发双向采样与凭据打码）
+// 1. 业务回显端点（强类型 DTO + @Valid 校验，自动触发双向采样与凭据打码）
 @PostMapping("/payload-echo")
-public Result<Map<String, Object>> echoPayload(@RequestBody Map<String, Object> payload) {
+public Result<PayloadEchoDTO> echoPayload(@Valid @RequestBody PayloadEchoDTO payload) {
     return Result.success(payload);
 }
 
 // 2. 免采样白名单端点（匹配 exclude-urls 跳过日志打印）
 @PostMapping("/payload-excluded")
-public Result<Map<String, Object>> excludedPayload(@RequestBody Map<String, Object> payload) {
+public Result<PayloadEchoDTO> excludedPayload(@Valid @RequestBody PayloadEchoDTO payload) {
     return Result.success(payload);
 }
 ```
@@ -1052,7 +1099,15 @@ ateng:
         # 自动启用路由模板采集的 Ant 风格路径列表（当 @OperateLog 未显式覆盖策略时，命中规则的接口自动切换为 BEST_MATCHING_PATTERN）
         template-urls:
           - "/sample/web/observability/audit/tickets/**"
-        # 全局默认敏感排除参数基线（与 @OperateLog#excludeParams 合并并忽略大小写递归掩码）
+        # 审计入参/出参/异常消息最大落库字符截断上限（默认 4096 / 4096 / 2000，防超大载荷打爆日志表）
+        max-param-length: 4096
+        max-result-length: 4096
+        max-error-msg-length: 2000
+        # 是否对出参结果同样应用敏感字段名递归过滤（默认 true）
+        filter-result-sensitive-params: true
+        # 异步审计线程池队列满拒绝时是否降级在请求线程同步落库（默认 false 丢弃告警保障接口延迟）
+        sync-fallback-on-reject: false
+        # 全局默认敏感排除参数基线（14 项默认基线，与 @OperateLog#excludeParams 合并并忽略大小写递归掩码）
         default-exclude-params:
           - password
           - passwd
@@ -1061,6 +1116,9 @@ ateng:
           - newPassword
           - confirmPassword
           - secret
+          - appSecret
+          - apiKey
+          - privateKey
           - token
           - accessToken
           - refreshToken
@@ -1073,9 +1131,9 @@ ateng:
   - 默认全局策略保持 `OperateLogUrlStrategy.RAW_URI`（原样记录 `request.getRequestURI()`，100% 向后兼容）；针对路径参数（`@PathVariable`）携带高熵会话句柄或一次性令牌的接口，支持配置 `OperateLogUrlStrategy.BEST_MATCHING_PATTERN` 优先读取 `HandlerMapping.BEST_MATCHING_PATTERN_ATTRIBUTE`（如 `/sample/web/observability/audit/sessions/{sessionHandle}`，属性缺失或空白时安全回退 `RAW_URI`）；
   - **四阶优先级裁决**：方法级 `@OperateLog#urlStrategy`（非 `DEFAULT`） > 类级 `@OperateLog#urlStrategy`（非 `DEFAULT`） > 全局 `template-urls` Ant 规则命中（兼容带/不带 `context-path`） > 全局 `url-strategy`（兜底 `RAW_URI`）；
   - **轻量链式 SPI 与安全净化**：在请求线程同步阶段按 `@Order` 顺次执行容器中的 `OperateLogUrlCustomizer`（入参为不可变 `OperateLogUrlContext`，任一定制器抛异常或返回 `null` 时记录 WARN 并 Fail-Safe 回退既定 `resolvedUrl`），并对最终落库的 `requestUrl` 过滤 ASCII 控制字符防日志注入；
-  - **路径参数联动提示**：`requestParams` 默认受 `excludeParams` 与 11 项 `default-exclude-params` 控制；若需同步掩码敏感 `@PathVariable`（如 `sessionHandle`），请在对应接口将其参数名纳入 `excludeParams`；
+  - **路径参数联动提示**：`requestParams` 默认受 `excludeParams` 与 14 项 `default-exclude-params` 控制；若需同步掩码敏感 `@PathVariable`（如 `sessionHandle`），请在对应接口将其参数名纳入 `excludeParams`；
 - **四维上下文与同步 UA 采集**：在请求线程内同步关联 $\langle\text{MDC traceId}, \text{User}, \text{TenantId}, \text{ClientIp}\rangle$，并在异步派发前经由 `ServletUtil.getUserAgent` 读取 HTTP `User-Agent` 标头，过滤控制字符（`\r`/`\n`/`\t` 防日志注入）并按 `user-agent-max-length`（默认 `512`）截断后填入 `OperateLogModel` 一等字段（`userAgent` 及按 `parse-user-agent` 开关委托 Core `UserAgentUtil` 解析出的 `browser`、`os`），确保异步存储线程不依赖已销毁的 `HttpServletRequest`；
-- **全局默认基线 + 嵌套递归脱敏**：即使 `@OperateLog` 未显式指定 `excludeParams`，也自动叠加 `ateng.boot.web.operate-log.default-exclude-params`（内建 11 项密码/令牌/密钥敏感字段基线），通过共享原语 `AuditParamSanitizer` 对方法入参、嵌套实体、`Map` 与集合执行忽略大小写递归替换为 `[EXCLUDED]` 并防御循环引用（`[CIRCULAR_REF]`）；
+- **全局默认基线 + 嵌套递归脱敏**：即使 `@OperateLog` 未显式指定 `excludeParams`，也自动叠加 `ateng.boot.web.operate-log.default-exclude-params`（内建 14 项密码/令牌/密钥敏感字段基线），通过共享原语 `AuditParamSanitizer` 对方法入参、嵌套实体、`Map` 与集合执行忽略大小写递归替换为 `[EXCLUDED]` 并防御循环引用（`[CIRCULAR_REF]`）；
 - **出参动态脱敏与内存真明文守卫**：出参序列化时自动联动 Core 模块的 `@FieldSensitive` 对手机号等敏感字段掩码入库（如 `138****5678`），同时断言 JVM 内存实体中的字段 100% 保持原始真明文；
 - **异常捕获与透明重抛**：业务方法异常时，切面捕获并记录错误信息与状态（`status = 1`），保留原始异常因果链原样向外抛出；
 - **存储架构解耦 SPI 与事件广播**：`OperateLogStorageProvider` 为 `@FunctionalInterface` SPI，唯一抽象契约为 `store(OperateLogModel)`，默认由 `DefaultOperateLogStorageProvider` 以 SLF4J 格式化 JSON 保底输出，同时发布 `OperateLogEvent` 应用事件，业务系统可轻松扩展投递至 MySQL、Elasticsearch 或 Kafka。
@@ -1101,12 +1159,12 @@ public Result<UserRegisterVO> createOperator(@Valid @RequestBody AuditUserDTO dt
     return Result.success(vo);
 }
 
-// 2. 无显式 excludeParams 时的默认 11 项敏感基线递归掩码（password/token/authorization 等自动掩码）
+// 2. 无显式 excludeParams 时的默认 14 项敏感基线递归掩码（强类型 DTO，password/token/authorization 等自动掩码）
 @PostMapping("/audit/default-mask")
 @OperateLog(module = "权限中心", type = OperateTypeEnum.OTHER, description = "默认基线操作审计")
-public Result<Map<String, Object>> operateLogDefaultMask(@RequestBody Map<String, Object> payload) {
+public Result<Map<String, Object>> operateLogDefaultMask(@Valid @RequestBody AuditDefaultMaskDTO payload) {
     Map<String, Object> data = new LinkedHashMap<>();
-    data.put("account", payload.get("account"));
+    data.put("account", payload.getAccount());
     data.put("status", "MASKED");
     return Result.success(data);
 }
@@ -1245,7 +1303,10 @@ ateng:
       log:
         # 是否启用接口耗时与出入参审计日志切面（默认 false，按需开启）
         enabled: true
-        # 全局默认敏感排除参数基线（与 @WebLog#excludeParams 合并并忽略大小写递归掩码）
+        # 入参/出参日志最大字符截断上限（默认 4096）
+        max-param-length: 4096
+        max-result-length: 4096
+        # 全局默认敏感排除参数基线（14 项默认基线，与 @WebLog#excludeParams 合并并忽略大小写递归掩码）
         default-exclude-params:
           - password
           - passwd
@@ -1254,6 +1315,9 @@ ateng:
           - newPassword
           - confirmPassword
           - secret
+          - appSecret
+          - apiKey
+          - privateKey
           - token
           - accessToken
           - refreshToken
@@ -1262,7 +1326,7 @@ ateng:
 
 #### 核心机制
 - **声明式一行标注**：使用 `@WebLog(value = "...", printParams = true, printResult = true, printCostTime = true)` 即可自动打印请求开始与结束日志；
-- **默认基线叠加与嵌套递归脱敏**：与 `@OperateLog` 共享 `AuditParamSanitizer`，默认自动叠加 `ateng.boot.web.log.default-exclude-params`（11 项默认敏感字段）与注解 `excludeParams`，对嵌套对象、`Map`、集合中的对应敏感键忽略大小写递归替换为 `[EXCLUDED]`；
+- **默认基线叠加与嵌套递归脱敏**：与 `@OperateLog` 共享 `AuditParamSanitizer`，默认自动叠加 `ateng.boot.web.log.default-exclude-params`（14 项默认敏感字段）与注解 `excludeParams`，对嵌套对象、`Map`、集合中的对应敏感键忽略大小写递归替换为 `[EXCLUDED]`；
 - **防 OOM 占位保护**：自动检测 `MultipartFile`、`HttpServletRequest`、`HttpServletResponse` 等不可序列化或大对象，并以 `[MultipartFile: filename, size]` 自动占位，杜绝内存爆仓。
 
 #### 1:1 实测业务代码范式
@@ -1278,12 +1342,12 @@ public Result<Map<String, Object>> webLogDemo(@Valid @RequestBody AuditUserDTO d
     return Result.success(data);
 }
 
-// 2. 无显式 excludeParams 时的默认 11 项敏感基线自动脱敏
+// 2. 无显式 excludeParams 时的默认 14 项敏感基线自动脱敏（强类型 DTO）
 @PostMapping("/weblog/default-mask")
 @WebLog(value = "默认基线WebLog审计", printCostTime = true)
-public Result<Map<String, Object>> webLogDefaultMask(@RequestBody Map<String, Object> payload) {
+public Result<Map<String, Object>> webLogDefaultMask(@Valid @RequestBody AuditDefaultMaskDTO payload) {
     Map<String, Object> data = new LinkedHashMap<>();
-    data.put("account", payload.get("account"));
+    data.put("account", payload.getAccount());
     data.put("traceId", TraceUtil.getTraceId());
     return Result.success(data);
 }
@@ -1323,7 +1387,7 @@ ateng:
 ```
 
 #### 核心机制
-- **出口主动告警**：在请求出口处统计总耗时，超过阈值（强类型 Duration）输出包含 TraceId、URI、Method、耗时与 ClientIp 的 `[SLOW_REQUEST]` 格式化 WARN 日志；
+- **单调时钟与领域事件推送 (`SlowRequestEvent`)**：采用 `System.nanoTime()` 单调时钟统计请求耗时（免疫 NTP 校时回拨），超过阈值（强类型 Duration）输出包含 TraceId、URI、Method、耗时与 ClientIp 的 `[SLOW_REQUEST]` 格式化 WARN 日志，并同步向 Spring 容器发布不可变 `SlowRequestEvent` 供业务监控/钉钉/飞书告警监听器订阅；
 - **智能长连接与导出流放行**：自动放行 WebSocket、SSE、异步挂起请求；开启 `skip-download-responses`（默认 `true`）时，精确识别 `Content-Disposition: attachment`（按分号前指令主类型匹配，防文件名含 `attachment` 误跳过）及 `application/octet-stream`、Excel（`.xlsx`/`.xls`）、Word（`.docx`/`.doc`）、CSV、PDF、ZIP/TAR/GZIP/7Z 等导出 MIME（自动剥离 `;charset=...` 后缀），并支持 `skip-content-types` 扩展；
 - **失败回落 JSON 防遮蔽**：若响应已明确输出 `application/json` 等非导出媒体类型（例如导出参数校验失败），即使客户端请求携带 `Accept: application/octet-stream` 仍照常统计并输出 `[SLOW_REQUEST]` 告警；
 - **白名单免打扰**：配置 `exclude-urls`（如定时报表跑批端点）实施全局告警豁免。
@@ -1400,6 +1464,8 @@ ateng:
         fail-open: false
         # 是否在 HTTP 响应中自动注入标准限流配额标头 X-RateLimit-Limit 与 X-RateLimit-Remaining（默认 true）
         include-headers: true
+        # 触发限流时是否返回物理 HTTP 429 状态码（默认 false 遵循 ADR-0004 HTTP 200 + Result 429）
+        use-http-status: false
         # Redisson 限流键固定空闲过期时间（默认 null = 自适应 max(window*2, minIdleTtl)；<=0s 禁用续期）
         idle-ttl:
         # 自适应空闲 TTL 保底阈值（仅在 idle-ttl 为空时生效，默认 60s）
@@ -1412,12 +1478,13 @@ ateng:
 ```
 
 #### Tier 1 $\rightarrow$ Tier 2 $\rightarrow$ Tier 3 三级自适应架构
-- **Tier 1 (Redisson 分布式令牌桶)**：检测到类路径存在 `RedissonClient` 时自动装配 `RedissonRateLimiterStore`，依托 Redis 原生 `RRateLimiter` 实施微秒级集群全局分布式精准限流；每次 `tryAcquire` 后按 `max(window * 2, min-idle-ttl)`（默认保底 `60s`，可通过 `idle-ttl` 覆盖或设为 `0s` 关闭）异步调用 `expireAsync` 刷新空闲 TTL，防止 `LimitType.IP` / `USER` 高基数键永不过期泄漏，且对异步续期失败做非致命隔离；
+- **Tier 1 (Redisson 1-RTT 原子 Lua 分布式令牌桶)**：检测到类路径存在 `RedissonClient` 时自动装配 `RedissonRateLimiterStore`，通过 `RScript` + `StringCodec` 执行与 Tier 2/3 完全一致的 1-RTT 原子连续令牌桶 Lua 脚本，单次原子完成配额扣减、精确 `remaining` / `retryAfterMillis` 计算与自适应空闲 TTL（`max(window * 2, min-idle-ttl)`，默认保底 `60s`，可通过 `idle-ttl` 覆盖或设 `0s` 关闭）刷新，彻底消除旧 `RRateLimiter` 多 RTT 竞态与速率修改不生效缺陷；
 - **Tier 2 (Redis Lua 脚本原子限流)**：仅检测到 `StringRedisTemplate` 时自动装配 `RedisRateLimiterStore`，基于原子 Lua 脚本与 Sliding Window 算法实现分布式限流；
-- **Tier 3 (纯原生单机内存令牌桶保底与虚拟线程防 Pinning)**：无任何中间件连接时，平滑降级为 `InMemoryRateLimiterStore`；全面使用 JUC `ReentrantLock` 替代 `synchronized`，彻底规避 JDK 21+ 虚拟线程在同步块内产生的 Carrier Thread Pinning（宿主平台线程挂起），零外部网络依赖与内存泄漏风险；
+- **Tier 3 (纯原生单机内存令牌桶保底与虚拟线程防 Pinning)**：无任何中间件连接时，平滑降级为 `InMemoryRateLimiterStore`；全面采用单调时钟 `System.nanoTime()`（免疫 NTP 时钟回拨）、JUC `ReentrantLock` 替代 `synchronized`（杜绝 JDK 21+ 虚拟线程 Carrier Pinning）与 `AtomicBoolean` 单并发淘汰门闩（防止满容时爆发并发排序风暴）；
 - **故障边界策略 (`fail-open`)**：默认 `fail-open: false`（Fail-Closed 安全优先，Redis/Redisson 故障时直接抛出异常阻断）；当显式配置 `fail-open: true` 时，主存储故障自动降级切换至单机 `InMemoryRateLimiterStore` 维持本机窗口配额防御并输出 WARN 告警；
-- **对称只读探针与运维重置 (`getAvailablePermits` & `reset`)**：`RateLimiterStore` SPI 完备提供原子获取许可（`tryAcquire`）、只读查询当前窗口剩余可用许可（`getAvailablePermits`，绝不扣减配额或重置 TTL）与状态清理重置（`reset`）；当 `include-headers: true` 时，切面同步在响应头回写 `X-RateLimit-Limit` 与 `X-RateLimit-Remaining`；
-- **SPI 扩展接管**：支持通过实现 `RateLimiterStore` 并在 Spring 容器注册自定义 Bean，全权接管限流底层存储（如自建 Guava RateLimiter 或 Sentinel 集成）。
+- **原子配额返回与对称探针 (`tryAcquireWithResult` / `getAvailablePermits` / `reset`)**：`RateLimiterStore` 新增单次原子返回 `RateLimitResult`（含 `allowed`、`remaining`、`retryAfterMillis`）消除高并发二次查询竞态；同时完备提供只读查询（`getAvailablePermits`）与运维重置（`reset`）；当 `include-headers: true` 时回写 `X-RateLimit-Limit` / `X-RateLimit-Remaining`，超限时注入 `Retry-After`（支持 `use-http-status: true` 输出物理 429）；
+- **多规则叠加 (`@RateLimiters`) 与 HTTP Method 隔离**：`@RateLimiter` 支持 `@Repeatable` / `@RateLimiters` 多规则同时声明，对同维度重复基础键自动附加规则槽位后缀（`:rule<idx>_<count>_<time><unit>`）防止短/长窗口共用同一令牌桶相互覆盖；默认限流键纳入 HTTP Method（如 `rate_limit:default:GET:/sample/web/traffic/ratelimit/default`）避免同路径不同动词串桶，跨路由共享配额时可显式声明 `globalScope = true`；
+- **SPI 扩展接管**：支持通过实现 `RateLimiterStore` 并在 Spring 容器注册自定义 Bean，全权接管限流底层存储（如自建 Sentinel 或自定义网关配额）。
 
 #### 多维限流防御模型
 - `LimitType.DEFAULT`：方法全局维度统一限流；
@@ -1425,7 +1492,7 @@ ateng:
 - `LimitType.USER`：提取 `UserContextHolder.get()` 实施登录用户配额限流；
 - `LimitType.TENANT`：自动提取 `TenantContextHolder.getTenantId()` 实施 SaaS 多租户原生流量隔离，超限返回 `429 Too Many Requests` 并注入 `Retry-After` 响应标头；
 - `LimitType.HEADER`：按 `@RateLimiter(limitType = LimitType.HEADER, headerName = "X-Partner-Key")` 提取并归一化请求头实施客户端/合作伙伴隔离；空白 `headerName` 快速失败抛 `500`，特殊字符（空白、冒号、控制符）自动清洗为 `_`，超过 64 字符值自动折叠为 `sha256:<hex>` 防大 Key 膨胀；缺失该请求头时自动回退按 `anonymous_ip:{clientIp}`（无 IP 时为 `anonymous_header`）隔离，避免全量未登录/无头请求挤爆同一桶；
-- **SpEL 请求头上下文增强**：所有 `@RateLimiter(key = ...)` SpEL 表达式内置 `#header('X-Header-Name')` 函数与大小写不敏感只读 `#headers['x-header-name']` 映射（仅当目标方法形参未命名 `headers` 时注入 `#headers` 防止覆写业务参数）。
+- **SpEL 请求头上下文增强与凭据过滤**：所有 `@RateLimiter(key = ...)` SpEL 表达式收敛于 Core `SpelUtil` 只读沙箱，内置 `#header('X-Header-Name')` 函数与大小写不敏感只读 `#headers['x-header-name']` 映射（仅当目标方法形参未命名 `headers` 时注入），并强制屏蔽 `Authorization` / `Cookie` 等敏感头防止明文凭据进入 Redis Key。
 - **SpEL 复合维度**：支持通过 `key = "#tenantId"` 与 `limitType = LimitType.IP` 组合出“IP + 业务租户”双重联合限流键，或 `key = "(#header('X-Channel') ?: 'web') + ':' + #orderNo"`。
 
 #### 1:1 实测业务代码范式
@@ -1496,6 +1563,16 @@ public Result<Long> getAvailablePermits(@NotBlank(message = "限流业务键不�
 public Result<Void> resetRateLimit(@RequestParam String key) {
     rateLimiterStore.reset(key);
     return Result.success();
+}
+
+// 10. 多规则叠加限流（@Repeatable / @RateLimiters：短窗口 2 次/10s 与长窗口 5 次/60s 独立槽位同时生效）
+@RateLimiters({
+        @RateLimiter(count = 5, time = 60, timeUnit = TimeUnit.SECONDS, message = "分钟级总配额耗尽"),
+        @RateLimiter(count = 2, time = 10, timeUnit = TimeUnit.SECONDS, message = "瞬时突发请求过多，请稍后再试")
+})
+@GetMapping("/ratelimit/multi-rule")
+public Result<String> testMultiRuleRateLimit() {
+    return Result.success("MULTI_RULE_OK");
 }
 ```
 
@@ -1569,9 +1646,11 @@ ateng:
 - **SPI 扩展接管**：提供 `IdempotentKeyStore` SPI，支持自定义第三方存储（如分布式缓存或数据库唯一流水表）。
 
 #### 核心防重机制与参数配置
-- **精准 SpEL 业务键锁定**：通过 `key = "#dto.orderNo"` 动态从入参中提取全局唯一业务流水号，配合 `prefix = "order:pay:"` 实现细粒度防重；
-- **无参请求特征指纹自动哈希**：未指定 `key` 时，系统自动提取调用方类名、方法名、用户标识及入参哈希值组装为请求指纹，实现通用的防连击防抖；
-- **业务异常锁确定性释放 (`delKeyOnException = true`)**：业务方法抛出异常时，切面在 `finally` 块中立即主动释放当前线程持有的幂等键，无需等待 `timeout` 超时即可允许用户修正参数后立即重试。
+- **持有者令牌原子释锁 (`ownerToken`)**：`IdempotentKeyStore` 新增 `supportsOwnerToken()`、`tryLock(key, ownerToken, timeout, unit)` 与 `unlock(key, ownerToken)` 契约（`InMemory` / Redis Lua `GET+DEL` / Redisson 均严格校验持有者令牌），杜绝业务耗时超过 `timeout` 后原请求误删新请求已抢占的锁；
+- **标准 `Idempotency-Key` 请求头模式**：支持声明 `@Idempotent(header = "Idempotency-Key", headerRequired = true)` 直接从 HTTP 请求头提取客户端幂等键（缺头时快速失败抛 400）；
+- **成功即释并发互斥锁 (`delKeyOnSuccess = true`)**：除异常自动释锁（`delKeyOnException = true`）外，支持开启 `delKeyOnSuccess = true` 在业务成功返回后凭 `ownerToken` 立即释放，兼顾“处理中互斥 + 完成后可再发”场景；
+- **精准 SpEL 业务键与只读沙箱**：通过 `key = "#dto.orderNo"` 经由 Core `SpelUtil` 只读沙箱提取业务键，配合 `prefix = "order:pay:"` 实现细粒度防重；
+- **非脱敏自动特征指纹**：未指定 `key` 与 `header` 时，使用独立克隆的非脱敏 `ObjectMapper`（显式以 `StringSerializer` 阻断 `AnnotationIntrospectorPair` 回落 `@FieldSensitive`）计算包含类/方法/用户/原始数组入参的完整指纹，彻底消除脱敏字段导致的哈希碰撞。
 
 #### 1:1 实测业务代码范式
 ```java
@@ -1610,6 +1689,21 @@ public Result<String> failAndRetry(@RequestParam String bizId, @RequestParam boo
 @GetMapping("/idempotent/is-locked")
 public Result<Boolean> isLocked(@RequestParam String key) {
     return Result.success(idempotentKeyStore.isLocked(key));
+}
+
+// 6. 标准 Idempotency-Key 请求头防重（强制要求客户端携带幂等键头）
+@PostMapping("/idempotent/header-key")
+@Idempotent(header = "Idempotency-Key", headerRequired = true, prefix = "order:hdr:", timeout = 5,
+        message = "重复的 Idempotency-Key 请求，已幂等拦截")
+public Result<String> submitWithIdempotencyHeader(@Valid @RequestBody TrafficOrderDTO dto) {
+    return Result.success("HDR_ACCEPTED:" + dto.getOrderNo());
+}
+
+// 7. 成功即释并发互斥锁（delKeyOnSuccess = true，执行结束凭 ownerToken 精准释放）
+@PostMapping("/idempotent/release-on-success")
+@Idempotent(key = "#bizNo", prefix = "biz:mutex:", timeout = 5, delKeyOnSuccess = true)
+public Result<String> processWithReleaseOnSuccess(@NotBlank(message = "业务流水号不能为空") @RequestParam String bizNo) {
+    return Result.success("PROCESSED:" + bizNo);
 }
 ```
 
@@ -1671,6 +1765,10 @@ ateng:
         expire: 2m
         # 核验时是否忽略大小写（默认 true）
         ignore-case: true
+        # 是否按当前 TenantContextHolder 租户隔离验证码键空间（默认 false）
+        tenant-isolated: false
+        # 单个 captchaKey 最大核验尝试次数（默认 1 严格一次一密；可配置 1~10 受限重试，超限自动销毁）
+        max-attempts: 1
         # 干扰线与噪点数量（默认 4 条线、30 个噪点）
         noise-line-count: 4
         noise-dot-count: 30
@@ -1684,9 +1782,9 @@ ateng:
 ```
 
 #### 核心机制与边界防御
-- **零字体依赖 SVG 矢量渲染优先 (`SvgCaptchaRenderer` / `PngCaptchaRenderer`)**：默认采用 `SvgCaptchaRenderer`（`data:image/svg+xml;base64,...`），基于内置字符矢量轮廓 `<path>` 表叠加随机旋转缩放、贝塞尔干扰曲线与噪点，**输出绝对不包含明文 `<text>` 标签**，既防爬虫正则直读答案又 100% 脱离 `java.awt` 与系统字体库；可通过 `renderer: PNG` 一键切换为 `BufferedImage` 位图渲染，或实现 `CaptchaRenderer` SPI 自主接管渲染。
-- **严格一次一密防爆破 (`CaptchaStore.getAndDelete`)**：无论调用 `verify(key, code)` 或 `verifyOrThrow(key, code)`，以及用户输入正确或错误，核验均通过 `getAndDelete` 原子读取并立即销毁；输错一次即强制失效需刷新换图，彻底杜绝针对同一 `captchaKey` 的并发重放与多次猜测爆破；同时对称提供 `invalidate(captchaKey)` 主动清理契约。
-- **三级自适应存储与故障边界**：按 `RedissonClient`（`RBucket#getAndDelete`）$\rightarrow$ `StringRedisTemplate`（原子 `GET+DEL` Lua 脚本）$\rightarrow$ `InMemoryCaptchaStore`（`ConcurrentHashMap` + `ReentrantLock` 防虚拟线程 Carrier Pinning + 软容量淘汰 + Core 受管线程池异步清理）自动探测装配；默认 `fail-open: false` 在分布式存储故障时抛出带原始 `cause` 链的 `BusinessException`，按需开启 `fail-open: true` 后可降级至单机内存。
+- **零字体依赖仿射抖动 SVG 矢量渲染 (`SvgCaptchaRenderer` / `PngCaptchaRenderer`)**：默认采用 `SvgCaptchaRenderer`（`data:image/svg+xml;base64,...`），基于内置字符矢量轮廓 `<path>` 表叠加随机仿射缩放、旋转、微位移抖动、贝塞尔干扰曲线与噪点，**输出绝对不包含明文 `<text>` 标签**，有效防御 OCR 模板匹配与正则直读且 100% 脱离 `java.awt` 与系统字体库；可通过 `renderer: PNG` 一键切换为 `BufferedImage` 位图渲染，或实现 `CaptchaRenderer` SPI 自主接管；
+- **场景/租户键空间隔离、CSPRNG Key 与受限重试**：支持 `generate([type], scene)`、`verify(scene, key, code)`、`verifyOrThrow(scene, key, code)` 与 `invalidate(scene, key)` 隔离不同业务场景（如 `login` 与 `sms-send` 不可交叉核验）；开启 `tenant-isolated: true` 时自动按 `TenantContextHolder` 隔离多租户；默认 `max-attempts: 1` 严格一次一密（无论成败原子 `getAndDelete` 销毁），可按需配置 `1~10` 次受限试错防爆破；
+- **三级自适应存储与 O(1) LRU 单机缓存**：按 `RedissonClient` $\rightarrow$ `StringRedisTemplate`（原子 Lua）$\rightarrow$ `InMemoryCaptchaStore`（迁移至 Core `ConcurrentLruCache`，具备 O(1) LRU 淘汰、单调时钟与 `ReentrantLock` 零 Carrier Pinning）自动装配；默认 `fail-open: false` 在分布式存储故障时抛出带原始 `cause` 链的 `BusinessException`，按需开启 `fail-open: true` 后可降级至单机内存；
 - **纯门面安全边界**：Starter 内不默认暴露公共 HTTP 端点，由业务 Controller 自主注入 `CaptchaTemplate` 并按需叠加 `@RateLimiter` 或业务校验逻辑。
 
 #### 1:1 实测业务代码范式
@@ -1701,9 +1799,13 @@ public class WebCaptchaController {
         this.captchaTemplate = captchaTemplate;
     }
 
-    // 1. 生成图形验证码（默认按配置生成 CHAR；支持传入 type=CHAR|MATH 动态切换）
+    // 1. 生成图形验证码（支持 type=CHAR|MATH 动态切换及 scene 业务场景隔离）
     @GetMapping("/image")
-    public Result<CaptchaResult> generateImage(@RequestParam(value = "type", required = false) CaptchaType type) {
+    public Result<CaptchaResult> generateImage(@RequestParam(value = "type", required = false) CaptchaType type,
+                                               @RequestParam(value = "scene", required = false) String scene) {
+        if (scene != null && !scene.isBlank()) {
+            return Result.success(captchaTemplate.generate(type, scene));
+        }
         CaptchaResult result = type == null ? captchaTemplate.generate() : captchaTemplate.generate(type);
         return Result.success(result);
     }
@@ -1726,10 +1828,16 @@ public class WebCaptchaController {
         return Result.success(vo);
     }
 
-    // 4. 布尔核验与主动失效对称接口
+    // 4. 布尔核验、按场景隔离核验与主动失效对称接口
     @PostMapping("/verify")
     public Result<Boolean> verify(@Valid @RequestBody CaptchaVerifyDTO dto) {
         return Result.success(captchaTemplate.verify(dto.getCaptchaKey(), dto.getCaptchaCode()));
+    }
+
+    @PostMapping("/verify-scene")
+    public Result<Boolean> verifyByScene(@RequestParam("scene") String scene,
+                                         @Valid @RequestBody CaptchaVerifyDTO dto) {
+        return Result.success(captchaTemplate.verify(scene, dto.getCaptchaKey(), dto.getCaptchaCode()));
     }
 
     @DeleteMapping("/{captchaKey}")
@@ -1802,8 +1910,23 @@ ateng:
         sm2-private-key: "YOUR_SM2_PRIVATE_KEY"
         # 签名时效窗口（强类型 Duration，防重放时间窗口，默认 60s）
         expire: 60s
+        # 允许客户端时钟超前服务端的最大偏斜窗口（强类型 Duration，默认 null 等同于 expire）
+        future-skew: null
+        # 待签规范串协议版本（V1 默认兼容六段协议 | V2 绑定 appId 并启用 RFC 3986 编码）
+        canonical-version: V1
         # 请求体可重读最大缓存容量（强类型 DataSize，默认 2MB）
         max-body-size: 2MB
+        # 静态多应用配置表（免手写 SignKeyProvider 即可声明多应用主备双密钥、IP 白名单、Scope 与租户映射）
+        apps:
+          partner-alpha:
+            enabled: true
+            secret-key: "YOUR_PARTNER_PRIMARY_SECRET"
+            secondary-secret-key: "YOUR_PARTNER_SECONDARY_SECRET"
+            allowed-ips:
+              - "10.0.0.0/8"
+            scopes:
+              - "order:*"
+            tenant-id: "tenant-alpha"
         # Nonce 防重放缓存 Key 前缀（默认 ateng:sign:nonce:）
         nonce-prefix: "ateng:sign:nonce:"
         # Nonce 分布式存储异常时是否降级至本地内存锁（默认 false 严格阻断，true 时记录告警后内存降级）
@@ -1820,21 +1943,20 @@ ateng:
 ```
 
 #### 核心机制与不变量
-- **金融级标准化待签串规范**：严格遵循 `Method\nURI\nTimestamp\nNonce\nSortedQueryString\nBodySha256` 六段拼装协议，消解排版空格与参数乱序引起的签名哈希漂移；
-- **全算法矩阵与注解级动态多算法共存**：
-  - `HMAC_SHA256`：基于共享对称密钥的高性能对称加验签；
-  - `RSA`：基于 2048 位标准公私钥对的金融级非对称数字签名；
-  - `SM2`：100% 依托原生标准库实现的纯原生国密 SM2/SM3 算法，零第三方外部依赖；
-  - **注解级路由 (`@ApiSign#algorithm`)**：默认 `SignAlgorithm.DEFAULT` 跟随全局配置，也可在单个接口显式声明 `SignAlgorithm.RSA` 或 `SignAlgorithm.SM2` 实现同应用多算法混用共存；
-- **开放平台多应用生命周期、主备平滑轮换与 Scope SPI (`SignKeyProvider#getPrincipal`)**：
-  - 通过返回不可变 `SignAppPrincipal`（默认返回 `null` 保持向后兼容），在单个 `SignKeyProvider` SPI 内统一支持**启停/过期检查**（403）、**来源 IP/CIDR 白名单**（基于 `IpUtil` 403）、**主备双密钥入站平滑轮换**（先主后次验证，出站响应始终使用主密钥）、**Scope 权限通配校验**（`@ApiSign(scopes, scopeMode)` 支持 `ScopeMode.ALL/ANY` 与 `*`、`order:*` 冒号前缀通配，403）以及**验证后租户/用户上下文透传**（非空 `tenantId` 强制注入 `TenantContextHolder`，`userId` 仅在 `UserContextHolder.get()` 空白时补全，并在 `finally` 精准恢复；在 `Encrypt-then-Sign` 链路由 `ApiCryptoFilter` 通过 `FILTER_CONTEXT_BOUND_ATTRIBUTE` 协调单次透传不重复入栈）；
-  - 入站按固定 6 阶顺序快速失败：`(1) resolveAppId`（禁止回退缺头 401） $\rightarrow$ `(2) Principal 状态/过期/IP 白名单`（403） $\rightarrow$ `(3) 必要请求头与时间戳窗口`（400） $\rightarrow$ `(4) Nonce 防重放`（40003，强制缺失存储 500） $\rightarrow$ `(5) 主备密钥验签`（无可用验签密钥 401，签名不匹配 400） $\rightarrow$ `(6) Scope 权限校验`（403）；仅出站加签接口（`verifyRequest=false`）豁免状态/IP/Scope 拦截与禁止默认回退校验；
-- **Fail-Closed 响应回签与密钥路由 (`SignKeyProvider` SPI)**：通过 `getPrincipal(appId)` 或 `getVerifyKey(appId, algorithm)` / `getSignKey(appId, algorithm)` 按算法动态选取主密钥（优先匹配 `rsa-*` 或 `sm2-*` 专属密钥）；出站响应加签严格遵守 Fail-Closed 不变量，私钥缺失或加签异常直接抛出 `BusinessException(500)` 阻断，严禁静默跳过响应回签；
-- **原子 Nonce 防重放**：基于自适应幂等存储引擎（Tier 1 Redisson $\rightarrow$ Tier 2 Redis $\rightarrow$ Tier 3 In-Memory）与可配置前缀 `nonce-prefix`，在 `expire` 时效窗口内严密防范重放攻击（返回 `40003`）；支持通过 `fail-open` 控制存储异常时的严格阻断或本地内存降级，或开启 `require-nonce-store: true` 强制禁用无存储跳过；
-- **开放平台多应用 1:1 实测参考**：详见样例工程 `SampleOpenPlatformSignKeyProvider` 与 `WebOpenPlatformSignController`（`/sample/web/open-platform/orders`、`ScopeMode.ALL/ANY`、`WebOpenPlatformSignControllerTest`）；
-- **实时签名请求头预生成辅助端点 (`POST /sample/web/security/sign/prepare-headers`)**：支持按 `algorithm`（`HMAC_SHA256` / `RSA` / `SM2`）动态拼装并计算签名请求头，一键输出开箱可用的 cURL 命令。
+- **切面提权与先验签后扣 Nonce 抗 DoS**：`ApiSignAspect` 优先级提权至 `@Order(150)`（先于限流 `@Order(200)` 与幂等 `@Order(300)`），阻断未认证伪造流量消耗业务配额与锁；入站严格按**先验证签名合法性、再原子扣减 Nonce**执行，彻底消除攻击者伪造签名抢烧合法 Nonce 的 DoS 漏洞；Nonce TTL 自动扩展为 `expire + futureSkew + 5s`，防止客户端时钟超前引发窗口尾部重放；
+- **金融级 V1 / V2 规范串与全类型载荷覆盖**：
+  - `SignCanonicalVersion.V1`（默认兼容）：`Method\nURI\nTimestamp\nNonce\nSortedQueryString\nBodySha256`；
+  - `SignCanonicalVersion.V2`（强化版）：绑定 `appId` 并对 Query 键值实施标准 RFC 3986 百分号编码，杜绝跨应用迁移与分隔符歧义；
+  - 支持 `DELETE` 请求体摘要与未经过 XSS 转义的原始 Query 验签；出站回签支持 `Result`、`ResponseEntity`、`String`、`byte[]` 与 `@JsonView` 视图；
+- **全算法矩阵、Core 底座收敛与密钥 LRU 缓存**：
+  - `HMAC_SHA256` 底层直调 Core `HmacUtil`；`RSA` 与纯 JDK 国密 `SM2` 解析后的公私钥对象纳入 Core `ConcurrentLruCache(256)` 缓存以消除高频反序列化开销；
+  - **注解级路由 (`@ApiSign#algorithm`)**：默认 `SignAlgorithm.DEFAULT` 跟随全局配置，也可在单个接口显式声明 `SignAlgorithm.RSA` 或 `SignAlgorithm.SM2` 实现同应用多算法共存；
+- **开放平台多应用静态配置与 `SignKeyProvider#getPrincipal` SPI**：
+  - 支持通过 `ateng.boot.web.sign.apps.<appId>.*` 零代码配置多应用主备双密钥、过期时间、IP 白名单、Scope 与租户/用户上下文，或实现 `SignKeyProvider#getPrincipal(appId)` 动态对接数据库/KMS；对显式传入的未知 `appId` 严格 Fail-Closed 拒绝，不再静默回退单应用密钥；
+  - 入站按固定 6 阶顺序快速失败：`(1) resolveAppId`（禁止回退缺头 401） $\rightarrow$ `(2) Principal 状态/过期/IP 白名单`（403） $\rightarrow$ `(3) 必要请求头与防溢出时间戳窗口`（400） $\rightarrow$ `(4) 主备密钥验签`（无密钥 401，验签失败 400） $\rightarrow$ `(5) Nonce 防重放原子抢占`（40003，强制缺存储 500） $\rightarrow$ `(6) Scope 权限校验`（含 `forward` 场景复检，403）；仅出站加签接口（`verifyRequest=false`）豁免入站拦截；
+- **Fail-Closed 响应回签与 1:1 实测参考**：出站加签严格使用主密钥，缺失私钥或异常直接抛 `BusinessException(500)`；开放平台实测参考样例工程 `WebSignController`、`SampleOpenPlatformSignKeyProvider` 与 `WebOpenPlatformSignController`（`/sample/web/open-platform/orders`）。
 
-#### 1:1 实测业务代码范式
+#### 1:1 实测业务代码范式（摘自 `WebSignController` & `WebOpenPlatformSignController`）
 ```java
 // 1. 开放平台商户提单双向加验签：跟随全局默认算法（HMAC-SHA256），验签入站并回签响应头
 @PostMapping({"/sign/orders", "/sign/order"})
@@ -1896,18 +2018,7 @@ public Result<Map<String, Object>> inboundOnly(@Valid @RequestBody OrderSignDTO 
     return Result.success(data);
 }
 
-// 7. 开放平台多应用管理：ScopeMode.ALL / ANY + 租户/用户上下文透传（摘自 WebOpenPlatformSignController）
-@ApiSign(scopes = {"order:read", "order:export"}, scopeMode = ScopeMode.ALL)
-@GetMapping("/orders")
-public Result<OpenPlatformOrderVO> listOpenOrders(HttpServletRequest request) {
-    SignAppPrincipal principal = (SignAppPrincipal) request.getAttribute(ApiSignAspect.VERIFIED_PRINCIPAL_ATTRIBUTE);
-    return Result.success(new OpenPlatformOrderVO(
-            principal != null ? principal.getAppId() : null,
-            TenantContextHolder.getTenantId(),
-            UserContextHolder.get(),
-            principal != null ? principal.getScopes() : Collections.emptySet(),
-            "ALL_SCOPES_GRANTED"));
-}
+// 6. 单向加签：入站免签，服务端出站数据强制加签（WebSignController）
 @GetMapping("/sign/outbound")
 @ApiSign(verifyRequest = false, signResponse = true, expireSeconds = 10)
 public Result<Map<String, Object>> outboundOnly() {
@@ -1919,9 +2030,22 @@ public Result<Map<String, Object>> outboundOnly() {
     return Result.success(data);
 }
 
-// 7. 实时签名请求头预生成辅助端点（支持按 HMAC_SHA256 / RSA / SM2 动态生成签名头与 cURL 命令）
+// 7. 开放平台多应用管理：ScopeMode.ALL / ANY + 租户/用户上下文透传（WebOpenPlatformSignController）
+@ApiSign(scopes = {"order:read", "order:export"}, scopeMode = ScopeMode.ALL)
+@GetMapping("/orders")
+public Result<OpenPlatformOrderVO> listOpenOrders(HttpServletRequest request) {
+    SignAppPrincipal principal = (SignAppPrincipal) request.getAttribute(ApiSignAspect.VERIFIED_PRINCIPAL_ATTRIBUTE);
+    return Result.success(new OpenPlatformOrderVO(
+            principal != null ? principal.getAppId() : null,
+            TenantContextHolder.getTenantId(),
+            UserContextHolder.get(),
+            principal != null ? principal.getScopes() : Collections.emptySet(),
+            "ALL_SCOPES_GRANTED"));
+}
+
+// 8. 实时签名请求头预生成辅助端点（@Valid 校验入参，按 HMAC_SHA256 / RSA / SM2 动态生成签名头与 cURL）
 @PostMapping("/sign/prepare-headers")
-public Result<Map<String, Object>> prepareHeaders(@RequestBody(required = false) PrepareSignHeadersDTO dto) {
+public Result<Map<String, Object>> prepareHeaders(@Valid @RequestBody(required = false) PrepareSignHeadersDTO dto) {
     // 动态计算标准化待签串，按指定或默认算法调用 ApiSigner 生成签名头与一键体验命令
     return Result.success(result);
 }
@@ -1998,17 +2122,15 @@ ateng:
           - "/sample/web/security/xss/excluded/**"
 ```
 
-#### 双轨清洗模式与字段级精准豁免
+#### 双轨线性状态机清洗与 MVC 边界隔离
 - **`XssMode.ESCAPE`（默认推荐）**：将 `<`、`>`、`"`、`'` 等特殊字符转换为 `&lt;`、`&gt;`、`&quot;`、`&#39;`，既消除执行风险又保留原始文本可视内容；
-- **`XssMode.STRIP`**：彻底剔除 HTML 标签与 `<script>` 代码块，保留纯净文本内容；且原生清洗引擎自动识别并剥离 `javascript:` 与 `vbscript:` 等恶意伪协议前缀；
-- **全链路三维防线覆盖**：
+- **`XssMode.STRIP`**：升级为线性多轮收敛状态机（上限 6 轮防止嵌套构造引发 DoS），彻底剔除 `<script>`/`<style>`（含带空格闭合标签 `</script >`）、HTML 注释（含 `--!>`）、XML PI、CDATA、未闭合 `<` 截断标签以及 `javascript:`/`vbscript:`/`data:` 与十进制/十六进制 HTML 实体编码伪协议；
+- **全链路三维防线与 MVC 反序列化隔离**：
   - `XssHttpServletRequestWrapper`：负责对 GET Query 参数、POST Form 表单入参及非排除请求头（`clean-headers: true`）做无害化清洗；当同时启用 `ateng.boot.web.sign.enabled=true` 时，自动装配层会将生效的 4 个签名请求头（含自定义别名 `app-id-header` 等）动态合并至 `XssFilter` 排除列表而不修改 `XssProperties` 原集合；
-  - `XssStringDeserializer`：注入 Jackson 反序列化管道，深度递归清洗 JSON 请求体中所有字符串属性；
-- **声明式富文本豁免 (`@XssIgnore`)**：
-  - **字段级豁免**：在 DTO 的特定字段上标注 `@XssIgnore`（如 `private String content;`），仅该富文本属性保留原样 HTML，同对象其他字段（如 `title`、`author`）依然强制安全清洗；
-  - **类级豁免**：在 DTO 类头部标注 `@XssIgnore`，整个实体内所有字符串属性均跳过清洗（如内部全站公告发布）。
+  - `XssStringDeserializer`：严格隔离注册于 Spring MVC 的 `MappingJackson2HttpMessageConverter` 独立副本中，深度递归清洗 HTTP JSON 请求体字符串属性，**绝不污染 Core 全局 `JsonUtil` 序列化与业务内部反序列化**；
+- **声明式富文本豁免 (`@XssIgnore`)**：支持字段级与类级精准豁免（完整端点见样例工程 `WebXssController`）。
 
-#### 1:1 实测业务代码范式
+#### 1:1 实测业务代码范式（摘自 `WebXssController`）
 ```java
 // 1. 混合 DTO 资讯发布：普通字段自动清洗，@XssIgnore 标注的 content 字段安全豁免放行
 @PostMapping("/xss/article")
@@ -2106,7 +2228,7 @@ ateng:
   - **默认业务优雅拦截**：遵循 ADR-0004 统一返回 HTTP 200 + `Result.fail(403)`，并注入 `X-Denied-Reason: IP_BLOCKED` 响应标头供前端与网关快速识别；
   - **物理 403 切断**：配置 `httpStatus403 = true` 时，直接响应物理 HTTP 403 Forbidden 状态码。
 
-#### 1:1 实测业务代码范式
+#### 1:1 实测业务代码范式（摘自 `WebIpAccessController`）
 ```java
 // 1. 方法级白名单控制：仅允许 127.0.0.1 及 192.168.1.0/24 访问
 @GetMapping("/ip/whitelist")
@@ -2171,24 +2293,33 @@ ateng:
         content-type-options: true
         # 防点击劫持 iframe 嵌套标头（DENY | SAMEORIGIN，默认 SAMEORIGIN）
         frame-options: "SAMEORIGIN"
-        # 浏览器内置 XSS 拦截标头（默认 1; mode=block）
-        xss-protection: "1; mode=block"
+        # 浏览器 XSS 过滤器标头（默认 "0"，遵循 OWASP 2024+ 基线关闭已废弃的 XSS Auditor）
+        xss-protection: "0"
         # 跨域引用策略（默认 strict-origin-when-cross-origin）
         referrer-policy: "strict-origin-when-cross-origin"
-        # 内容安全策略 CSP（可选，默认空）
-        content-security-policy: ""
-        # 浏览器权限策略（可选，默认空）
-        permissions-policy: ""
-        # 是否强制剥离底层容器 Server 特征标识头（默认 true）
+        # 内容安全策略 CSP（可选，默认 null）
+        content-security-policy: null
+        # 浏览器权限策略（可选，默认 null）
+        permissions-policy: null
+        # HTTPS 严格传输安全标头 HSTS（仅建议 HTTPS/反代终止环境按需开启，如 "max-age=31536000; includeSubDomains"）
+        strict-transport-security: null
+        # 跨源隔离选配标头 COOP / CORP / COEP（可选，默认 null）
+        cross-origin-opener-policy: null
+        cross-origin-resource-policy: null
+        cross-origin-embedder-policy: null
+        # 是否强制剥离底层容器 Server 与 X-Powered-By 特征标识头（默认 true）
         remove-server-header: true
+        remove-powered-by-header: true
+        # 跳过注入安全头的 Ant 路径白名单（默认空）
+        exclude-urls: []
 ```
 
 #### 核心机制与防覆盖保护
-- **等保三级基准全覆盖**：无感自动为全站外发响应注入合规安全响应标头；
-- **容器指纹剥离**：拦截并移除 `Server` 响应头，隐藏底座运行时版本特征；
+- **前置防线全覆盖 (`HIGHEST_PRECEDENCE + 5`)**：过滤器优先级前移至 `TraceFilter (+0)` 之后、`IpAccessControlFilter (+10)` 之前，确保 403/413/CORS 等全部前置早退响应同样携带等保安全头；
+- **OWASP 2024+ 基线与指纹剥离**：默认下发 `X-XSS-Protection: 0`、剥离 `Server` 与 `X-Powered-By`，并支持 HSTS/COOP/CORP/COEP 选配安全头；
 - **`containsHeader` 防覆盖保护**：注入前优先执行 `response.containsHeader()`，若业务方法或网关已主动设置特定安全头（如 `X-Frame-Options: DENY`），框架绝对保持开发者设定值，绝不覆盖。
 
-#### 1:1 实测业务代码范式
+#### 1:1 实测业务代码范式（摘自 `WebSecurityHeadersAndCorsController`）
 ```java
 // 业务自定义响应头：验证 SecurityHeadersFilter 的 containsHeader 防覆盖保护机制
 @GetMapping("/headers/custom")
@@ -2286,12 +2417,13 @@ ateng:
 ```
 
 #### 核心机制与不变量
-- **安全动态反射**：仅当请求 `Origin` 匹配 `allowed-origins` 白名单或为 localhost 环回时，才动态将当前请求 Origin 写入响应头，杜绝通配符漏洞与任意来源反射；非法来源直接返回 `null` 拒绝跨域；
-- **`CorsOriginProvider` SPI 扩展点**：支持实现 `CorsOriginProvider` 并在 Spring 容器注册 Bean，动态接管 Origin 合法性校验。
+- **精确 URI 解析与抗绕过防线**：`DefaultCorsOriginProvider` 基于严格 `scheme + host + port` 解析 Origin，彻底拒绝 `https://localhost.attacker.com`、`https://evil@trusted.com` 与 `Origin: null`；启动期 `WebProperties` 校验器强阻断 `allow-credentials=true` 同时配置 `*` 或 `null`；
+- **安全动态反射与防 Bean 遮蔽**：仅当请求 `Origin` 匹配白名单或 localhost 环回时才反射当前源，非法来源直接返回 `null` 拒绝；自动装配采用 `@ConditionalOnMissingBean(name = "corsConfigurationSource")` 彻底规避被 Spring MVC 内置 `mvcHandlerMappingIntrospector` 遮蔽；
+- **`CorsOriginProvider` SPI 扩展点**：支持实现 `CorsOriginProvider` 并在 Spring 容器注册 Bean，动态接管多租户域名合法性校验。
 
 #### 1:1 实测业务代码范式
 ```java
-// 1. Sample 实测端点：动态跨域调用体验端点（WebSecurityAndSignController）
+// 1. Sample 实测端点：动态跨域调用体验端点（WebSecurityHeadersAndCorsController）
 @GetMapping("/cors/ping")
 public Result<String> testCorsPing() {
     return Result.success("CORS 动态跨域凭证校验成功");
@@ -2334,6 +2466,12 @@ ateng:
         max-body-size: 2MB
         # 是否开启 AEAD AAD 元数据绑定（默认 false；开启后绑定 appId|keyId|algorithm 防头部替换）
         bind-aad: false
+        # 细粒度 AAD 绑定模式（NONE | STANDARD | STRICT；未设置时按 bind-aad 推断；STRICT 使用定长前缀绑定方向/方法/路径/应用/版本/算法）
+        aad-mode: null
+        # 是否允许客户端请求头 X-Encrypt-Alg 覆盖服务端配置算法（默认 false 阻断算法降级）
+        allow-client-algorithm-override: false
+        # REQUEST_SESSION_KEY 模式下是否基于 Core HkdfUtil 派生独立入出站方向密钥（默认 false）
+        derive-direction-keys: false
         # 加解密失败/超限时是否同步映射物理 HTTP 状态码（默认 false 遵循 HTTP 200 + Result；设为 true 输出 413/400/500）
         use-http-status: false
         # 顶层单应用默认公私钥（生产环境建议通过 KMS/环境变量注入，禁止硬编码）
@@ -2351,21 +2489,28 @@ ateng:
             enabled: true
             rsa-server-private-key: "YOUR_RSA_V2_SERVER_PRIVATE_KEY"
             rsa-client-public-key: "YOUR_RSA_V2_CLIENT_PUBLIC_KEY"
+        # 静态多应用隔离配置表（apps.<appId> 独立维护 active-key-id 与 keys 版本表，未知 appId Fail-Closed 拒绝）
+        apps:
+          partner-alpha:
+            active-key-id: "v1"
+            keys:
+              v1:
+                enabled: true
+                rsa-server-private-key: "YOUR_APP_SERVER_PRIVATE_KEY"
+                rsa-client-public-key: "YOUR_APP_CLIENT_PUBLIC_KEY"
 ```
 
 #### 核心架构、双算法套件与物理 Encrypt-then-Sign 协同
-- **严格零 `ResponseBodyAdvice` 与按需介入机制**：`ApiCryptoFilter`（`Ordered.HIGHEST_PRECEDENCE + 90`）置于 `ContentCachingFilter (+30)`、`PayloadLoggingFilter (+40)` 与 `XssFilter (+80)` 之后；通过 Spring MVC `HandlerMapping` 精准解析当前请求的 `HandlerMethod`，仅对标注 `@ApiDecrypt` 或 `@ApiEncrypt`（类级或方法级，支持 `enabled = false` 覆盖）的接口缓冲与加解密，普通接口与流式下载/上传零开销透传；
-- **标准传输协议与双向非对称密钥对模型**：
-  - **加密信封体**：`{"cipherText":"<Base64(CipherBytes || 16B GCM Tag)>"}`（对应 `ApiEncryptedPayload`）；
-  - **加密安全头**：`X-Encrypt-Key`（经非对称公钥封装的一次性随机对称会话密钥）、`X-Encrypt-Iv`（12 字节随机 GCM IV）、`X-Key-Id`（密钥版本标识）、`X-Encrypt-Alg`（套件标识）；并已预置纳入 `CorsProperties.exposedHeaders` 默认白名单；
-  - **双向非对称密钥隔离（默认 `CLIENT_PUBLIC_KEY`）**：入站使用服务端私钥（`serverPrivateKey`）解封，出站使用客户端公钥（`clientPublicKey`）封包，即使 `GET`/`DELETE` 无加密入参接口亦可独立加密出站响应，彻底杜绝服务端私钥签发可预测密文；
-  - **纯 Web SPA 无静态私钥回包模式（`REQUEST_SESSION_KEY`）**：面向无长期静态私钥的浏览器 SPA 场景，可通过全局 `response-key-mode: REQUEST_SESSION_KEY` 或端点 `@ApiEncrypt(keyMode = CryptoResponseKeyMode.REQUEST_SESSION_KEY)` 显式切换（Fail-Closed，无隐式降级）：
-    - **双向与无体 `GET` 密钥握手统一支持**：既支持 `@ApiDecrypt + @ApiEncrypt` 复用入站解封出的对称会话密钥，也支持无体 `GET`（及仅标 `@ApiEncrypt` 的非解密接口）在请求头携带 `X-Encrypt-Key` 完成单次密钥握手，并在进入 Controller 前前置 Fail-Fast 解封（同时激活 `@ApiSign` 时先验签与 Nonce 防重放再解封）；
-    - **线缆响应与安全边界**：出站生成全新随机 12 字节 `X-Encrypt-Iv`（杜绝 GCM Nonce 重用），**省略（不写入）** `X-Encrypt-Key` 响应头，`X-Key-Id` 回写本次入站实际生效的 `effectiveKeyId`（保障轮换期与 `bind-aad=true` 前后端一致），解封后的会话密钥仅在过滤器栈帧局部变量持有并在 `finally` 强制抹零（不存入请求属性）；若入站与出站显式声明冲突算法或缺失 `X-Encrypt-Key`（含搭配 `required = false` 的明文请求）均在前置阶段拦截；
-    - **`ApiCipher` 向后兼容扩展**：通过 `unwrapSessionKey`、`decryptWithSessionKey`、`encryptWithSessionKey` 三个带 `default` 实现的 SPI 方法拓展支持，已有自定义 `ApiCipher` 实现保持零编译破坏；
+- **严格零 `ResponseBodyAdvice`、路由预索引与自动禁 ETag**：`ApiCryptoFilter`（`Ordered.HIGHEST_PRECEDENCE + 90`）在启动/懒加载阶段预索引带 `@ApiDecrypt`/`@ApiEncrypt` 的路由，明文接口零查表零缓冲开销；加密路由自动禁用 `ShallowEtagHeaderFilter` 防止密文缓存冲突，并在 `finally` 确定性清理全部 6 项请求属性及抹零会话密钥；
+- **抗 Oracle、严格 AAD 与方向密钥派生加固**：
+  - **400 Oracle 折叠**：客户端密文格式、密钥版本、解封或认证标签错误统一折叠为 `@ApiDecrypt.message()` 通用提示，彻底关闭 Padding/Length Oracle；
+  - **禁止客户端算法降级**：默认 `allow-client-algorithm-override: false`，禁止客户端通过 `X-Encrypt-Alg` 覆盖服务端声明算法；
+  - **无歧义 `CryptoAadMode.STRICT`**：在 `STANDARD` 基础上升级为 UTF-8 字节定长前缀编码 `v2:<len>:<val>;...`，同时绑定传输方向（`REQ`/`RESP`）、HTTP 方法、规范路径、`appId`、`keyId` 与算法，杜绝分隔符碰撞与跨接口/跨方向密文移植；
+  - **方向密钥派生与 IV 不重用**：`REQUEST_SESSION_KEY` 模式下支持 `derive-direction-keys: true` 委托 Core `HkdfUtil` 派生独立入出站方向密钥，并强制保障响应 `respIv != reqIv`；
+  - **缓冲安全与 `Content-Length` 同步**：`DecryptedBodyHttpServletRequest` 同步覆写 `Content-Length` 头并提供 `clearSensitiveBody()` 抹零；`ApiCryptoResponseWrapper` 中途切换透传时先无损刷出已缓冲字节、自动识别 `Content-Disposition: attachment` / `sendError` / `sendRedirect` 并抑制 `ETag`；
 - **纯 JDK 17 原生双算法套件（零 Bouncy Castle 依赖）**：
   - **`RSA_AES_GCM`**：`RSA/ECB/OAEPWithSHA-256AndMGF1Padding`（显式绑定 `MGF1ParameterSpec.SHA256` 对齐前端 WebCrypto/OpenSSL）封装 256 位一次性 `AES-256-GCM` 会话密钥；
-  - **`SM2_SM4_GCM`**：基于纯 JDK 原生 `Sm2KeyCipher`（兼容 C1C3C2 与 ASN.1 DER 会话密钥封包，以及 Hex/Base64/PEM 公私钥）封装 Core 原生 `CryptoUtil` 纯 JDK `SM4-GCM` 密钥（16 字节密钥 + 12 字节 IV + NIST SP 800-38D GHASH 标签）；
+  - **`SM2_SM4_GCM`**：直调 Core 原生 `Sm2Util`（移除冗余薄壳，兼容 C1C3C2 与 ASN.1 DER 会话密钥封包）与 Core 原生 `CryptoUtil` 纯 JDK `SM4-GCM`（16 字节密钥 + 12 字节 IV + NIST SP 800-38D GHASH 标签）；
 - **正交可独立、组合物理 Encrypt-then-Sign 协同机制**：
   - **`@ApiSign` + `@ApiDecrypt` + `@ApiEncrypt` 组合链路**：入站阶段 `ApiCryptoFilter` 先触发 `ApiSignAspect#verifyInboundFromFilter` 对**原始密文信封字节流**验签并消费 Nonce 防重放（伪造/重放请求直接阻断，杜绝未认证请求消耗非对称私钥算力），验证通过后再解密并通过 `DecryptedBodyHttpServletRequest` 替换为明文 JSON 供下游 `@RequestBody`、`@Valid` 校验、`XssStringDeserializer` 清洗及 `@Idempotent` SpEL 取值；
   - **出站延后加签**：`ApiSignAspect` 感知密文链路标记后挂起响应加签，待 `ApiCryptoFilter` 完成密文信封加密并写入 `X-Encrypt-*` 头后，再调用 `ApiSignAspect#signDeferredResponse` 对**最终密文信封 JSON 字节流**计算回包签名；
@@ -2441,7 +2586,7 @@ public class WebSecurityCryptoVaultController {
     @ApiDecrypt(enabled = false)
     @ApiEncrypt(enabled = false)
     @PostMapping("/plain-ping")
-    public Result<String> plainPing(@RequestBody CryptoTransferDTO dto) {
+    public Result<String> plainPing(@Valid @RequestBody CryptoTransferDTO dto) {
         return Result.success("PLAIN_PING:" + dto.getOrderNo());
     }
 }
@@ -2513,19 +2658,26 @@ ateng:
         header: "X-API-Version"
         # 是否启用 URL 路径前缀模式识别 /v{version}/（默认 true）
         path-prefix-enabled: true
+        # 版本匹配模式（EXACT 精确语义匹配默认 | COMPATIBLE 向下兼容择优匹配 <= 请求版本的最大已实现版本）
+        match-mode: EXACT
+        # 启用路径前缀时是否保留无前缀路由以兼容 Header / 默认版本回退（默认 true；设 false 消除双路由）
+        keep-unprefixed-path: true
+        # 支持在 @RequestMapping 中自定义版本占位符（如 "/api/{version}/orders"，默认 "{version}"）
+        path-placeholder: "{version}"
 ```
 
 #### 核心机制与不变量
-- **Spring MVC 原生 `RequestCondition` 优雅扩展**：依托 `ApiVersionCondition` 深度融入 HandlerMapping 路由匹配管道，在保留基础路径的同时，自动扩展注册 `/v{version}/` 路径前缀模式，零额外 Servlet Filter 性能开销；
+- **Spring MVC 原生 `RequestCondition` 与语义版本号等价**：依托 `ApiVersionCondition` 深度融入 HandlerMapping 路由匹配管道，自动等价识别多段语义版本号（如 `"1"` 与 `"1.0"` 等价），畸形或超长版本请求头零异常安全拒绝；支持 `ApiVersionMatchMode.COMPATIBLE` 自动向下兼容匹配小于等于请求版本的最大已实现接口，并支持在 `@RequestMapping` 中使用 `path-placeholder`（如 `/api/{version}/orders`）原地展开及通过 `keep-unprefixed-path: false` 收敛双路由；
 - **双向智能分流算法**：
   1. **URL 路径前缀优先**：若请求 URL 以 `/v{version}/` 开头（如 `/v1/sample/web/routing/member/info`），优先提取路径版本并剥离前缀后进行映射分流；
   2. **请求头次级分流**：若 URL 无版本前缀，系统自动提取 `X-API-Version` 请求头（如 `X-API-Version: 2`）；
   3. **缺省版本保底**：若路径与 Header 均未指定版本标识，平滑回退至配置的 `default-version`（默认 `"1"`）；
+- **RFC 8594 废弃与下线治理 (`ApiVersionDeprecationInterceptor`)**：在 `@ApiVersion(value = "1", deprecated = true, sunset = "Wed, 31 Dec 2026 23:59:59 GMT")` 声明废弃后，拦截器自动向客户端注入标准 `Deprecation: true` 与 `Sunset` 响应头，助力前端与开放平台灰度迁移；
 - **方法级优先覆盖原则**：方法上显式声明的 `@ApiVersion("2.1")` 绝对优先覆盖 Controller 类级别声明的 `@ApiVersion("2")`。
 
 #### 1:1 实测业务代码范式
 ```java
-// 1. 会员档案 V1 版本控制器（基础标准契约）
+// 1. 会员档案 V1 版本控制器（基础标准契约 + RFC 8594 废弃版本响应头）
 @RestController
 @RequestMapping("/sample/web/routing/member")
 @ApiVersion("1")
@@ -2537,6 +2689,16 @@ public class WebVersionV1Controller {
                 .version("1")
                 .name("张三")
                 .contract("standard_v1")
+                .build());
+    }
+
+    @GetMapping("/legacy-summary")
+    @ApiVersion(value = "1", deprecated = true, sunset = "Wed, 31 Dec 2026 23:59:59 GMT")
+    public Result<UserVersionInfoVO> getLegacySummary() {
+        return Result.success(UserVersionInfoVO.builder()
+                .version("1")
+                .name("张三")
+                .contract("deprecated_v1")
                 .build());
     }
 }
@@ -2584,12 +2746,28 @@ public class WebVersionV2Controller {
 #### 场景痛点
 生产应用通常部署在 Nginx、HAProxy、SLB、K8s Ingress 等多级反向代理之后；直接调用 `request.getRemoteAddr()` 仅能获取上一跳反向代理服务器的内网 IP；而恶意攻击者极易在请求头中伪造虚假 IP（如通过伪造的 `X-Forwarded-For` 注入假 IP 绕过防火墙或污染风控日志）。
 
+#### 专属 YAML 配置片段
+```yaml
+ateng:
+  boot:
+    web:
+      # 授信反向代理 IP / CIDR 网段列表（为空时进入 Fail-Closed 拒信所有转发头模式，默认本机环回）
+      trusted-proxies:
+        - "127.0.0.1"
+        - "::1"
+      # 允许解析的转发请求头白名单（默认仅信任标准 X-Forwarded-For 与 X-Real-IP，防遗留头伪造）
+      trusted-forward-headers:
+        - "X-Forwarded-For"
+        - "X-Real-IP"
+      # 是否启用 RFC 7239 标准 Forwarded 请求头解析（默认 false）
+      trust-rfc-forwarded-header: false
+```
+
 #### 核心机制与不变量
-- **穿透多级反向代理标准头**：依次按安全优先级探测 `X-Forwarded-For`、`X-Real-IP`、`Proxy-Client-IP`、`WL-Proxy-Client-IP`、`HTTP_CLIENT_IP`、`HTTP_X_FORWARDED_FOR`；
-- **可信反向代理逆向清洗防伪造**：支持传入 `Collection<String> trustedProxies`，算法自右向左逆向跳过所有受信任的反向代理 IP，取第一个不受信任的外部跳点作为真实客户端 IP，彻底免疫伪造 `X-Forwarded-For` 绕过安全控制；
-- **首个外网真实 IP 提取**：在多级代理以逗号分隔的 IP 链路中（如 `203.0.113.195, 10.0.0.1, 192.168.1.1`），自动提取首个有效客户端真实 IP 并剔除内网跳数；
-- **本地环回安全标准化**：`IpUtil.normalizeIp(ip)` 自动将 IPv6 本地环回地址 `0:0:0:0:0:0:0:1` 与 `::1` 规整化为标准的 `127.0.0.1`；
-- **纯 JDK 原生无 DNS 依赖 CIDR 子网判定**：提供 `IpUtil.isInRange(ip, cidr)` 工具方法，基于位运算高效支持 IPv4 与 IPv6 网段判定，杜绝域名递归解析。
+- **Fail-Closed 授信代理与多行转发头合并**：默认仅信任 `X-Forwarded-For` 与 `X-Real-IP`（按需扩展 `trusted-forward-headers` 或开启 `trust-rfc-forwarded-header` 解析 RFC 7239 `Forwarded`），自动合并请求中的多行同名转发头防伪造拆分；当 `trusted-proxies` 为空或直连来源不在授信列表时直接返回规范化 `remoteAddr`；
+- **可信反向代理逆向清洗防伪造**：算法自右向左逆向跳过所有受信任的反向代理 IP，取第一个不受信任的外部跳点作为真实客户端 IP，彻底免疫伪造 `X-Forwarded-For` 绕过安全控制；
+- **IPv4-mapped IPv6 解包与规范化**：`IpUtil.normalizeIp(ip)` 自动剥离端口、IPv6 中括号与 Zone ID（`%eth0`），解包 `::ffff:a.b.c.d` 为标准 IPv4，并将 IPv6 本地环回规整化为 `127.0.0.1`；
+- **纯字节零 DNS 依赖 CIDR 判定**：全面委托 Core `CidrMatcher` 执行纯内存位运算匹配 IPv4 与 IPv6 CIDR 网段，彻底杜绝域名递归解析阻塞。
 
 #### 1:1 实测业务代码范式
 ```java
@@ -2629,10 +2807,9 @@ public Result<String> getClientIpTrusted(HttpServletRequest request,
 传统文件流式下载在设置 `Content-Disposition` 响应头时，若直接使用中文字符，Chrome、Edge、Firefox 与 Safari 各主流浏览器因编码实现标准不一（URL 编码、ISO-8859-1、UTF-8 原生），极易出现文件扩展名丢失或文件名变成乱码（如 `%E8%B4%A2%E5%8A%A1` 或下划线）；在 Filter 或拦截器中需要向客户端直接写出统一 JSON 响应时，往往因缺乏安全可靠的静态辅助而不得不重复手写模板代码。
 
 #### 核心机制与不变量
-- **RFC 6266 & RFC 5987 双重文件名编码标准**：自动组装 `filename="fallback.txt"` 与 `filename*=UTF-8''%E4%B8%AD%E6%96%87.txt`，兼顾老旧浏览器回退与现代浏览器无损解析；
-- **零拷贝高性能写出**：支持直接接收字节数组 `byte[]` 或 `InputStream`，在 `try-with-resources` 中确保流句柄安全关闭，防止连接悬挂；
-- **全能 Servlet 静态门面**：提供无状态的 `ServletUtil.getRequest()`、`getResponse()`、`getHeader()`、`getUserAgent([request])`（`HEADER_USER_AGENT`）、`getCookieValue()` 及 `isJsonRequest()`，方便非 Controller 边界安全访问当前上下文；
-- **统一 JSON 响应写出 (`writeJson`)**：提供 `ServletUtil.writeJson(response, status, object)`，自动设置 `Content-Type: application/json;charset=UTF-8`、设置 HTTP 状态码并使用 Core `JsonUtil` 序列化输出，为 Filter 快速失败降级提供核心支撑。
+- **RFC 6266 & RFC 5987 双重文件名编码与在线预览**：依托 Core `FileUtil` 清洗路径穿越字符，自动组装 `filename="fallback.txt"` 与 `filename*=UTF-8''%E4%B8%AD%E6%96%87.txt`，新增 `setInlineHeader` / `writeInline` 支持 PDF/图片浏览器在线预览；下载写入异常时确保 `InputStream` 在 `try-with-resources` 中确定性关闭；
+- **防绕过路径规范化与 RFC 6265 Cookie**：提供 `normalizePath` / `resolveNormalizedPath` 统一清洗多斜杠 `//`、矩阵参数 `;`、`.`/`..` 穿越与精确 `contextPath` 边界，杜绝 Filter 路径白名单绕过；`getCookie` 严格遵循 RFC 6265 精确大小写（提供显式 `getCookieIgnoreCase` 兼容遗留客户端）；
+- **全能 Servlet 静态门面与非 JSON 协商直写**：提供无状态的 `getRequest()`、`getResponse()`、`getHeader()`、`getUserAgent([request])`、`isJsonRequest()`、`writeJson(...)` 及 `writeDirectJsonIfNonJsonNegotiation(...)`，为 Filter 与异常拦截器提供可靠回写底座。
 
 #### 1:1 实测业务代码范式
 ```java
@@ -2686,18 +2863,21 @@ ateng:
         mvc-endpoint-enabled: null
         # MVC 降级端点访问路径（默认 /pre-stop）
         mvc-endpoint-path: "/pre-stop"
+        # 允许调用 /pre-stop 的直连来源 IP / CIDR 白名单（强校验 remoteAddr 绝不读 XFF，默认仅本机环回）
+        allowed-ips:
+          - "127.0.0.1"
+          - "::1"
+        # 可选鉴权令牌（配置后须携带请求头 X-Pre-Stop-Token，采用恒定时间比对防时序攻击）
+        token: null
+        # 是否允许 GET /pre-stop 直接触发摘流排空（默认 false：GET 仅只读返回状态快照，仅 POST 触发排空防 DoS）
+        allow-get-trigger: false
 ```
 
 #### 核心机制与不变量
-- **就绪探针主动拒绝**：收到下线信号时，自动调用 Spring 核心事件 `AvailabilityChangeEvent.publish(publisher, this, ReadinessState.REFUSING_TRAFFIC)`，使就绪探针即刻失效，驱动 K8s 网关与负载均衡主动切断新流量；
-- **两阶段自适应排空与在途请求感知 (`DrainResult`)**：结合 `TraceFilter` 实时跟踪在途业务请求数（已自动剔除 `/pre-stop`、`/actuator/pre-stop` 与 `mvc-endpoint-path` 控制面自计数）：
-  - **阶段 1（路由摘除静默期 `quiet-period`）**：确保上游 kube-proxy/Ingress 完成 Pod 摘除；未配置 `quiet-period` 时等价于等待完整 `drain-timeout`；
-  - **阶段 2（在途轮询提前退出 `poll-interval`）**：若配置了小于 `drain-timeout` 的 `quiet-period`（如总超时 `10s`、静默期 `2s`），在剩余窗口内按 `poll-interval`（默认 `100ms`）探测 `TraceFilter.getActiveRequestCount()`，一旦在途归零立即提前结束等待；返回 `inFlightRequestsAtStart` 与 `inFlightRequestsRemaining` 快照；
-- **Actuator 与轻量 MVC 双模端点自适应**：
-  - **Actuator 环境**：自动注册 `@Endpoint(id = "preStop")`，暴露 `/actuator/pre-stop`（支持 GET 与 POST）；
-  - **无 Actuator 环境**：条件降级自动注册轻量级 MVC 控制器 `PreStopController`，暴露 `/pre-stop`（支持 GET 与 POST）；
-- **`SmartLifecycle` SIGTERM 信号兜底**：实现 `SmartLifecycle`（优先级 `Integer.MAX_VALUE`，早于 WebServer 停机执行），在未配置 K8s preStop 脚本直接收到终止信号时也能自动触发排空保护；
-- **原子布尔幂等防重入**：内部基于 `AtomicBoolean` 状态机抢占，保证无论是 preStop 钩子还是 SIGTERM 信号触发，多次调用仅执行一次排空等待，绝不叠加延迟。
+- **最小权限访问守卫与默认只读 GET (`PreStopAccessGuard`)**：强制校验物理直连 `request.getRemoteAddr()`（绝不读取 `X-Forwarded-For` 防伪造，默认仅放行 `127.0.0.1`/`::1`）及可选恒定时间 `X-Pre-Stop-Token`；默认 `allow-get-trigger: false` 使 `GET /pre-stop` 仅返回只读就绪与在途请求快照，仅 `POST /pre-stop` 执行摘流，彻底杜绝爬虫或未授权探活触发生产实例摘流 DoS；
+- **就绪探针主动拒绝与两阶段自适应排空 (`DrainResult`)**：发布 `ReadinessState.REFUSING_TRAFFIC` 驱动 K8s 摘流；结合 `TraceFilter` 实时跟踪在途请求数（无 `TraceFilter` 时保守等满排空窗口），支持阶段 1 路由传播静默期（`quiet-period`）+ 阶段 2 轮询探测（`poll-interval`）在途归零即提前退出；
+- **并发排空闭锁与 `SmartLifecycle` SIGTERM 兜底**：内部基于 `AtomicBoolean` 与 `CountDownLatch` 同步并发 `drain()` 与 `SmartLifecycle#stop()`（优先级 `Integer.MAX_VALUE`），确保 `preStop` 进行中收到 `SIGTERM` 时 `stop()` 阻塞等待排空完成而非提前关闭 WebServer；
+- **Actuator 与轻量 MVC 双模端点自适应**：Actuator 环境注册 `/actuator/pre-stop`，无 Actuator 环境自动降级注册 `PreStopController` 暴露 `/pre-stop`。
 
 #### 真实 HTTP 响应报文验证 (`POST /pre-stop`，按默认 `drain-timeout: 10s` 示意)
 ```json
@@ -2732,9 +2912,11 @@ spec:
           image: ateng-web-app:1.2.0
           lifecycle:
             preStop:
-              httpGet:
-                path: /actuator/pre-stop  # 无 Actuator 环境时平滑配置为 /pre-stop
-                port: 8080
+              exec:
+                command:
+                  - sh
+                  - -c
+                  - "curl -fsS -X POST http://127.0.0.1:8080/actuator/pre-stop"  # 无 Actuator 时改为 /pre-stop；若需沿用 httpGet 请配置 allow-get-trigger: true 与 allowed-ips
           # 容器终止宽限期（建议大于 drain-timeout）
           terminationGracePeriodSeconds: 30
 ```
@@ -2802,16 +2984,20 @@ ateng:
       sanity-check:
         # 是否启用生产环境安全防呆自检（默认 true）
         enabled: true
+        # 生产环境检测到严重安全风险项（如 H2 控制台公网暴露等）时是否 Fail-Fast 抛异常阻断启动（默认 false 仅 WARN 告警）
+        fail-on-critical: false
+        # 自定义判定为生产环境的 Profile 列表（为空时默认匹配 prod / production / prod-* / prod_*）
+        production-profiles: []
 ```
 
 #### 核心防呆策略
-在生产环境（激活 `prod`、`production`、`prod-*` 或 `prod_*` Profile，忽略大小写）下，`ProductionSanityChecker` 在就绪事件中主动执行红线安全自检：
+在生产环境（默认激活 `prod`、`production`、`prod-*` 或 `prod_*` Profile，忽略大小写；也可通过 `production-profiles` 显式自定义）下，`ProductionSanityChecker` 在就绪事件中主动执行红线安全自检：
 1. **Swagger / OpenAPI / Knife4j 公网暴露拦截**：检测在线接口文档是否被意外暴露于公网，输出 `[SECURITY-WARN]` 告警提示关闭；
 2. **HTTP Payload 采样日志防呆**：检测 `ateng.boot.web.payload-log.enabled` 是否在生产环境误开启，避免高并发性能损耗与敏感凭据全量落盘；
 3. **H2 控制台泄露拦截**：检测 `spring.h2.console.enabled` 是否在生产环境误开启，防御数据库管理控制台公网暴露风险；
 4. **短信通道 Mock 与沙箱多维巡检（支持纯 DB 通道豁免）**：通过类存在性与容器 `BeanFactoryUtils` 动态探测 `io.github.atengk.boot.sms.registry.SmsChannelProvider` Bean；仅当已存在 `SmsChannelProvider` 注册表 Bean 且未显式配置静态 `mock` 渠道、`sandbox.enabled=false`、`sandbox.log-only=false`、`allow-mock-in-prod=false` 时豁免 `default-channel=mock` 提示；其余场景严格巡检静态 `mock` 绑定、`allow-mock-in-prod=true`、`sandbox.enabled=true` 与 `sandbox.log-only=true`；
 5. **邮件沙箱与仅日志模式巡检**：当启用邮件能力（未显式设 `ateng.boot.mail.enabled=false`）时，检测 `ateng.boot.mail.sandbox.enabled=true` 或 `ateng.boot.mail.sandbox.log-only=true`，避免真实客户邮件在生产环境被静默拦截或重定向；
-6. **防御策略**：发现违规配置时，控制台输出醒目的 `[SECURITY-WARN]` 警示日志并打印危险配置项，指引运维与开发快速排查隐患。
+6. **防御策略与 Fail-Fast 阻断**：默认输出醒目的 `[SECURITY-WARN]` 警示日志；若配置 `fail-on-critical: true`，遇严重风险项将在启动期抛出 `IllegalStateException` 主动阻断上线。
 
 #### 1:1 实测业务代码范式
 ```java
@@ -2828,7 +3014,48 @@ public Result<Map<String, Object>> getReadyCardAndSanityReport() {
 
 ---
 
-## 9. 完整 YAML 配置属性清单 (全量速查附录)
+## 9. 生产扩展接管与核心非功能边界
+
+### 9.1 SPI、Bean 覆盖与领域事件扩展全景
+
+当默认行为无法满足企业定制诉求时，无需侵入修改 Starter 源码，可通过注册以下 SPI Bean、覆盖 `@ConditionalOnMissingBean` 组件或监听领域事件进行生产接管：
+
+| 扩展点类型 | 接口 / 事件全称 | 接入方式 | 典型生产接管场景 |
+| :--- | :--- | :--- | :--- |
+| **异常转译 SPI** | `GlobalExceptionCustomizer` | 多 Bean + `@Order` 链式执行 | 第三方支付/风控/认证（如 Sa-Token）专属异常转译为统一 `Result<?>` |
+| **异常文案 SPI** | `ErrorMessageResolver` | 单 Bean（`@ConditionalOnMissingBean`） | 接入 `ateng-boot-i18n` 实现校验错误与内置协议提示的多语言动态解析 |
+| **动态跨域 SPI** | `CorsOriginProvider` | 单 Bean 替换 `DefaultCorsOriginProvider` | 多租户 SaaS 从数据库/Redis 动态判定租户自定义域名是否允许跨域 |
+| **审计存储 SPI** | `OperateLogStorageProvider` | 单 Bean 替换 `DefaultOperateLogStorageProvider` | 将结构化 `OperateLogModel` 异步批量写入 MySQL、ClickHouse、ES 或 Kafka |
+| **审计 URL 脱敏 SPI** | `OperateLogUrlCustomizer` | 多 Bean + `@Order` 链式 Fail-Safe 执行 | 对敏感路径参数（如访问令牌尾段）做局部首尾掩码或路由重写 |
+| **幂等存储 SPI** | `IdempotentKeyStore` | 单 Bean 替换自适应三级存储 | 接入自研分布式锁集群或数据库唯一流水表（支持 `ownerToken` 原子释锁） |
+| **限流存储 SPI** | `RateLimiterStore` | 单 Bean 替换自适应三级存储 | 接入 Sentinel、Envoy 限流服务或定制 Lua 令牌桶（支持 `RateLimitResult`） |
+| **验证码存储/渲染 SPI** | `CaptchaStore` / `CaptchaRenderer` | 单 Bean 替换默认存储或渲染器 | 对接自研分布式缓存或替换定制字体/动态水波纹图形渲染引擎 |
+| **签名算法/密钥 SPI** | `ApiSigner` / `SignKeyProvider` | 单 Bean 替换默认实现 | 对接开放平台数据库/KMS 动态签发 `SignAppPrincipal`（主备密钥/IP/Scope） |
+| **加解密算法/密钥 SPI** | `ApiCipher` / `ApiCryptoKeyProvider` | 单 Bean 替换默认实现 | 对接云 KMS / HSM 硬件加密机按 `appId + keyId + algorithm` 动态管理密钥 |
+| **领域事件订阅** | `SlowRequestEvent` / `OperateLogEvent` / `EnumDictionaryRefreshEvent` | `@EventListener` 监听 | 慢请求推送钉钉/飞书/Prometheus 告警；实时消费审计事件；联动刷新枚举多语言缓存 |
+
+### 9.2 核心生产边界与非功能契约
+
+1. **虚拟线程零 Pinning 与高并发单调时钟**：
+   - 全模块单机限流、幂等、验证码存储与直通旁路响应包装器全面使用 `ReentrantLock` 替代 `synchronized`（杜绝 JDK 21+ 虚拟线程 Carrier Pinning）；
+   - 严禁创建野线程，异步清理与审计全部收敛于 Core 受管线程池并经由 `AsyncContext.ContextSnapshot#openScope()` 透传四维上下文；
+   - 慢请求统计与单机过期窗口全面切换单调时钟 `System.nanoTime()`（免疫 NTP 校时回拨），满容淘汰配置 `AtomicBoolean` 单并发门闩防止高并发排序风暴。
+2. **有界内存与流式旁路防 OOM**：
+   - `PayloadLoggingFilter` 采用直通旁路 `BoundedPayloadCaptureResponseWrapper`，探测二进制/导出流/SSE 即停捕且零延迟直通输出；
+   - `EnumDictionaryRegistry` 使用 Core `ConcurrentLruCache(64)` 防 `Accept-Language` 内存投毒；`RsaSigner`/`Sm2Signer` 使用 `ConcurrentLruCache(256)` 缓存解析密钥。
+3. **纯 Spring 原生启动期 Fail-Fast 校验（零 `hibernate-validator` 依赖）**：
+   - 7 大 `*Properties` 类全部实现 `org.springframework.validation.Validator`（不依赖 `@Validated` / Jakarta Bean Validation），在启动属性绑定阶段即阻断负超时、超限载荷、CRLF 响应头注入、非法 CIDR、`allow-credentials=true` 配通配符等高危配置错误。
+4. **安全基线升级与迁移须知（[ADR-0123](../docs/adr/0123-web-security-concurrency-protocol-and-governance-hardening-architecture.md)）**：
+   - `X-XSS-Protection` 默认值更新为 OWASP 2024+ 基线 `"0"`（旧合规扫描要求可显式覆写 `security-headers.xss-protection`）；
+   - `GET /pre-stop` 默认为只读状态查询且仅允许本机环回 IP（`POST /pre-stop` 触发排空；若需沿用 K8s `httpGet` 排空，请显式开启 `shutdown.allow-get-trigger: true` 并配置 `allowed-ips`/`token`）；
+   - 限流默认键包含 HTTP Method（如 `rate_limit:default:GET:/path`），手工调用 `reset`/`getAvailablePermits` 需对齐该格式，跨路由共享请声明 `@RateLimiter(globalScope = true)`；
+   - 显式传入未知 `appId` 时 `DefaultSignKeyProvider` / `DefaultApiCryptoKeyProvider` 严格 Fail-Closed 拒绝；`ApiCryptoFilter` 默认 `allow-client-algorithm-override: false`。
+5. **下游生态不可变契约守卫**：
+   - 严格保持 `ateng-boot-i18n`（`ErrorMessageResolver` 与 `I18nMessageRefreshEvent`）、`ateng-boot-satoken`（`GlobalExceptionCustomizer`）、`ateng-boot-openapi`（`DocDetectionHelper`）、`ateng-boot-oauth2-server` 与 `ateng-boot-observability`（`TraceFilter` / `TraceUtil`）全量向后兼容。
+
+---
+
+## 10. 完整 YAML 配置属性清单 (全量速查附录)
 
 ```yaml
 ateng:
@@ -2838,10 +3065,21 @@ ateng:
       enabled: true
       # 是否将 Long 序列化为 String（防前端雪花丢失精度，默认 true）
       long-to-string: true
-      # 全局授信反向代理 IP / CIDR 网段列表（默认包含 127.0.0.1 与 ::1，启动期与 ip-access-control.trusted-proxies 去重合并同步至 IpUtil）
+      # 全局授信反向代理 IP / CIDR 网段列表（默认包含 127.0.0.1 与 ::1，为空时 Fail-Closed 拒信转发头）
       trusted-proxies:
         - "127.0.0.1"
         - "::1"
+      # 全局授信转发请求头白名单（默认仅信任标准 X-Forwarded-For 与 X-Real-IP）
+      trusted-forward-headers:
+        - "X-Forwarded-For"
+        - "X-Real-IP"
+      # 是否启用 RFC 7239 Forwarded 请求头解析（默认 false）
+      trust-rfc-forwarded-header: false
+      exception:
+        # 异常响应是否映射物理 HTTP 状态码（默认 false 遵循 HTTP 200 + Result.code）
+        use-http-status: false
+        # JSR-303 校验失败是否在 Result.data 返回结构化字段错误列表 List<FieldValidationError>（默认 false）
+        include-validation-details: false
       jackson:
         # 是否将 BigDecimal 按平原十进制输出，禁用科学计数法（默认 true）
         write-big-decimal-as-plain: true
@@ -2852,23 +3090,39 @@ ateng:
         header: "X-Trace-Id"
         # 入站链路追踪标识最大允许长度（默认 64；超长或含非法字符时丢弃并重生成 UUID）
         max-length: 64
+        # 未携带自定义 Trace 头时是否解析 W3C traceparent（默认 true）
+        accept-w3c-traceparent: true
+        # 上游 Micrometer/OTel 已注入 MDC traceId 时是否直接复用（默认 true）
+        reuse-existing-mdc: true
       security-headers:
-        # 是否启用安全响应头防御（默认 true）
+        # 是否启用安全响应头防御（默认 true，优先级 HIGHEST_PRECEDENCE + 5）
         enabled: true
         # 是否注入 X-Content-Type-Options: nosniff（默认 true）
         content-type-options: true
         # X-Frame-Options 配置（默认 SAMEORIGIN）
         frame-options: "SAMEORIGIN"
-        # X-XSS-Protection 配置（默认 1; mode=block）
-        xss-protection: "1; mode=block"
+        # X-XSS-Protection 配置（默认 "0"，遵循 OWASP 2024+ 基线）
+        xss-protection: "0"
         # Referrer-Policy 配置（默认 strict-origin-when-cross-origin）
         referrer-policy: "strict-origin-when-cross-origin"
         # Content-Security-Policy 策略（默认 null）
         content-security-policy: null
         # Permissions-Policy 权限策略（默认 null）
         permissions-policy: null
+        # Strict-Transport-Security 策略（默认 null，HTTPS 场景按需配置）
+        strict-transport-security: null
+        # Cross-Origin-Opener-Policy（默认 null）
+        cross-origin-opener-policy: null
+        # Cross-Origin-Resource-Policy（默认 null）
+        cross-origin-resource-policy: null
+        # Cross-Origin-Embedder-Policy（默认 null）
+        cross-origin-embedder-policy: null
         # 是否剥离容器 Server 响应头（默认 true）
         remove-server-header: true
+        # 是否剥离 X-Powered-By 响应头（默认 true）
+        remove-powered-by-header: true
+        # 跳过注入安全头的 Ant 路径白名单（默认空）
+        exclude-urls: []
       etag:
         # 是否启用基于 ShallowEtagHeaderFilter 的 ETag 协商缓存（默认 false）
         enabled: false
@@ -2877,7 +3131,7 @@ ateng:
       xss:
         # 是否启用 XSS 跨站脚本安全清洗（默认 false，按需开启）
         enabled: false
-        # XSS 清洗模式（默认 ESCAPE 实体转义；可选 STRIP 标签剔除）
+        # XSS 清洗模式（默认 ESCAPE 实体转义；可选 STRIP 线性状态机标签剔除）
         mode: ESCAPE
         # 是否对 HTTP 请求头实施 XSS 安全清洗（默认 false，按需开启）
         clean-headers: false
@@ -2924,6 +3178,14 @@ ateng:
         mvc-endpoint-enabled: null
         # Spring MVC 降级端点路径（默认 /pre-stop）
         mvc-endpoint-path: "/pre-stop"
+        # 允许访问 preStop 端点的直连来源 IP / CIDR 白名单（默认仅本机环回）
+        allowed-ips:
+          - "127.0.0.1"
+          - "::1"
+        # 可选鉴权令牌（X-Pre-Stop-Token 请求头，恒定时间比对，默认 null）
+        token: null
+        # 是否允许 GET 请求直接触发摘流排空（默认 false：GET 仅只读状态快照，仅 POST 触发）
+        allow-get-trigger: false
       operate-log:
         # 是否启用结构化操作审计切面（默认 true）
         enabled: true
@@ -2938,7 +3200,15 @@ ateng:
         # 自动启用路由模板采集的 Ant 风格路径规则列表（命中时自动采用 BEST_MATCHING_PATTERN）
         template-urls:
           - "/sample/web/observability/audit/tickets/**"
-        # 全局默认敏感排除参数基线（11 项默认基线，与 @OperateLog#excludeParams 合并并忽略大小写递归掩码）
+        # 入参/出参/异常消息最大落库截断长度（默认 4096 / 4096 / 2000）
+        max-param-length: 4096
+        max-result-length: 4096
+        max-error-msg-length: 2000
+        # 是否对出参结果同样应用敏感字段名递归过滤（默认 true）
+        filter-result-sensitive-params: true
+        # 异步审计线程池满拒收时是否降级同步落库（默认 false）
+        sync-fallback-on-reject: false
+        # 全局默认敏感排除参数基线（14 项默认基线，与 @OperateLog#excludeParams 合并并忽略大小写递归掩码）
         default-exclude-params:
           - "password"
           - "passwd"
@@ -2947,13 +3217,22 @@ ateng:
           - "newPassword"
           - "confirmPassword"
           - "secret"
+          - "appSecret"
+          - "apiKey"
+          - "privateKey"
           - "token"
           - "accessToken"
           - "refreshToken"
           - "authorization"
       body-cache:
+        # 是否显式独立启用请求体可重读缓存过滤器（默认 false；开启签名或载荷日志也会自动启用）
+        enabled: false
         # 通用请求体可重读最大缓存载荷上限（强类型 DataSize 防 OOM，默认 2MB）
         max-body-size: 2MB
+        # 跳过请求体缓存的 Ant 路径白名单（默认空）
+        exclude-urls: []
+        # 超限 413 降级时是否输出物理 HTTP 413 状态码（默认 false 输出 HTTP 200 + Result 413）
+        use-http-status: false
       payload-log:
         # 是否启用 HTTP Payload 双向采样安全日志过滤器（默认 false，按需开启）
         enabled: false
@@ -2962,10 +3241,15 @@ ateng:
         # 采样日志排除路径白名单（Ant 风格匹配）
         exclude-urls:
           - "/actuator/**"
+        # 额外自定义敏感掩码字段名列表（对 JSON/Form/XML 生效，默认空）
+        sensitive-fields: []
       log:
         # 是否装配 @WebLog 接口审计切面（默认 false，按需开启）
         enabled: false
-        # 全局默认敏感排除参数基线（11 项默认基线，与 @WebLog#excludeParams 合并并忽略大小写递归掩码）
+        # 入参/出参日志最大字符截断长度（默认 4096）
+        max-param-length: 4096
+        max-result-length: 4096
+        # 全局默认敏感排除参数基线（14 项默认基线，与 @WebLog#excludeParams 合并并忽略大小写递归掩码）
         default-exclude-params:
           - "password"
           - "passwd"
@@ -2974,6 +3258,9 @@ ateng:
           - "newPassword"
           - "confirmPassword"
           - "secret"
+          - "appSecret"
+          - "apiKey"
+          - "privateKey"
           - "token"
           - "accessToken"
           - "refreshToken"
@@ -2981,7 +3268,7 @@ ateng:
       cors:
         # 是否开启通用跨域支持（默认 false）
         enabled: false
-        # 允许跨域请求的源域名模式列表（支持精确域名、*.domain.com 通配与 *，默认 ["*"]）
+        # 允许跨域请求的源域名模式列表（支持精确域名、*.domain.com 通配与 *；allow-credentials=true 时严禁 * 与 null）
         allowed-origins:
           - "*"
         # 允许的 HTTP 方法列表（默认 GET, POST, PUT, DELETE, OPTIONS, PATCH）
@@ -3033,8 +3320,10 @@ ateng:
         fail-open: false
         # 是否在 HTTP 响应中注入标准限流配额响应头（X-RateLimit-Limit、X-RateLimit-Remaining，默认 true）
         include-headers: true
+        # 超限拦截时是否输出物理 HTTP 429 状态码（默认 false 输出 HTTP 200 + Result 429）
+        use-http-status: false
         # Redisson 分布式限流键族显式固定空闲 TTL（默认 null 表示自适应 max(window * 2, min-idle-ttl)；设为 0s 禁用过期）
-        idle-ttl:
+        idle-ttl: null
         # Redisson 自适应空闲 TTL 保底时长（默认 60s；设为 0s 时退化为纯 window * 2）
         min-idle-ttl: 60s
         in-memory:
@@ -3055,16 +3344,20 @@ ateng:
         public-key: "YOUR_PUBLIC_KEY"
         # 通用非对称算法私钥（RSA PKCS#8 Base64 或 SM2 Hex/Base64，用于出站加签或回退）
         private-key: "YOUR_PRIVATE_KEY"
-        # 多算法共存场景 RSA 专属公钥（优先读取，未配时回退读取 public-key）
+        # 多算法共存场景 RSA 专属公钥/私钥（优先读取，未配时回退读取 public-key / private-key）
         rsa-public-key: "YOUR_RSA_PUBLIC_KEY"
-        # 多算法共存场景 RSA 专属私钥（优先读取，未配时回退读取 private-key）
         rsa-private-key: "YOUR_RSA_PRIVATE_KEY"
-        # 多算法共存场景国密 SM2 专属公钥（优先读取，未配时回退读取 public-key）
+        # 多算法共存场景国密 SM2 专属公钥/私钥（优先读取，未配时回退读取 public-key / private-key）
         sm2-public-key: "YOUR_SM2_PUBLIC_KEY"
-        # 多算法共存场景国密 SM2 专属私钥（优先读取，未配时回退读取 private-key）
         sm2-private-key: "YOUR_SM2_PRIVATE_KEY"
         # 全局签名时效窗口（强类型 Duration，默认 60s）
         expire: 60s
+        # 允许客户端时钟超前服务端的最大偏斜窗口（强类型 Duration，默认 null 等同于 expire）
+        future-skew: null
+        # 规范待签串协议版本（V1 默认兼容 | V2 绑定 appId 并启用 RFC 3986 编码）
+        canonical-version: V1
+        # 静态多应用配置表（支持主备双密钥、expires-at、allowed-ips、scopes、tenant-id、user-id、user-name）
+        apps: {}
         # 请求体缓存最大载荷大小（强类型 DataSize 防 OOM，支持 2MB, 10MB 等，默认 2MB）
         max-body-size: 2MB
         # Nonce 防重放缓存 Key 前缀（默认 ateng:sign:nonce:）
@@ -3075,13 +3368,10 @@ ateng:
         allow-default-fallback: true
         # 是否强制要求注入 IdempotentKeyStore 分布式 Nonce 存储（默认 false 告警跳过；true 时缺失抛出 500 阻断）
         require-nonce-store: false
-        # 应用标识请求头名称（默认 X-App-Id，支持短名称别名 app-id-header）
+        # 自定义请求头/响应头名称（支持短名称别名 app-id-header / timestamp-header / nonce-header / signature-header）
         header-app-id: "X-App-Id"
-        # 时间戳请求头/响应头名称（默认 X-Timestamp，支持短名称别名 timestamp-header）
         header-timestamp: "X-Timestamp"
-        # 随机防重放串请求头/响应头名称（默认 X-Nonce，支持短名称别名 nonce-header）
         header-nonce: "X-Nonce"
-        # 签名串请求头/响应头名称（默认 X-Signature，支持短名称别名 signature-header）
         header-signature: "X-Signature"
       crypto:
         # 是否启用 API 传输层请求/响应体混合加解密引擎（默认 false，按需 Opt-in 开启）
@@ -3096,15 +3386,21 @@ ateng:
         active-key-id: "v1"
         # 加密请求/响应体最大允许载荷字节上限（强类型 DataSize，默认 2MB；入站超限返回 413）
         max-body-size: 2MB
-        # 是否开启 AEAD AAD 附加认证数据绑定（默认 false；开启后绑定 appId|keyId|algorithm 防头部替换）
+        # 是否开启 AEAD AAD 附加认证数据绑定（默认 false）
         bind-aad: false
+        # 细粒度 AAD 绑定模式（NONE | STANDARD | STRICT，默认 null 按 bind-aad 推断）
+        aad-mode: null
+        # 是否允许客户端请求头 X-Encrypt-Alg 覆盖服务端配置算法（默认 false 阻断算法降级）
+        allow-client-algorithm-override: false
+        # REQUEST_SESSION_KEY 模式下是否基于 Core HkdfUtil 派生独立入出站方向密钥（默认 false）
+        derive-direction-keys: false
+        # 静态多应用隔离密钥配置表（apps.<appId>.{active-key-id, keys.*}）
+        apps: {}
         # 超限或加解密校验失败时是否同步输出物理 HTTP 状态码（默认 false 输出 HTTP 200 + Result；设为 true 输出 413/400/500）
         use-http-status: false
-        # 通用服务端解密私钥（未配算法专属密钥时回退）
+        # 通用服务端解密私钥 / 服务端公钥 / 客户端公钥（未配算法专属密钥时回退）
         server-private-key: ""
-        # 通用服务端加密公钥（辅助生成/自检用途，非运行时强制）
         server-public-key: ""
-        # 通用客户端加密公钥（未配算法专属公钥时回退）
         client-public-key: ""
         # RSA 算法专属公私钥（PKCS#8 私钥 / X.509 公钥 Base64 或 PEM）
         rsa-server-private-key: "YOUR_RSA_SERVER_PKCS8_PRIVATE_KEY"
@@ -3165,6 +3461,12 @@ ateng:
         header: "X-API-Version"
         # 是否启用 URL 路径前缀版本匹配（如 /v1/...，默认 true）
         path-prefix-enabled: true
+        # 版本匹配模式（EXACT 精确语义匹配默认 | COMPATIBLE 向下兼容择优）
+        match-mode: EXACT
+        # 启用路径前缀时是否保留无前缀基础路径（默认 true）
+        keep-unprefixed-path: true
+        # 路径版本占位符（默认 "{version}"）
+        path-placeholder: "{version}"
       enum:
         # 是否启用枚举字典扫描注册表与自动装配（默认 false，按需开启）
         enabled: false
@@ -3174,6 +3476,10 @@ ateng:
         path-prefix: "/api/system/enums"
         # 枚举别名自动推导命名策略（默认 LOWER_CAMEL_CASE；可选 SNAKE_CASE、ORIGINAL）
         naming-strategy: "LOWER_CAMEL_CASE"
+        # 批量聚合查询单次最大枚举别名数量上限（默认 50）
+        max-batch-size: 50
+        # 只读字典接口可选 Cache-Control 响应头（默认 null）
+        cache-control: null
         # 待扫描的枚举类基础包路径列表（启动期白名单扫描，为空时保持空注册表）
         scan-packages:
           - "io.github.atengk.boot.sample.web.enums"
@@ -3184,6 +3490,10 @@ ateng:
       sanity-check:
         # 是否启用生产环境高危配置安全防呆自检（默认 true）
         enabled: true
+        # 检测到严重安全风险项时是否 Fail-Fast 阻断启动（默认 false 仅告警）
+        fail-on-critical: false
+        # 自定义生产环境 Profile 名称列表（为空时默认匹配 prod / production / prod-* / prod_*）
+        production-profiles: []
       captcha:
         # 是否启用纯 JDK 原生图形验证码自动装配（默认 true）
         enabled: true
@@ -3207,6 +3517,10 @@ ateng:
         expire: 2m
         # 核验时是否忽略大小写（默认 true）
         ignore-case: true
+        # 是否按 TenantContextHolder 多租户隔离验证码键空间（默认 false）
+        tenant-isolated: false
+        # 单个 captchaKey 最大尝试次数（默认 1 严格一次一密；支持 1~10 受限重试）
+        max-attempts: 1
         # 干扰线数量（默认 4）
         noise-line-count: 4
         # 干扰噪点数量（默认 30）

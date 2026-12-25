@@ -4,6 +4,7 @@ import io.github.atengk.boot.core.model.Result;
 import io.github.atengk.boot.sample.web.dto.CryptoTransferDTO;
 import io.github.atengk.boot.web.crypto.annotation.ApiDecrypt;
 import io.github.atengk.boot.web.crypto.annotation.ApiEncrypt;
+import jakarta.validation.Valid;
 import org.springframework.http.MediaType;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PostMapping;
@@ -41,7 +42,7 @@ public class WebSecurityCryptoVaultController {
     @ApiDecrypt(enabled = false)
     @ApiEncrypt(enabled = false)
     @PostMapping("/plain-ping")
-    public Result<String> plainPing(@RequestBody CryptoTransferDTO dto) {
+    public Result<String> plainPing(@Valid @RequestBody CryptoTransferDTO dto) {
         return Result.success("PLAIN_PING:" + dto.getOrderNo());
     }
 

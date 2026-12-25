@@ -146,25 +146,27 @@ class SlowRequestFilterTest {
     }
 
     @Test
-    @DisplayName("智能放行 WebSocket 升级握手请求（请求头或响应头包含 Upgrade）")
+    @DisplayName("仅当服务端真实完成协议升级（101 Switching Protocols 或响应头 Upgrade）时放行 WebSocket，防伪造请求头绕过慢告警")
     void shouldSkipWebSocketUpgradeRequest() throws ServletException, IOException {
         SlowRequestFilter filter = new SlowRequestFilter(Duration.ofMillis(20));
 
-        // 场景 1：请求头携带 Upgrade: websocket
-        MockHttpServletRequest req1 = new MockHttpServletRequest("GET", "/ws/chat");
-        req1.addHeader("Upgrade", "websocket");
-        MockHttpServletResponse res1 = new MockHttpServletResponse();
-        filter.doFilter(req1, res1, (req, res) -> sleep(40));
+        // 场景 1：仅客户端伪造请求头 Upgrade: websocket 但服务端返回普通 200 -> 绝不绕过慢请求告警
+        MockHttpServletRequest reqSpoofed = new MockHttpServletRequest("GET", "/ws/chat");
+        reqSpoofed.addHeader("Upgrade", "websocket");
+        MockHttpServletResponse resSpoofed = new MockHttpServletResponse();
+        filter.doFilter(reqSpoofed, resSpoofed, (req, res) -> sleep(40));
+        assertThat(appender.list).hasSize(1);
+        appender.list.clear();
+
+        // 场景 2：服务端返回 101 Switching Protocols -> 放行
+        MockHttpServletRequest req101 = new MockHttpServletRequest("GET", "/ws/chat2");
+        req101.addHeader("Upgrade", "websocket");
+        MockHttpServletResponse res101 = new MockHttpServletResponse();
+        res101.setStatus(HttpServletResponse.SC_SWITCHING_PROTOCOLS);
+        filter.doFilter(req101, res101, (req, res) -> sleep(40));
         assertThat(appender.list).isEmpty();
 
-        // 场景 2：请求头携带 Connection: Upgrade
-        MockHttpServletRequest req2 = new MockHttpServletRequest("GET", "/ws/chat2");
-        req2.addHeader("Connection", "keep-alive, Upgrade");
-        MockHttpServletResponse res2 = new MockHttpServletResponse();
-        filter.doFilter(req2, res2, (req, res) -> sleep(40));
-        assertThat(appender.list).isEmpty();
-
-        // 场景 3：响应头设置 Upgrade: websocket
+        // 场景 3：响应头设置 Upgrade: websocket -> 放行
         MockHttpServletRequest req3 = new MockHttpServletRequest("GET", "/ws/chat3");
         MockHttpServletResponse res3 = new MockHttpServletResponse();
         res3.setHeader("Upgrade", "websocket");

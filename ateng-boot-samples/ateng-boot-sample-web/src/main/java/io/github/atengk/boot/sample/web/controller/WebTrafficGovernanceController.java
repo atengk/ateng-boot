@@ -10,6 +10,7 @@ import io.github.atengk.boot.web.idempotent.annotation.Idempotent;
 import io.github.atengk.boot.web.idempotent.store.IdempotentKeyStore;
 import io.github.atengk.boot.web.ratelimit.annotation.LimitType;
 import io.github.atengk.boot.web.ratelimit.annotation.RateLimiter;
+import io.github.atengk.boot.web.ratelimit.annotation.RateLimiters;
 import io.github.atengk.boot.web.ratelimit.store.RateLimiterStore;
 import io.github.atengk.boot.web.util.IpUtil;
 import jakarta.servlet.http.HttpServletRequest;
@@ -222,5 +223,44 @@ public class WebTrafficGovernanceController {
     @GetMapping("/ratelimit/header-spel")
     public Result<String> testHeaderSpelRateLimit(@RequestParam String orderNo) {
         return Result.success("HEADER_SPEL_OK:" + orderNo);
+    }
+
+    /**
+     * 多规则叠加限流示例（{@code @Repeatable}：瞬时窗口 2 次/10s 与全局保护窗口 5 次/60s 同时生效）
+     *
+     * @return 业务放行标记
+     */
+    @RateLimiters({
+            @RateLimiter(count = 5, time = 60, timeUnit = TimeUnit.SECONDS, message = "分钟级总配额耗尽"),
+            @RateLimiter(count = 2, time = 10, timeUnit = TimeUnit.SECONDS, message = "瞬时突发请求过多，请稍后再试")
+    })
+    @GetMapping("/ratelimit/multi-rule")
+    public Result<String> testMultiRuleRateLimit() {
+        return Result.success("MULTI_RULE_OK");
+    }
+
+    /**
+     * 标准 {@code Idempotency-Key} 请求头幂等防重示例（强制携带客户端幂等键头）
+     *
+     * @param dto 订单提交载荷
+     * @return 订单号回执
+     */
+    @PostMapping("/idempotent/header-key")
+    @Idempotent(header = "Idempotency-Key", headerRequired = true, prefix = "order:hdr:", timeout = 5,
+            message = "重复的 Idempotency-Key 请求，已幂等拦截")
+    public Result<String> submitWithIdempotencyHeader(@Valid @RequestBody TrafficOrderDTO dto) {
+        return Result.success("HDR_ACCEPTED:" + dto.getOrderNo());
+    }
+
+    /**
+     * 成功即释并发互斥锁模式（{@code delKeyOnSuccess = true}，执行结束后凭 ownerToken 精准释放）
+     *
+     * @param bizNo 业务流水号
+     * @return 处理完成标记
+     */
+    @PostMapping("/idempotent/release-on-success")
+    @Idempotent(key = "#bizNo", prefix = "biz:mutex:", timeout = 5, delKeyOnSuccess = true)
+    public Result<String> processWithReleaseOnSuccess(@NotBlank(message = "业务流水号不能为空") @RequestParam String bizNo) {
+        return Result.success("PROCESSED:" + bizNo);
     }
 }

@@ -80,14 +80,15 @@ class OperateLogAutoConfigurationTest {
     }
 
     @Test
-    @DisplayName("默认加载 11 个敏感排除词基线，且支持通过配置文件覆盖 operate-log/log default-exclude-params")
+    @DisplayName("默认加载 14 个敏感排除词基线，且支持通过配置文件覆盖 operate-log/log default-exclude-params")
     void shouldBindDefaultAndCustomExcludeParamsProperties() {
         contextRunner.withPropertyValues("ateng.boot.web.log.enabled=true")
                 .run(context -> {
                     WebProperties properties = context.getBean(WebProperties.class);
                     assertThat(properties.getOperateLog().getDefaultExcludeParams())
                             .containsExactly("password", "passwd", "pwd", "oldPassword", "newPassword",
-                                    "confirmPassword", "secret", "token", "accessToken", "refreshToken", "authorization");
+                                    "confirmPassword", "secret", "appSecret", "apiKey", "privateKey",
+                                    "token", "accessToken", "refreshToken", "authorization");
                     assertThat(properties.getLog().getDefaultExcludeParams())
                             .containsExactlyElementsOf(properties.getOperateLog().getDefaultExcludeParams());
                     assertThat(context).hasSingleBean(WebLogAspect.class);

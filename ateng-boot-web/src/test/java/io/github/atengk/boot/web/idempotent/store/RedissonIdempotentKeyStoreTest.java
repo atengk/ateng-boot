@@ -80,7 +80,7 @@ class RedissonIdempotentKeyStoreTest {
         when(bucket.isExists()).thenThrow(new RuntimeException("Redisson connection failure"));
         org.assertj.core.api.Assertions.assertThatThrownBy(() -> keyStore.isLocked("idempotent:test:2"))
                 .isInstanceOf(BusinessException.class)
-                .hasMessageContaining("Redisson idempotent isLocked failed")
+                .hasMessage("Redisson 幂等锁状态查询失败")
                 .hasCauseInstanceOf(RuntimeException.class)
                 .extracting("code")
                 .isEqualTo(CommonResultCode.INTERNAL_SERVER_ERROR.getCode());

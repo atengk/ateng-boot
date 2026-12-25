@@ -1,17 +1,23 @@
 package io.github.atengk.boot.web.properties;
 
 import io.github.atengk.boot.web.audit.OperateLogUrlStrategy;
+import io.github.atengk.boot.web.crypto.enums.CryptoAadMode;
 import io.github.atengk.boot.web.crypto.enums.CryptoAlgorithm;
 import io.github.atengk.boot.web.crypto.enums.CryptoResponseKeyMode;
+import io.github.atengk.boot.web.ip.properties.IpAccessControlProperties;
 import io.github.atengk.boot.web.sign.enums.SignAlgorithm;
+import io.github.atengk.boot.web.sign.enums.SignCanonicalVersion;
 import io.github.atengk.boot.web.xss.XssMode;
 import lombok.Getter;
 import lombok.Setter;
 import org.springframework.boot.context.properties.ConfigurationProperties;
 import org.springframework.boot.context.properties.NestedConfigurationProperty;
 import org.springframework.util.unit.DataSize;
+import org.springframework.validation.Errors;
+import org.springframework.validation.Validator;
 
 import java.time.Duration;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.LinkedHashMap;
@@ -20,6 +26,10 @@ import java.util.Map;
 
 /**
  * Web 运行时增强模块配置属性
+ * <p>
+ * 实现 Spring 原生 {@link Validator} 契约在属性绑定期执行启动期 Fail-Fast 校验，
+ * 不依赖 {@code hibernate-validator} 实现即可阻断负超时、超限载荷、危险 CORS 凭据通配与 CRLF 标头注入配置。
+ * </p>
  *
  * @author Ateng
  * @since 2026-10-15
@@ -27,14 +37,20 @@ import java.util.Map;
 @Getter
 @Setter
 @ConfigurationProperties(prefix = "ateng.boot.web")
-public class WebProperties {
+public class WebProperties implements Validator {
+
+    /**
+     * 请求体缓存硬上限（128MB），防止配置 >= 2GB 发生 int 强转溢出或 OOM
+     */
+    public static final long MAX_SAFE_BODY_CACHE_BYTES = 128L * 1024 * 1024;
 
     /**
      * 审计日志与请求参数默认敏感字段脱敏基线
      */
     private static final List<String> DEFAULT_SENSITIVE_EXCLUDE_PARAMS = List.of(
             "password", "passwd", "pwd", "oldPassword", "newPassword", "confirmPassword",
-            "secret", "token", "accessToken", "refreshToken", "authorization"
+            "secret", "appSecret", "apiKey", "privateKey",
+            "token", "accessToken", "refreshToken", "authorization"
     );
 
     /**
@@ -61,15 +77,52 @@ public class WebProperties {
 
     /**
      * 全局授信反向代理 IP / CIDR 网段列表（默认包含本地环回 127.0.0.1 与 ::1）
-     * 启动期自动与 ateng.boot.web.ip-access-control.trusted-proxies 合并并同步至 IpUtil 默认防伪造基线
+     * 启动期自动与 ateng.boot.web.ip-access-control.trusted-proxies 合并并同步至 IpUtil 默认防伪造基线；
+     * 配置为空列表时按 Fail-Closed 原则拒信所有转发头并直接返回规范化 remoteAddr
      */
     private List<String> trustedProxies = new ArrayList<>(List.of("127.0.0.1", "::1"));
+
+    /**
+     * 授信代理模式下允许读取的客户端 IP 转发请求头白名单（按优先级顺序，默认仅信任 X-Forwarded-For 与 X-Real-IP）
+     * 如接入 Cloudflare / 阿里云 CDN 等可按需补充 CF-Connecting-IP、True-Client-IP、Forwarded 等
+     */
+    private List<String> trustedForwardHeaders = new ArrayList<>(List.of("X-Forwarded-For", "X-Real-IP"));
+
+    /**
+     * 是否在授信代理模式下解析 RFC 7239 标准 {@code Forwarded} 请求头（默认 false，按需开启）
+     */
+    private boolean trustRfcForwardedHeader = false;
+
+    /**
+     * 全局异常响应契约增强配置
+     */
+    @NestedConfigurationProperty
+    private ExceptionProperties exception = new ExceptionProperties();
 
     /**
      * CORS 跨域自动化配置
      */
     @NestedConfigurationProperty
     private CorsProperties cors = new CorsProperties();
+
+    /**
+     * 全局异常响应契约增强属性配置
+     */
+    @Getter
+    @Setter
+    public static class ExceptionProperties {
+
+        /**
+         * 是否同步输出物理 HTTP 状态码（默认 false 遵守 ADR-0004 返回 HTTP 200 + 业务错误码；
+         * 设为 true 时将常见 4xx/5xx 业务码同步映射至 HTTP 响应状态码）
+         */
+        private boolean useHttpStatus = false;
+
+        /**
+         * 参数校验失败时是否在 {@code Result.data} 中附带结构化字段错误明细列表（默认 false 保持 100% 向后兼容）
+         */
+        private boolean includeValidationDetails = false;
+    }
 
     /**
      * Jackson 序列化属性配置
@@ -105,6 +158,16 @@ public class WebProperties {
          * 入站链路追踪标识最大允许长度（默认 64；超出或含非法字符时丢弃并重生成安全 UUID）
          */
         private int maxLength = 64;
+
+        /**
+         * 当入站未携带主追踪头时，是否兼容解析 W3C {@code traceparent} 请求头提取 32 位十六进制 traceId（默认 true）
+         */
+        private boolean acceptW3cTraceparent = true;
+
+        /**
+         * 当入站未携带追踪头且当前线程 MDC 已存在有效 {@code traceId}（如 Micrometer Tracing / OTel 注入）时，是否无缝复用（默认 true）
+         */
+        private boolean reuseExistingMdc = true;
 
         public String getHeaderName() {
             return header;
@@ -195,6 +258,16 @@ public class WebProperties {
          * 全局默认敏感排除参数列表（与 @WebLog#excludeParams 合并并忽略大小写匹配）
          */
         private List<String> defaultExcludeParams = new ArrayList<>(DEFAULT_SENSITIVE_EXCLUDE_PARAMS);
+
+        /**
+         * 日志中记录入参字符串的最大字符长度上限（默认 4096，防大载荷撑爆日志；0 表示不限制）
+         */
+        private int maxParamLength = 4096;
+
+        /**
+         * 日志中记录出参字符串的最大字符长度上限（默认 4096，防大出参撑爆日志；0 表示不限制）
+         */
+        private int maxResultLength = 4096;
     }
 
     /**
@@ -264,6 +337,22 @@ public class WebProperties {
          * 请求时效防重放时间窗口（强类型 Duration，默认 60 秒）
          */
         private Duration expire = Duration.ofSeconds(60);
+
+        /**
+         * 允许客户端时间戳超前服务端时钟的最大偏移容忍度（为 null 时默认取 min(expire, 30s)）
+         * 配合 Nonce 存储 TTL >= expire + futureSkew + 5s 彻底消除对称时间窗重放空窗
+         */
+        private Duration futureSkew;
+
+        /**
+         * API 签名规范化待签串协议版本（默认 V1 保持既有客户端兼容；V2 绑定 appId 并对 Query 执行 RFC 3986 编码）
+         */
+        private SignCanonicalVersion canonicalVersion = SignCanonicalVersion.V1;
+
+        /**
+         * 静态多应用签名凭据配置表（key 为 appId，供开箱即用的 DefaultSignKeyProvider 支持多应用隔离与主副密钥轮换）
+         */
+        private Map<String, SignAppProperties> apps = new LinkedHashMap<>();
 
         /**
          * 请求体缓存最大字节数载荷上限（强类型 DataSize 防 OOM，默认 2MB）
@@ -401,6 +490,104 @@ public class WebProperties {
     private PayloadLogProperties payloadLog = new PayloadLogProperties();
 
     /**
+     * 静态多应用 API 签名配置条目
+     */
+    @Getter
+    @Setter
+    public static class SignAppProperties {
+
+        /**
+         * 应用是否启用（默认 true；false 时拒绝入站验签）
+         */
+        private boolean enabled = true;
+
+        /**
+         * 应用凭据过期时间（可选 ISO-8601 UTC 时间戳，如 2027-01-01T00:00:00Z）
+         */
+        private Instant expiresAt;
+
+        /**
+         * HMAC 主密钥
+         */
+        private String secretKey;
+
+        /**
+         * HMAC 轮换副密钥
+         */
+        private String secondarySecretKey;
+
+        /**
+         * 通用非对称验签主公钥
+         */
+        private String publicKey;
+
+        /**
+         * 通用非对称验签副公钥
+         */
+        private String secondaryPublicKey;
+
+        /**
+         * 通用非对称出站主私钥
+         */
+        private String privateKey;
+
+        /**
+         * RSA 专属验签主公钥
+         */
+        private String rsaPublicKey;
+
+        /**
+         * RSA 专属验签副公钥
+         */
+        private String secondaryRsaPublicKey;
+
+        /**
+         * RSA 专属出站主私钥
+         */
+        private String rsaPrivateKey;
+
+        /**
+         * SM2 专属验签主公钥
+         */
+        private String sm2PublicKey;
+
+        /**
+         * SM2 专属验签副公钥
+         */
+        private String secondarySm2PublicKey;
+
+        /**
+         * SM2 专属出站主私钥
+         */
+        private String sm2PrivateKey;
+
+        /**
+         * 允许调用的 IP / CIDR 白名单（为空不限制）
+         */
+        private List<String> allowedIps = new ArrayList<>();
+
+        /**
+         * 授权 Scope 集合
+         */
+        private List<String> scopes = new ArrayList<>();
+
+        /**
+         * 归属租户 ID（验签通过自动注入 TenantContextHolder）
+         */
+        private String tenantId;
+
+        /**
+         * 归属机器账号用户 ID（验签通过自动注入 UserContextHolder）
+         */
+        private String userId;
+
+        /**
+         * 归属机器账号名称
+         */
+        private String userName;
+    }
+
+    /**
      * 请求体通用缓存属性配置
      */
     @Getter
@@ -408,9 +595,24 @@ public class WebProperties {
     public static class BodyCacheProperties {
 
         /**
+         * 是否独立启用通用请求体可重读缓存过滤器（默认 false；开启 sign/crypto/payload-log 时仍按需自动激活）
+         */
+        private boolean enabled = false;
+
+        /**
          * 请求体缓存最大字节数载荷上限（强类型 DataSize 防 OOM，默认 2MB）
          */
         private DataSize maxBodySize = DataSize.ofMegabytes(2);
+
+        /**
+         * 跳过请求体缓存的排除路径白名单（Ant 风格匹配）
+         */
+        private List<String> excludeUrls = new ArrayList<>();
+
+        /**
+         * 请求体超限时是否返回物理 HTTP 413 状态码（默认 false 遵守 ADR-0004 返回 HTTP 200 + 业务码 413）
+         */
+        private boolean useHttpStatus = false;
     }
 
     /**
@@ -434,6 +636,11 @@ public class WebProperties {
          * 采样日志排除路径白名单（Ant 风格匹配，如 /actuator/**）
          */
         private List<String> excludeUrls = new ArrayList<>();
+
+        /**
+         * 额外扩展的敏感字段名称列表（与内置敏感词基线合并后对 JSON/Form/XML 执行忽略大小写脱敏）
+         */
+        private List<String> sensitiveFields = new ArrayList<>();
     }
 
     /**
@@ -489,6 +696,32 @@ public class WebProperties {
          * 当方法或类级 @OperateLog 未显式覆写策略时，命中列表的请求自动切换为路由模板模式，兼顾零侵入脱敏与常规接口兼容）
          */
         private List<String> templateUrls = new ArrayList<>();
+
+        /**
+         * 审计记录中请求入参 JSON 最大字符长度（默认 4096；0 表示不截断）
+         */
+        private int maxParamLength = 4096;
+
+        /**
+         * 审计记录中响应出参 JSON 最大字符长度（默认 4096；0 表示不截断）
+         */
+        private int maxResultLength = 4096;
+
+        /**
+         * 审计记录中异常摘要最大字符长度（默认 2000；0 表示不截断）
+         */
+        private int maxErrorMsgLength = 2000;
+
+        /**
+         * 是否对审计出参同步执行默认/注解敏感字段过滤（默认 true，叠加 Jackson @FieldSensitive 双重防护）
+         */
+        private boolean filterResultSensitiveParams = true;
+
+        /**
+         * 异步线程池队列满被拒绝时是否退化为请求线程同步写入（默认 false 记录 WARN 丢弃防反向拖垮 Web 线程池；
+         * 对强审计合规场景可设为 true 开启同步兜底）
+         */
+        private boolean syncFallbackOnReject = false;
     }
 
     /**
@@ -543,6 +776,22 @@ public class WebProperties {
          * Spring MVC 降级端点路径（默认 /pre-stop）
          */
         private String mvcEndpointPath = "/pre-stop";
+
+        /**
+         * 允许调用停机排空端点的直连源 IP / CIDR 白名单（强制读取直连 remoteAddr 绝不信任 XFF，默认仅允许本机环回 127.0.0.1 与 ::1）
+         */
+        private List<String> allowedIps = new ArrayList<>(List.of("127.0.0.1", "::1"));
+
+        /**
+         * 可选停机排空校验令牌（配置后请求必须携带一致的 {@code X-Pre-Stop-Token} 请求头方可触发排空）
+         */
+        private String token;
+
+        /**
+         * 是否允许 HTTP GET 直接触发流量排空（默认 false，GET 仅只读返回排空状态与在途请求数，仅 POST 触发排空；
+         * 若 K8s 使用 {@code preStop.httpGet} 钩子可显式开启）
+         */
+        private boolean allowGetTrigger = false;
     }
 
     /**
@@ -637,9 +886,9 @@ public class WebProperties {
         private String frameOptions = "SAMEORIGIN";
 
         /**
-         * X-XSS-Protection 响应头（默认 1; mode=block，防御旧版浏览器反射型 XSS；为 null 或空时不注入）
+         * X-XSS-Protection 响应头（默认 "0" 对齐 OWASP 现代推荐基线防 XS-Leaks；为 null 或空时不注入）
          */
-        private String xssProtection = "1; mode=block";
+        private String xssProtection = "0";
 
         /**
          * Referrer-Policy 响应头（默认 strict-origin-when-cross-origin，防御敏感 URL 泄露；为 null 或空时不注入）
@@ -657,9 +906,39 @@ public class WebProperties {
         private String permissionsPolicy;
 
         /**
+         * Strict-Transport-Security (HSTS) 响应头（默认 null 不注入；显式配置时仅在 HTTPS 请求下生效）
+         */
+        private String strictTransportSecurity;
+
+        /**
+         * Cross-Origin-Opener-Policy (COOP) 跨源隔离头（默认 null 不注入；如 same-origin）
+         */
+        private String crossOriginOpenerPolicy;
+
+        /**
+         * Cross-Origin-Resource-Policy (CORP) 跨源资源隔离头（默认 null 不注入；如 same-origin）
+         */
+        private String crossOriginResourcePolicy;
+
+        /**
+         * Cross-Origin-Embedder-Policy (COEP) 跨源嵌入隔离头（默认 null 不注入；如 require-corp）
+         */
+        private String crossOriginEmbedderPolicy;
+
+        /**
          * 是否擦除或隐藏 Server 响应头版本指纹（默认 true）
          */
         private boolean removeServerHeader = true;
+
+        /**
+         * 是否擦除或隐藏 X-Powered-By 响应头技术栈指纹（默认 true）
+         */
+        private boolean removePoweredByHeader = true;
+
+        /**
+         * 跳过安全响应头注入的路径排除白名单（Ant 风格匹配）
+         */
+        private List<String> excludeUrls = new ArrayList<>();
     }
 
     /**
@@ -747,7 +1026,7 @@ public class WebProperties {
          * 请求头 XSS 清洗排除白名单列表（大小写不敏感匹配，默认排除常见鉴权、媒体类型、签名及传输层加密标头）
          */
         private List<String> excludeHeaders = new ArrayList<>(List.of(
-                "Authorization", "Cookie", "X-Signature", "Content-Type", "Accept",
+                "Authorization", "Cookie", "X-App-Id", "X-Signature", "Content-Type", "Accept",
                 "X-Encrypt-Key", "X-Encrypt-Iv", "X-Key-Id", "X-Encrypt-Alg"
         ));
     }
@@ -809,9 +1088,44 @@ public class WebProperties {
         private DataSize maxBodySize = DataSize.ofMegabytes(2);
 
         /**
-         * 是否开启 AEAD 附加认证数据 AAD 绑定（默认 false；开启后绑定 appId|keyId|algorithm 元数据防头部替换）
+         * 是否开启 AEAD 附加认证数据 AAD 绑定（默认 false；开启后绑定 appId|keyId|algorithm 元数据防头部替换；
+         * 当 {@link #aadMode} 显式设置时优先以 {@link #aadMode} 为准）
          */
         private boolean bindAad = false;
+
+        /**
+         * AEAD 附加认证数据（AAD）绑定模式（为 null 时按 {@link #bindAad} 自动推导为 NONE 或 STANDARD；
+         * 可显式设为 STRICT 以定长绑定 direction|method|uri|appId|keyId|algorithm）
+         */
+        private CryptoAadMode aadMode;
+
+        /**
+         * 是否允许客户端通过 {@code X-Encrypt-Alg} 请求头在注解采用默认算法时覆盖全局默认加密算法（默认 false 防止算法降级）
+         */
+        private boolean allowClientAlgorithmOverride = false;
+
+        /**
+         * 在 {@code REQUEST_SESSION_KEY} 模式下是否基于 Core HKDF 为请求与响应派生独立方向子密钥（默认 false 兼容既有 SPA 线缆协议；
+         * 开启后彻底消除跨方向密文反射面）
+         */
+        private boolean deriveDirectionKeys = false;
+
+        /**
+         * 多应用静态加解密密钥配置表（key 为 appId，未配置时仅对默认 appId 生效）
+         */
+        private Map<String, CryptoAppProperties> apps = new LinkedHashMap<>();
+
+        /**
+         * 获取实际生效的 AAD 绑定模式
+         *
+         * @return 生效的 {@link CryptoAadMode}
+         */
+        public CryptoAadMode resolveEffectiveAadMode() {
+            if (this.aadMode != null) {
+                return this.aadMode;
+            }
+            return this.bindAad ? CryptoAadMode.STANDARD : CryptoAadMode.NONE;
+        }
 
         /**
          * 超限或解密校验失败时是否同步输出物理 HTTP 状态码（默认 false 遵守 ADR-0004 返回 HTTP 200 + 业务状态码；设为 true 时返回 HTTP 413/400/500）
@@ -953,6 +1267,24 @@ public class WebProperties {
     }
 
     /**
+     * 静态多应用传输加密密钥配置条目
+     */
+    @Getter
+    @Setter
+    public static class CryptoAppProperties extends CryptoKeyVersionProperties {
+
+        /**
+         * 该应用出站加密默认使用的活跃密钥版本标识（为空时回退全局 activeKeyId）
+         */
+        private String activeKeyId;
+
+        /**
+         * 该应用专属多版本密钥轮换表
+         */
+        private Map<String, CryptoKeyVersionProperties> keys = new LinkedHashMap<>();
+    }
+
+    /**
      * 生产环境安全防呆自检属性配置
      */
     @Getter
@@ -963,6 +1295,238 @@ public class WebProperties {
          * 是否启用生产环境高危配置安全防呆自检（默认 true）
          */
         private boolean enabled = true;
+
+        /**
+         * 检测到严重生产高危项时是否直接抛出异常阻断启动（默认 false 仅输出高危 WARN/ERROR 告警）
+         */
+        private boolean failOnCritical = false;
+
+        /**
+         * 额外自定义视作生产环境的 Spring Profile 名称列表（与内置 prod/production/prod-* 合并）
+         */
+        private List<String> productionProfiles = new ArrayList<>();
+    }
+
+    @Override
+    public boolean supports(Class<?> clazz) {
+        return WebProperties.class.isAssignableFrom(clazz);
+    }
+
+    @Override
+    public void validate(Object target, Errors errors) {
+        WebProperties props = (WebProperties) target;
+        validateCidrRules(props.trustedProxies, "trustedProxies", errors);
+        validateTrace(props.trace, errors);
+        validateCors(props.cors, errors);
+        validateSign(props.sign, errors);
+        validateBodyCache(props.bodyCache, errors);
+        validatePayloadLog(props.payloadLog, errors);
+        validateOperateLog(props.operateLog, errors);
+        validateLog(props.log, errors);
+        validateShutdown(props.shutdown, errors);
+        validateSlowRequest(props.slowRequest, errors);
+        validateSecurityHeaders(props.securityHeaders, errors);
+        validateCrypto(props.crypto, errors);
+    }
+
+    private void validateTrace(TraceProperties trace, Errors errors) {
+        if (trace == null) {
+            return;
+        }
+        if (trace.getMaxLength() < 1) {
+            errors.rejectValue("trace.maxLength", "min.invalid", "trace.maxLength 必须大于等于 1");
+        }
+        rejectIfContainsCrlf(trace.getHeader(), "trace.header", errors);
+    }
+
+    private void validateCors(CorsProperties cors, Errors errors) {
+        if (cors == null) {
+            return;
+        }
+        if (cors.getMaxAge() != null && cors.getMaxAge().isNegative()) {
+            errors.rejectValue("cors.maxAge", "negative.invalid", "cors.maxAge 不能为负数");
+        }
+        if (cors.isEnabled() && Boolean.TRUE.equals(cors.getAllowCredentials()) && cors.getAllowedOrigins() != null) {
+            for (String origin : cors.getAllowedOrigins()) {
+                if (origin == null) {
+                    continue;
+                }
+                String trimmed = origin.trim();
+                if ("*".equals(trimmed) || "null".equalsIgnoreCase(trimmed)) {
+                    errors.rejectValue("cors.allowedOrigins", "cors.credentials.wildcard",
+                            "开启 cors.allow-credentials=true 时严禁在 cors.allowed-origins 中配置 '*' 或 'null'");
+                    break;
+                }
+            }
+        }
+    }
+
+    private void validateSign(SignProperties sign, Errors errors) {
+        if (sign == null) {
+            return;
+        }
+        if (sign.getExpire() != null && (sign.getExpire().isNegative() || sign.getExpire().isZero())) {
+            errors.rejectValue("sign.expire", "positive.invalid", "sign.expire 必须大于 0");
+        }
+        if (sign.getFutureSkew() != null && sign.getFutureSkew().isNegative()) {
+            errors.rejectValue("sign.futureSkew", "negative.invalid", "sign.futureSkew 不能为负数");
+        }
+        validateBodySize(sign.getMaxBodySize(), "sign.maxBodySize", errors);
+        rejectIfContainsCrlf(sign.getHeaderAppId(), "sign.headerAppId", errors);
+        rejectIfContainsCrlf(sign.getHeaderTimestamp(), "sign.headerTimestamp", errors);
+        rejectIfContainsCrlf(sign.getHeaderNonce(), "sign.headerNonce", errors);
+        rejectIfContainsCrlf(sign.getHeaderSignature(), "sign.headerSignature", errors);
+        if (sign.getApps() != null && !sign.getApps().isEmpty()) {
+            for (Map.Entry<String, SignAppProperties> entry : sign.getApps().entrySet()) {
+                SignAppProperties app = entry.getValue();
+                if (app != null) {
+                    validateCidrRules(app.getAllowedIps(), "sign.apps",
+                            "sign.apps[" + entry.getKey() + "].allowedIps", errors);
+                }
+            }
+        }
+    }
+
+    private void validateBodyCache(BodyCacheProperties bodyCache, Errors errors) {
+        if (bodyCache == null) {
+            return;
+        }
+        validateBodySize(bodyCache.getMaxBodySize(), "bodyCache.maxBodySize", errors);
+    }
+
+    private void validatePayloadLog(PayloadLogProperties payloadLog, Errors errors) {
+        if (payloadLog == null) {
+            return;
+        }
+        DataSize maxPayload = payloadLog.getMaxPayloadSize();
+        if (maxPayload != null && (maxPayload.isNegative() || maxPayload.toBytes() > MAX_SAFE_BODY_CACHE_BYTES)) {
+            errors.rejectValue("payloadLog.maxPayloadSize", "range.invalid",
+                    "payloadLog.maxPayloadSize 必须在 [0, 128MB] 范围内");
+        }
+    }
+
+    private void validateOperateLog(OperateLogProperties operateLog, Errors errors) {
+        if (operateLog == null) {
+            return;
+        }
+        if (operateLog.getMaxParamLength() < 0) {
+            errors.rejectValue("operateLog.maxParamLength", "negative.invalid", "operateLog.maxParamLength 不能为负数");
+        }
+        if (operateLog.getMaxResultLength() < 0) {
+            errors.rejectValue("operateLog.maxResultLength", "negative.invalid", "operateLog.maxResultLength 不能为负数");
+        }
+        if (operateLog.getMaxErrorMsgLength() < 0) {
+            errors.rejectValue("operateLog.maxErrorMsgLength", "negative.invalid", "operateLog.maxErrorMsgLength 不能为负数");
+        }
+    }
+
+    private void validateLog(LogProperties logProps, Errors errors) {
+        if (logProps == null) {
+            return;
+        }
+        if (logProps.getMaxParamLength() < 0) {
+            errors.rejectValue("log.maxParamLength", "negative.invalid", "log.maxParamLength 不能为负数");
+        }
+        if (logProps.getMaxResultLength() < 0) {
+            errors.rejectValue("log.maxResultLength", "negative.invalid", "log.maxResultLength 不能为负数");
+        }
+    }
+
+    private void validateShutdown(GracefulShutdownProperties shutdown, Errors errors) {
+        if (shutdown == null) {
+            return;
+        }
+        if (shutdown.getDrainTimeout() != null && shutdown.getDrainTimeout().isNegative()) {
+            errors.rejectValue("shutdown.drainTimeout", "negative.invalid", "shutdown.drainTimeout 不能为负数");
+        }
+        if (shutdown.getQuietPeriod() != null && shutdown.getQuietPeriod().isNegative()) {
+            errors.rejectValue("shutdown.quietPeriod", "negative.invalid", "shutdown.quietPeriod 不能为负数");
+        }
+        if (shutdown.getPollInterval() != null && shutdown.getPollInterval().isNegative()) {
+            errors.rejectValue("shutdown.pollInterval", "negative.invalid", "shutdown.pollInterval 不能为负数");
+        }
+        validateCidrRules(shutdown.getAllowedIps(), "shutdown.allowedIps", errors);
+    }
+
+    private void validateSlowRequest(SlowRequestProperties slowRequest, Errors errors) {
+        if (slowRequest == null) {
+            return;
+        }
+        if (slowRequest.getThreshold() != null && slowRequest.getThreshold().isNegative()) {
+            errors.rejectValue("slowRequest.threshold", "negative.invalid", "slowRequest.threshold 不能为负数");
+        }
+    }
+
+    private void validateSecurityHeaders(SecurityHeadersProperties headers, Errors errors) {
+        if (headers == null) {
+            return;
+        }
+        rejectIfContainsCrlf(headers.getFrameOptions(), "securityHeaders.frameOptions", errors);
+        rejectIfContainsCrlf(headers.getXssProtection(), "securityHeaders.xssProtection", errors);
+        rejectIfContainsCrlf(headers.getReferrerPolicy(), "securityHeaders.referrerPolicy", errors);
+        rejectIfContainsCrlf(headers.getContentSecurityPolicy(), "securityHeaders.contentSecurityPolicy", errors);
+        rejectIfContainsCrlf(headers.getPermissionsPolicy(), "securityHeaders.permissionsPolicy", errors);
+        rejectIfContainsCrlf(headers.getStrictTransportSecurity(), "securityHeaders.strictTransportSecurity", errors);
+        rejectIfContainsCrlf(headers.getCrossOriginOpenerPolicy(), "securityHeaders.crossOriginOpenerPolicy", errors);
+        rejectIfContainsCrlf(headers.getCrossOriginResourcePolicy(), "securityHeaders.crossOriginResourcePolicy", errors);
+        rejectIfContainsCrlf(headers.getCrossOriginEmbedderPolicy(), "securityHeaders.crossOriginEmbedderPolicy", errors);
+    }
+
+    private void validateCrypto(CryptoProperties crypto, Errors errors) {
+        if (crypto == null) {
+            return;
+        }
+        validateBodySize(crypto.getMaxBodySize(), "crypto.maxBodySize", errors);
+        rejectIfContainsCrlf(crypto.getHeaderAppId(), "crypto.headerAppId", errors);
+        rejectIfContainsCrlf(crypto.getHeaderEncryptKey(), "crypto.headerEncryptKey", errors);
+        rejectIfContainsCrlf(crypto.getHeaderEncryptIv(), "crypto.headerEncryptIv", errors);
+        rejectIfContainsCrlf(crypto.getHeaderKeyId(), "crypto.headerKeyId", errors);
+        rejectIfContainsCrlf(crypto.getHeaderEncryptAlg(), "crypto.headerEncryptAlg", errors);
+    }
+
+    private void validateBodySize(DataSize size, String field, Errors errors) {
+        if (size == null) {
+            return;
+        }
+        long bytes = size.toBytes();
+        if (bytes <= 0L || bytes > MAX_SAFE_BODY_CACHE_BYTES) {
+            errors.rejectValue(field, "range.invalid", field + " 必须在 (0, 128MB] 范围内");
+        }
+    }
+
+    private void rejectIfContainsCrlf(String value, String field, Errors errors) {
+        if (value == null) {
+            return;
+        }
+        for (int i = 0; i < value.length(); i++) {
+            char c = value.charAt(i);
+            if (c == '\r' || c == '\n' || c == '\0') {
+                errors.rejectValue(field, "crlf.invalid", field + " 不允许包含控制字符或换行符 (CRLF)");
+                return;
+            }
+        }
+    }
+
+    private void validateCidrRules(List<String> rules, String fieldPath, Errors errors) {
+        validateCidrRules(rules, fieldPath, fieldPath, errors);
+    }
+
+    private void validateCidrRules(List<String> rules, String fieldPath, String displayLabel, Errors errors) {
+        if (rules == null || rules.isEmpty()) {
+            return;
+        }
+        for (int i = 0; i < rules.size(); i++) {
+            String raw = rules.get(i);
+            if (raw == null || raw.isBlank()) {
+                errors.rejectValue(fieldPath, "invalid.cidr.blank",
+                        "IP/CIDR 规则列表 " + displayLabel + "[" + i + "] 不能为空白");
+                continue;
+            }
+            if (!IpAccessControlProperties.isValidIpOrCidr(raw.trim())) {
+                errors.rejectValue(fieldPath, "invalid.cidr.format",
+                        "IP/CIDR 规则格式非法: " + displayLabel + "[" + i + "]=" + raw);
+            }
+        }
     }
 }
 

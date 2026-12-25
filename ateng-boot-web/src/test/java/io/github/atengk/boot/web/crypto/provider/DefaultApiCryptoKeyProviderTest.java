@@ -65,24 +65,30 @@ class DefaultApiCryptoKeyProviderTest {
 
         DefaultApiCryptoKeyProvider provider = new DefaultApiCryptoKeyProvider(props);
 
-        // 出站使用当前活跃版本 v2
-        assertThat(provider.getActiveKeyId("app", CryptoAlgorithm.RSA_AES_GCM)).isEqualTo("v2");
-        assertThat(provider.getClientPublicKey("app", "v2", CryptoAlgorithm.RSA_AES_GCM)).isEqualTo("v2-pub");
+        // 出站使用当前活跃版本 v2（仅默认 appId 或 apps 中登记应用放行，未知 appId Fail-Closed 拦截）
+        assertThat(provider.getActiveKeyId("default", CryptoAlgorithm.RSA_AES_GCM)).isEqualTo("v2");
+        assertThat(provider.getClientPublicKey("default", "v2", CryptoAlgorithm.RSA_AES_GCM)).isEqualTo("v2-pub");
 
         // 轮换过渡期历史启用版本 v1 与新版本 v2 均可正常解密
-        assertThat(provider.getServerPrivateKey("app", "v1", CryptoAlgorithm.RSA_AES_GCM)).isEqualTo("v1-priv");
-        assertThat(provider.getServerPrivateKey("app", "v2", CryptoAlgorithm.RSA_AES_GCM)).isEqualTo("v2-priv");
+        assertThat(provider.getServerPrivateKey("default", "v1", CryptoAlgorithm.RSA_AES_GCM)).isEqualTo("v1-priv");
+        assertThat(provider.getServerPrivateKey("default", "v2", CryptoAlgorithm.RSA_AES_GCM)).isEqualTo("v2-priv");
 
         // 已停用/过期版本 v0 被拦截
-        assertThatThrownBy(() -> provider.getServerPrivateKey("app", "v0", CryptoAlgorithm.RSA_AES_GCM))
+        assertThatThrownBy(() -> provider.getServerPrivateKey("default", "v0", CryptoAlgorithm.RSA_AES_GCM))
                 .isInstanceOf(BusinessException.class)
                 .hasFieldOrPropertyWithValue("code", CommonResultCode.BAD_REQUEST.getCode())
                 .hasMessageContaining("过期或停用");
 
         // 未知版本 unknown-key 被拦截
-        assertThatThrownBy(() -> provider.getServerPrivateKey("app", "unknown-key", CryptoAlgorithm.RSA_AES_GCM))
+        assertThatThrownBy(() -> provider.getServerPrivateKey("default", "unknown-key", CryptoAlgorithm.RSA_AES_GCM))
                 .isInstanceOf(BusinessException.class)
                 .hasFieldOrPropertyWithValue("code", CommonResultCode.BAD_REQUEST.getCode())
                 .hasMessageContaining("未知的加密密钥版本");
+
+        // 未登记的未知 appId Fail-Closed 拦截
+        assertThatThrownBy(() -> provider.getServerPrivateKey("unknown-app", "v2", CryptoAlgorithm.RSA_AES_GCM))
+                .isInstanceOf(BusinessException.class)
+                .hasFieldOrPropertyWithValue("code", CommonResultCode.BAD_REQUEST.getCode())
+                .hasMessageContaining("未知的加密应用标识");
     }
 }

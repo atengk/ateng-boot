@@ -2,6 +2,7 @@ package io.github.atengk.boot.web.dict;
 
 import org.springframework.context.ApplicationEvent;
 
+import java.io.Serial;
 import java.util.Locale;
 
 /**
@@ -13,6 +14,7 @@ import java.util.Locale;
  */
 public class EnumDictionaryRefreshEvent extends ApplicationEvent {
 
+    @Serial
     private static final long serialVersionUID = 1L;
 
     /**

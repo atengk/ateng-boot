@@ -1,39 +1,51 @@
 # Web Context
 
-`ateng-boot-web` 负责 Web 运行时的非侵入性增强，涵盖请求链路追踪流转、全局异常安全拦截、JSON 序列化标准与跨域策略。
+`ateng-boot-web` 负责 Web 运行时的非侵入性增强与全链路接入层治理，涵盖全链路追踪与异步计数、全局异常安全防御与多语言解析、上下文感知 Jackson 序列化与只读枚举字典、动态安全 CORS、OWASP 安全响应头、请求体可重读与直通有界采样日志、慢请求告警事件、XSS 双轨线性清洗、CIDR IP 防火墙、API 多版本路由与废弃治理、K8s 优雅停机排空、声明式操作审计、三级自适应防重幂等与限流防刷、开放平台双向加签验签、API 传输层混合加解密及纯 JDK 图形验证码。
 
 ## Language
 
 **TraceFilter**:
-在 HTTP 请求入口处提取并严格校验入站链路追踪标识（长度 `max-length` 默认 `64` 与安全字符集校验防 CRLF/超长载荷注入，非法或缺失时生成 UUID）、写入日志 MDC、回写响应头并在出口安全清理的高优先级 Web 过滤器；同时自动剔除优雅停机控制面端点（`/pre-stop`、`/actuator/pre-stop` 及自定义 `mvc-endpoint-path`）避免在途请求自计数阻塞。
+在 HTTP 请求入口处提取并严格校验入站链路追踪标识（支持自定义头、W3C `traceparent` 与既有 MDC 复用，长度 `max-length` 默认 `64` 与安全字符集校验防 CRLF/超长载荷注入，非法或缺失时生成 UUID）、写入日志 MDC 与请求属性、回写响应头并在出口安全清理的高优先级 Web 过滤器（`ORDER = HIGHEST_PRECEDENCE + 0`）；覆盖 `ASYNC` 与 `ERROR` 分发，通过幂等 `AsyncListener` 精确维护在途请求计数，并动态剔除优雅停机控制面端点（`/pre-stop`、自定义 `mvc-endpoint-path` 及动态解析 Actuator `base-path`/`path-mapping`）避免在途请求自计数阻塞。
 _Avoid_: LogFilter, TraceInterceptor, MDCFilter
 
 **GlobalExceptionHandler**:
-捕获 MVC 请求解析、路由分发与控制器执行全过程抛出的已知业务异常、协议与传输异常及未知系统异常，将其统一转译为标准 Result 结构并对内部错误做生产脱敏的全局切面处理器。
+捕获 MVC 请求解析、路由分发与控制器执行全过程抛出的已知业务异常、协议与传输异常（含 `NoHandlerFoundException`、`ServletRequestBindingException`、`MultipartException` 三轨分级与客户端断连全链路降噪）及未知系统异常，透传致命 JVM `Error`（`VirtualMachineError` / `LinkageError`）与未定制的 `ResponseStatusException`，挂载 `GlobalExceptionCustomizer` 与 `ErrorMessageResolver` SPI，支持非 JSON 协商直写 JSON、可选物理 HTTP 状态码（`exception.use-http-status`）与可选结构化字段校验明细（`FieldValidationError`），对未知根异常强制生产脱敏。
 _Avoid_: ExceptionAdvice, ErrorHandler, WebExceptionHandler
 
+**ErrorMessageResolver**:
+全局异常与校验错误消息解析 `@FunctionalInterface` SPI，允许外部多语言模块按目标 `Locale` 对错误消息键与 Bean Validation `MessageSourceResolvable` 执行动态译文解析，未装配实现时无损回退默认错误文案。
+_Avoid_: I18nErrorResolver, ExceptionMessageProvider, ErrorTranslator
+
+**FieldValidationError**:
+不可变结构化字段校验错误记录模型（`field`、`message`），当显式开启 `ateng.boot.web.exception.include-validation-details=true` 时随 `Result.data` 返回字段级校验明细列表，默认关闭以 100% 保持既有契约兼容。
+_Avoid_: ValidationFieldVO, FieldErrorItem, ParamErrorDetail
+
 **JacksonCustomizer**:
-基于 Spring 标准构建器定制器挂载的上下文感知长整型转字符串（响应 `@JsonFormat(shape = JsonFormat.Shape.NUMBER / NUMBER_INT)` 与 Core `NumericLongSerializer` 显式数值保真覆写，兼顾主键防雪花失真与分页/时间戳等度量字段保真）、高精度 `BigDecimal` 防科学计数法平原输出（`WRITE_BIGDECIMAL_AS_PLAIN`）、Java 8 全量日期东八区标准化配置与 `IBaseEnum` 通用枚举自动发现。
+实现 `Ordered`（尊重用户 `spring.jackson.time-zone`）的 Spring 标准构建器定制器，挂载上下文感知长整型转字符串（响应 `@JsonFormat(shape = JsonFormat.Shape.NUMBER / NUMBER_INT)` 与 Core `NumericLongSerializer` 显式数值保真覆写）、高精度 `BigDecimal` 平原输出（`WRITE_BIGDECIMAL_AS_PLAIN`）、Java 8 日期多格式容错反序列化（兼容空格与 ISO-8601 `T`/毫秒格式）与 `IBaseEnum` 通用枚举值及 Map Key 反序列化自动发现（让位显式 `@JsonCreator`）。
 _Avoid_: ObjectMapperConfig, JsonConfig, JacksonConfig
 
-**CorsConfiguration**:
-基于属性开关动态启闭与配置允许跨域源、HTTP 方法及请求头的 Web 安全规则。
-_Avoid_: CrossFilter, WebCorsConfig
+**WebProperties**:
+Web 运行时增强模块主配置属性类（前缀 `ateng.boot.web`），实现 Spring 原生 `Validator` 契约在启动绑定期执行 Fail-Fast 校验，统管链路追踪、授信代理、Jackson、异常响应、CORS、请求体缓存、采样日志、慢请求、安全响应头、ETag、XSS、操作审计、访问日志、优雅停机、加签验签、传输加密、启动卡片与生产自检全量配置。
+_Avoid_: WebConfigProperties, AtengWebProperties
+
+**CorsProperties**:
+定义于 `WebProperties.CorsProperties`（前缀 `ateng.boot.web.cors`）的跨域策略强类型配置属性组，纳管开关、允许源模式、方法、请求头、暴露头、凭据与本地调试放行策略；启动期与运行期双层 Fail-Closed 禁止 `allow-credentials=true` 与 `"*"`/`"null"` 组合。
+_Avoid_: CrossFilter, WebCorsConfig, CorsConfiguration
 
 **TraceUtil**:
-全链路追踪 MDC 与 HTTP 上下文操作门面，提供 traceId 的安全读取、写入与确定性清理。
+全链路追踪 MDC 与 HTTP 上下文操作门面，提供 traceId 的安全校验读取、写入、`getOrGenerateTraceId`、`openScope`（`AutoCloseable` 作用域自动还原）与确定性清理。
 _Avoid_: TraceHelper, MdcUtil, LogTraceUtil
 
 **IpUtil**:
-多级反向代理客户端真实 IP 提取工具，内置全局默认授信反向代理列表（`defaultTrustedProxies`，初始含 `127.0.0.1`、`::1` 并自动合并配置基线）与可信反向代理逆向清洗防伪造机制，支持按需传入自定义 `trustedProxies`、本地环回与 IPv6 规整及纯原生无 DNS 依赖 CIDR 判定。
+多级反向代理客户端真实 IP 提取工具，内置受管全局默认授信反向代理列表（`defaultTrustedProxies`，初始含 `127.0.0.1`、`::1`）；当授信代理为空时采用 Fail-Closed 直接返回规范化 `remoteAddr`；授信代理场景合并多行同名转发头（默认信任 `X-Forwarded-For`、`X-Real-IP` 及可选 RFC 7239 `Forwarded` / 可配自定义头，不向老旧次级头穿透）并逆向提取首个非授信真实 IP；`isInRange` 全量委托 Core 纯字节零 DNS 的 `CidrMatcher`（支持端口剥离与 IPv4-mapped IPv6 双向匹配）。
 _Avoid_: AddressUtil, NetworkUtil, ClientIpUtil
 
 **ServletUtil**:
-Servlet 上下文与请求响应静态操作门面，基于 RequestContextHolder 安全获取当前 Request/Response 并提供 Header（含 `HEADER_USER_AGENT` 与 `getUserAgent` 快捷提取）、Cookie、JSON/AJAX 请求识别、JSON 文本直接写入，以及基于 RFC 6266 / RFC 5987 双重文件名防乱码编码的安全流式文件下载与导出辅助（setDownloadHeader / writeDownload）。
+Servlet 上下文与请求响应静态操作门面，基于 RequestContextHolder 安全获取当前 Request/Response 并提供 Header（含 `HEADER_USER_AGENT` 与 `getUserAgent`）、遵循 RFC 6265 的精确 Cookie 读取、JSON/AJAX 请求识别、JSON 文本直接写入、非 JSON 媒体协商直写 JSON（`requiresDirectJsonResponse` / `writeDirectJsonIfNonJsonNegotiation` / `writeDirectJson` 保留既有错误状态码）、统一防绕过路径规范化匹配（`normalizePath` / `matchesAnyPath`），以及复用 Core `FileUtil` 防路径穿越清洗的 RFC 6266/5987 流式下载与在线预览辅助（`setDownloadHeader` / `writeDownload` / `writeInline`）。
 _Avoid_: WebUtil, HttpUtil, RequestUtil
 
 **WebLog**:
-Web 接口审计日志注解，支持标注于 Controller 类或方法上，提供操作描述、入参/出参打印控制、耗时观测与敏感参数排除配置（自动叠加 `ateng.boot.web.log.default-exclude-params` 全局 11 项默认脱敏基线，支持嵌套对象与集合忽略大小写递归掩码）。
+Web 接口审计日志注解，支持标注于 Controller 类或方法上，提供操作描述、入参/出参打印控制、耗时观测与敏感参数排除配置（自动叠加 `ateng.boot.web.log.default-exclude-params` 全局 14 项默认脱敏基线，支持嵌套对象与集合忽略大小写递归掩码）。
 _Avoid_: ApiLog, AuditLog, RequestLog, LogOperation
 
 **WebLogAspect**:
@@ -41,52 +53,76 @@ _Avoid_: ApiLog, AuditLog, RequestLog, LogOperation
 _Avoid_: ApiLogAspect, AuditLogAspect, RequestLogAspect
 
 **Idempotent**:
-Web 接口防重幂等注解，声明于 Controller 方法上，定义幂等键 SpEL 表达式、锁定超时时长（TTL）与异常自动释放策略。
+Web 接口防重幂等注解，可声明于 Controller 类或方法上，定义幂等请求头（`header` / `headerRequired`，支持标准 `Idempotency-Key`）、安全 `SpelUtil` 表达式、锁定超时时长（TTL）、成功即时释放（`delKeyOnSuccess`）与异常自动释放策略。
 _Avoid_: RepeatSubmit, PreventDuplicate, Idempotence, NoRepeat
 
+**IdempotentProperties**:
+防重幂等模块运行时配置属性类（前缀 `ateng.boot.web.idempotent`），实现 Spring 原生 `Validator` 契约，纳管开关（`enabled`）、键前缀（`key-prefix`）、故障降级策略（`fail-open`）及单机内存兜底存储参数（`in-memory.max-capacity` / `clean-interval`）。
+_Avoid_: IdempotentConfig, RepeatSubmitProperties
+
 **IdempotentAspect**:
-基于 AOP 环绕拦截的接口防重幂等切面，解析 `@Idempotent` 契约，调用 `IdempotentKeyStore` 实施原子加锁与全生命周期治理；默认 `fail-open=false`（Fail-Closed 严格阻断），开启 `fail-open=true` 且分布式存储异常时自动降级回退至进程内 `InMemoryIdempotentKeyStore` 后备存储维持单机防重。
+基于 AOP 环绕拦截的接口防重幂等切面（`@Order(300)`），复用 Core 安全只读 `SpelUtil` 与反脱敏确定性指纹，为每次抢占生成唯一 `ownerToken` 实施原子加锁与属主校验安全释放；默认 `fail-open=false`（Fail-Closed 严格阻断），开启 `fail-open=true` 且分布式存储异常时自动降级回退至受管配置的进程内 `InMemoryIdempotentKeyStore` 并在容器关闭时确定性销毁。
 _Avoid_: IdempotentInterceptor, RepeatSubmitAspect, DuplicateAspect
 
 **IdempotentKeyStore**:
-幂等键状态存储与锁操作的通用 SPI 接口，定义原子加锁（tryLock）、主动释放（unlock）与过期时间淘汰契约。
+幂等键状态存储与锁操作的通用 SPI 接口，定义原子加锁（`tryLock` 含带 `ownerToken` 重载）、属主校验原子释放（`unlock` 含带 `ownerToken` 重载）与状态探针（`isLocked`）对称契约。
 _Avoid_: LockStore, IdempotentManager, KeyStorage, DistributedLockStore
 
 **InMemoryIdempotentKeyStore**:
-基于 JDK 原生无锁并发容器与防爆淘汰机制的单机内存幂等存储默认实现，提供零外部依赖的开箱即用保障。
+基于 JDK 原生并发容器、`System.nanoTime()` 单调时钟、`ownerToken` 原子校验、防并发风暴门闩与软容量上限淘汰的单机内存幂等存储默认实现，提供零外部依赖的开箱即用保障。
 _Avoid_: LocalKeyStore, MemoryLockStore, SimpleKeyStore
 
 **RedisIdempotentKeyStore**:
-基于 Spring Data Redis 的分布式原子加锁与过期释放实现，作为 Tier 2 次级分布式存储提供者。
+基于 Spring Data Redis `SET NX PX` 与原子 Lua 属主校验删锁的分布式幂等存储实现，作为 Tier 2 次级分布式存储提供者。
 _Avoid_: DistributedRedisStore, RedisLockStore
 
 **RedissonIdempotentKeyStore**:
-基于 RedissonClient RBucket 原生原子抢占与存活周期的分布式幂等存储实现，作为 Tier 1 最高优先级分布式存储提供者。
+基于 RedissonClient `StringCodec` 原子抢占与原子 Lua 属主校验删锁的分布式幂等存储实现，作为 Tier 1 最高优先级分布式存储提供者。
 _Avoid_: RedissonLockStore, RedissonStore
 
 **AtengIdempotentAutoConfiguration**:
-防重幂等三级自适应统一自动装配类，按序探测并装配 Tier 1（`RedissonIdempotentConfiguration` -> `RedissonIdempotentKeyStore`）、Tier 2（`RedisIdempotentConfiguration` -> `RedisIdempotentKeyStore`）或 Tier 3 单机内存存储兜底（`InMemoryIdempotentConfiguration` -> `InMemoryIdempotentKeyStore`），并装配 AOP 切面（`IdempotentAspect`）。
+防重幂等三级自适应统一自动装配类，显式在 `RedissonAutoConfiguration`、`RedissonAutoConfigurationV2`、`AtengRedisAutoConfiguration`、`RedisAutoConfiguration` 与 `AtengAsyncAutoConfiguration` 之后装配 Tier 1 / Tier 2 / Tier 3 存储及 `IdempotentAspect`。
 _Avoid_: IdempotentConfig, IdempotentAspectAutoConfiguration
 
 **RateLimiter**:
-Web 接口防刷限流注解，声明于 Controller 方法上，定义时间窗口、请求次数阈值、限流维度（含 `LimitType.HEADER` 搭配 `headerName`）与 SpEL 业务键。
+Web 接口防刷限流可重复注解（`@Repeatable(RateLimiters.class)`），可声明于 Controller 类或方法上，定义时间窗口、请求次数阈值、限流维度（含 `LimitType.HEADER` 搭配 `headerName`）、路由作用域（`globalScope`）与安全 `SpelUtil` 业务键。
 _Avoid_: Limit, RateLimit, TrafficControl, FlowControl
 
+**RateLimiters**:
+`@RateLimiter` 的可重复容器注解，支持在同一接口或类上叠加声明多条不同维度的限流规则，切面按声明顺序依次快速失败判定并输出最紧绷规则的剩余许可头。
+_Avoid_: RateLimitGroup, MultiRateLimiter, Limits
+
+**RateLimitResult**:
+不可变单次原子限流判定结果记录模型（`acquired`、`remaining`、`retryAfterMillis`），由 `RateLimiterStore#tryAcquireWithResult` 在单次原子调用中返回，支撑零额外 RTT 的精确 `X-RateLimit-Remaining` 与 `Retry-After` 计算。
+_Avoid_: LimitDecision, RateAcquireResult, AcquireOutcome
+
+**RateLimiterProperties**:
+限流治理模块运行时配置属性类（前缀 `ateng.boot.web.ratelimit`），实现 Spring 原生 `Validator` 契约，纳管开关、键前缀、`fail-open`、响应头输出、物理 HTTP 429 状态码开关（`use-http-status`）、空闲 TTL 与内存兜底参数。
+_Avoid_: RateLimitConfig, LimitProperties
+
 **RateLimiterAspect**:
-基于 AOP 环绕拦截的接口限流切面，解析 `@RateLimiter` 契约与全局配置前缀（`RateLimiterProperties.keyPrefix`），支持按 `LimitType` 多维键与安全只读请求头 SpEL 上下文计算限流键，调用 `RateLimiterStore` 执行原子令牌判定、管理超限熔断并在 `include-headers=true` 时写入 `X-RateLimit-Limit` / `X-RateLimit-Remaining` 与 `Retry-After` 响应头；默认 `fail-open=false`（Fail-Closed），开启 `fail-open=true` 且分布式存储异常时自动降级回退至进程内 `InMemoryRateLimiterStore` 维持单机限流。
+基于 AOP 环绕拦截的接口限流切面（`@Order(200)`），支持单条与 `@RateLimiters` 组合限流，默认将 `HTTP Method + 规范化路由模板` 纳入限流键防跨接口串桶与路径参数绕过（支持 `globalScope=true` 跨接口共享），匿名 `USER`/`TENANT` 回退客户端 IP 隔离，复用 Core 安全 `SpelUtil` 与懒加载过滤敏感头的只读请求头视图，并在 `include-headers=true` 时输出精确 `X-RateLimit-Limit` / `X-RateLimit-Remaining` 与 `Retry-After` 响应头。
 _Avoid_: LimitAspect, RateLimitInterceptor, FlowAspect
 
 **RateLimiterStore**:
-限流状态统计与许可扣减的通用 SPI 接口，完备提供原子尝试获取许可（`tryAcquire`）、只读查询剩余可用许可（`getAvailablePermits`）与状态清理重置（`reset`）契约。
+限流状态统计与许可扣减的通用 SPI 接口，完备提供原子获取许可（`tryAcquire` 及单次返回 `RateLimitResult` 的 `tryAcquireWithResult`）、只读查询剩余许可（`getAvailablePermits`）与状态清理重置（`reset`）契约。
 _Avoid_: LimitStore, RateLimiterManager, RateLimitStorage
 
 **CorsOriginProvider**:
-动态跨域来源校验与提供者 SPI 接口，定义根据传入 Origin 动态判定是否允许跨域访问的契约。
+动态跨域来源校验与提供者 `@FunctionalInterface` SPI 接口，定义根据传入 Origin 动态判定是否允许跨域访问的契约。
 _Avoid_: OriginValidator, CorsProvider, AllowedOriginProvider
 
 **ApiSign**:
 Web 接口数据签名与防篡改注解，声明于 Controller 方法或类上，提供双向或单向验签与加签控制、防重放时效配置、注解级算法路由属性 `algorithm`（默认 `SignAlgorithm.DEFAULT` 跟随全局配置，可按接口覆盖 `HMAC_SHA256` / `RSA` / `SM2`）以及入站授权范围声明（`scopes` 与 `scopeMode`）；出站响应加签严格遵守 Fail-Closed 语义，失败或缺失私钥时抛出受控异常。
 _Avoid_: Sign, DataSign, Signature, SecureApi
+
+**SignCanonicalVersion**:
+API 签名规范化待签串协议版本枚举，支持 `V1`（默认，保持存量客户端 100% 线缆兼容）与 `V2`（将 `appId` 绑定进待签串并对 Query 参数执行 RFC 3986 百分号编码以根除跨应用与参数边界碰撞）。
+_Avoid_: CanonicalProtocol, SignProtocolVersion
+
+**AtengApiSignAutoConfiguration**:
+API 双向加签验签自动装配类（`ateng.boot.web.sign.enabled=true` 时生效），条件装配 `SignKeyProvider`、三算法 `ApiSigner` 与 `ApiSignAspect`。
+_Avoid_: ApiSignConfig, SignAutoConfig
 
 **ScopeMode**:
 `@ApiSign` 注解接口授权 Scope 集合的逻辑校验模式枚举，定义全部满足（`ALL`，默认）与任一满足（`ANY`）两种策略。
@@ -109,7 +145,7 @@ _Avoid_: Request Timeout, Slow Query, Latency Monitor
 _Avoid_: BodyCacheFilter, ReReadFilter, RequestWrapperFilter
 
 **OperateLog**:
-声明式企业级操作审计注解，声明于 Controller 类或方法上，定义模块、操作类型、业务描述、敏感参数排除（自动叠加 `ateng.boot.web.operate-log.default-exclude-params` 全局 11 项默认脱敏基线）及请求 URL 采集策略（`urlStrategy`，默认 `OperateLogUrlStrategy.DEFAULT` 继承全局配置）。
+声明式企业级操作审计注解，声明于 Controller 类或方法上，定义模块、操作类型、业务描述、敏感参数排除（自动叠加 `ateng.boot.web.operate-log.default-exclude-params` 全局 14 项默认脱敏基线）及请求 URL 采集策略（`urlStrategy`，默认 `OperateLogUrlStrategy.DEFAULT` 继承全局配置）。
 _Avoid_: OperationLog, SysLog, UserLog, ActionLog
 
 **OperateLogAspect**:
@@ -117,7 +153,7 @@ _Avoid_: OperationLog, SysLog, UserLog, ActionLog
 _Avoid_: SysLogAspect, AuditAspect, ActionAspect
 
 **OperateLogProperties**:
-定义于 `WebProperties.OperateLogProperties`（前缀 `ateng.boot.web.operate-log`）的操作审计强类型配置属性组，统管总开关（`enabled`）、11 项默认脱敏基线（`defaultExcludeParams`）、URL 采集策略与 Ant 路径模板规则（`urlStrategy`、`templateUrls`）及同步客户端 UA 采集与解析防御参数（`collectUserAgent`、`parseUserAgent`、`userAgentMaxLength`）。
+定义于 `WebProperties.OperateLogProperties`（前缀 `ateng.boot.web.operate-log`）的操作审计强类型配置属性组，统管总开关（`enabled`）、14 项默认脱敏基线（`defaultExcludeParams`）、入出参/异常截断上限、URL 采集策略与 Ant 路径模板规则（`urlStrategy`、`templateUrls`）及同步客户端 UA 采集与解析防御参数（`collectUserAgent`、`parseUserAgent`、`userAgentMaxLength`）。
 _Avoid_: AuditProperties, LogAspectProperties, OperateLogConfig
 
 **OperateLogStorageProvider**:
@@ -129,28 +165,44 @@ _Avoid_: AuditStore, LogStorage, OperateLogDao, AuditStorageProvider, OperateLog
 _Avoid_: GracefulShutdownManager, PreStopHandler, DrainService
 
 **SlowRequestFilter**:
-长耗时慢请求性能主动告警过滤器，出口统计耗时、智能放行 WebSocket/SSE/异步长连接及附件下载/Excel/CSV 等导出响应（同时防止 JSON 错误回落响应被请求头 `Accept` 遮蔽），并输出单行全链路 WARN 告警。
+长耗时慢请求性能主动告警过滤器（`ORDER = HIGHEST_PRECEDENCE + 50`），基于 `System.nanoTime()` 统计同步与非流式异步请求耗时，严格核验响应状态/MIME 防伪造请求头绕过、智能放行 WebSocket/SSE 及附件导出下载，超限时输出防 CRLF 单行 WARN 告警并发布 `SlowRequestEvent`。
 _Avoid_: SlowFilter, LatencyFilter, RequestTimeoutFilter
+
+**SlowRequestEvent**:
+慢请求告警 Spring 应用事件载体，封装 HTTP 方法、规范化 URI、状态码、耗时（ms）、阈值（ms）、客户端 IP 与 `traceId`，便于下游对接告警通知或 Prometheus 指标采集。
+_Avoid_: SlowHttpEvent, LatencyAlertEvent
 
 **SlowRequestProperties**:
 定义于 `WebProperties.SlowRequestProperties`（前缀 `ateng.boot.web.slow-request`）的慢请求监控强类型配置属性组，统管开关（`enabled`）、慢请求判定阈值（`threshold`）、白名单路径（`excludeUrls`）、下载响应跳过开关（`skipDownloadResponses`）与扩展跳过媒体类型列表（`skipContentTypes`）。
 _Avoid_: SlowRequestConfig, SlowFilterProperties
 
 **PayloadLoggingFilter**:
-HTTP 请求与响应双向安全采样日志过滤器，内建 MIME 过滤、强类型截断、凭据正则脱敏与单行聚合输出。
+HTTP 请求与响应双向安全采样日志过滤器（`ORDER = HIGHEST_PRECEDENCE + 40`），采用直通透传 + 旁路有界捕获机制（`BoundedPayloadCaptureResponseWrapper`）根除大文件下载 OOM 与 SSE 推流阻塞，内置 MIME 过滤、强类型截断、可配扩展敏感词与边界兜底掩码、防 CRLF 清洗、异步 `AsyncListener` 精确耗时与单行聚合输出。
 _Avoid_: HttpDumpFilter, RequestResponseLogFilter, BodyPrintFilter
 
+**BoundedPayloadCaptureResponseWrapper**:
+直通透传并旁路有界捕获响应体前 `maxPayloadSize + 1` 字节的 `HttpServletResponseWrapper`，写操作零阻塞直达底层流、遇二进制/SSE/附件下载自动熔断旁路缓冲，杜绝日志采样引发 OOM 或 SSE 卡死。
+_Avoid_: CachingPayloadResponseWrapper, BoundedResponseWrapper
+
 **SecurityHeadersFilter**:
-向 HTTP 响应安全注入 OWASP 与等保三级推荐标准防护头（nosniff、SAMEORIGIN、xss-protection、referrer-policy）并抹除容器版本指纹的过滤器。
+高优先级 HTTP 安全响应头防御与容器指纹清洗过滤器（`ORDER = HIGHEST_PRECEDENCE + 5`，覆盖 `ERROR` 分发与前置 403/413 短路响应），注入 OWASP 现代基线安全头（`nosniff`、`SAMEORIGIN`、`X-XSS-Protection: 0`、`Referrer-Policy` 及可选 HSTS/CSP/Permissions-Policy/COOP/CORP/COEP），并抹除 `Server` 与 `X-Powered-By` 容器版本指纹。
 _Avoid_: SecurityFilter, HeaderFilter, SafeHeaderFilter
 
 **XssFilter**:
-XSS 跨站脚本安全清洗过滤器，协调请求包装器与 Jackson 反序列化器对 Query、Form 及 JSON 请求体实施双轨无害化清洗。
+XSS 跨站脚本安全清洗过滤器（`ORDER = HIGHEST_PRECEDENCE + 80`），基于规范化路径排除白名单协调 `XssHttpServletRequestWrapper`（Query/Form 与可选非排除 Header，自动豁免签名/加密/追踪/版本头）与 MVC 专属拷贝 `ObjectMapper` 挂载的 `XssStringDeserializer`，严守绝不污染内部 `JsonUtil` 的“内存真明文”不变量。
 _Avoid_: AntiXssFilter, CleanFilter, ScriptFilter
 
 **ApiVersion**:
-声明式 API 多版本控制注解，配合 Spring MVC 原生 RequestCondition 挂载 URI 路径版本（/v{version}/）与请求头版本（X-API-Version）精准分流。
+声明式 API 多版本控制注解，配合 Spring MVC 原生 `RequestCondition` 挂载 URI 路径版本（`/v{version}/` 或 `{version}` 占位）与请求头版本（`X-API-Version`）精准或向下兼容分流，并支持 `deprecated` / `sunset` 声明触发 RFC 8594 废弃响应头。
 _Avoid_: VersionMapping, ApiV, VersionControl
+
+**ApiVersionMatchMode**:
+API 多版本匹配策略枚举，支持精确匹配（`EXACT`，默认）与向下兼容匹配（`COMPATIBLE`，客户端请求版本自动路由至 `<= requestedVersion` 的最高可用版本）。
+_Avoid_: VersionStrategy, VersionResolveMode
+
+**ApiVersionDeprecationInterceptor**:
+API 多版本废弃治理 Spring MVC 拦截器，读取命中端点上的 `@ApiVersion(deprecated, sunset)` 声明，自动注入 RFC 8594 标准 `Deprecation: true` 与 `Sunset` 响应头。
+_Avoid_: VersionSunsetFilter, DeprecatedApiInterceptor
 
 **IpAccessControl**:
 声明式 IP 访问控制注解，支持单 IP 与 IPv4/IPv6 CIDR 子网白名单/黑名单校验与快速拒绝。
@@ -220,20 +272,44 @@ _Avoid_: EnumProperties, DictProperties, EnumEndpointProperties
 枚举类短名转前端别名命名策略枚举，支持小驼峰（LOWER_CAMEL_CASE）、下划线（SNAKE_CASE）与原始类名（ORIGINAL）。
 _Avoid_: NamingType, EnumCaseStrategy
 
+**AtengWebAutoConfiguration**:
+Web 运行时增强核心自动装配类，按确定性优先级注册全链路追踪、安全响应头、动态 CORS、请求体可重读、直通采样日志、慢请求监控、ETag、XSS 双轨隔离、全局异常处理、Jackson 定制、审计切面、授信代理基线同步（含 `DisposableBean` 复位）、启动就绪卡片与生产自检器。
+_Avoid_: WebAutoConfig, AtengWebConfig
+
+**AtengIpAccessControlAutoConfiguration**:
+IP 访问控制自动装配类，条件装配路径级 `IpAccessControlFilter` 与注解级 `IpAccessControlAspect`，并同步全局与模块级授信反向代理清单。
+_Avoid_: IpFirewallConfig, IpAutoConfig
+
+**AtengApiVersionAutoConfiguration**:
+API 多版本路由自动装配类，条件装配 `ApiVersionRequestMappingHandlerMapping`（含冲突自检告警）与 `ApiVersionDeprecationInterceptor`。
+_Avoid_: ApiVersionConfig, VersionAutoConfig
+
+**AtengGracefulShutdownAutoConfiguration**:
+云原生优雅停机自动装配类，显式在 `WebEndpointAutoConfiguration` 之前注册 `AtengGracefulShutdownHandler`、`PreStopEndpoint`（含默认 `PathMapper`）或降级 `PreStopController`。
+_Avoid_: ShutdownAutoConfig, GracefulShutdownConfig
+
+**AtengEnumDictionaryAutoConfiguration**:
+枚举字典自动装配类，显式在 `MessageSourceAutoConfiguration`、`AtengI18nAutoConfiguration` 与 `WebMvcAutoConfiguration` 之后装配 `EnumDictionaryRegistry` 与可选 `EnumDictionaryController`。
+_Avoid_: EnumDictConfig, DictAutoConfig
+
+**EnumDictionaryRefreshEvent**:
+枚举字典多语言缓存刷新 Spring 应用事件，支持按指定 `Locale` 精准失效或全量清空 `EnumDictionaryRegistry` 本地化缓存。
+_Avoid_: DictCacheClearEvent, EnumRefreshEvent
+
 **EnumDictionaryRegistry**:
-枚举字典启动期扫描注册中心，负责解析指定包路径内所有实现 IBaseEnum 的枚举，检测别名冲突并预编译为不可变选项缓存。
+枚举字典启动期扫描注册中心，采用不可变快照与 Core `ConcurrentLruCache`（单调时钟 + 防 `Accept-Language` 投毒 + 零虚拟线程 Pinning）维护多语言字典缓存，对外防御拷贝 `OptionItem` 防止缓存污染，提供 `clearLocalizedCache` 并监听 `EnumDictionaryRefreshEvent` 及解耦外部 `*MessageRefreshEvent` 自动失效。
 _Avoid_: EnumManager, DictRegistry, EnumCache
 
 **EnumDictionaryController**:
-提供对外只读枚举字典查询的 HTTP 控制器，遵循统一 Result 响应契约，提供单个查询、批量合并及全量目录检索端点。
+提供对外只读枚举字典查询的 HTTP 控制器，遵循统一 Result 响应契约，提供单个查询、受 `max-batch-size` 防 DoS 保护的批量合并及全量目录检索端点，并回写 `Vary: Accept-Language` 与可选 `Cache-Control` 缓存头。
 _Avoid_: EnumController, DictController, EnumEndpoint
 
 **BaseEnumDeserializer**:
-Jackson 泛型反序列化定制器，拦截 IBaseEnum 实现类型，支持将前端传入的整数或字符串状态码自动解析为强类型枚举实例。
+Jackson 泛型值与 Map Key 反序列化定制器，拦截未标注显式 `@JsonCreator` 的 `IBaseEnum` 实现类型，执行防整数截断值域校验与 `Locale.ROOT` 大小写不敏感常量名查找，将整数或字符串状态码安全解析为强类型枚举实例。
 _Avoid_: EnumJsonDeserializer, BaseEnumJsonCreator
 
 **SignAlgorithm**:
-API 数据签名算法枚举，支持 HMAC_SHA256 对称哈希、RSA 非对称与 SM2 国密非对称算法。
+API 数据签名算法枚举，包含 `DEFAULT`（注解继承全局配置）、`HMAC_SHA256` 对称哈希、`RSA` 非对称与 `SM2` 国密非对称算法。
 _Avoid_: SignatureType, SignMode, CryptoAlgorithm
 
 **SignKeyProvider**:
@@ -273,7 +349,7 @@ _Avoid_: LocalRateLimiterStore, MemoryRateLimiterStore
 _Avoid_: DistributedRedisRateLimiter, RedisLimitStore
 
 **RedissonRateLimiterStore**:
-基于 RedissonClient RRateLimiter 原生分布式令牌桶的限流存储实现（Tier 1 最高优先级），在令牌判定后异步刷新键族空闲过期时间（Idle TTL），防止动态 IP/用户键长期滞留。
+基于 RedissonClient `RScript` 与 `StringCodec` 的 1-RTT 原子连续令牌桶 Lua 分布式限流存储实现（Tier 1 最高优先级），单次原子完成配额计算、扣减、自适应空闲 TTL（`max(window * 2, minIdleTtl)`）刷新与精确 `Retry-After` 返回，速率变更即时生效。
 _Avoid_: RedissonLimitStore, DistributedRedissonStore
 
 **AtengRateLimiterAutoConfiguration**:
@@ -285,8 +361,12 @@ _Avoid_: RateLimiterAutoConfig, RateLimiterConfiguration
 _Avoid_: PreStopActuator, DrainEndpoint
 
 **PreStopController**:
-无 Actuator 依赖时的轻量级 Spring MVC 流量排空控制器，暴露 /pre-stop。
+无 Actuator 依赖时的轻量级 Spring MVC 流量排空控制器，暴露 `/pre-stop`（默认 `GET` 只读返回状态快照、`POST` 触发排空，受 `PreStopAccessGuard` 守卫）。
 _Avoid_: PreStopMvcController, ShutdownController
+
+**PreStopAccessGuard**:
+云原生 `/pre-stop` 与 `/actuator/pre-stop` 端点最小权限访问守卫，仅校验物理直连 `request.getRemoteAddr()`（绝不读取 `X-Forwarded-For` 防伪造，默认仅允许 `127.0.0.1`/`::1`）与可选恒定时间 `X-Pre-Stop-Token` 令牌，防止公网或内网未授权摘流 DoS。
+_Avoid_: PreStopAuthFilter, ShutdownGuard, PreStopInterceptor
 
 **ApplicationReadyCardListener**:
 应用启动就绪事件监听器，探测服务端口、真实内网 IP 与接口文档端点并渲染一体化 ASCII 欢迎卡片。
@@ -301,7 +381,7 @@ _Avoid_: SecuritySanityChecker, ProductionGuard, StartupChecker
 _Avoid_: DynamicCorsSource, CustomCorsConfigurationSource, WebCorsSource
 
 **DefaultCorsOriginProvider**:
-基于属性配置白名单与正则表达式模式的开箱即用默认跨域来源校验提供者。
+基于 `CorsProperties` 配置白名单的结构化跨域来源校验提供者，采用严格 `URI` 解析校验精确来源、`scheme + *.subdomain + port` 子域通配及精确 `localhost`/`127.0.0.1`/`[::1]` 本地开发放行，并拒绝 `"null"` 与控制字符。
 _Avoid_: SimpleCorsOriginProvider, ConfigCorsOriginProvider
 
 **CachedBodyHttpServletRequest**:
@@ -361,7 +441,7 @@ _Avoid_: UrlSanitizeContext, AuditUrlPayload
 _Avoid_: OperateLogUrlSanitizer, UrlMasker, AuditUrlResolver
 
 **AuditParamSanitizer**:
-`@OperateLog` 与 `@WebLog` 切面共享的包内安全脱敏原语，负责合并全局 `default-exclude-params`（11 项默认敏感词基线）与注解级 `excludeParams`，并对嵌套实体、Map、Collection 与数组执行忽略大小写递归掩码及环引用防护（`[CIRCULAR_REF]` / `[EXCLUDED]`）。
+`@OperateLog` 与 `@WebLog` 切面共享的包内安全脱敏原语，负责合并全局 `default-exclude-params`（14 项默认敏感词基线）与注解级 `excludeParams`，并对嵌套实体、Map、Collection 与数组执行忽略大小写递归掩码及环引用防护（`[CIRCULAR_REF]` / `[EXCLUDED]`）。
 _Avoid_: LogMasker, ParamFilterUtil, SensitiveArgCleaner
 
 **CaptchaTemplate**:
@@ -385,7 +465,7 @@ _Avoid_: RedissonVerifyStore, RedissonCodeCache
 _Avoid_: RedisVerifyStore, StringRedisCaptchaCache
 
 **InMemoryCaptchaStore**:
-基于纯 JDK `ConcurrentHashMap`、`ReentrantLock` 细粒度并发控制、软容量上限淘汰及 CAS 节流清理的单机内存验证码存储兜底实现（Tier 3 兜底）。
+基于 Core `ConcurrentLruCache`（O(1) LRU 软容量淘汰、单调时钟与 `ReentrantLock` 零虚拟线程 Carrier Pinning）的单机内存验证码存储兜底实现（Tier 3 兜底）。
 _Avoid_: LocalCaptchaStore, MemoryCaptchaCache
 
 **CaptchaRenderer**:
@@ -468,8 +548,28 @@ _Avoid_: CryptoParams, EncryptContext
 HTTP 传输层统一密文信封 JSON 模型（`{"cipherText":"<Base64>"}`），与请求/响应头加密元数据协同构成标准传输契约。
 _Avoid_: CipherEnvelope, EncryptedBody, CryptoWrapper
 
+**CryptoAadMode**:
+API 传输层混合加密 AEAD 附加认证数据（AAD）绑定模式枚举，支持 `NONE`（不绑定）、`STANDARD`（兼容既有 `bind-aad=true`，绑定 `appId|keyId|alg`）与 `STRICT`（长度前缀绑定 `direction|method|uri|appId|keyId|alg`，防御跨接口密文移植与跨方向反射攻击）。
+_Avoid_: AadPolicy, CryptoAadStrategy
+
+**ApiCipherInput**:
+API 传输层加解密入参载体模型，封装会话密钥密文、随机 IV 与载荷密文信封元数据。
+_Avoid_: CipherRequest, DecryptPayload
+
+**ApiCipherResult**:
+API 传输层加解密出参载体模型，封装加密后的封装会话密钥、随机 IV 与 Base64 载荷密文。
+_Avoid_: CipherResponse, EncryptOutput
+
+**ApiCryptoResponseWrapper**:
+API 传输层出站响应加密专用有界缓冲包装器，负责按 `max-body-size` 拦截缓冲明文 JSON，并在遇到二进制流、SSE、`Content-Disposition: attachment`、`sendError`/`sendRedirect` 时无损切换直通透传。
+_Avoid_: CryptoResponseBuffer, EncryptResponseWrapper
+
+**DecryptedBodyHttpServletRequest**:
+API 传输层入站解密后替换请求体流的 `HttpServletRequestWrapper`，同步覆写 `Content-Length` 头与 UTF-8 字符集/媒体类型，并在过滤器 `finally` 中确定性抹零明文字节数组。
+_Avoid_: PlainBodyRequest, DecryptedRequestWrapper
+
 **AtengApiCryptoAutoConfiguration**:
-API 传输层混合加解密自动装配类（`ateng.boot.web.crypto.enabled=true` 时生效），条件装配 `ApiCryptoKeyProvider`、`ApiCipher` 双套件实现、`ApiCryptoFilter` 与动态 `ApiSign` 协同钩子。
+API 传输层混合加解密自动装配类（`ateng.boot.web.crypto.enabled=true` 时生效），显式在 `JacksonAutoConfiguration` 与 `WebMvcAutoConfiguration` 之后条件装配 `ApiCryptoKeyProvider`、`ApiCipher` 双套件实现、`ApiCryptoFilter` 与动态 `ApiSign` 协同钩子。
 _Avoid_: ApiCryptoConfig, CryptoAutoConfig
 
 ---

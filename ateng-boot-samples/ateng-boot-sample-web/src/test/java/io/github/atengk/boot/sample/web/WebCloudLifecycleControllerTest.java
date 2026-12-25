@@ -64,7 +64,7 @@ class WebCloudLifecycleControllerTest {
     }
 
     @Test
-    @DisplayName("4. PreStopController 降级端点：GET /pre-stop 翻转就绪状态并剔除控制面自计数，在途水位精确归零")
+    @DisplayName("4. PreStopController 降级端点：GET /pre-stop 默认只读返回状态快照不触发排空，在途水位精确归零")
     void shouldSupportPreStopGet() throws Exception {
         MvcResult result = mockMvc.perform(get("/pre-stop"))
                 .andExpect(status().isOk())

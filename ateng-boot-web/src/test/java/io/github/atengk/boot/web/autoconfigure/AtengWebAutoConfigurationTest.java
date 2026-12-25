@@ -58,13 +58,14 @@ class AtengWebAutoConfigurationTest {
     }
 
     @Test
-    @DisplayName("当配置 ateng.boot.web.cors.enabled=true 时自动装配 CorsOriginProvider, CorsConfigurationSource 与 CorsFilter")
+    @DisplayName("当配置 ateng.boot.web.cors.enabled=true 时自动装配 CorsOriginProvider、CorsConfigurationSource 与单一受管 corsFilterRegistration（杜绝裸 CorsFilter 二次注册）")
     void shouldEnableCorsFilterWhenConfigured() {
         contextRunner.withPropertyValues("ateng.boot.web.cors.enabled=true")
                 .run(context -> {
                     assertThat(context).hasSingleBean(io.github.atengk.boot.web.cors.CorsOriginProvider.class);
                     assertThat(context).hasSingleBean(org.springframework.web.cors.CorsConfigurationSource.class);
-                    assertThat(context).hasSingleBean(CorsFilter.class);
+                    assertThat(context).hasBean("corsFilterRegistration");
+                    assertThat(context).doesNotHaveBean(CorsFilter.class);
                 });
     }
 
@@ -77,7 +78,8 @@ class AtengWebAutoConfigurationTest {
                 .run(context -> {
                     assertThat(context).hasSingleBean(io.github.atengk.boot.web.cors.CorsOriginProvider.class);
                     assertThat(context.getBean(io.github.atengk.boot.web.cors.CorsOriginProvider.class)).isSameAs(customProvider);
-                    assertThat(context).hasSingleBean(CorsFilter.class);
+                    assertThat(context).hasBean("corsFilterRegistration");
+                    assertThat(context).doesNotHaveBean(CorsFilter.class);
                 });
     }
 
@@ -220,18 +222,19 @@ class AtengWebAutoConfigurationTest {
         contextRunner.run(context -> {
             assertThat(context).doesNotHaveBean("xssFilterRegistration");
             assertThat(context).doesNotHaveBean("xssCleaner");
-            assertThat(context).doesNotHaveBean("xssJacksonCustomizer");
+            assertThat(context).doesNotHaveBean("xssWebMvcConfigurer");
         });
     }
 
     @Test
-    @DisplayName("当配置 ateng.boot.web.xss.enabled=true 时自动装配 XssFilter、XssCleaner 与 xssJacksonCustomizer")
+    @DisplayName("当配置 ateng.boot.web.xss.enabled=true 时自动装配 XssFilter、XssCleaner 与 MVC 隔离的 xssWebMvcConfigurer（绝不污染全局 ObjectMapper）")
     void shouldAutoConfigureXssWhenEnabled() {
         contextRunner.withPropertyValues("ateng.boot.web.xss.enabled=true")
                 .run(context -> {
                     assertThat(context).hasBean("xssFilterRegistration");
                     assertThat(context).hasBean("xssCleaner");
-                    assertThat(context).hasBean("xssJacksonCustomizer");
+                    assertThat(context).hasBean("xssWebMvcConfigurer");
+                    assertThat(context).doesNotHaveBean("xssJacksonCustomizer");
                     org.springframework.boot.web.servlet.FilterRegistrationBean<?> registration =
                             context.getBean("xssFilterRegistration", org.springframework.boot.web.servlet.FilterRegistrationBean.class);
                     assertThat(registration.getOrder()).isEqualTo(io.github.atengk.boot.web.xss.XssFilter.ORDER);

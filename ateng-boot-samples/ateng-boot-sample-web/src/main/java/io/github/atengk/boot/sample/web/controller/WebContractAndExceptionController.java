@@ -6,6 +6,7 @@ import io.github.atengk.boot.core.model.OptionItem;
 import io.github.atengk.boot.core.model.Result;
 import io.github.atengk.boot.core.validation.ValidList;
 import io.github.atengk.boot.core.validation.ValidationGroups;
+import io.github.atengk.boot.sample.web.dto.MediaTypeEchoDTO;
 import io.github.atengk.boot.sample.web.dto.UserRegisterDTO;
 import io.github.atengk.boot.sample.web.dto.WebEnumUserRequest;
 import io.github.atengk.boot.sample.web.dto.WebEnumUserResponse;
@@ -16,8 +17,10 @@ import io.github.atengk.boot.web.dict.EnumDictionaryRegistry;
 import jakarta.validation.Valid;
 import jakarta.validation.groups.Default;
 import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.validation.annotation.Validated;
+import org.springframework.web.server.ResponseStatusException;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.PutMapping;
@@ -200,8 +203,18 @@ public class WebContractAndExceptionController {
      * @return 回显数据
      */
     @PostMapping(value = "/error/media-type", consumes = MediaType.APPLICATION_JSON_VALUE, produces = MediaType.APPLICATION_JSON_VALUE)
-    public Result<Map<String, Object>> testMediaType(@RequestBody Map<String, Object> body) {
+    public Result<MediaTypeEchoDTO> testMediaType(@Valid @RequestBody MediaTypeEchoDTO body) {
         return Result.success(body);
+    }
+
+    /**
+     * 触发 Spring 标准 ResponseStatusException（404 精细转译而非降级为 500 未知异常）
+     *
+     * @return 业务响应契约
+     */
+    @GetMapping("/error/status-not-found")
+    public Result<Void> triggerResponseStatusNotFound() {
+        throw new ResponseStatusException(HttpStatus.NOT_FOUND, "指定业务单据不存在");
     }
 
     /**
@@ -279,5 +292,19 @@ public class WebContractAndExceptionController {
             return Result.success(registry.getAllOptions());
         }
         return Result.success(registry.getBatchOptions(names));
+    }
+
+    /**
+     * 主动刷新枚举字典本地化 LRU 缓存（供动态文案刷新运维联动）
+     *
+     * @return 刷新状态摘要
+     */
+    @PostMapping("/enums/refresh-cache")
+    public Result<String> refreshEnumLocalizedCache() {
+        EnumDictionaryRegistry registry = enumDictionaryRegistryProvider.getIfAvailable();
+        if (registry != null) {
+            registry.clearLocalizedCache();
+        }
+        return Result.success("REFRESHED");
     }
 }

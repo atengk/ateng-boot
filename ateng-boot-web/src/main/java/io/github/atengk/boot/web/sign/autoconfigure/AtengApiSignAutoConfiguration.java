@@ -1,6 +1,7 @@
 package io.github.atengk.boot.web.sign.autoconfigure;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import io.github.atengk.boot.core.util.JsonUtil;
 import io.github.atengk.boot.web.autoconfigure.AtengWebAutoConfiguration;
 import io.github.atengk.boot.web.idempotent.autoconfigure.AtengIdempotentAutoConfiguration;
 import io.github.atengk.boot.web.idempotent.store.IdempotentKeyStore;
@@ -84,7 +85,7 @@ public class AtengApiSignAutoConfiguration {
                                        ObjectProvider<IdempotentKeyStore> idempotentKeyStoreProvider,
                                        ObjectProvider<ObjectMapper> objectMapperProvider,
                                        WebProperties webProperties) {
-        ObjectMapper mapper = objectMapperProvider.getIfAvailable(ObjectMapper::new);
+        ObjectMapper mapper = objectMapperProvider.getIfAvailable(JsonUtil::getObjectMapper);
         return new ApiSignAspect(apiSigner, signKeyProvider, idempotentKeyStoreProvider, mapper, webProperties);
     }
 }

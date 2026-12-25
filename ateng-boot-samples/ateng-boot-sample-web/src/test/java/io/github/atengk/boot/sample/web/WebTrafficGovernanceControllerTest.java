@@ -55,8 +55,8 @@ class WebTrafficGovernanceControllerTest {
         if (rateLimiterStore instanceof io.github.atengk.boot.web.ratelimit.store.InMemoryRateLimiterStore memStore) {
             memStore.clear();
         } else if (rateLimiterStore != null) {
-            rateLimiterStore.reset("rate_limit:default:/sample/web/traffic/ratelimit/default");
-            rateLimiterStore.reset("rate_limit:ip:203.0.113.50");
+            rateLimiterStore.reset("rate_limit:default:GET:/sample/web/traffic/ratelimit/default");
+            rateLimiterStore.reset("rate_limit:ip:GET:/sample/web/traffic/ratelimit/ip:203.0.113.50");
         }
     }
 
@@ -319,8 +319,8 @@ class WebTrafficGovernanceControllerTest {
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.code").value(429));
 
-        // 重置默认限流 key
-        String defaultKey = "rate_limit:default:/sample/web/traffic/ratelimit/default";
+        // 重置默认限流 key（含 HTTP Method 路由隔离前缀）
+        String defaultKey = "rate_limit:default:GET:/sample/web/traffic/ratelimit/default";
         mockMvc.perform(post("/sample/web/traffic/ratelimit/reset")
                         .param("key", defaultKey))
                 .andExpect(status().isOk())
@@ -375,7 +375,7 @@ class WebTrafficGovernanceControllerTest {
     @Test
     @DisplayName("13. @RateLimiter 剩余配额探针与标准配额响应头端到端闭环")
     void shouldExposeAvailablePermitsAndRateLimitHeaders() throws Exception {
-        String key = "rate_limit:default:/sample/web/traffic/ratelimit/default";
+        String key = "rate_limit:default:GET:/sample/web/traffic/ratelimit/default";
 
         // 1. 初始查询剩余配额应为 2（多次查询不扣减）
         mockMvc.perform(get("/sample/web/traffic/ratelimit/permits")

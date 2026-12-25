@@ -12,6 +12,7 @@ import org.springframework.web.servlet.mvc.method.annotation.RequestMappingHandl
 import java.lang.reflect.Method;
 import java.util.LinkedHashSet;
 import java.util.Set;
+import java.util.regex.Pattern;
 
 /**
  * API 版本感知型请求映射处理器
@@ -67,22 +68,67 @@ public class ApiVersionRequestMappingHandlerMapping extends RequestMappingHandle
         }
 
         String cleanVer = ApiVersionCondition.cleanVersion(versionStr);
-        String prefix = "/v" + cleanVer;
+        if (ApiVersionCondition.parseCanonicalSegments(cleanVer) == null) {
+            throw new IllegalArgumentException("非法 @ApiVersion 声明 [" + versionStr + "] on " + handlerType.getName() + "#" + method.getName());
+        }
+        String versionSegment = "v" + cleanVer;
+        String prefix = "/" + versionSegment;
+        String placeholder = StringUtils.hasText(properties.getPathPlaceholder())
+                ? properties.getPathPlaceholder().trim()
+                : "{version}";
 
         Set<String> patterns = info.getPatternValues();
         if (patterns.isEmpty()) {
             return info;
         }
 
-        Set<String> newPatterns = new LinkedHashSet<>(patterns);
+        Set<String> newPatterns = new LinkedHashSet<>();
+        Pattern placeholderExtractPattern = null;
         for (String pattern : patterns) {
+            if (pattern.contains(placeholder)) {
+                // 支持 /api/{version}/users -> /api/v1/users 与 /api/v{version}/users -> /api/v1/users 原地展开
+                String expanded = pattern.replace("v" + placeholder, versionSegment)
+                        .replace("V" + placeholder, versionSegment)
+                        .replace(placeholder, versionSegment);
+                newPatterns.add(expanded);
+                if (placeholderExtractPattern == null) {
+                    placeholderExtractPattern = compilePlaceholderVersionPattern(pattern, placeholder);
+                }
+                continue;
+            }
+            if (properties.isKeepUnprefixedPath()) {
+                newPatterns.add(pattern);
+            }
             if (!pattern.startsWith(prefix + "/") && !pattern.equals(prefix)) {
                 String combined = prefix + (pattern.startsWith("/") ? pattern : "/" + pattern);
                 newPatterns.add(combined);
+            } else {
+                newPatterns.add(pattern);
             }
         }
 
-        return info.mutate().paths(newPatterns.toArray(String[]::new)).build();
+        RequestMappingInfo.Builder mutated = info.mutate().paths(newPatterns.toArray(String[]::new));
+        if (placeholderExtractPattern != null) {
+            mutated.customCondition(new ApiVersionCondition(versionStr, properties, placeholderExtractPattern));
+        }
+        return mutated.build();
+    }
+
+    private static Pattern compilePlaceholderVersionPattern(String pattern, String placeholder) {
+        String normalized = pattern.startsWith("/") ? pattern : "/" + pattern;
+        int idx = normalized.indexOf("v" + placeholder);
+        if (idx < 0) {
+            idx = normalized.indexOf("V" + placeholder);
+        }
+        if (idx < 0) {
+            idx = normalized.indexOf(placeholder);
+        }
+        if (idx < 0) {
+            return null;
+        }
+        String before = normalized.substring(0, idx);
+        String prefixRegex = before.isEmpty() ? "^" : "^" + Pattern.quote(before);
+        return Pattern.compile(prefixRegex + "v([0-9]{1,9}(?:\\.[0-9]{1,9}){0,7})(?:/|$)");
     }
 
     /**

@@ -6,6 +6,7 @@ import com.fasterxml.jackson.databind.BeanProperty;
 import com.fasterxml.jackson.databind.DeserializationContext;
 import com.fasterxml.jackson.databind.JavaType;
 import com.fasterxml.jackson.databind.JsonDeserializer;
+import com.fasterxml.jackson.databind.KeyDeserializer;
 import com.fasterxml.jackson.databind.deser.ContextualDeserializer;
 import io.github.atengk.boot.core.enums.IBaseEnum;
 import io.github.atengk.boot.core.util.EnumUtil;
@@ -21,7 +22,8 @@ import java.util.Optional;
 
 /**
  * 强类型通用枚举 Jackson 双向反序列化器
- * 支持将数值 code、字符串 code 以及枚举常量名称（大小写不敏感）精准反序列化为目标枚举实例
+ * 支持将数值 code（防 long->int 静默截断）、字符串 code 以及枚举常量名称（全大小写不敏感）精准反序列化为目标枚举实例，
+ * 并同时提供 {@code Map<IBaseEnum, V>} 键反序列化能力
  *
  * @param <T> 枚举目标类型
  * @author Ateng
@@ -30,7 +32,8 @@ import java.util.Optional;
 public class BaseEnumDeserializer<T> extends JsonDeserializer<T> implements ContextualDeserializer {
 
     private final Class<?> enumClass;
-    private final Map<String, Object> nameMap;
+    private final Map<String, Object> exactNameMap;
+    private final Map<String, Object> upperNameMap;
 
     public BaseEnumDeserializer() {
         this(null);
@@ -40,18 +43,52 @@ public class BaseEnumDeserializer<T> extends JsonDeserializer<T> implements Cont
         this.enumClass = resolveTargetEnumClass(enumClass);
         if (this.enumClass != null && this.enumClass.isEnum()) {
             Object[] constants = this.enumClass.getEnumConstants();
-            Map<String, Object> map = new HashMap<>(constants.length * 3);
+            Map<String, Object> exact = new HashMap<>(constants.length * 2);
+            Map<String, Object> upper = new HashMap<>(constants.length * 2);
             for (Object constant : constants) {
                 if (constant instanceof Enum<?> e) {
-                    map.put(e.name(), constant);
-                    map.putIfAbsent(e.name().toUpperCase(Locale.ROOT), constant);
-                    map.putIfAbsent(e.name().toLowerCase(Locale.ROOT), constant);
+                    exact.put(e.name(), constant);
+                    upper.putIfAbsent(e.name().toUpperCase(Locale.ROOT), constant);
                 }
             }
-            this.nameMap = Collections.unmodifiableMap(map);
+            this.exactNameMap = Collections.unmodifiableMap(exact);
+            this.upperNameMap = Collections.unmodifiableMap(upper);
         } else {
-            this.nameMap = Collections.emptyMap();
+            this.exactNameMap = Collections.emptyMap();
+            this.upperNameMap = Collections.emptyMap();
         }
+    }
+
+    /**
+     * 为 {@code Map<IBaseEnum, V>} 创建枚举键反序列化器
+     *
+     * @param enumClass 目标枚举类
+     * @return KeyDeserializer 实例
+     */
+    static KeyDeserializer createKeyDeserializer(Class<?> enumClass) {
+        BaseEnumDeserializer<?> delegate = new BaseEnumDeserializer<>(enumClass);
+        return new KeyDeserializer() {
+            @Override
+            public Object deserializeKey(String key, DeserializationContext ctxt) throws IOException {
+                if (key == null) {
+                    return null;
+                }
+                Object resolved = delegate.resolveByStringOrNull(key);
+                if (resolved != null) {
+                    return resolved;
+                }
+                @SuppressWarnings({"unchecked", "rawtypes"})
+                Object weird = ctxt.handleWeirdKey(
+                        delegate.enumClass,
+                        key,
+                        "无法将 Map 键 [%s] 转换为枚举类型 [%s]，有效编码列表为: %s",
+                        key,
+                        delegate.enumClass.getSimpleName(),
+                        EnumUtil.getAllCodes((Class) delegate.enumClass)
+                );
+                return weird;
+            }
+        };
     }
 
     /**
@@ -74,7 +111,7 @@ public class BaseEnumDeserializer<T> extends JsonDeserializer<T> implements Cont
     @Override
     public T deserialize(JsonParser p, DeserializationContext ctxt) throws IOException {
         if (enumClass == null) {
-            return null;
+            return (T) ctxt.reportInputMismatch(Object.class, "BaseEnumDeserializer 未绑定有效的目标枚举类型");
         }
 
         JsonToken currentToken = p.currentToken();
@@ -88,7 +125,7 @@ public class BaseEnumDeserializer<T> extends JsonDeserializer<T> implements Cont
             return (T) matchByNumber(number, ctxt);
         }
 
-        // 2. 处理字符串型入参（如 "1", "ACTIVE", "active"）
+        // 2. 处理字符串型入参（如 "1", "ACTIVE", "Active", "active"）
         if (currentToken == JsonToken.VALUE_STRING) {
             String text = p.getText();
             return (T) matchByString(text, ctxt);
@@ -106,9 +143,11 @@ public class BaseEnumDeserializer<T> extends JsonDeserializer<T> implements Cont
             return matched.get();
         }
 
-        // 尝试转换为 Integer 或 Long 再次比对（防御泛型类型擦除后 Long vs Integer 判等失效）
+        // 仅在严格不溢出 int 值域时执行 Long -> Integer 兼容比对，彻底杜绝高位截断误匹配
         if (number instanceof Long l) {
-            matched = EnumUtil.fromCode((Class) enumClass, l.intValue());
+            if (l >= Integer.MIN_VALUE && l <= Integer.MAX_VALUE) {
+                matched = EnumUtil.fromCode((Class) enumClass, l.intValue());
+            }
         } else if (number instanceof Integer i) {
             matched = EnumUtil.fromCode((Class) enumClass, i.longValue());
         }
@@ -122,13 +161,13 @@ public class BaseEnumDeserializer<T> extends JsonDeserializer<T> implements Cont
             return matched.get();
         }
 
-        // 未命中任何有效枚举，抛出清晰反序列化异常
+        // 未命中任何有效枚举，抛出清晰反序列化异常（对外仅暴露简单类名）
         return ctxt.handleWeirdNumberValue(
                 enumClass,
                 number,
                 "无法将数值 [%s] 转换为枚举类型 [%s]，有效编码列表为: %s",
                 number,
-                enumClass.getName(),
+                enumClass.getSimpleName(),
                 EnumUtil.getAllCodes((Class) enumClass)
         );
     }
@@ -138,6 +177,29 @@ public class BaseEnumDeserializer<T> extends JsonDeserializer<T> implements Cont
         if (text == null) {
             return null;
         }
+        Object resolved = resolveByStringOrNull(text);
+        if (resolved != null) {
+            return resolved;
+        }
+
+        // 空字符串保底处理：若枚举未定义空字符串 code，则按 null 优雅处理
+        if (text.trim().isEmpty()) {
+            return null;
+        }
+
+        // 未命中任何有效枚举，抛出清晰反序列化异常（对外仅暴露简单类名）
+        return ctxt.handleWeirdStringValue(
+                enumClass,
+                text,
+                "无法将字符串值 [%s] 转换为枚举类型 [%s]，有效编码列表为: %s",
+                text,
+                enumClass.getSimpleName(),
+                EnumUtil.getAllCodes((Class) enumClass)
+        );
+    }
+
+    @SuppressWarnings({"unchecked", "rawtypes"})
+    private Object resolveByStringOrNull(String text) {
         String trimmed = text.trim();
 
         // 1. 优先尝试以字符串本身作为 code 匹配（如 String 类型 code）
@@ -152,14 +214,17 @@ public class BaseEnumDeserializer<T> extends JsonDeserializer<T> implements Cont
             }
         }
 
-        // 2. 若入参全为纯数字，尝试按 Long / Integer 解析后匹配
+        // 2. 若入参全为纯数字，严格校验 int 值域后再按 Integer / Long 解析匹配（防 long->int 截断误匹配）
         if (isDigits(trimmed)) {
             try {
                 long longVal = Long.parseLong(trimmed);
-                matched = EnumUtil.fromCode((Class) enumClass, (int) longVal);
-                if (matched.isEmpty()) {
-                    matched = EnumUtil.fromCode((Class) enumClass, longVal);
+                if (longVal >= Integer.MIN_VALUE && longVal <= Integer.MAX_VALUE) {
+                    matched = EnumUtil.fromCode((Class) enumClass, (int) longVal);
+                    if (matched.isPresent()) {
+                        return matched.get();
+                    }
                 }
+                matched = EnumUtil.fromCode((Class) enumClass, longVal);
                 if (matched.isPresent()) {
                     return matched.get();
                 }
@@ -168,26 +233,15 @@ public class BaseEnumDeserializer<T> extends JsonDeserializer<T> implements Cont
             }
         }
 
-        // 3. 尝试按枚举常量名匹配（支持原名及忽略大小写）
-        Object constant = nameMap.get(trimmed);
+        // 3. 尝试按枚举常量名匹配（精确名优先，再按 Locale.ROOT 全大写索引兼容任意混合大小写如 "Active"）
+        Object constant = exactNameMap.get(trimmed);
         if (constant != null) {
             return constant;
         }
-
-        // 4. 空字符串保底处理：若枚举未定义空字符串 code，则按 null 优雅处理
-        if (trimmed.isEmpty()) {
-            return null;
+        if (!trimmed.isEmpty()) {
+            return upperNameMap.get(trimmed.toUpperCase(Locale.ROOT));
         }
-
-        // 5. 未命中任何有效枚举，抛出清晰反序列化异常
-        return ctxt.handleWeirdStringValue(
-                enumClass,
-                text,
-                "无法将字符串值 [%s] 转换为枚举类型 [%s]，有效编码列表为: %s",
-                text,
-                enumClass.getName(),
-                EnumUtil.getAllCodes((Class) enumClass)
-        );
+        return null;
     }
 
     private static boolean isDigits(String str) {
@@ -216,7 +270,10 @@ public class BaseEnumDeserializer<T> extends JsonDeserializer<T> implements Cont
         }
         if (type != null) {
             Class<?> rawClass = resolveTargetEnumClass(type.getRawClass());
-            if (rawClass != null && IBaseEnum.class.isAssignableFrom(rawClass)) {
+            if (rawClass != null && rawClass.isEnum() && IBaseEnum.class.isAssignableFrom(rawClass)) {
+                if (rawClass.equals(this.enumClass)) {
+                    return this;
+                }
                 return new BaseEnumDeserializer<>(rawClass);
             }
         }

@@ -1,6 +1,7 @@
 package io.github.atengk.boot.web.crypto.autoconfigure;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import io.github.atengk.boot.core.util.JsonUtil;
 import io.github.atengk.boot.web.autoconfigure.AtengWebAutoConfiguration;
 import io.github.atengk.boot.web.crypto.cipher.RsaAesGcmApiCipher;
 import io.github.atengk.boot.web.crypto.cipher.Sm2Sm4GcmApiCipher;
@@ -90,7 +91,7 @@ public class AtengApiCryptoAutoConfiguration {
             ObjectProvider<HandlerMapping> handlerMappingProvider,
             ObjectProvider<ApiSignAspect> apiSignAspectProvider) {
         List<ApiCipher> ciphers = cipherProvider.orderedStream().toList();
-        ObjectMapper objectMapper = objectMapperProvider.getIfAvailable(ObjectMapper::new);
+        ObjectMapper objectMapper = objectMapperProvider.getIfAvailable(JsonUtil::getObjectMapper);
         ApiCryptoFilter filter = new ApiCryptoFilter(
                 webProperties,
                 keyProvider,

@@ -1050,6 +1050,58 @@ class ApiCryptoFilterMockMvcTest {
         }
     }
 
+    @Test
+    @DisplayName("11. 精确明文路由 /public 与加密通配路由 /{id} 共存时不得被预索引误劫持加密")
+    void shouldNotHijackMoreSpecificPlaintextRouteMatchingWildcardCryptoRoute() throws Exception {
+        WebProperties props = new WebProperties();
+        props.getCrypto().setEnabled(true);
+        props.getCrypto().setAppId(APP_ID);
+        props.getCrypto().setActiveKeyId("v1");
+        props.getCrypto().setRsaServerPrivateKey(encodePrivateKey(RSA_SERVER_KP));
+        props.getCrypto().setRsaClientPublicKey(encodePublicKey(RSA_CLIENT_KP));
+
+        StaticListableBeanFactory bf = new StaticListableBeanFactory();
+        ObjectProvider<ApiSignAspect> emptySignProvider = bf.getBeanProvider(ApiSignAspect.class);
+        ApiCryptoKeyProvider keyProvider = new DefaultApiCryptoKeyProvider(props.getCrypto());
+        TestSpecificityController controller = new TestSpecificityController();
+
+        org.springframework.web.context.support.GenericWebApplicationContext wac =
+                new org.springframework.web.context.support.GenericWebApplicationContext();
+        try {
+            wac.registerBean(TestSpecificityController.class, () -> controller);
+            wac.registerBean(GlobalExceptionHandler.class, () -> new GlobalExceptionHandler());
+            wac.registerBean(RequestMappingHandlerMapping.class, RequestMappingHandlerMapping::new);
+            wac.refresh();
+            RequestMappingHandlerMapping mapping = wac.getBean(RequestMappingHandlerMapping.class);
+
+            ApiCryptoFilter filter = new ApiCryptoFilter(
+                    props, keyProvider, List.of(rsaCipher, sm2Cipher), objectMapper, List.of(mapping), emptySignProvider);
+            MockMvc mvc = MockMvcBuilders.standaloneSetup(controller)
+                    .setControllerAdvice(new GlobalExceptionHandler())
+                    .setMessageConverters(new MappingJackson2HttpMessageConverter(objectMapper))
+                    .addFilters(filter)
+                    .build();
+
+            // 1. 精确明文路径 /test/specificity/public 必须保持明文 JSON 返回，不得出现加密响应头
+            MvcResult plainRes = mvc.perform(get("/test/specificity/public"))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.code").value(200))
+                    .andExpect(jsonPath("$.data").value("PUBLIC_PLAIN"))
+                    .andReturn();
+            assertThat(plainRes.getResponse().getHeader(ApiCryptoFilter.HEADER_ENCRYPT_KEY)).isNull();
+
+            // 2. 通配加密路径 /test/specificity/1001 必须正常加密输出信封并带 X-Encrypt-Key
+            MvcResult encRes = mvc.perform(get("/test/specificity/1001"))
+                    .andExpect(status().isOk())
+                    .andReturn();
+            assertThat(encRes.getResponse().getHeader(ApiCryptoFilter.HEADER_ENCRYPT_KEY)).isNotBlank();
+            JsonNode dec = decryptResponseEnvelope(encRes, CryptoAlgorithm.RSA_AES_GCM, encodePrivateKey(RSA_CLIENT_KP), null);
+            assertThat(dec.get("data").asText()).isEqualTo("ENCRYPTED_ID:1001");
+        } finally {
+            wac.close();
+        }
+    }
+
     private MockHttpServletRequestBuilder signedPost(String uri, PreparedEnvelope env, String ts, String nonce) {
         String bodySha256 = DigestUtil.sha256Hex(env.envelopeBytes());
         String canonical = SignCanonicalUtil.buildRequestCanonicalString("POST", uri, ts, nonce, Collections.emptyMap(), bodySha256);
@@ -1408,6 +1460,22 @@ class ApiCryptoFilterMockMvcTest {
             Object principal = request.getAttribute(ApiSignAspect.VERIFIED_PRINCIPAL_ATTRIBUTE);
             data.put("principalAppId", principal instanceof io.github.atengk.boot.web.sign.model.SignAppPrincipal p ? p.getAppId() : null);
             return Result.success(data);
+        }
+    }
+
+    @RestController
+    @RequestMapping("/test/specificity")
+    static class TestSpecificityController {
+
+        @GetMapping("/public")
+        public Result<String> publicEndpoint() {
+            return Result.success("PUBLIC_PLAIN");
+        }
+
+        @ApiEncrypt
+        @GetMapping("/{id}")
+        public Result<String> encryptedById(@PathVariable("id") String id) {
+            return Result.success("ENCRYPTED_ID:" + id);
         }
     }
 }

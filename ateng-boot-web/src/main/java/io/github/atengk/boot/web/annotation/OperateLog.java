@@ -53,11 +53,27 @@ public @interface OperateLog {
     OperateTypeEnum type() default OperateTypeEnum.OTHER;
 
     /**
-     * 详细业务操作描述
+     * 详细业务操作描述（支持普通静态文案，或内联 {@code #{...}} 安全 SpEL 模板片段，如 {@code "删除订单 #{#orderNo}"}）
      *
-     * @return 业务描述
+     * @return 业务描述或模板
      */
     String description() default "";
+
+    /**
+     * 业务单据号/业务主键 SpEL 表达式（如 {@code "#dto.orderNo"} 或 {@code "#result?.data?.id"}），
+     * 求值结果非空时自动写入 {@code OperateLogModel.extra["bizNo"]}，便于按业务单号精准检索审计流水
+     *
+     * @return 业务单据号 SpEL 表达式
+     */
+    String bizNo() default "";
+
+    /**
+     * 审计记录条件 SpEL 表达式（如 {@code "#result != null && #result.code == 200"}），
+     * 为空时默认记录；求值为 {@code false} 时跳过本次审计持久化与事件发布
+     *
+     * @return 条件 SpEL 表达式
+     */
+    String condition() default "";
 
     /**
      * 是否采集并记录请求入参（默认 true）

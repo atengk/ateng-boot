@@ -22,6 +22,30 @@ public interface RateLimiterStore {
     boolean tryAcquire(String key, long count, long time, TimeUnit unit);
 
     /**
+     * 指示当前存储实现是否原生支持单次原子返回完整配额结果（{@link #tryAcquireWithResult}）
+     *
+     * @return true 表示支持 1-RTT 原子结果契约
+     */
+    default boolean supportsAtomicResult() {
+        return false;
+    }
+
+    /**
+     * 单次原子尝试获取许可并同步返回剩余配额与精确重试等待时长（消除二次查询额外 RTT）
+     *
+     * @param key   限流业务唯一标识键
+     * @param count 时间周期内允许的最大请求数（令牌容量）
+     * @param time  时间窗口大小
+     * @param unit  时间单位
+     * @return 限流原子判定结果
+     */
+    default RateLimitResult tryAcquireWithResult(String key, long count, long time, TimeUnit unit) {
+        boolean acquired = tryAcquire(key, count, time, unit);
+        long retryMs = acquired ? 0L : Math.max(1000L, unit != null ? unit.toMillis(time) : 1000L);
+        return new RateLimitResult(acquired, acquired ? -1L : 0L, retryMs);
+    }
+
+    /**
      * 重置指定限流业务键的状态与配额
      *
      * @param key 限流业务唯一标识键

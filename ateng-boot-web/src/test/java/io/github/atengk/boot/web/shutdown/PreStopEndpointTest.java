@@ -20,7 +20,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 class PreStopEndpointTest {
 
     @Test
-    @DisplayName("测试 PreStopEndpoint GET 与 POST 调用")
+    @DisplayName("测试 PreStopEndpoint 默认 GET 只读状态探测与 POST 触发幂等排空")
     void testPreStopEndpointOperations() {
         WebProperties.GracefulShutdownProperties properties = new WebProperties.GracefulShutdownProperties();
         properties.setDrainTimeout(Duration.ofMillis(10));
@@ -28,16 +28,22 @@ class PreStopEndpointTest {
         AtengGracefulShutdownHandler handler = new AtengGracefulShutdownHandler(properties);
         PreStopEndpoint endpoint = new PreStopEndpoint(handler);
 
-        // GET 调用
+        // 默认 GET 仅只读查看当前状态
         Map<String, Object> getResult = endpoint.preStopGet();
         assertThat(getResult).isNotNull();
-        assertThat(getResult.get("status")).isEqualTo(ReadinessState.REFUSING_TRAFFIC.name());
-        assertThat(getResult.get("executed")).isEqualTo(true);
+        assertThat(getResult.get("status")).isEqualTo(ReadinessState.ACCEPTING_TRAFFIC.name());
+        assertThat(getResult.get("executed")).isEqualTo(false);
 
-        // POST 调用（触发幂等）
-        Map<String, Object> postResult = endpoint.preStopPost();
-        assertThat(postResult).isNotNull();
-        assertThat(postResult.get("status")).isEqualTo(ReadinessState.REFUSING_TRAFFIC.name());
-        assertThat(postResult.get("executed")).isEqualTo(false);
+        // 首次 POST 正式触发排空
+        Map<String, Object> firstPost = endpoint.preStopPost();
+        assertThat(firstPost).isNotNull();
+        assertThat(firstPost.get("status")).isEqualTo(ReadinessState.REFUSING_TRAFFIC.name());
+        assertThat(firstPost.get("executed")).isEqualTo(true);
+
+        // 再次 POST 触发幂等保护
+        Map<String, Object> secondPost = endpoint.preStopPost();
+        assertThat(secondPost).isNotNull();
+        assertThat(secondPost.get("status")).isEqualTo(ReadinessState.REFUSING_TRAFFIC.name());
+        assertThat(secondPost.get("executed")).isEqualTo(false);
     }
 }

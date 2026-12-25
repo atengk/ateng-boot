@@ -40,25 +40,34 @@ class RedisRateLimiterStoreTest {
     }
 
     @Test
-    @DisplayName("执行 Lua 脚本成功获取令牌返回 true")
+    @DisplayName("执行 1-RTT 原子连续令牌桶 Lua 脚本成功获取令牌并返回精确剩余配额")
+    @SuppressWarnings("unchecked")
     void shouldReturnTrueWhenLuaScriptAcquires() {
-        when(redisTemplate.execute(any(), eq(Collections.singletonList("rate:key:1")), anyString(), anyString(), anyString(), eq("1")))
-                .thenReturn(1L);
+        when(redisTemplate.execute(any(RedisScript.class), eq(Collections.singletonList("rate:key:1")),
+                eq("5"), eq("10000"), eq("1"), eq("60000")))
+                .thenReturn(java.util.List.of(1L, 4L, 0L));
 
-        boolean acquired = store.tryAcquire("rate:key:1", 5, 10, TimeUnit.SECONDS);
+        RateLimitResult result = store.tryAcquireWithResult("rate:key:1", 5, 10, TimeUnit.SECONDS);
 
-        assertThat(acquired).isTrue();
+        assertThat(result.acquired()).isTrue();
+        assertThat(result.remaining()).isEqualTo(4L);
+        assertThat(result.retryAfterMillis()).isZero();
     }
 
     @Test
-    @DisplayName("配额超限时 Lua 脚本返回 0L 结果为 false")
+    @DisplayName("配额超限时 Lua 脚本返回 [0, 0, retryAfterMs] 精确重试毫秒且 tryAcquire 返回 false")
+    @SuppressWarnings("unchecked")
     void shouldReturnFalseWhenLuaScriptExceeds() {
-        when(redisTemplate.execute(any(), eq(Collections.singletonList("rate:key:1")), anyString(), anyString(), anyString(), eq("1")))
-                .thenReturn(0L);
+        when(redisTemplate.execute(any(RedisScript.class), eq(Collections.singletonList("rate:key:1")),
+                eq("5"), eq("10000"), eq("1"), eq("60000")))
+                .thenReturn(java.util.List.of(0L, 0L, 2000L));
 
-        boolean acquired = store.tryAcquire("rate:key:1", 5, 10, TimeUnit.SECONDS);
+        RateLimitResult result = store.tryAcquireWithResult("rate:key:1", 5, 10, TimeUnit.SECONDS);
 
-        assertThat(acquired).isFalse();
+        assertThat(result.acquired()).isFalse();
+        assertThat(result.remaining()).isZero();
+        assertThat(result.retryAfterMillis()).isEqualTo(2000L);
+        assertThat(store.tryAcquire("rate:key:1", 5, 10, TimeUnit.SECONDS)).isFalse();
     }
 
     @Test
@@ -74,23 +83,25 @@ class RedisRateLimiterStoreTest {
     }
 
     @Test
-    @DisplayName("底层 Redis 故障时转译为保留原始因果链的 BusinessException")
+    @DisplayName("底层 Redis 故障时转译为脱敏并保留原始因果链的 BusinessException")
+    @SuppressWarnings("unchecked")
     void shouldWrapRedisException() {
-        when(redisTemplate.execute(any(), anyList(), anyString(), anyString(), anyString(), anyString()))
+        when(redisTemplate.execute(any(RedisScript.class), anyList(), anyString(), anyString(), anyString(), anyString()))
                 .thenThrow(new RuntimeException("Redis connection refused"));
 
         assertThatThrownBy(() -> store.tryAcquire("rate:err", 1, 1, TimeUnit.SECONDS))
                 .isInstanceOf(BusinessException.class)
-                .hasMessageContaining("Redis rate limiter tryAcquire failed")
+                .hasMessage("Redis 限流许可获取失败")
                 .hasCauseInstanceOf(RuntimeException.class)
                 .extracting("code")
                 .isEqualTo(CommonResultCode.INTERNAL_SERVER_ERROR.getCode());
     }
 
     @Test
-    @DisplayName("getAvailablePermits 只读查询未初始化、递减、归零配额，绝不扣减配额且故障保留原因链")
+    @DisplayName("getAvailablePermits 通过 Redis TIME 只读 Lua 查询配额，绝不写回且故障保留原因链")
+    @SuppressWarnings("unchecked")
     void shouldQueryAvailablePermitsSafely() {
-        when(redisTemplate.execute(any(RedisScript.class), eq(Collections.singletonList("rate:probe:1")), eq("5"), eq("10000"), anyString()))
+        when(redisTemplate.execute(any(RedisScript.class), eq(Collections.singletonList("rate:probe:1")), eq("5"), eq("10000")))
                 .thenReturn(5L)
                 .thenReturn(3L)
                 .thenReturn(0L);
@@ -100,10 +111,11 @@ class RedisRateLimiterStoreTest {
         assertThat(store.getAvailablePermits("rate:probe:1", 5, 10, TimeUnit.SECONDS)).isEqualTo(0L);
         verify(redisTemplate, times(3)).execute(
                 argThat((RedisScript<?> s) -> s.getScriptAsString() != null
+                        && s.getScriptAsString().contains("TIME")
                         && !s.getScriptAsString().contains("HMSET")
                         && !s.getScriptAsString().contains("PEXPIRE")),
                 eq(Collections.singletonList("rate:probe:1")),
-                eq("5"), eq("10000"), anyString()
+                eq("5"), eq("10000")
         );
 
         assertThatThrownBy(() -> store.getAvailablePermits(null, 5, 10, TimeUnit.SECONDS))
@@ -117,11 +129,11 @@ class RedisRateLimiterStoreTest {
         assertThatThrownBy(() -> store.getAvailablePermits("rate:probe:1", 5, 10, null))
                 .isInstanceOf(IllegalArgumentException.class);
 
-        when(redisTemplate.execute(any(RedisScript.class), eq(Collections.singletonList("rate:probe:err")), anyString(), anyString(), anyString()))
+        when(redisTemplate.execute(any(RedisScript.class), eq(Collections.singletonList("rate:probe:err")), anyString(), anyString()))
                 .thenThrow(new RuntimeException("Redis timeout"));
         assertThatThrownBy(() -> store.getAvailablePermits("rate:probe:err", 5, 10, TimeUnit.SECONDS))
                 .isInstanceOf(BusinessException.class)
-                .hasMessageContaining("Redis rate limiter getAvailablePermits failed")
+                .hasMessage("Redis 限流剩余配额查询失败")
                 .hasCauseInstanceOf(RuntimeException.class)
                 .extracting("code")
                 .isEqualTo(CommonResultCode.INTERNAL_SERVER_ERROR.getCode());

@@ -81,7 +81,7 @@ class RedisIdempotentKeyStoreTest {
         when(redisTemplate.hasKey("idempotent:test:err")).thenThrow(new RuntimeException("Redis connection timed out"));
         org.assertj.core.api.Assertions.assertThatThrownBy(() -> keyStore.isLocked("idempotent:test:err"))
                 .isInstanceOf(BusinessException.class)
-                .hasMessageContaining("Redis idempotent isLocked failed")
+                .hasMessage("Redis 幂等锁状态查询失败")
                 .hasCauseInstanceOf(RuntimeException.class)
                 .extracting("code")
                 .isEqualTo(CommonResultCode.INTERNAL_SERVER_ERROR.getCode());

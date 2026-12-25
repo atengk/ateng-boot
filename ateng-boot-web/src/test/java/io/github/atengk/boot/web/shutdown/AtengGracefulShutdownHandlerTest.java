@@ -276,17 +276,28 @@ class AtengGracefulShutdownHandlerTest {
         long legacyElapsedMs = Duration.ofNanos(System.nanoTime() - legacyStart).toMillis();
         assertThat(legacyElapsedMs).isGreaterThanOrEqualTo(90L);
 
-        // 2. 配置 quietPeriod < drainTimeout 且零在途请求时，等待 quietPeriod 后无需死等 1500ms 即刻返回
-        WebProperties.GracefulShutdownProperties zeroInFlightProps = new WebProperties.GracefulShutdownProperties();
-        zeroInFlightProps.setQuietPeriod(Duration.ofMillis(20));
-        zeroInFlightProps.setDrainTimeout(Duration.ofMillis(1500));
-        zeroInFlightProps.setPollInterval(Duration.ofMillis(15));
-        AtengGracefulShutdownHandler fastHandler = new AtengGracefulShutdownHandler(zeroInFlightProps);
+        // 2. 配置 quietPeriod < drainTimeout 且挂载 TraceFilter 观测到零在途请求时，等待 quietPeriod 后即刻提前返回
+        WebProperties zeroInFlightWebProps = new WebProperties();
+        zeroInFlightWebProps.getShutdown().setQuietPeriod(Duration.ofMillis(20));
+        zeroInFlightWebProps.getShutdown().setDrainTimeout(Duration.ofMillis(1500));
+        zeroInFlightWebProps.getShutdown().setPollInterval(Duration.ofMillis(15));
+        TraceFilter idleTraceFilter = new TraceFilter(zeroInFlightWebProps);
+        AtengGracefulShutdownHandler fastHandler = new AtengGracefulShutdownHandler(zeroInFlightWebProps, idleTraceFilter);
         long fastStart = System.nanoTime();
         AtengGracefulShutdownHandler.DrainResult fastResult = fastHandler.drain();
         long fastElapsedMs = Duration.ofNanos(System.nanoTime() - fastStart).toMillis();
         assertThat(fastResult.executed()).isTrue();
         assertThat(fastElapsedMs).isLessThan(500L);
+
+        // 2b. 未装配 TraceFilter 时无法可靠观测在途请求，保守等待全量 drainTimeout 防早退
+        WebProperties.GracefulShutdownProperties noTraceProps = new WebProperties.GracefulShutdownProperties();
+        noTraceProps.setQuietPeriod(Duration.ofMillis(10));
+        noTraceProps.setDrainTimeout(Duration.ofMillis(120));
+        AtengGracefulShutdownHandler conservativeHandler = new AtengGracefulShutdownHandler(noTraceProps);
+        long conservativeStart = System.nanoTime();
+        conservativeHandler.drain();
+        long conservativeElapsedMs = Duration.ofNanos(System.nanoTime() - conservativeStart).toMillis();
+        assertThat(conservativeElapsedMs).isGreaterThanOrEqualTo(90L);
 
         // 3. 存在 1 个在途业务请求时，阶段二按 pollInterval 轮询至请求结束即刻提前返回
         WebProperties activeWebProps = new WebProperties();

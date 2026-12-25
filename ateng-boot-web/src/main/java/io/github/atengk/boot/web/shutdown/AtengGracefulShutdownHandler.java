@@ -12,6 +12,7 @@ import org.springframework.context.SmartLifecycle;
 import java.time.Duration;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
@@ -20,15 +21,21 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * <p>
  * 核心能力：
  * 1. 翻转 Spring Boot 探针就绪状态至 {@link ReadinessState#REFUSING_TRAFFIC}；
- * 2. 两阶段自适应排空等待（{@code drain-timeout}、{@code quiet-period} 与 {@code poll-interval}）：先静默等待路由摘除传播，剩余窗口内按步长探测在途计数归零即提前退出；
- * 3. 基于 {@link AtomicBoolean} 实现状态机原子幂等防重入，避免并发调用重复阻塞；
- * 4. 实现 {@link SmartLifecycle} 作为 SIGTERM 停机信号兜底保护。
+ * 2. 两阶段自适应排空等待（{@code drain-timeout}、{@code quiet-period} 与 {@code poll-interval}）：先静默等待路由摘除传播，剩余窗口内按步长探测在途计数归零即提前退出；未装配 {@link TraceFilter} 时保守等待全量排空窗口并告警；
+ * 3. 基于 {@link AtomicBoolean} 实现状态机原子幂等防重入，并配合 {@link CountDownLatch} 确保并发 {@link SmartLifecycle#stop()} 不会在排空尚未结束前提前释放容器销毁；
+ * 4. 提供只读状态快照 {@link #getStatusSnapshot()} 支撑 GET 探测与 POST 触发分离。
+ * </p>
  *
  * @author Ateng
  * @since 2026-10-18
  */
 @Slf4j
 public class AtengGracefulShutdownHandler implements SmartLifecycle, ApplicationEventPublisherAware {
+
+    /**
+     * 安全纳秒转换上限（避免极端超大 Duration 导致 nanoTime 溢出）
+     */
+    private static final long MAX_SAFE_DRAIN_MILLIS = Long.MAX_VALUE / 4_000_000L;
 
     /**
      * 优雅停机与流量排空配置属性
@@ -43,12 +50,17 @@ public class AtengGracefulShutdownHandler implements SmartLifecycle, Application
     /**
      * Spring 事件发布器（用于向容器广播探针状态变更事件）
      */
-    private ApplicationEventPublisher eventPublisher;
+    private volatile ApplicationEventPublisher eventPublisher;
 
     /**
      * 排空执行原子状态机（保证仅排空一次，并发幂等防重入）
      */
     private final AtomicBoolean drained = new AtomicBoolean(false);
+
+    /**
+     * 排空完成同步闭锁（预初始化消除 CAS 抢占与读取之间的竞态窗口，供并发到达的 SmartLifecycle#stop 等待排空真正结束）
+     */
+    private volatile CountDownLatch drainCompletionLatch = new CountDownLatch(1);
 
     /**
      * SmartLifecycle 运行中状态标志
@@ -81,12 +93,55 @@ public class AtengGracefulShutdownHandler implements SmartLifecycle, Application
     }
 
     /**
+     * 获取当前优雅停机配置属性
+     *
+     * @return 优雅停机配置属性
+     */
+    public WebProperties.GracefulShutdownProperties getProperties() {
+        return properties;
+    }
+
+    /**
      * 获取当前在途 HTTP 请求数（未装配 TraceFilter 时返回 0）
      *
      * @return 当前活跃在途请求数
      */
     public long getInFlightRequestCount() {
         return traceFilter != null ? traceFilter.getActiveRequestCount() : 0L;
+    }
+
+    /**
+     * 获取当前只读排空状态快照（不翻转探针状态、不触发阻塞排空，专供 GET 探活与状态查询）
+     *
+     * @return 只读排空状态结果
+     */
+    public DrainResult getStatusSnapshot() {
+        long inFlight = getInFlightRequestCount();
+        if (!properties.isEnabled()) {
+            return new DrainResult("DISABLED", false, "0s", "Traffic drain is disabled.", inFlight, inFlight);
+        }
+        if (drained.get()) {
+            boolean inProgress = drainCompletionLatch.getCount() > 0;
+            String msg = inProgress
+                    ? "Traffic drain is currently in progress."
+                    : "Traffic drain has already completed.";
+            return new DrainResult(
+                    ReadinessState.REFUSING_TRAFFIC.name(),
+                    false,
+                    formatDuration(properties.getDrainTimeout()),
+                    msg,
+                    inFlight,
+                    inFlight
+            );
+        }
+        return new DrainResult(
+                ReadinessState.ACCEPTING_TRAFFIC.name(),
+                false,
+                formatDuration(properties.getDrainTimeout()),
+                "Application is accepting traffic. Send HTTP POST to trigger graceful drain.",
+                inFlight,
+                inFlight
+        );
     }
 
     /**
@@ -102,6 +157,7 @@ public class AtengGracefulShutdownHandler implements SmartLifecycle, Application
                     inFlightAtStart, getInFlightRequestCount());
         }
 
+        CountDownLatch latch = this.drainCompletionLatch;
         // 原子抢占排空执行权，保障幂等防重入
         if (!drained.compareAndSet(false, true)) {
             log.info("[Graceful Shutdown] Traffic drain has already been executed or is currently in progress. Skipping duplicate drain.");
@@ -115,30 +171,67 @@ public class AtengGracefulShutdownHandler implements SmartLifecycle, Application
             );
         }
 
-        // 1. 将 Spring Boot 就绪探针状态翻转为拒绝流量
-        publishRefusingTraffic();
-
-        // 2. 两阶段自适应排空：先执行静默期（未显式配置 quietPeriod 时等价于全量 drainTimeout），剩余窗口内按固定间隔探测在途计数归零即提前退出
+        DrainOutcome outcome;
         Duration timeout = properties.getDrainTimeout();
-        long totalMillis = toNonNegativeMillis(timeout);
-        boolean completedNormally = totalMillis <= 0 || waitForAdaptiveDrain(timeout, totalMillis, inFlightAtStart);
+        try {
+            // 1. 将 Spring Boot 就绪探针状态翻转为拒绝流量
+            publishRefusingTraffic();
+
+            // 2. 两阶段自适应排空：先执行静默期（未显式配置 quietPeriod 时等价于全量 drainTimeout），剩余窗口内按固定间隔探测在途计数归零即提前退出
+            long totalMillis = toNonNegativeMillis(timeout);
+            outcome = (totalMillis <= 0)
+                    ? DrainOutcome.COMPLETED
+                    : waitForAdaptiveDrain(timeout, totalMillis, inFlightAtStart);
+        } finally {
+            latch.countDown();
+        }
 
         long inFlightRemaining = getInFlightRequestCount();
-        if (completedNormally) {
-            log.info("[Graceful Shutdown] Traffic drain finished (inFlightAtStart={}, inFlightRemaining={}).",
-                    inFlightAtStart, inFlightRemaining);
-        } else {
-            log.warn("[Graceful Shutdown] Traffic drain exited early due to thread interruption (inFlightAtStart={}, inFlightRemaining={}).",
-                    inFlightAtStart, inFlightRemaining);
-        }
+        String resultMessage = switch (outcome) {
+            case COMPLETED -> {
+                log.info("[Graceful Shutdown] Traffic drain finished (inFlightAtStart={}, inFlightRemaining={}).",
+                        inFlightAtStart, inFlightRemaining);
+                yield "Traffic drain completed successfully.";
+            }
+            case TIMED_OUT_WITH_IN_FLIGHT -> {
+                log.warn("[Graceful Shutdown] Traffic drain timed out with remaining in-flight requests (inFlightAtStart={}, inFlightRemaining={}).",
+                        inFlightAtStart, inFlightRemaining);
+                yield "Traffic drain timed out with remaining in-flight requests.";
+            }
+            case INTERRUPTED -> {
+                log.warn("[Graceful Shutdown] Traffic drain exited early due to thread interruption (inFlightAtStart={}, inFlightRemaining={}).",
+                        inFlightAtStart, inFlightRemaining);
+                yield "Traffic drain interrupted before completion.";
+            }
+        };
         return new DrainResult(
                 ReadinessState.REFUSING_TRAFFIC.name(),
                 true,
                 formatDuration(timeout),
-                "Traffic drain completed successfully.",
+                resultMessage,
                 inFlightAtStart,
                 inFlightRemaining
         );
+    }
+
+    /**
+     * 若当前已有并发线程正在执行流量排空，阻塞等待其结束（上限为排空超时 + 5 秒），
+     * 防止 SIGTERM 触发的 {@link SmartLifecycle#stop()} 过早返回导致 WebServer/数据源提前销毁
+     */
+    public void awaitDrainCompletion() {
+        if (!drained.get() || drainCompletionLatch.getCount() == 0) {
+            return;
+        }
+        long waitMillis = Math.min(toNonNegativeMillis(properties.getDrainTimeout()) + 5_000L, MAX_SAFE_DRAIN_MILLIS);
+        try {
+            boolean finished = drainCompletionLatch.await(waitMillis, TimeUnit.MILLISECONDS);
+            if (!finished) {
+                log.warn("[Graceful Shutdown] Timed out waiting {} ms for concurrent traffic drain to finish.", waitMillis);
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            log.warn("[Graceful Shutdown] Interrupted while awaiting concurrent traffic drain completion.");
+        }
     }
 
     /**
@@ -147,11 +240,24 @@ public class AtengGracefulShutdownHandler implements SmartLifecycle, Application
      * @param totalTimeout    总排空超时配置
      * @param totalMillis     总排空超时毫秒数
      * @param inFlightAtStart 停机开始时的在途请求数
-     * @return true 表示正常完成等待或已排空，false 表示等待过程被线程中断
+     * @return 排空完成结果状态
      */
-    private boolean waitForAdaptiveDrain(Duration totalTimeout, long totalMillis, long inFlightAtStart) {
-        long totalDeadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(totalMillis);
+    private DrainOutcome waitForAdaptiveDrain(Duration totalTimeout, long totalMillis, long inFlightAtStart) {
+        long startNanos = System.nanoTime();
+        long totalNanos = TimeUnit.MILLISECONDS.toNanos(totalMillis);
         Duration configuredQuiet = properties.getQuietPeriod();
+
+        // 若未装配 TraceFilter，无法可靠观测在途请求数：保守等待全量排空窗口并输出告警，防止误判为 0 而提前退出
+        if (traceFilter == null) {
+            if (configuredQuiet != null && toNonNegativeMillis(configuredQuiet) < totalMillis) {
+                log.warn("[Graceful Shutdown] TraceFilter is not active; unable to observe in-flight requests. Conservatively waiting full drainTimeout ({} ms).",
+                        totalMillis);
+            } else {
+                log.warn("[Graceful Shutdown] ReadinessState changed to REFUSING_TRAFFIC. Waiting {} ms for traffic drain...", totalMillis);
+            }
+            return sleepQuietly(totalMillis) ? DrainOutcome.COMPLETED : DrainOutcome.INTERRUPTED;
+        }
+
         long quietMillis = (configuredQuiet == null)
                 ? totalMillis
                 : Math.min(toNonNegativeMillis(configuredQuiet), totalMillis);
@@ -160,43 +266,63 @@ public class AtengGracefulShutdownHandler implements SmartLifecycle, Application
             String quietDesc = configuredQuiet == null ? "default(drainTimeout)" : configuredQuiet.toString();
             log.warn("[Graceful Shutdown] ReadinessState changed to REFUSING_TRAFFIC (inFlightAtStart={}). Starting quiet period for {} ms (totalTimeout: {}, quietPeriod: {})...",
                     inFlightAtStart, quietMillis, totalTimeout, quietDesc);
-            try {
-                Thread.sleep(quietMillis);
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-                log.warn("[Graceful Shutdown] Traffic drain quiet period interrupted: {}", e.getMessage());
-                return false;
+            if (!sleepQuietly(quietMillis)) {
+                return DrainOutcome.INTERRUPTED;
             }
         } else {
             log.warn("[Graceful Shutdown] ReadinessState changed to REFUSING_TRAFFIC (inFlightAtStart={}). Quiet period is 0 ms; entering adaptive in-flight polling (totalTimeout: {}).",
                     inFlightAtStart, totalTimeout);
         }
 
-        if (getInFlightRequestCount() <= 0 || totalDeadlineNanos - System.nanoTime() <= 0) {
-            return true;
+        if (getInFlightRequestCount() <= 0) {
+            return DrainOutcome.COMPLETED;
+        }
+        if (totalNanos - (System.nanoTime() - startNanos) <= 0L) {
+            return getInFlightRequestCount() > 0 ? DrainOutcome.TIMED_OUT_WITH_IN_FLIGHT : DrainOutcome.COMPLETED;
         }
 
         long pollMillis = resolvePollIntervalMillis(properties.getPollInterval());
         long pollNanos = TimeUnit.MILLISECONDS.toNanos(pollMillis);
 
         while (getInFlightRequestCount() > 0) {
-            long remainingNanos = totalDeadlineNanos - System.nanoTime();
-            if (remainingNanos <= 0) {
-                break;
+            long remainingNanos = totalNanos - (System.nanoTime() - startNanos);
+            if (remainingNanos <= 0L) {
+                return getInFlightRequestCount() > 0 ? DrainOutcome.TIMED_OUT_WITH_IN_FLIGHT : DrainOutcome.COMPLETED;
             }
             try {
                 TimeUnit.NANOSECONDS.sleep(Math.min(pollNanos, remainingNanos));
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
                 log.warn("[Graceful Shutdown] Adaptive drain polling interrupted: {}", e.getMessage());
-                return false;
+                return DrainOutcome.INTERRUPTED;
             }
         }
-        return true;
+        return DrainOutcome.COMPLETED;
+    }
+
+    private static boolean sleepQuietly(long millis) {
+        if (millis <= 0L) {
+            return true;
+        }
+        try {
+            Thread.sleep(millis);
+            return true;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            log.warn("[Graceful Shutdown] Traffic drain quiet period interrupted: {}", e.getMessage());
+            return false;
+        }
     }
 
     private static long toNonNegativeMillis(Duration duration) {
-        return (duration != null && !duration.isNegative()) ? duration.toMillis() : 0L;
+        if (duration == null || duration.isNegative()) {
+            return 0L;
+        }
+        try {
+            return Math.min(duration.toMillis(), MAX_SAFE_DRAIN_MILLIS);
+        } catch (ArithmeticException ex) {
+            return MAX_SAFE_DRAIN_MILLIS;
+        }
     }
 
     private static long resolvePollIntervalMillis(Duration pollInterval) {
@@ -216,6 +342,7 @@ public class AtengGracefulShutdownHandler implements SmartLifecycle, Application
      * 重置排空状态（供测试用例或容器重置使用）
      */
     void reset() {
+        this.drainCompletionLatch = new CountDownLatch(1);
         drained.set(false);
     }
 
@@ -223,9 +350,10 @@ public class AtengGracefulShutdownHandler implements SmartLifecycle, Application
      * 发布就绪探针拒绝流量事件
      */
     private void publishRefusingTraffic() {
-        if (eventPublisher != null) {
+        ApplicationEventPublisher publisher = this.eventPublisher;
+        if (publisher != null) {
             try {
-                AvailabilityChangeEvent.publish(eventPublisher, this, ReadinessState.REFUSING_TRAFFIC);
+                AvailabilityChangeEvent.publish(publisher, this, ReadinessState.REFUSING_TRAFFIC);
                 log.info("[Graceful Shutdown] Published AvailabilityChangeEvent: ReadinessState -> REFUSING_TRAFFIC");
             } catch (Exception e) {
                 log.error("[Graceful Shutdown] Failed to publish AvailabilityChangeEvent: {}", e.getMessage(), e);
@@ -245,9 +373,19 @@ public class AtengGracefulShutdownHandler implements SmartLifecycle, Application
         if (this.running.compareAndSet(true, false)) {
             if (properties.isEnabled() && properties.isSmartLifecycleEnabled()) {
                 log.info("[Graceful Shutdown] SmartLifecycle triggered shutdown fallback...");
-                drain();
+                DrainResult result = drain();
+                if (!result.executed()) {
+                    // 若已有并发 preStop 正在排空，阻塞等待其结束再放行容器销毁
+                    awaitDrainCompletion();
+                }
             }
         }
+    }
+
+    private enum DrainOutcome {
+        COMPLETED,
+        TIMED_OUT_WITH_IN_FLIGHT,
+        INTERRUPTED
     }
 
     @Override

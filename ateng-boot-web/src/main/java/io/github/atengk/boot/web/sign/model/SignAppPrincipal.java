@@ -118,6 +118,11 @@ public class SignAppPrincipal {
     private final String userId;
 
     /**
+     * 绑定的机器/系统账号名称（可选；当 {@code userId} 未配置时作为用户上下文补全回退）
+     */
+    private final String userName;
+
+    /**
      * 获取只读来源 IP 白名单集合
      *
      * @return 不可变 IP/CIDR 集合（永不为 null）

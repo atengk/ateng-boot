@@ -1,6 +1,7 @@
 package io.github.atengk.boot.web.crypto.cipher;
 
 import io.github.atengk.boot.core.code.CommonResultCode;
+import io.github.atengk.boot.core.concurrent.ConcurrentLruCache;
 import io.github.atengk.boot.core.exception.BusinessException;
 import io.github.atengk.boot.core.util.CryptoUtil;
 import io.github.atengk.boot.core.util.RsaUtil;
@@ -27,6 +28,10 @@ public class RsaAesGcmApiCipher implements ApiCipher {
 
     private static final int AES_KEY_BITS = 256;
     private static final int GCM_TAG_BYTES = CryptoUtil.GCM_TAG_LENGTH / 8;
+    private static final int KEY_CACHE_CAPACITY = 256;
+
+    private final ConcurrentLruCache<String, PublicKey> publicKeyCache = new ConcurrentLruCache<>(KEY_CACHE_CAPACITY);
+    private final ConcurrentLruCache<String, PrivateKey> privateKeyCache = new ConcurrentLruCache<>(KEY_CACHE_CAPACITY);
 
     @Override
     public boolean supports(CryptoAlgorithm algorithm) {
@@ -191,17 +196,17 @@ public class RsaAesGcmApiCipher implements ApiCipher {
         }
     }
 
-    private static PublicKey parsePublicKey(String keyPem) {
+    private PublicKey parsePublicKey(String keyPem) {
         try {
-            return RsaUtil.parsePublicKey(keyPem);
+            return publicKeyCache.computeIfAbsent(keyPem, RsaUtil::parsePublicKey);
         } catch (Exception e) {
             throw new BusinessException(CommonResultCode.INTERNAL_SERVER_ERROR, "RSA 加密公钥配置格式非法", e);
         }
     }
 
-    private static PrivateKey parsePrivateKey(String keyPem) {
+    private PrivateKey parsePrivateKey(String keyPem) {
         try {
-            return RsaUtil.parsePrivateKey(keyPem);
+            return privateKeyCache.computeIfAbsent(keyPem, RsaUtil::parsePrivateKey);
         } catch (Exception e) {
             throw new BusinessException(CommonResultCode.INTERNAL_SERVER_ERROR, "RSA 解密私钥配置格式非法", e);
         }

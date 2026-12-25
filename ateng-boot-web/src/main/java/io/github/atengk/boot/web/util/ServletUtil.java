@@ -1,5 +1,6 @@
 package io.github.atengk.boot.web.util;
 
+import io.github.atengk.boot.core.util.FileUtil;
 import io.github.atengk.boot.core.util.JsonUtil;
 import jakarta.servlet.http.Cookie;
 import jakarta.servlet.http.HttpServletRequest;
@@ -19,12 +20,16 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayDeque;
 import java.util.Collection;
+import java.util.Deque;
 import java.util.List;
+import java.util.Locale;
 
 /**
  * Servlet 上下文与请求响应静态操作工具门面
- * 基于 Spring {@link RequestContextHolder} 安全获取当前请求与响应，并提供轻量便捷操作
+ * 基于 Spring {@link RequestContextHolder} 安全获取当前请求与响应，提供防绕过路径规范化匹配、
+ * 媒体协商直写 JSON 以及复用 Core {@link FileUtil} 清洗的 RFC 6266/5987 流式下载与在线预览能力
  *
  * @author Ateng
  * @since 2026-10-16
@@ -113,7 +118,7 @@ public final class ServletUtil {
     }
 
     /**
-     * 获取指定名称的 Cookie 值（当前请求上下文）
+     * 获取指定名称的 Cookie 值（当前请求上下文，遵循 RFC 6265 精确区分大小写）
      *
      * @param name Cookie 名称
      * @return Cookie 值；若不存在或无请求上下文返回 null
@@ -123,7 +128,7 @@ public final class ServletUtil {
     }
 
     /**
-     * 获取指定名称的 Cookie 值
+     * 获取指定名称的 Cookie 值（遵循 RFC 6265 精确区分大小写）
      *
      * @param request HTTP 请求对象
      * @param name    Cookie 名称
@@ -135,13 +140,36 @@ public final class ServletUtil {
     }
 
     /**
-     * 获取指定名称的 Cookie 对象
+     * 获取指定名称的 Cookie 对象（遵循 RFC 6265 名称精确区分大小写）
      *
      * @param request HTTP 请求对象
      * @param name    Cookie 名称
      * @return Cookie 对象；若不存在或请求为 null 返回 null
      */
     public static Cookie getCookie(HttpServletRequest request, String name) {
+        if (request == null || name == null) {
+            return null;
+        }
+        Cookie[] cookies = request.getCookies();
+        if (cookies == null || cookies.length == 0) {
+            return null;
+        }
+        for (Cookie cookie : cookies) {
+            if (name.equals(cookie.getName())) {
+                return cookie;
+            }
+        }
+        return null;
+    }
+
+    /**
+     * 按大小写不敏感方式获取指定名称的 Cookie 对象（用于兼容非标准遗留客户端）
+     *
+     * @param request HTTP 请求对象
+     * @param name    Cookie 名称
+     * @return Cookie 对象；若不存在或请求为 null 返回 null
+     */
+    public static Cookie getCookieIgnoreCase(HttpServletRequest request, String name) {
         if (request == null || name == null) {
             return null;
         }
@@ -168,11 +196,11 @@ public final class ServletUtil {
             return false;
         }
         String contentType = request.getContentType();
-        if (contentType != null && contentType.toLowerCase().contains(MediaType.APPLICATION_JSON_VALUE)) {
+        if (contentType != null && contentType.toLowerCase(Locale.ROOT).contains(MediaType.APPLICATION_JSON_VALUE)) {
             return true;
         }
         String accept = request.getHeader(HEADER_ACCEPT);
-        return accept != null && accept.toLowerCase().contains(MediaType.APPLICATION_JSON_VALUE);
+        return accept != null && accept.toLowerCase(Locale.ROOT).contains(MediaType.APPLICATION_JSON_VALUE);
     }
 
     /**
@@ -193,14 +221,14 @@ public final class ServletUtil {
     }
 
     /**
-     * 向响应直接写入 UTF-8 JSON 文本
+     * 向响应直接写入 UTF-8 JSON 文本（已提交响应时安全跳过）
      *
      * @param response HTTP 响应对象
      * @param json     JSON 字符串
      * @throws IOException 写入异常
      */
     public static void writeJson(HttpServletResponse response, String json) throws IOException {
-        if (response == null || json == null) {
+        if (response == null || json == null || response.isCommitted()) {
             return;
         }
         response.setContentType(MediaType.APPLICATION_JSON_VALUE);
@@ -210,7 +238,7 @@ public final class ServletUtil {
     }
 
     /**
-     * 向响应直接写入状态码与序列化为 JSON 的对象
+     * 向响应直接写入状态码与序列化为 JSON 的对象（已提交响应时安全跳过）
      *
      * @param response HTTP 响应对象
      * @param status   HTTP 状态码（如 HttpServletResponse.SC_OK）
@@ -218,7 +246,7 @@ public final class ServletUtil {
      * @throws IOException 写入异常
      */
     public static void writeJson(HttpServletResponse response, int status, Object object) throws IOException {
-        if (response == null) {
+        if (response == null || response.isCommitted()) {
             return;
         }
         response.setStatus(status);
@@ -238,8 +266,8 @@ public final class ServletUtil {
 
     /**
      * 设置安全防乱码的文件下载响应头（默认 application/octet-stream）
-     * 遵循 RFC 6266 与 RFC 5987 规范，生成双重文件名声明（ASCII 兼容与 UTF-8 编码），
-     * 彻底解决 Chrome、Edge、Safari、Firefox 等主流浏览器的中文与特殊字符乱码问题
+     * 复用 {@link FileUtil#cleanFilename(String)} 清洗路径穿越与非法字符，
+     * 遵循 RFC 6266 与 RFC 5987 规范生成双重文件名声明
      *
      * @param response HTTP 响应对象
      * @param filename 待下载的文件名称（如 "用户数据导出_2026.xlsx"）
@@ -249,30 +277,52 @@ public final class ServletUtil {
     }
 
     /**
-     * 设置指定媒体类型的安全防乱码文件下载响应头
+     * 设置指定媒体类型的安全防乱码文件下载响应头（{@code Content-Disposition: attachment}）
      *
      * @param response    HTTP 响应对象
      * @param filename    待下载的文件名称
-     * @param contentType 响应内容类型（为 null 时默认 application/octet-stream）
+     * @param contentType 响应内容类型（为 null 或含控制字符时默认 application/octet-stream）
      */
     public static void setDownloadHeader(HttpServletResponse response, String filename, String contentType) {
+        setContentDispositionHeader(response, "attachment", filename, contentType);
+    }
+
+    /**
+     * 设置在线预览安全响应头（{@code Content-Disposition: inline}，适用于 PDF/图片浏览器直接展示）
+     *
+     * @param response    HTTP 响应对象
+     * @param filename    展示文件名
+     * @param contentType 响应内容类型（如 {@code application/pdf}、{@code image/png}）
+     */
+    public static void setInlineHeader(HttpServletResponse response, String filename, String contentType) {
+        setContentDispositionHeader(response, "inline", filename, contentType);
+    }
+
+    private static void setContentDispositionHeader(HttpServletResponse response,
+                                                    String dispositionType,
+                                                    String filename,
+                                                    String contentType) {
         if (response == null || filename == null || filename.isBlank()) {
             return;
         }
-        String mimeType = (contentType != null && !contentType.isBlank()) ? contentType : MediaType.APPLICATION_OCTET_STREAM_VALUE;
+        String safeFilename = sanitizeDownloadFilename(filename);
+        if (safeFilename.isEmpty()) {
+            return;
+        }
+        String mimeType = sanitizeContentType(contentType);
         response.setContentType(mimeType);
         response.setCharacterEncoding(StandardCharsets.UTF_8.name());
 
-        String encodedFilename = URLEncoder.encode(filename, StandardCharsets.UTF_8).replace("+", "%20");
-        String asciiFallback = filename.replaceAll("[^a-zA-Z0-9._-]", "_");
+        String encodedFilename = URLEncoder.encode(safeFilename, StandardCharsets.UTF_8).replace("+", "%20");
+        String asciiFallback = safeFilename.replaceAll("[^a-zA-Z0-9._-]", "_");
 
-        String contentDisposition = "attachment; filename=\"" + asciiFallback + "\"; filename*=UTF-8''" + encodedFilename;
+        String contentDisposition = dispositionType + "; filename=\"" + asciiFallback + "\"; filename*=UTF-8''" + encodedFilename;
         response.setHeader(HEADER_CONTENT_DISPOSITION, contentDisposition);
     }
 
     /**
      * 向响应直接写入文件二进制字节数组完成流式下载
-     * 内部自动配置安全防乱码响应头并写入 Content-Length
+     * 内部自动清洗文件名配置安全防乱码响应头并写入 Content-Length
      *
      * @param response HTTP 响应对象
      * @param filename 下载文件名
@@ -280,39 +330,208 @@ public final class ServletUtil {
      * @throws IOException 写入异常
      */
     public static void writeDownload(HttpServletResponse response, String filename, byte[] data) throws IOException {
-        if (response == null || filename == null || data == null) {
+        if (response == null || filename == null || filename.isBlank() || data == null) {
             return;
         }
-        setDownloadHeader(response, filename);
-        response.setContentLength(data.length);
-        try (OutputStream out = response.getOutputStream()) {
-            out.write(data);
-            out.flush();
+        String safeFilename = sanitizeDownloadFilename(filename);
+        if (safeFilename.isEmpty()) {
+            return;
         }
+        setDownloadHeader(response, safeFilename);
+        response.setContentLength(data.length);
+        OutputStream out = response.getOutputStream();
+        out.write(data);
+        out.flush();
     }
 
     /**
-     * 向响应直接输出文件输入流完成流式下载
-     * 基于 JDK 17 原生 transferTo 实现高吞吐零拷贝式流传输，自动关闭输入流并刷新响应流
+     * 向响应直接输出文件输入流完成流式下载（自动在 finally 关闭传入的 {@code inputStream}，不强行关闭容器响应流）
      *
      * @param response    HTTP 响应对象
      * @param filename    下载文件名
-     * @param inputStream 文件输入流（方法执行后将自动关闭该流）
+     * @param inputStream 文件输入流（无论是否提前返回或异常均自动关闭）
      * @throws IOException 传输异常
      */
     public static void writeDownload(HttpServletResponse response, String filename, InputStream inputStream) throws IOException {
-        if (response == null || filename == null || inputStream == null) {
+        writeDownload(response, filename, MediaType.APPLICATION_OCTET_STREAM_VALUE, inputStream, -1L);
+    }
+
+    /**
+     * 向响应直接输出文件输入流完成带媒体类型与内容长度的流式下载
+     *
+     * @param response      HTTP 响应对象
+     * @param filename      下载文件名
+     * @param contentType   响应内容类型（为空时默认 application/octet-stream）
+     * @param inputStream   文件输入流（方法退出时确定性关闭）
+     * @param contentLength 可选精确字节长度（>= 0 时设置 Content-Length 响应头以支持浏览器进度条）
+     * @throws IOException 传输异常
+     */
+    public static void writeDownload(HttpServletResponse response,
+                                     String filename,
+                                     String contentType,
+                                     InputStream inputStream,
+                                     long contentLength) throws IOException {
+        if (inputStream == null) {
             return;
         }
-        setDownloadHeader(response, filename);
-        try (InputStream in = inputStream; OutputStream out = response.getOutputStream()) {
+        try (InputStream in = inputStream) {
+            if (response == null || filename == null || filename.isBlank()) {
+                return;
+            }
+            String safeFilename = sanitizeDownloadFilename(filename);
+            if (safeFilename.isEmpty()) {
+                return;
+            }
+            setDownloadHeader(response, safeFilename, contentType);
+            if (contentLength >= 0L) {
+                response.setContentLengthLong(contentLength);
+            }
+            OutputStream out = response.getOutputStream();
             in.transferTo(out);
             out.flush();
         }
     }
 
     /**
-     * 判断当前 HTTP 请求的 URI 或 contextPath 相对路径是否匹配给定的 AntPath 规则集合中的任一规则
+     * 向响应直接输出字节数组用于浏览器在线预览（{@code Content-Disposition: inline}）
+     *
+     * @param response    HTTP 响应对象
+     * @param filename    预览文件名
+     * @param contentType 响应内容类型（如 {@code application/pdf}、{@code image/png}）
+     * @param data        内容字节数组
+     * @throws IOException 写入异常
+     */
+    public static void writeInline(HttpServletResponse response,
+                                   String filename,
+                                   String contentType,
+                                   byte[] data) throws IOException {
+        if (response == null || filename == null || filename.isBlank() || data == null) {
+            return;
+        }
+        String safeFilename = sanitizeDownloadFilename(filename);
+        if (safeFilename.isEmpty()) {
+            return;
+        }
+        setInlineHeader(response, safeFilename, contentType);
+        response.setContentLength(data.length);
+        OutputStream out = response.getOutputStream();
+        out.write(data);
+        out.flush();
+    }
+
+    /**
+     * 向响应直接流式输出内容用于浏览器在线预览（{@code Content-Disposition: inline}）
+     *
+     * @param response      HTTP 响应对象
+     * @param filename      预览文件名
+     * @param contentType   响应内容类型
+     * @param inputStream   内容输入流（方法退出时确定性关闭）
+     * @param contentLength 可选精确字节长度（>= 0 时写入 Content-Length）
+     * @throws IOException 传输异常
+     */
+    public static void writeInline(HttpServletResponse response,
+                                   String filename,
+                                   String contentType,
+                                   InputStream inputStream,
+                                   long contentLength) throws IOException {
+        if (inputStream == null) {
+            return;
+        }
+        try (InputStream in = inputStream) {
+            if (response == null || filename == null || filename.isBlank()) {
+                return;
+            }
+            String safeFilename = sanitizeDownloadFilename(filename);
+            if (safeFilename.isEmpty()) {
+                return;
+            }
+            setInlineHeader(response, safeFilename, contentType);
+            if (contentLength >= 0L) {
+                response.setContentLengthLong(contentLength);
+            }
+            OutputStream out = response.getOutputStream();
+            in.transferTo(out);
+            out.flush();
+        }
+    }
+
+    /**
+     * 规范化 HTTP 请求路径（剥离矩阵参数 {@code ;...}、折叠重复斜杠 {@code //}、归约 {@code .} 与 {@code ..} 段防越权绕过）
+     *
+     * @param rawPath 原始请求路径
+     * @return 规范化后的标准路径（至少为 {@code "/"}）
+     */
+    public static String normalizePath(String rawPath) {
+        if (rawPath == null || rawPath.isBlank()) {
+            return "/";
+        }
+        String trimmed = rawPath.trim().replace('\\', '/');
+        Deque<String> segments = new ArrayDeque<>();
+        int start = 0;
+        int len = trimmed.length();
+        while (start < len) {
+            int slash = trimmed.indexOf('/', start);
+            int end = slash >= 0 ? slash : len;
+            int semicolon = trimmed.indexOf(';', start);
+            if (semicolon >= start && semicolon < end) {
+                end = semicolon;
+            }
+            if (end > start) {
+                String segment = trimmed.substring(start, end);
+                if ("..".equals(segment)) {
+                    if (!segments.isEmpty()) {
+                        segments.removeLast();
+                    }
+                } else if (!".".equals(segment)) {
+                    segments.addLast(segment);
+                }
+            }
+            if (slash < 0) {
+                break;
+            }
+            start = slash + 1;
+        }
+        if (segments.isEmpty()) {
+            return "/";
+        }
+        StringBuilder normalized = new StringBuilder(trimmed.length());
+        for (String seg : segments) {
+            normalized.append('/').append(seg);
+        }
+        return normalized.toString();
+    }
+
+    /**
+     * 提取并规范化 HTTP 请求剥离 {@code contextPath} 后的应用相对路径（严格校验段边界防前缀误截断）
+     *
+     * @param request HTTP 请求对象
+     * @return 规范化后的相对路径；请求为空返回 {@code "/"}
+     */
+    public static String resolveNormalizedPath(HttpServletRequest request) {
+        if (request == null) {
+            return "/";
+        }
+        String uri = request.getRequestURI();
+        if (uri == null || uri.isEmpty()) {
+            return "/";
+        }
+        String normalizedUri = normalizePath(uri);
+        String contextPath = request.getContextPath();
+        if (StringUtils.hasText(contextPath) && !"/".equals(contextPath)) {
+            String normalizedCtx = normalizePath(contextPath);
+            if (normalizedUri.equals(normalizedCtx)) {
+                return "/";
+            }
+            if (normalizedUri.startsWith(normalizedCtx + "/")) {
+                return normalizedUri.substring(normalizedCtx.length());
+            }
+        }
+        return normalizedUri;
+    }
+
+    /**
+     * 判断当前 HTTP 请求的规范化 URI 或 contextPath 相对路径是否匹配给定的 AntPath 规则集合中的任一规则
+     * 内部自动清洗矩阵参数、连续斜杠与点段（{@code ..} / {@code .}），彻底根除路径变体绕过安全过滤器漏洞
      *
      * @param request  HTTP 请求对象
      * @param patterns AntPath 规则集合（如 /api/**）
@@ -322,15 +541,18 @@ public final class ServletUtil {
         if (request == null || patterns == null || patterns.isEmpty()) {
             return false;
         }
-        String uri = request.getRequestURI();
-        String contextPath = request.getContextPath();
-        String path = (StringUtils.hasText(contextPath) && uri.startsWith(contextPath))
-                ? uri.substring(contextPath.length())
-                : uri;
+        String rawUri = request.getRequestURI();
+        String normalizedUri = normalizePath(rawUri);
+        String normalizedPath = resolveNormalizedPath(request);
+        String servletPath = request.getServletPath();
+        String normalizedServletPath = StringUtils.hasText(servletPath) ? normalizePath(servletPath) : null;
+
         for (String pattern : patterns) {
             if (StringUtils.hasText(pattern)) {
                 String trimmed = pattern.trim();
-                if (PATH_MATCHER.match(trimmed, uri) || PATH_MATCHER.match(trimmed, path)) {
+                if (PATH_MATCHER.match(trimmed, normalizedPath)
+                        || PATH_MATCHER.match(trimmed, normalizedUri)
+                        || (normalizedServletPath != null && PATH_MATCHER.match(trimmed, normalizedServletPath))) {
                     return true;
                 }
             }
@@ -405,7 +627,7 @@ public final class ServletUtil {
     }
 
     /**
-     * 清理请求可生产媒体类型属性并向未提交的 HTTP 响应直接写入 UTF-8 JSON（保留既有 CORS/链路响应头）。
+     * 清理请求可生产媒体类型属性并向未提交的 HTTP 响应直接写入 UTF-8 JSON（保留既有 CORS/链路响应头及既有 >= 400 错误状态码）。
      *
      * @param request     HTTP 请求对象（允许为 null）
      * @param response    HTTP 响应对象
@@ -430,8 +652,35 @@ public final class ServletUtil {
         if (StringUtils.hasText(traceHeader) && StringUtils.hasText(traceId) && !response.containsHeader(traceHeader)) {
             response.setHeader(traceHeader, traceId);
         }
+        int statusToUse = response.getStatus() >= 400 ? response.getStatus() : HttpServletResponse.SC_OK;
         response.resetBuffer();
-        writeJson(response, HttpServletResponse.SC_OK, payload);
+        writeJson(response, statusToUse, payload);
+    }
+
+    private static String sanitizeDownloadFilename(String filename) {
+        return FileUtil.cleanFilename(filename);
+    }
+
+    private static String sanitizeContentType(String contentType) {
+        if (contentType == null || contentType.isBlank()) {
+            return MediaType.APPLICATION_OCTET_STREAM_VALUE;
+        }
+        for (int i = 0; i < contentType.length(); i++) {
+            char c = contentType.charAt(i);
+            if (c < 0x20 || c == 0x7F) {
+                return MediaType.APPLICATION_OCTET_STREAM_VALUE;
+            }
+        }
+        return contentType.trim();
+    }
+
+    private static boolean isTextualContentType(String mimeType) {
+        String lower = mimeType.toLowerCase(Locale.ROOT);
+        return lower.startsWith("text/")
+                || lower.contains("application/json")
+                || lower.contains("application/xml")
+                || lower.contains("+json")
+                || lower.contains("+xml");
     }
 
     private static boolean isMediaTypeCompatibleWithJson(String rawMediaType) {
@@ -459,4 +708,3 @@ public final class ServletUtil {
         }
     }
 }
-

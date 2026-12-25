@@ -24,17 +24,27 @@ final class DocDetectionHelper {
         if (!isKnife4jPresent(classLoader, environment)) {
             return false;
         }
+        if (environment != null && environment.getProperty("knife4j.production", Boolean.class, false)) {
+            // Knife4j 官方生产屏蔽开关 knife4j.production=true 已开启，视为不对外暴露
+            return false;
+        }
         return environment != null ? environment.getProperty("knife4j.enable", Boolean.class, true) : true;
     }
 
     static boolean isSpringDocPresent(ClassLoader classLoader, Environment environment) {
-        if (environment != null && (environment.containsProperty("springdoc.api-docs.enabled")
-                || environment.containsProperty("springdoc.swagger-ui.enabled")
-                || environment.containsProperty("springdoc.swagger-ui.path"))) {
+        boolean classPresent = ClassUtils.isPresent("org.springdoc.core.properties.SpringDocConfigProperties", classLoader)
+                || ClassUtils.isPresent("org.springdoc.webmvc.ui.SwaggerIndexTransformer", classLoader);
+        if (classPresent) {
             return true;
         }
-        return ClassUtils.isPresent("org.springdoc.core.properties.SpringDocConfigProperties", classLoader)
-                || ClassUtils.isPresent("org.springdoc.webmvc.ui.SwaggerIndexTransformer", classLoader);
+        if (environment == null) {
+            return false;
+        }
+        // 类路径未引入 SpringDoc 时，仅当显式配置为开启状态（或自定义 UI 路径）才视为存在，避免配置 enabled=false 时误报
+        boolean apiDocsExplicitlyTrue = Boolean.TRUE.equals(environment.getProperty("springdoc.api-docs.enabled", Boolean.class));
+        boolean swaggerUiExplicitlyTrue = Boolean.TRUE.equals(environment.getProperty("springdoc.swagger-ui.enabled", Boolean.class));
+        String customPath = environment.getProperty("springdoc.swagger-ui.path");
+        return apiDocsExplicitlyTrue || swaggerUiExplicitlyTrue || (customPath != null && !customPath.isBlank());
     }
 
     static boolean isSpringDocEnabled(ClassLoader classLoader, Environment environment) {
@@ -59,7 +69,8 @@ final class DocDetectionHelper {
             if (apiDocsEnabled && swaggerUiEnabled) {
                 String customPath = environment != null ? environment.getProperty("springdoc.swagger-ui.path") : null;
                 if (customPath != null && !customPath.isBlank()) {
-                    return customPath.trim();
+                    String trimmed = customPath.trim();
+                    return trimmed.startsWith("/") ? trimmed : ("/" + trimmed);
                 }
                 return "/swagger-ui/index.html";
             }

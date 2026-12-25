@@ -9,12 +9,18 @@ import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 import org.redisson.api.RBucket;
+import org.redisson.api.RScript;
 import org.redisson.api.RedissonClient;
+import org.redisson.client.codec.StringCodec;
 
 import java.time.Duration;
+import java.util.Collections;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.lenient;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -35,16 +41,20 @@ class RedissonCaptchaStoreTest {
     @Mock
     private RBucket<String> bucket;
 
+    @Mock
+    private RScript rScript;
+
     private RedissonCaptchaStore store;
 
     @BeforeEach
     void setUp() {
-        lenient().when(redissonClient.<String>getBucket("captcha:k1")).thenReturn(bucket);
+        lenient().when(redissonClient.<String>getBucket("captcha:k1", StringCodec.INSTANCE)).thenReturn(bucket);
+        lenient().when(redissonClient.getScript(StringCodec.INSTANCE)).thenReturn(rScript);
         store = new RedissonCaptchaStore(redissonClient);
     }
 
     @Test
-    @DisplayName("save 通过 RBucket 写入验证码答案与 TTL")
+    @DisplayName("save 通过 StringCodec RBucket 写入验证码答案与 TTL")
     void shouldSaveToRBucketWithTtl() {
         Duration ttl = Duration.ofMinutes(2);
         store.save("captcha:k1", "8", ttl);
@@ -53,16 +63,22 @@ class RedissonCaptchaStoreTest {
     }
 
     @Test
-    @DisplayName("getAndDelete 调用 RBucket 原生原子 getAndDelete 实现一次消费")
+    @DisplayName("getAndDelete 通过全版本兼容的 StringCodec Lua 脚本原子读取并销毁实现一次消费")
     void shouldConsumeOnceViaRBucketGetAndDelete() {
-        when(bucket.getAndDelete()).thenReturn("8").thenReturn(null);
+        when(rScript.<String>eval(
+                eq(RScript.Mode.READ_WRITE),
+                anyString(),
+                eq(RScript.ReturnType.VALUE),
+                eq(Collections.singletonList("captcha:k1"))))
+                .thenReturn("8")
+                .thenReturn(null);
 
         assertThat(store.getAndDelete("captcha:k1")).isEqualTo("8");
         assertThat(store.getAndDelete("captcha:k1")).isNull();
     }
 
     @Test
-    @DisplayName("delete 调用 RBucket.delete 主动销毁验证码")
+    @DisplayName("delete 调用 StringCodec RBucket.delete 主动销毁验证码")
     void shouldDeleteViaRBucket() {
         store.delete("captcha:k1");
 
@@ -70,13 +86,14 @@ class RedissonCaptchaStoreTest {
     }
 
     @Test
-    @DisplayName("底层 Redisson 异常时转译为 BusinessException 并保留原始 cause")
+    @DisplayName("底层 Redisson 异常时转译为脱敏 BusinessException 并保留原始 cause")
     void shouldWrapRedissonExceptionWithCause() {
-        when(redissonClient.<String>getBucket("captcha:err")).thenThrow(new IllegalStateException("Redisson shutdown"));
+        when(redissonClient.<String>getBucket("captcha:err", StringCodec.INSTANCE))
+                .thenThrow(new IllegalStateException("Redisson shutdown"));
 
         assertThatThrownBy(() -> store.delete("captcha:err"))
                 .isInstanceOf(BusinessException.class)
-                .hasMessageContaining("Redisson captcha delete failed")
+                .hasMessage("Redisson 图形验证码删除失败")
                 .hasCauseInstanceOf(IllegalStateException.class)
                 .extracting("code")
                 .isEqualTo(CommonResultCode.INTERNAL_SERVER_ERROR.getCode());

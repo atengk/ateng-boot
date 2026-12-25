@@ -72,7 +72,7 @@ class DynamicCorsTest {
     }
 
     @Test
-    @DisplayName("DynamicCorsConfigurationSource: 非法来源或无 Origin 时返回 null")
+    @DisplayName("DynamicCorsConfigurationSource: 非法来源返回空拒绝配置触发 403 阻断，无 Origin 返回 null")
     void testDynamicCorsConfigurationSourceDenied() {
         WebProperties.CorsProperties properties = new WebProperties.CorsProperties();
         properties.setAllowedOrigins(List.of("https://admin.ateng.com"));
@@ -80,12 +80,15 @@ class DynamicCorsTest {
         DefaultCorsOriginProvider provider = new DefaultCorsOriginProvider(properties);
         DynamicCorsConfigurationSource source = new DynamicCorsConfigurationSource(provider, properties);
 
-        // 非法来源
+        // 非法来源返回空允许源的拒绝 CorsConfiguration（驱动 Spring CorsProcessor 返回 403 拦截非预检跨域写请求）
         MockHttpServletRequest requestDenied = new MockHttpServletRequest();
         requestDenied.addHeader("Origin", "https://hacker.com");
-        assertThat(source.getCorsConfiguration(requestDenied)).isNull();
+        CorsConfiguration deniedConfig = source.getCorsConfiguration(requestDenied);
+        assertThat(deniedConfig).isNotNull();
+        assertThat(deniedConfig.getAllowedOrigins()).isNullOrEmpty();
+        assertThat(deniedConfig.getAllowedOriginPatterns()).isNullOrEmpty();
 
-        // 无 Origin 请求
+        // 无 Origin 请求（同源/非浏览器调用）返回 null 直接放行
         MockHttpServletRequest requestNoOrigin = new MockHttpServletRequest();
         assertThat(source.getCorsConfiguration(requestNoOrigin)).isNull();
     }
