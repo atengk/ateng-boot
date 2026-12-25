@@ -1,12 +1,29 @@
-# 本地真实中间件联调模板文件（复制为 application-local.yml 并在本地环境激活）
+# 本地真实中间件联调模板文件（复制为 application-local.yml 并以 --spring.profiles.active=local 启动激活）
 # 严禁将真实凭据填入本 example 文件，真实配置文件 application-local.yml 已被 .gitignore 忽略
 spring:
   datasource:
-    # MySQL 示例：
+    # === MySQL 8 示例 ===
+    # driver-class-name: com.mysql.cj.jdbc.Driver
     # url: jdbc:mysql://YOUR_MYSQL_HOST:YOUR_MYSQL_PORT/YOUR_DATABASE?useUnicode=true&characterEncoding=utf8&useSSL=false&serverTimezone=Asia/Shanghai&allowPublicKeyRetrieval=true
-    # username: YOUR_USERNAME
-    # password: YOUR_PASSWORD
-    # PostgreSQL 示例：
+    # username: YOUR_MYSQL_USERNAME
+    # password: YOUR_MYSQL_PASSWORD
+    #
+    # === PostgreSQL 15+ 示例 ===
+    # driver-class-name: org.postgresql.Driver
     # url: jdbc:postgresql://YOUR_PG_HOST:YOUR_PG_PORT/YOUR_DATABASE?currentSchema=public
-    # username: YOUR_USERNAME
-    # password: YOUR_PASSWORD
+    # username: YOUR_PG_USERNAME
+    # password: YOUR_PG_PASSWORD
+  sql:
+    init:
+      # 首次接入空库可设为 always，已自行维护 DDL 后建议切换为 never
+      mode: never
+
+# 生产或本地联调建议覆写为独立高熵密钥环（支持 base64: / hex: / raw: 前缀）
+# ateng:
+#   boot:
+#     mybatis-plus:
+#       crypto:
+#         active-key-id: k2
+#         keys:
+#           k1: "base64:YOUR_BASE64_KEY_K1"
+#           k2: "base64:YOUR_BASE64_KEY_K2"

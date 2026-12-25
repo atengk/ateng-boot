@@ -90,6 +90,7 @@ class DynamicSqlInterceptorTransparencyTest {
     void tearDown() {
         TenantContextHolder.clear();
         DataPermissionContextHolder.clear();
+        EncryptTypeHandler.resetGlobalConfig();
     }
 
     @Test

@@ -1,6 +1,8 @@
 package io.github.atengk.boot.sample.mybatisplus.controller;
 
 import io.github.atengk.boot.core.model.Result;
+import io.github.atengk.boot.mybatisplus.context.DataPermissionContextHolder;
+import io.github.atengk.boot.sample.mybatisplus.config.SampleGovernanceExtensionConfig;
 import io.github.atengk.boot.sample.mybatisplus.model.DataPermissionCompareVO;
 import io.github.atengk.boot.sample.mybatisplus.model.TenantIsolationCompareVO;
 import io.github.atengk.boot.sample.mybatisplus.model.TenantOrderVO;
@@ -9,14 +11,19 @@ import io.github.atengk.boot.sample.mybatisplus.service.DynamicDatasourceGuardSc
 import io.github.atengk.boot.sample.mybatisplus.service.TenantOrderService;
 import io.github.atengk.boot.sample.mybatisplus.service.UserService;
 import lombok.RequiredArgsConstructor;
+import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.Executor;
+import java.util.concurrent.TimeUnit;
 
 /**
  * SaaS 行级多租户隔离、AST 细粒度数据权限与多源守卫体验控制器
@@ -34,6 +41,9 @@ public class MpTenantAndPermissionController {
     private final TenantOrderService tenantOrderService;
     private final UserService userService;
     private final DynamicDatasourceGuardScenarioService guardScenarioService;
+    private final SampleGovernanceExtensionConfig extensionConfig;
+    @Qualifier("taskExecutor")
+    private final Executor taskExecutor;
 
     /**
      * 在指定租户上下文下查询订单列表（底层由 AtengTenantLineInnerInterceptor 自动注入 WHERE tenant_id = ?）
@@ -113,5 +123,45 @@ public class MpTenantAndPermissionController {
             @RequestParam(required = false) String currentTenantId,
             @RequestParam(required = false) String expectedTenantId) {
         return Result.success(guardScenarioService.verifyGuardByMode(mode, currentTenantId, expectedTenantId));
+    }
+
+    /**
+     * 验证 {@code DataPermissionAsyncContextSnapshotProvider} 经 Core 受管线程池自动透传数据权限与超管深度快照
+     *
+     * @return 异步子线程中观测到的超管标志、深度快照及清理后零残留状态
+     */
+    @GetMapping("/permission/async-propagation")
+    public Result<Map<String, Object>> verifyAsyncDataPermissionPropagation() {
+        Map<String, Object> result = DataPermissionContextHolder.runAsSuperAdmin(() -> {
+            try {
+                return CompletableFuture.supplyAsync(() -> {
+                    DataPermissionContextHolder.DataPermissionSnapshot snap = DataPermissionContextHolder.capture();
+                    Map<String, Object> childState = new LinkedHashMap<>();
+                    childState.put("workerThread", Thread.currentThread().getName());
+                    childState.put("superAdminPropagated", DataPermissionContextHolder.isSuperAdmin());
+                    childState.put("superAdminDepth", snap.getSuperAdminDepth());
+                    childState.put("ignorePropagated", DataPermissionContextHolder.isIgnore());
+                    return childState;
+                }, taskExecutor).get(5, TimeUnit.SECONDS);
+            } catch (Exception e) {
+                throw new IllegalStateException("异步数据权限透传验证失败: " + e.getMessage(), e);
+            }
+        });
+        result.put("callerCleanAfterClosure", !DataPermissionContextHolder.isSuperAdmin());
+        return Result.success(result);
+    }
+
+    /**
+     * 查询 MyBatis-Plus 治理扩展点（{@code MybatisPlusInterceptorCustomizer}、{@code CompositeTableNameHandler}、{@code TenantIgnoreTableProvider}）装配摘要
+     *
+     * @return 扩展点运行态装配摘要
+     */
+    @GetMapping("/extensions/summary")
+    public Result<Map<String, Object>> getGovernanceExtensionsSummary() {
+        Map<String, Object> summary = new LinkedHashMap<>();
+        summary.put("assembledInterceptors", extensionConfig.getAssembledInterceptors());
+        summary.put("tableNameRouteCount", extensionConfig.getTableNameRouteCount());
+        summary.put("spiIgnoredTables", List.of("sys_dept"));
+        return Result.success(summary);
     }
 }

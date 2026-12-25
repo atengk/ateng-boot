@@ -1,5 +1,7 @@
 # 31. 外部动态 SQL 引擎与运行时热更新架构决策 (External Dynamic SQL Engine & Hot Reload)
 
+> **演进注记 (Evolution Note)**：OWASP XXE Fail-Closed 防御、CDATA 原样保真、`allowedResultTypePackages` 类加载白名单、XML `dataScope*` 数据权限桥接、统一锁化 `StrictMap` 热替换与跨 Mapper 短名保护，详见 [ADR-0124](./0124-mybatis-plus-security-concurrency-dialect-and-governance-hardening-architecture.md)。
+
 ## 背景与痛点
 
 在标准 MyBatis / MyBatis-Plus 架构体系中，SQL 语句通常静态固化在编译期的 Java Mapper 注解或 `src/main/resources/mapper/*.xml` 文件中。随着企业级低代码平台、动态统计报表、运营指标大屏以及外部配置化业务的演进，这种静态编译模式面临显著挑战：

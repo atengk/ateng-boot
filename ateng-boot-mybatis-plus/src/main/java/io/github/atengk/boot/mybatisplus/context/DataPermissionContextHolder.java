@@ -13,6 +13,11 @@ import java.util.function.Supplier;
 public final class DataPermissionContextHolder {
 
     /**
+     * 嵌套闭包最大允许深度上限，防御异常递归导致计数器溢出或栈失控
+     */
+    public static final int MAX_STACK_DEPTH = 64;
+
+    /**
      * 当前线程忽略数据权限深度计数器（惰性初始化，> 0 表示处于忽略状态，支持嵌套 runWithoutPermission 安全还原）
      */
     private static final ThreadLocal<Integer> IGNORE_DEPTH = new ThreadLocal<>();
@@ -80,6 +85,9 @@ public final class DataPermissionContextHolder {
     public static <T> T runWithoutPermission(Supplier<T> supplier) {
         Objects.requireNonNull(supplier, "supplier 不能为空");
         int currentDepth = currentIgnoreDepth();
+        if (currentDepth >= MAX_STACK_DEPTH) {
+            throw new IllegalStateException("DataPermissionContextHolder.runWithoutPermission 嵌套深度超过上限 " + MAX_STACK_DEPTH);
+        }
         IGNORE_DEPTH.set(currentDepth + 1);
         try {
             return supplier.get();
@@ -116,6 +124,9 @@ public final class DataPermissionContextHolder {
     public static <T> T runAsSuperAdmin(Supplier<T> supplier) {
         Objects.requireNonNull(supplier, "supplier 不能为空");
         int currentDepth = currentSuperAdminDepth();
+        if (currentDepth >= MAX_STACK_DEPTH) {
+            throw new IllegalStateException("DataPermissionContextHolder.runAsSuperAdmin 嵌套深度超过上限 " + MAX_STACK_DEPTH);
+        }
         SUPER_ADMIN_DEPTH.set(currentDepth + 1);
         try {
             return supplier.get();

@@ -35,16 +35,16 @@ class DeterministicEncryptTypeHandlerTest {
     @BeforeEach
     void setUp() {
         handler = new DeterministicEncryptTypeHandler();
-        EncryptTypeHandler.setGlobalSecretKey(null);
+        EncryptTypeHandler.resetGlobalConfig();
     }
 
     @AfterEach
     void tearDown() {
-        EncryptTypeHandler.setGlobalSecretKey(null);
+        EncryptTypeHandler.resetGlobalConfig();
     }
 
     @Test
-    @DisplayName("1. 验证相同明文生成一致密文，不同明文密文互异，空值原样返回")
+    @DisplayName("1. 验证相同明文生成一致 v2 SIV-AEAD 密文，不同明文密文互异，空值原样返回")
     void shouldProduceConsistentCiphertextForSamePlaintextAndDifferentiateDistinctInputs() {
         String plaintextA = "user@example.com";
         String plaintextB = "admin@example.com";
@@ -54,7 +54,7 @@ class DeterministicEncryptTypeHandlerTest {
         String cipherA2 = EncryptTypeHandler.encryptDeterministic(plaintextA);
         String cipherB = EncryptTypeHandler.encryptDeterministic(plaintextB);
 
-        assertThat(cipherA1).startsWith("v1:");
+        assertThat(cipherA1).startsWith("v2:AES_SIV:default:");
         assertThat(cipherA1).isEqualTo(cipherA2);
         assertThat(cipherA1).isNotEqualTo(cipherB);
         assertThat(cipherA1).isNotEqualTo(plaintextA);

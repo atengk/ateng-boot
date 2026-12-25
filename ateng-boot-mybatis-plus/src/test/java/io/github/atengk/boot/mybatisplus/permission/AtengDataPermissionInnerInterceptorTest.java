@@ -60,6 +60,12 @@ class AtengDataPermissionInnerInterceptorTest {
         void queryExempt();
     }
 
+    interface MultiJoinScopeMapper {
+        @DataScope(alias = "o", table = "biz_order", deptColumn = "order_dept_id")
+        @DataScope(alias = "u", table = "sys_user", deptColumn = "user_dept_id")
+        void queryJoinWithRepeatableScopes();
+    }
+
     private AtengDataPermissionInnerInterceptor interceptor;
     private Configuration configuration;
 
@@ -348,5 +354,35 @@ class AtengDataPermissionInnerInterceptorTest {
                 authRejectHandler, DataPermissionFailureStrategy.FAIL_OPEN);
         assertThatThrownBy(() -> failOpenInterceptor.buildTableExpression(matchingTable, null, msId))
                 .isSameAs(explicitAuthError);
+    }
+
+    @Test
+    @DisplayName("15. 可重复 @DataScope 多表 JOIN 精准匹配、反引号别名清洗与 XorExpression 优先级括号防卫")
+    void shouldSupportRepeatableDataScopesQuoteStrippedAliasAndXorPrecedence() {
+        String msId = MultiJoinScopeMapper.class.getName() + ".queryJoinWithRepeatableScopes";
+        Table orderTable = new Table("`public`.`biz_order`").withAlias(new net.sf.jsqlparser.expression.Alias("`o`"));
+        Table userTable = new Table("sys_user").withAlias(new net.sf.jsqlparser.expression.Alias("u"));
+        Table otherTable = new Table("biz_log").withAlias(new net.sf.jsqlparser.expression.Alias("l"));
+
+        Expression orderExpr = interceptor.buildTableExpression(orderTable, null, msId);
+        Expression userExpr = interceptor.buildTableExpression(userTable, null, msId);
+        Expression otherExpr = interceptor.buildTableExpression(otherTable, null, msId);
+
+        assertThat(orderExpr).isNotNull();
+        assertThat(orderExpr.toString()).isEqualTo("o.order_dept_id = '100'");
+        assertThat(userExpr).isNotNull();
+        assertThat(userExpr.toString()).isEqualTo("u.user_dept_id = '100'");
+        assertThat(otherExpr).isNull();
+
+        // XorExpression 优先级括号防卫
+        AtengDataPermissionInnerInterceptor xorInterceptor = new AtengDataPermissionInnerInterceptor(
+                (t, w, id, ds) -> new net.sf.jsqlparser.expression.operators.conditional.XorExpression(
+                        new EqualsTo(new Column("o.dept_id"), new LongValue(10L)),
+                        new EqualsTo(new Column("o.user_id"), new LongValue(99L))
+                )
+        );
+        Expression protectedXor = xorInterceptor.buildTableExpression(orderTable, null, msId);
+        assertThat(protectedXor).isInstanceOf(ParenthesedExpressionList.class);
+        assertThat(protectedXor.toString()).isEqualTo("(o.dept_id = 10 XOR o.user_id = 99)");
     }
 }

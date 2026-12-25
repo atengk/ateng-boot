@@ -293,5 +293,58 @@ class DefaultMetaObjectHandlerTest {
         MetaObject pojoMeta = SystemMetaObject.forObject(new PlainLongTenantPojo());
         assertThrows(IllegalArgumentException.class, () -> handler.insertFill(pojoMeta));
     }
+
+    static class FullContractEntity extends io.github.atengk.boot.mybatisplus.entity.BaseFullEntity implements TenantAware<String> {
+        private String tenantId;
+
+        @Override
+        public String getTenantId() { return tenantId; }
+        @Override
+        public void setTenantId(String tenantId) { this.tenantId = tenantId; }
+    }
+
+    static class MultiTypePojo {
+        private java.time.Instant createTime;
+        private java.util.Date updateTime;
+        private Long createBy;
+        private Long updateBy;
+
+        public java.time.Instant getCreateTime() { return createTime; }
+        public void setCreateTime(java.time.Instant createTime) { this.createTime = createTime; }
+        public java.util.Date getUpdateTime() { return updateTime; }
+        public void setUpdateTime(java.util.Date updateTime) { this.updateTime = updateTime; }
+        public Long getCreateBy() { return createBy; }
+        public void setCreateBy(Long createBy) { this.createBy = createBy; }
+        public Long getUpdateBy() { return updateBy; }
+        public void setUpdateBy(Long updateBy) { this.updateBy = updateBy; }
+    }
+
+    @Test
+    @DisplayName("insertFill 自动自愈 Versioned=0 与 LogicDeletable=0L，并支持 Clock、多种时间/Long操作人类型与忽略租户态保护")
+    void shouldFillVersionLogicDeleteMultiTypesAndRespectIgnoreTenant() {
+        java.time.Instant fixedInstant = java.time.Instant.parse("2026-12-25T10:15:30Z");
+        java.time.Clock fixedClock = java.time.Clock.fixed(fixedInstant, java.time.ZoneOffset.UTC);
+        DefaultMetaObjectHandler handler = new DefaultMetaObjectHandler(() -> "10086", "SYSTEM", fixedClock);
+
+        // 1. Versioned 与 LogicDeletable 自愈 + 忽略租户态下不注入租户 ID
+        TenantContextHolder.setTenantId("tenant-should-skip");
+        FullContractEntity full = new FullContractEntity();
+        full.setVersion(null);
+        full.setDeleted(null);
+        TenantContextHolder.runWithoutTenant(() -> handler.insertFill(SystemMetaObject.forObject(full)));
+
+        assertEquals(0, full.getVersion());
+        assertEquals(0L, full.getDeleted());
+        assertNull(full.getTenantId());
+        assertEquals(LocalDateTime.of(2026, 12, 25, 10, 15, 30), full.getCreateTime());
+
+        // 2. 普通 POJO 兼容 Instant / Date / Long 操作人
+        MultiTypePojo pojo = new MultiTypePojo();
+        handler.insertFill(SystemMetaObject.forObject(pojo));
+        assertEquals(fixedInstant, pojo.getCreateTime());
+        assertEquals(java.util.Date.from(fixedInstant), pojo.getUpdateTime());
+        assertEquals(10086L, pojo.getCreateBy());
+        assertEquals(10086L, pojo.getUpdateBy());
+    }
 }
 

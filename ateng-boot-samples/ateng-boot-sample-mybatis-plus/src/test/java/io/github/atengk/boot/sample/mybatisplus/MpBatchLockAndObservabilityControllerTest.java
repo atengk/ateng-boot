@@ -300,17 +300,35 @@ class MpBatchLockAndObservabilityControllerTest {
     @Test
     @DisplayName("8. 验证慢 SQL 敏感凭据脱敏与告警事件查询")
     void shouldTriggerSlowSqlAndQueryAlertEvents() throws Exception {
-        // 8.1 触发带密码参数的慢 SQL 拦截脱敏查询
+        // 8.1 触发带密码参数的真实慢 SQL（delayMs=80 > threshold=40ms），断言触发告警且密码脱敏为 ******
         mockMvc.perform(get("/sample/mybatis-plus/observability/slow-sql/trigger")
                         .param("username", "admin")
-                        .param("password", "p@ssw0rd!Secure"))
+                        .param("password", "p@ssw0rd!Secure")
+                        .param("delayMs", "80"))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.code", equalTo(200)));
 
-        // 8.2 查询慢 SQL 事件列表
+        // 8.2 查询慢 SQL 事件列表：必须真实捕获至少 1 条告警且不含明文密码
         mockMvc.perform(get("/sample/mybatis-plus/observability/slow-sql/events"))
                 .andExpect(status().isOk())
-                .andExpect(jsonPath("$.code", equalTo(200)));
+                .andExpect(jsonPath("$.code", equalTo(200)))
+                .andExpect(jsonPath("$.data", hasSize(greaterThanOrEqualTo(1))))
+                .andExpect(jsonPath("$.data[0].parameters", org.hamcrest.Matchers.hasItem("******")));
+
+        // 8.3 验证 Spring @EventListener 捕获到的领域事件汇总
+        mockMvc.perform(get("/sample/mybatis-plus/observability/events/summary"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code", equalTo(200)))
+                .andExpect(jsonPath("$.data.slowSqlAlertCount", greaterThanOrEqualTo(1)))
+                .andExpect(jsonPath("$.data.sqlLogEventCount", greaterThanOrEqualTo(1)));
+
+        // 8.4 验证 ValidList<BatchSkuDTO> 在批量接口触发 JSR-303 元素级联校验拦截（400）
+        BatchSkuDTO invalidSku = new BatchSkuDTO("", "", null);
+        mockMvc.perform(post("/sample/mybatis-plus/high-perf/batch/insert")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(JsonUtil.toJsonString(List.of(invalidSku))))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code", equalTo(400)));
     }
 
     @Test
@@ -409,7 +427,7 @@ class MpBatchLockAndObservabilityControllerTest {
             assertThat(reloadedCtx.getUpdateBy()).isEqualTo("CTX_SAMPLE_ADMIN");
             assertThat(reloadedCtx.getUpdateTime()).isAfter(staleTime);
         } finally {
-            PessimisticLockUtil.resetDbType();
+            PessimisticLockUtil.clearLocal();
         }
     }
 }

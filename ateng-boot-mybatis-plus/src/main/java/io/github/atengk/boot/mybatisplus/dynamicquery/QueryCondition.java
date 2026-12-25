@@ -8,10 +8,9 @@ import lombok.Setter;
 import lombok.ToString;
 
 import java.io.Serializable;
+import java.lang.reflect.Array;
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.Collection;
-import java.util.Collections;
 import java.util.List;
 import java.util.Objects;
 
@@ -105,7 +104,7 @@ public class QueryCondition implements Serializable {
     }
 
     /**
-     * 设置单值参数，若传入 Collection 或数组则自适应填充 values
+     * 设置单值参数，若传入 Collection 或任意类型数组（含原始类型数组）则自适应填充 values
      *
      * @param value 参数值
      */
@@ -114,7 +113,12 @@ public class QueryCondition implements Serializable {
         if (value instanceof Collection<?> col) {
             this.values = new ArrayList<>(col);
         } else if (value != null && value.getClass().isArray()) {
-            this.values = new ArrayList<>(Arrays.asList((Object[]) value));
+            int length = Array.getLength(value);
+            List<Object> arrayValues = new ArrayList<>(length);
+            for (int i = 0; i < length; i++) {
+                arrayValues.add(Array.get(value, i));
+            }
+            this.values = arrayValues;
         }
     }
 

@@ -22,12 +22,12 @@ public class CryptoLifecycleCompareVO implements Serializable {
     private Long userId;
 
     /**
-     * 数据库底层物理存储的手机号密文（由 JDBC 直接读取，格式为 v1:Base64(IV+Cipher)）
+     * 数据库底层物理存储的手机号密文（由 JDBC 直接读取，格式为 v2:AES_GCM:<keyId>:Base64(IV+Cipher+Tag)）
      */
     private String dbCipherPhone;
 
     /**
-     * 数据库底层物理存储的邮箱密文（由 JDBC 直接读取，格式为 v1:Base64(IV+Cipher)）
+     * 数据库底层物理存储的邮箱密文（由 JDBC 直接读取，格式为 v2:AES_SIV:<keyId>:Base64(SIV+Cipher+Tag)）
      */
     private String dbCipherEmail;
 

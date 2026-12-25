@@ -52,6 +52,16 @@ public interface SlowSqlAlertScenarioService {
     List<UserDynamicVO> triggerSlowSqlWithPasswordParam(String username, String password);
 
     /**
+     * 执行带受控延迟的密码参数查询，在默认阈值下真实触发慢 SQL 告警与凭据脱敏
+     *
+     * @param username 用户名
+     * @param password 密码凭据
+     * @param delayMs  H2 离线模式模拟执行耗时（毫秒，0 表示直接执行）
+     * @return 匹配的用户视图列表
+     */
+    List<UserDynamicVO> triggerSlowSqlWithPasswordParam(String username, String password, long delayMs);
+
+    /**
      * 获取所有收集到的慢 SQL 告警事件
      *
      * @return 慢 SQL 事件列表

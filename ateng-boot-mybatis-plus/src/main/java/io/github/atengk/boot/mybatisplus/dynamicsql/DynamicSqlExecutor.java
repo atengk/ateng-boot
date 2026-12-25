@@ -1,27 +1,40 @@
 package io.github.atengk.boot.mybatisplus.dynamicsql;
 
+import com.baomidou.mybatisplus.core.metadata.OrderItem;
 import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
-import com.fasterxml.jackson.core.type.TypeReference;
 import io.github.atengk.boot.core.model.PageQuery;
 import io.github.atengk.boot.core.model.PageResult;
-import io.github.atengk.boot.core.util.JsonUtil;
+import io.github.atengk.boot.core.model.SortItem;
 import io.github.atengk.boot.mybatisplus.dynamicquery.DynamicQueryRequest;
 import io.github.atengk.boot.mybatisplus.dynamicquery.DynamicQueryTemplate;
+import io.github.atengk.boot.mybatisplus.dynamicquery.DynamicSqlProjectionResolver;
 import io.github.atengk.boot.mybatisplus.util.PageUtil;
+import io.github.atengk.boot.mybatisplus.util.PersistenceJsonSupport;
+import org.apache.ibatis.cursor.Cursor;
 import org.apache.ibatis.mapping.MappedStatement;
 import org.apache.ibatis.mapping.SqlCommandType;
+import org.apache.ibatis.session.Configuration;
 import org.mybatis.spring.SqlSessionTemplate;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.util.Assert;
 
-import java.util.*;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Set;
 
 /**
  * 通用编程式动态 SQL 执行门面组件
- * 依托 SqlSessionTemplate、DynamicSqlRegistry 与动态注册的 MappedStatement，
- * 提供免建 Mapper 接口的 CRUD、符合 ADR-0010 的流式物理分页能力，
- * 并深度融合 DynamicQueryRequest 动态条件过滤、AST 投影自愈与强类型 VO 映射。
+ * <p>
+ * 依托 {@link SqlSessionTemplate}、{@link DynamicSqlRegistry} 与动态注册的 {@link MappedStatement}，
+ * 提供免建 Mapper 接口的 CRUD（强制校验 {@link SqlCommandType} 防止误用）、游标流式与 Map 索引查询、
+ * 符合 ADR-0010 的安全白名单排序物理分页能力，以及与 {@link DynamicQueryRequest} 的深度融合。
+ * </p>
  *
  * @author Ateng
  * @since 2026-10-18
@@ -63,6 +76,16 @@ public class DynamicSqlExecutor {
     }
 
     /**
+     * 执行无参单条查询并默认返回 Map 结构
+     *
+     * @param statementId 语句唯一标识
+     * @return 查询结果 Map，无数据时返回 null
+     */
+    public Map<String, Object> selectOne(String statementId) {
+        return selectOne(statementId, null);
+    }
+
+    /**
      * 执行单条查询并默认返回 Map 结构
      *
      * @param statementId 语句唯一标识
@@ -84,7 +107,7 @@ public class DynamicSqlExecutor {
      */
     @SuppressWarnings("unchecked")
     public <T> T selectOne(String statementId, Object params, Class<T> resultType) {
-        checkStatementExists(statementId);
+        checkStatementCommandType(statementId, SqlCommandType.SELECT);
         if (params instanceof DynamicQueryRequest request) {
             return dynamicQueryTemplate.selectOne(statementId, request, resultType);
         }
@@ -93,6 +116,28 @@ public class DynamicSqlExecutor {
             return null;
         }
         return convertResult(raw, resultType);
+    }
+
+    /**
+     * 执行单条查询并控制多条匹配时的异常处理策略
+     *
+     * @param statementId 语句唯一标识
+     * @param params      查询入参
+     * @param resultType  目标类型 Class
+     * @param throwEx     为 true 时若匹配多条记录抛出 TooManyResultsException；为 false 时安全返回首条记录
+     * @param <T>         目标泛型
+     * @return 映射后的强类型实体或 VO，无数据时返回 null
+     */
+    public <T> T selectOne(String statementId, Object params, Class<T> resultType, boolean throwEx) {
+        if (throwEx) {
+            return selectOne(statementId, params, resultType);
+        }
+        checkStatementCommandType(statementId, SqlCommandType.SELECT);
+        if (params instanceof DynamicQueryRequest request) {
+            return dynamicQueryTemplate.selectOne(statementId, request, resultType);
+        }
+        List<T> list = selectList(statementId, params, resultType);
+        return (list != null && !list.isEmpty()) ? list.get(0) : null;
     }
 
     /**
@@ -105,7 +150,7 @@ public class DynamicSqlExecutor {
      * @return 映射后的强类型 VO，无记录时返回 null
      */
     public <T> T selectOne(String statementId, DynamicQueryRequest request, Class<T> resultType) {
-        checkStatementExists(statementId);
+        checkStatementCommandType(statementId, SqlCommandType.SELECT);
         return dynamicQueryTemplate.selectOne(statementId, request, resultType);
     }
 
@@ -131,7 +176,7 @@ public class DynamicSqlExecutor {
      * @return 映射后的强类型 VO，无记录时返回 null
      */
     public <T> T selectOneDynamic(String statementId, Object queryDto, Class<T> resultType) {
-        checkStatementExists(statementId);
+        checkStatementCommandType(statementId, SqlCommandType.SELECT);
         return dynamicQueryTemplate.selectOne(statementId, queryDto, resultType);
     }
 
@@ -148,7 +193,17 @@ public class DynamicSqlExecutor {
     }
 
     /**
-     * 执行批量查询并默认返回 List<Map> 结构
+     * 执行无参批量查询并默认返回 List&lt;Map&gt; 结构
+     *
+     * @param statementId 语句唯一标识
+     * @return 列表结果，无匹配时保底返回空 List
+     */
+    public List<Map<String, Object>> selectList(String statementId) {
+        return selectList(statementId, null);
+    }
+
+    /**
+     * 执行批量查询并默认返回 List&lt;Map&gt; 结构
      *
      * @param statementId 语句唯一标识
      * @param params      查询入参
@@ -161,7 +216,7 @@ public class DynamicSqlExecutor {
     }
 
     /**
-     * 执行批量查询并强类型映射为 List<T>
+     * 执行批量查询并强类型映射为 List&lt;T&gt;
      *
      * @param statementId 语句唯一标识
      * @param params      查询入参（若为 DynamicQueryRequest 则自动委派动态查询模板）
@@ -171,7 +226,7 @@ public class DynamicSqlExecutor {
      */
     @SuppressWarnings("unchecked")
     public <T> List<T> selectList(String statementId, Object params, Class<T> resultType) {
-        checkStatementExists(statementId);
+        checkStatementCommandType(statementId, SqlCommandType.SELECT);
         if (params instanceof DynamicQueryRequest request) {
             return dynamicQueryTemplate.selectList(statementId, request, resultType);
         }
@@ -188,7 +243,7 @@ public class DynamicSqlExecutor {
     }
 
     /**
-     * 基于结构化请求执行批量动态查询并强类型映射为 List<T>
+     * 基于结构化请求执行批量动态查询并强类型映射为 List&lt;T&gt;
      *
      * @param statementId 语句唯一标识
      * @param request     动态查询请求
@@ -197,12 +252,12 @@ public class DynamicSqlExecutor {
      * @return 列表结果，无匹配时保底返回空 List，严禁返回 null
      */
     public <T> List<T> selectList(String statementId, DynamicQueryRequest request, Class<T> resultType) {
-        checkStatementExists(statementId);
+        checkStatementCommandType(statementId, SqlCommandType.SELECT);
         return dynamicQueryTemplate.selectList(statementId, request, resultType);
     }
 
     /**
-     * 基于结构化请求执行批量动态查询并默认返回 List<Map> 结构
+     * 基于结构化请求执行批量动态查询并默认返回 List&lt;Map&gt; 结构
      *
      * @param statementId 语句唯一标识
      * @param request     动态查询请求
@@ -215,7 +270,7 @@ public class DynamicSqlExecutor {
     }
 
     /**
-     * 基于业务查询 DTO 执行批量动态查询并强类型映射为 List<T>
+     * 基于业务查询 DTO 执行批量动态查询并强类型映射为 List&lt;T&gt;
      *
      * @param statementId 语句唯一标识
      * @param queryDto    业务查询 DTO
@@ -224,12 +279,12 @@ public class DynamicSqlExecutor {
      * @return 列表结果，无匹配时保底返回空 List，严禁返回 null
      */
     public <T> List<T> selectListDynamic(String statementId, Object queryDto, Class<T> resultType) {
-        checkStatementExists(statementId);
+        checkStatementCommandType(statementId, SqlCommandType.SELECT);
         return dynamicQueryTemplate.selectList(statementId, queryDto, resultType);
     }
 
     /**
-     * 基于业务查询 DTO 执行批量动态查询并默认返回 List<Map> 结构
+     * 基于业务查询 DTO 执行批量动态查询并默认返回 List&lt;Map&gt; 结构
      *
      * @param statementId 语句唯一标识
      * @param queryDto    业务查询 DTO
@@ -242,15 +297,45 @@ public class DynamicSqlExecutor {
     }
 
     /**
-     * 执行 DML 增删改操作并返回物理受影响行数
+     * 执行查询并按指定键属性构建键值映射（Map）
+     *
+     * @param statementId 语句唯一标识
+     * @param params      查询参数
+     * @param mapKey      用作 Map Key 的属性或列名
+     * @param <K>         键类型
+     * @param <V>         值类型
+     * @return 键值映射（无数据时保底返回空 Map）
+     */
+    public <K, V> Map<K, V> selectMap(String statementId, Object params, String mapKey) {
+        Assert.hasText(mapKey, "mapKey must not be blank");
+        checkStatementCommandType(statementId, SqlCommandType.SELECT);
+        Map<K, V> result = sqlSessionTemplate.selectMap(statementId, params, mapKey);
+        return result != null ? result : Collections.emptyMap();
+    }
+
+    /**
+     * 执行流式游标查询（需在事务上下文内打开并在 try-with-resources 中确定性关闭）
+     *
+     * @param statementId 语句唯一标识
+     * @param params      查询参数
+     * @param <T>         行对象类型
+     * @return MyBatis 原生流式游标
+     */
+    public <T> Cursor<T> selectCursor(String statementId, Object params) {
+        checkStatementCommandType(statementId, SqlCommandType.SELECT);
+        return sqlSessionTemplate.selectCursor(statementId, params);
+    }
+
+    /**
+     * 执行 DML 增删改操作并返回物理受影响行数（严格拒绝 SELECT 语句误调用）
      *
      * @param statementId 语句唯一标识
      * @param params      参数
      * @return 受影响行数
      */
     public int executeDml(String statementId, Object params) {
-        checkStatementExists(statementId);
-        MappedStatement ms = sqlSessionTemplate.getConfiguration().getMappedStatement(statementId);
+        MappedStatement ms = checkStatementCommandType(statementId,
+                SqlCommandType.INSERT, SqlCommandType.UPDATE, SqlCommandType.DELETE);
         SqlCommandType commandType = ms.getSqlCommandType();
         return switch (commandType) {
             case INSERT -> sqlSessionTemplate.insert(statementId, params);
@@ -260,36 +345,39 @@ public class DynamicSqlExecutor {
     }
 
     /**
-     * 编程式执行动态 INSERT 语句
+     * 编程式执行动态 INSERT 语句（强校验语句命令类型为 INSERT）
      *
      * @param statementId 动态 SQL 唯一标识
      * @param params      执行参数
      * @return 影响的数据库行数
      */
     public int insert(String statementId, Object params) {
-        return executeDml(statementId, params);
+        checkStatementCommandType(statementId, SqlCommandType.INSERT);
+        return sqlSessionTemplate.insert(statementId, params);
     }
 
     /**
-     * 编程式执行动态 UPDATE 语句
+     * 编程式执行动态 UPDATE 语句（强校验语句命令类型为 UPDATE）
      *
      * @param statementId 动态 SQL 唯一标识
      * @param params      执行参数
      * @return 影响的数据库行数
      */
     public int update(String statementId, Object params) {
-        return executeDml(statementId, params);
+        checkStatementCommandType(statementId, SqlCommandType.UPDATE);
+        return sqlSessionTemplate.update(statementId, params);
     }
 
     /**
-     * 编程式执行动态 DELETE 语句
+     * 编程式执行动态 DELETE 语句（强校验语句命令类型为 DELETE）
      *
      * @param statementId 动态 SQL 唯一标识
      * @param params      执行参数
      * @return 影响的数据库行数
      */
     public int delete(String statementId, Object params) {
-        return executeDml(statementId, params);
+        checkStatementCommandType(statementId, SqlCommandType.DELETE);
+        return sqlSessionTemplate.delete(statementId, params);
     }
 
     /**
@@ -299,7 +387,7 @@ public class DynamicSqlExecutor {
      * @return 匹配记录总数
      */
     public long count(String statementId) {
-        checkStatementExists(statementId);
+        checkStatementCommandType(statementId, SqlCommandType.SELECT);
         return count(statementId, new DynamicQueryRequest());
     }
 
@@ -311,7 +399,7 @@ public class DynamicSqlExecutor {
      * @return 匹配记录总数
      */
     public long count(String statementId, DynamicQueryRequest request) {
-        checkStatementExists(statementId);
+        checkStatementCommandType(statementId, SqlCommandType.SELECT);
         return dynamicQueryTemplate.count(statementId, request);
     }
 
@@ -323,7 +411,7 @@ public class DynamicSqlExecutor {
      * @return 匹配记录总数
      */
     public long count(String statementId, Object queryDto) {
-        checkStatementExists(statementId);
+        checkStatementCommandType(statementId, SqlCommandType.SELECT);
         if (queryDto instanceof DynamicQueryRequest request) {
             return dynamicQueryTemplate.count(statementId, request);
         }
@@ -338,7 +426,7 @@ public class DynamicSqlExecutor {
      * @return 匹配记录总数
      */
     public long countDynamic(String statementId, Object queryDto) {
-        checkStatementExists(statementId);
+        checkStatementCommandType(statementId, SqlCommandType.SELECT);
         return dynamicQueryTemplate.count(statementId, queryDto);
     }
 
@@ -350,7 +438,7 @@ public class DynamicSqlExecutor {
      * @return 若存在至少一条匹配记录返回 true，否则返回 false
      */
     public boolean exists(String statementId, DynamicQueryRequest request) {
-        checkStatementExists(statementId);
+        checkStatementCommandType(statementId, SqlCommandType.SELECT);
         return dynamicQueryTemplate.exists(statementId, request);
     }
 
@@ -363,7 +451,7 @@ public class DynamicSqlExecutor {
      * @return 若存在至少一条匹配记录返回 true，否则返回 false
      */
     public boolean exists(String statementId, DynamicQueryRequest request, Map<String, Object> extraParams) {
-        checkStatementExists(statementId);
+        checkStatementCommandType(statementId, SqlCommandType.SELECT);
         return dynamicQueryTemplate.exists(statementId, request, extraParams);
     }
 
@@ -375,7 +463,7 @@ public class DynamicSqlExecutor {
      * @return 若存在至少一条匹配记录返回 true，否则返回 false
      */
     public boolean existsDynamic(String statementId, Object queryDto) {
-        checkStatementExists(statementId);
+        checkStatementCommandType(statementId, SqlCommandType.SELECT);
         return dynamicQueryTemplate.exists(statementId, queryDto);
     }
 
@@ -388,24 +476,24 @@ public class DynamicSqlExecutor {
      * @return 若存在至少一条匹配记录返回 true，否则返回 false
      */
     public boolean existsDynamic(String statementId, Object queryDto, Map<String, Object> extraParams) {
-        checkStatementExists(statementId);
+        checkStatementCommandType(statementId, SqlCommandType.SELECT);
         return dynamicQueryTemplate.exists(statementId, queryDto, extraParams);
     }
 
     /**
      * 深度融合 ADR-0010 分页契约的通用动态流式分页查询
-     * 底层自动驱动 MyBatis-Plus 物理方言分页插件完成 count 统计与 limit 分页截取，并流式转换为 PageResult<T>
+     * 底层自动驱动 MyBatis-Plus 物理方言分页插件完成 count 统计与 limit 分页截取，并对排序列执行白名单过滤后转换为 PageResult&lt;T&gt;
      *
      * @param statementId 语句唯一标识
      * @param params      业务查询参数
      * @param pageQuery   业务传输层分页入参
      * @param resultType  目标结果类型 Class
      * @param <T>         目标泛型
-     * @return 符合标准契约的前端分页结果 PageResult<T>
+     * @return 符合标准契约的前端分页结果 PageResult&lt;T&gt;
      */
     public <T> PageResult<T> selectPage(String statementId, Object params, PageQuery pageQuery, Class<T> resultType) {
-        checkStatementExists(statementId);
-        Page<T> mpPage = PageUtil.toPage(pageQuery);
+        checkStatementCommandType(statementId, SqlCommandType.SELECT);
+        Page<T> mpPage = buildSafePage(statementId, pageQuery, resultType);
 
         Map<String, Object> paramMap = wrapPageParams(params, mpPage);
         List<?> records = sqlSessionTemplate.selectList(statementId, paramMap);
@@ -436,7 +524,7 @@ public class DynamicSqlExecutor {
      * @param statementId 语句唯一标识
      * @param params      业务查询参数
      * @param pageQuery   业务传输层分页入参
-     * @return 符合标准契约的前端分页结果 PageResult<Map<String, Object>>
+     * @return 符合标准契约的前端分页结果 PageResult&lt;Map&lt;String, Object&gt;&gt;
      */
     @SuppressWarnings("unchecked")
     public PageResult<Map<String, Object>> selectPage(String statementId, Object params, PageQuery pageQuery) {
@@ -452,10 +540,10 @@ public class DynamicSqlExecutor {
      * @param request     动态查询请求（包含 filters、orders、pageNum、pageSize 等）
      * @param resultType  目标 VO 类型 Class
      * @param <T>         目标泛型
-     * @return 分页结果 PageResult<T>
+     * @return 分页结果 PageResult&lt;T&gt;
      */
     public <T> PageResult<T> selectPage(String statementId, DynamicQueryRequest request, Class<T> resultType) {
-        checkStatementExists(statementId);
+        checkStatementCommandType(statementId, SqlCommandType.SELECT);
         return dynamicQueryTemplate.selectPage(statementId, request, resultType);
     }
 
@@ -464,7 +552,7 @@ public class DynamicSqlExecutor {
      *
      * @param statementId 语句唯一标识
      * @param request     动态查询请求
-     * @return 分页结果 PageResult<Map<String, Object>>
+     * @return 分页结果 PageResult&lt;Map&lt;String, Object&gt;&gt;
      */
     @SuppressWarnings("unchecked")
     public PageResult<Map<String, Object>> selectPage(String statementId, DynamicQueryRequest request) {
@@ -479,10 +567,10 @@ public class DynamicSqlExecutor {
      * @param queryDto    业务查询 DTO
      * @param resultType  目标 VO 类型 Class
      * @param <T>         目标泛型
-     * @return 分页结果 PageResult<T>
+     * @return 分页结果 PageResult&lt;T&gt;
      */
     public <T> PageResult<T> selectPage(String statementId, Object queryDto, Class<T> resultType) {
-        checkStatementExists(statementId);
+        checkStatementCommandType(statementId, SqlCommandType.SELECT);
         if (queryDto instanceof DynamicQueryRequest request) {
             return selectPage(statementId, request, resultType);
         }
@@ -494,7 +582,7 @@ public class DynamicSqlExecutor {
      *
      * @param statementId 语句唯一标识
      * @param queryDto    业务查询 DTO
-     * @return 分页结果 PageResult<Map<String, Object>>
+     * @return 分页结果 PageResult&lt;Map&lt;String, Object&gt;&gt;
      */
     @SuppressWarnings("unchecked")
     public PageResult<Map<String, Object>> selectPage(String statementId, Object queryDto) {
@@ -503,21 +591,79 @@ public class DynamicSqlExecutor {
     }
 
     /**
-     * 校验目标 statementId 是否已在持久层容器中就绪
+     * 构建带安全排序白名单过滤的物理分页对象，严防外部未受控排序字段绕过白名单注入或探测敏感列
      */
-    private void checkStatementExists(String statementId) {
+    private <T> Page<T> buildSafePage(String statementId, PageQuery pageQuery, Class<T> resultType) {
+        if (pageQuery == null || pageQuery.getSorts() == null || pageQuery.getSorts().isEmpty()) {
+            return PageUtil.toUnsortedPage(pageQuery);
+        }
+        if (resultType != null && resultType != Map.class && resultType != Object.class) {
+            return PageUtil.toPage(pageQuery, resultType);
+        }
+        Page<T> page = PageUtil.toUnsortedPage(pageQuery);
+        Map<String, String> projections = dynamicQueryTemplate.resolveProjections(statementId);
+        if (projections.isEmpty()) {
+            log.warn("动态 SQL [{}] 返回 Map/Object 且未提取到投影列白名单，已安全忽略外部排序参数", statementId);
+            return page;
+        }
+        Set<String> seenColumns = new HashSet<>();
+        int count = 0;
+        for (SortItem sort : pageQuery.getSorts()) {
+            if (sort == null || sort.getProperty() == null) {
+                continue;
+            }
+            if (++count > PageQuery.MAX_SORTS) {
+                break;
+            }
+            String prop = sort.getProperty().trim();
+            if (!SortItem.isValidProperty(prop)) {
+                continue;
+            }
+            String col = DynamicSqlProjectionResolver.findColumn(projections, prop);
+            if (col == null || PageUtil.isSensitiveFieldName(prop) || PageUtil.isSensitiveFieldName(col)) {
+                log.warn("动态 SQL [{}] 分页排序列 [{}] 未命中投影白名单或属于敏感字段，已安全忽略", statementId, prop);
+                continue;
+            }
+            if (seenColumns.add(col.toLowerCase(Locale.ROOT))) {
+                page.addOrder(sort.isAsc() ? OrderItem.asc(col) : OrderItem.desc(col));
+            }
+        }
+        return page;
+    }
+
+    /**
+     * 校验目标 statementId 是否已就绪且满足期望的 {@link SqlCommandType}
+     */
+    private MappedStatement checkStatementCommandType(String statementId, SqlCommandType... expectedTypes) {
+        MappedStatement ms = resolveMappedStatement(statementId);
+        SqlCommandType actual = ms.getSqlCommandType();
+        if (expectedTypes != null && expectedTypes.length > 0) {
+            for (SqlCommandType expected : expectedTypes) {
+                if (actual == expected) {
+                    return ms;
+                }
+            }
+            throw new IllegalArgumentException("动态 SQL 语句 [" + statementId + "] 的命令类型为 " + actual
+                    + "，不允许通过当前执行方法调用（允许类型: " + java.util.Arrays.toString(expectedTypes) + "）");
+        }
+        return ms;
+    }
+
+    /**
+     * 解析并校验目标 statementId 是否已在持久层容器中就绪
+     */
+    private MappedStatement resolveMappedStatement(String statementId) {
         Assert.hasText(statementId, "statementId must not be blank");
-        boolean exists = sqlSessionTemplate.getConfiguration().hasStatement(statementId, false);
-        if (!exists && registry != null) {
-            exists = registry.hasStatement(statementId);
+        Configuration configuration = sqlSessionTemplate.getConfiguration();
+        if (configuration.hasStatement(statementId, false)) {
+            return configuration.getMappedStatement(statementId, false);
         }
-        if (!exists) {
-            exists = sqlSessionTemplate.getConfiguration().getMappedStatements().stream()
-                    .anyMatch(ms -> ms.getId().endsWith("." + statementId));
+        for (Object obj : configuration.getMappedStatements()) {
+            if (obj instanceof MappedStatement ms && ms.getId().endsWith("." + statementId)) {
+                return ms;
+            }
         }
-        if (!exists) {
-            throw new IllegalArgumentException("未找到已注册的动态 SQL 语句: [" + statementId + "]");
-        }
+        throw new IllegalArgumentException("未找到已注册的动态 SQL 语句: [" + statementId + "]");
     }
 
     /**
@@ -530,7 +676,7 @@ public class DynamicSqlExecutor {
             userMap.forEach((k, v) -> map.put(String.valueOf(k), v));
         } else if (params != null) {
             try {
-                Map<String, Object> beanMap = JsonUtil.convertValue(params, new TypeReference<Map<String, Object>>() {});
+                Map<String, Object> beanMap = PersistenceJsonSupport.convertEntityToVo(params, Map.class);
                 if (beanMap != null) {
                     map.putAll(beanMap);
                 }
@@ -549,6 +695,6 @@ public class DynamicSqlExecutor {
      * 将底层持久层原生查询结果流式转译为指定目标类型
      */
     private <T> T convertResult(Object raw, Class<T> resultType) {
-        return io.github.atengk.boot.mybatisplus.dynamicquery.DynamicSqlProjectionResolver.convertValueWithCamelSupport(raw, resultType);
+        return DynamicSqlProjectionResolver.convertValueWithCamelSupport(raw, resultType);
     }
 }

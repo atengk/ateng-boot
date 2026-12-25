@@ -174,4 +174,49 @@ class DefaultTenantLineHandlerTest {
                     assertThat(handler.ignoreTable("biz_order")).isFalse();
                 });
     }
+
+    @Test
+    @DisplayName("6. 通配表名、schema/方括号清洗、前导零保护与 TenantIdType/MissingTenantStrategy 强校验")
+    void shouldSupportWildcardsSchemaStrippingLeadingZeroAndTypedTenantStrategy() {
+        MybatisPlusProperties.TenantProperties props = new MybatisPlusProperties.TenantProperties();
+        props.setIgnoreTables(List.of("sys_*", "*_audit_log", "public.global_cfg"));
+        DefaultTenantLineHandler autoHandler = new DefaultTenantLineHandler(props);
+
+        // 通配符、SQL Server 方括号与 schema.table 清洗匹配
+        assertThat(autoHandler.ignoreTable("sys_dict")).isTrue();
+        assertThat(autoHandler.ignoreTable("[dbo].[sys_menu]")).isTrue();
+        assertThat(autoHandler.ignoreTable("public.order_audit_log")).isTrue();
+        assertThat(autoHandler.ignoreTable("`public`.`global_cfg`")).isTrue();
+        assertThat(autoHandler.ignoreTable("biz_order")).isFalse();
+
+        // AUTO 策略保护前导零编码型租户不被吞噬为 LongValue(123)
+        TenantContextHolder.setTenantId(" 00123 ");
+        Expression leadingZero = autoHandler.getTenantId();
+        assertThat(leadingZero).isInstanceOf(StringValue.class);
+        assertThat(((StringValue) leadingZero).getValue()).isEqualTo("00123");
+
+        // AUTO 策略拒绝非 ASCII 阿拉伯数字转为 LongValue
+        TenantContextHolder.setTenantId("\u0661\u0662\u0663");
+        assertThat(autoHandler.getTenantId()).isInstanceOf(StringValue.class);
+
+        // STRING 策略：纯数字也保持 StringValue
+        props.setIdType(io.github.atengk.boot.mybatisplus.enums.TenantIdType.STRING);
+        DefaultTenantLineHandler stringHandler = new DefaultTenantLineHandler(props);
+        TenantContextHolder.setTenantId("10086");
+        assertThat(stringHandler.getTenantId()).isInstanceOf(StringValue.class);
+
+        // LONG 策略：非法字符串 Fail-Fast 抛 BusinessException
+        props.setIdType(io.github.atengk.boot.mybatisplus.enums.TenantIdType.LONG);
+        DefaultTenantLineHandler longHandler = new DefaultTenantLineHandler(props);
+        TenantContextHolder.setTenantId("not-a-long");
+        assertThatThrownBy(longHandler::getTenantId)
+                .isInstanceOf(io.github.atengk.boot.core.exception.BusinessException.class);
+
+        // THROW 策略：缺失租户上下文直接拒止
+        props.setMissingTenantStrategy(io.github.atengk.boot.mybatisplus.enums.MissingTenantStrategy.THROW);
+        DefaultTenantLineHandler throwHandler = new DefaultTenantLineHandler(props);
+        TenantContextHolder.clear();
+        assertThatThrownBy(throwHandler::getTenantId)
+                .isInstanceOf(io.github.atengk.boot.core.exception.BusinessException.class);
+    }
 }

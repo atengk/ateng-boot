@@ -1,5 +1,7 @@
 # 34. 动态查询转译、双方言批量增强与数据变更审计架构决策 (Dynamic Query Translation, Multi-Dialect Upsert & Data Change Audit Architecture)
 
+> **演进注记 (Evolution Note)**：动态查询全维 DoS 硬上限、`LIKE` 通配符转义与 Fail-Closed 自适应、多方言 Upsert/批量更新增强、以及 `DataChangeAuditInterceptor` 彻底禁止异常重放主 SQL 并落地三道脱敏熔断防线，详见 [ADR-0124](./0124-mybatis-plus-security-concurrency-dialect-and-governance-hardening-architecture.md)。
+
 ## 背景与痛点
 
 在企业级中后台系统、数据检索与大规模批处理场景中，持久层面临着一系列极其普遍但极易诱发系统缺陷与安全漏洞的核心痛点：

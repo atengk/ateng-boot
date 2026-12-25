@@ -1,5 +1,7 @@
 # 92. 物理 SQL 操作审计日志与 SPI 持久化架构决策 (SQL Operation Log & Storage SPI Architecture)
 
+> **演进注记 (Evolution Note)**：`SqlLogInterceptor` 重入防卫与采样率（`sampleRate`）、`SqlParameterFormatter` PG `$tag$`/JSONB 与 `MPGENVAL*` 列上下文脱敏、异常根因解包以及低基数 Micrometer 指标 `MybatisPlusMetrics`，详见 [ADR-0124](./0124-mybatis-plus-security-concurrency-dialect-and-governance-hardening-architecture.md)。
+
 ## 背景与痛点
 
 在企业级微服务、金融合规监管与等保三级安全审计场景中，系统不仅需要针对 Web 请求层（如 `OperateLog`）进行审计，更需要在持久层对底层物理执行的 SQL 操作实施高保真审计溯源。此前框架在持久层存在以下生产痛点：

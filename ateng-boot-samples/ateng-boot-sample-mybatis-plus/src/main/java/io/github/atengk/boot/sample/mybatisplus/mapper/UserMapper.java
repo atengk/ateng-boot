@@ -60,6 +60,21 @@ public interface UserMapper extends AtengBaseMapper<UserEntity> {
     List<UserEntity> selectByUsernameAndPassword(@Param("username") String username, @Param("password") String password);
 
     /**
+     * H2 离线模式带受控休眠的慢 SQL 演示查询（真实触发 SlowSqlInterceptor 阈值告警与密码脱敏）
+     *
+     * @param username 用户名
+     * @param password 密码凭据
+     * @param delayMs  受控休眠毫秒数
+     * @return 匹配的用户列表
+     */
+    @Select("SELECT id, name, age, email, phone, dept_id FROM sys_user WHERE name = #{username} AND #{password} IS NOT NULL "
+            + "UNION ALL SELECT NULL, NULL, NULL, NULL, NULL, NULL FROM (SELECT 1 AS _one) _d WHERE SAMPLE_SLEEP(#{delayMs}) = 1")
+    List<UserEntity> selectByUsernameAndPasswordWithDelay(
+            @Param("username") String username,
+            @Param("password") String password,
+            @Param("delayMs") long delayMs);
+
+    /**
      * 心跳探测查询方法（声明 @IgnoreSqlLog 豁免 SQL 审计拦截与控制台看板输出）
      *
      * @return 探测返回值 1

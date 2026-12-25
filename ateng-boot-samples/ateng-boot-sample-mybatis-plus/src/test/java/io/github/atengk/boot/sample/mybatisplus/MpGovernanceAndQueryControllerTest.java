@@ -236,9 +236,9 @@ class MpGovernanceAndQueryControllerTest {
                 .andExpect(jsonPath("$.data.records[0].name", equalTo("王五")))
                 .andExpect(jsonPath("$.data.records[1].name", equalTo("李四")));
 
-        // 4.4 确定性透明加密字段（email）URL 动态精确等值与 IN 检索实证（及落库密文一致性验证）
+        // 4.4 确定性透明加密字段（email）URL 动态精确等值与 IN 检索实证（及落库 v2:AES_SIV 密文一致性验证）
         String dbEmailZhangsan = jdbcTemplate.queryForObject("SELECT email FROM sys_user WHERE name = '张三'", String.class);
-        assertThat(dbEmailZhangsan).startsWith("v1:");
+        assertThat(dbEmailZhangsan).startsWith("v2:AES_SIV:k2:");
         assertThat(dbEmailZhangsan).isEqualTo(io.github.atengk.boot.mybatisplus.handler.EncryptTypeHandler.encryptDeterministic("zhangsan@example.com"));
 
         // 4.4.1 email:eq 精确检索：前端传入明文，底层自动转译为确定性密文匹配
@@ -456,5 +456,31 @@ class MpGovernanceAndQueryControllerTest {
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.code", equalTo(200)))
                 .andExpect(jsonPath("$.data.size", equalTo(500)));
+    }
+
+    @Test
+    @DisplayName("8. 验证异步数据权限透传、治理扩展点（Customizer/CompositeTableName/TenantIgnoreSPI）与外部 XML dataScope 过滤")
+    void shouldVerifyAsyncDataPermissionExtensionsAndExternalXmlDataScope() throws Exception {
+        // 8.1 异步数据权限上下文快照透传
+        mockMvc.perform(get("/sample/mybatis-plus/governance/permission/async-propagation"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code", equalTo(200)))
+                .andExpect(jsonPath("$.data.superAdminPropagated", equalTo(true)))
+                .andExpect(jsonPath("$.data.superAdminDepth", equalTo(1)))
+                .andExpect(jsonPath("$.data.callerCleanAfterClosure", equalTo(true)));
+
+        // 8.2 MybatisPlusInterceptorCustomizer / CompositeTableNameHandler / TenantIgnoreTableProvider SPI 装配校验
+        mockMvc.perform(get("/sample/mybatis-plus/governance/extensions/summary"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code", equalTo(200)))
+                .andExpect(jsonPath("$.data.assembledInterceptors", org.hamcrest.Matchers.hasItem("DynamicTableNameInnerInterceptor")))
+                .andExpect(jsonPath("$.data.spiIgnoredTables[0]", equalTo("sys_dept")));
+
+        // 8.3 外部 XML dataScope* 属性透传至 AtengDataPermissionInnerInterceptor：仅授权 deptIds=101 -> 仅返回部门 101 的 2 位用户
+        mockMvc.perform(get("/sample/mybatis-plus/query/dynamic-sql/scoped")
+                        .param("deptIds", "101"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code", equalTo(200)))
+                .andExpect(jsonPath("$.data", hasSize(2)));
     }
 }

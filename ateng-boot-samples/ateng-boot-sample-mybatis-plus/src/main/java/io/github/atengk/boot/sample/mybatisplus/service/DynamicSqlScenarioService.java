@@ -141,4 +141,13 @@ public interface DynamicSqlScenarioService {
      * @return 若存在至少一条匹配记录返回 true，否则返回 false
      */
     boolean existsUsersDynamicDto(UserSearchDTO searchDTO, Long deptId);
+
+    /**
+     * 调用声明 XML {@code dataScope*} 属性的外部动态 SQL（{@code user.findUsersScoped}）验证数据权限透明穿透
+     *
+     * @param deptIds      授权部门 ID 列表
+     * @param selfOperator 本人操作人标识（可选）
+     * @return 受数据权限过滤后的用户强类型视图列表
+     */
+    List<UserDynamicVO> findUsersScopedByXmlDataScope(List<Long> deptIds, String selfOperator);
 }

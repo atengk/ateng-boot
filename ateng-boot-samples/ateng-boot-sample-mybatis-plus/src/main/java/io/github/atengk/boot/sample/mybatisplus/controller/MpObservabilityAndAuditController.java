@@ -6,6 +6,7 @@ import io.github.atengk.boot.mybatisplus.audit.DataChangeAuditContextHolder;
 import io.github.atengk.boot.mybatisplus.audit.DataChangeRecord;
 import io.github.atengk.boot.mybatisplus.slowsql.SlowSqlEvent;
 import io.github.atengk.boot.sample.mybatisplus.audit.MemoryDataChangeAuditProvider;
+import io.github.atengk.boot.sample.mybatisplus.config.SampleGovernanceExtensionConfig;
 import io.github.atengk.boot.sample.mybatisplus.entity.TenantOrderEntity;
 import io.github.atengk.boot.sample.mybatisplus.mapper.UserMapper;
 import io.github.atengk.boot.sample.mybatisplus.model.DataChangeAuditVO;
@@ -58,6 +59,7 @@ public class MpObservabilityAndAuditController {
     private final TenantOrderService tenantOrderService;
     private final MemoryDataChangeAuditProvider dataChangeAuditProvider;
     private final TransactionTemplate transactionTemplate;
+    private final SampleGovernanceExtensionConfig extensionConfig;
 
     /**
      * 查询最新收集的物理 SQL 结构化审计日志列表
@@ -102,17 +104,19 @@ public class MpObservabilityAndAuditController {
     }
 
     /**
-     * 执行带明文密码参数的查询以触发慢 SQL 拦截器脱敏实测
+     * 执行带明文密码参数的查询以真实触发慢 SQL 拦截器阈值告警与凭据脱敏
      *
      * @param username 用户名（默认 admin）
      * @param password 敏感密码凭据（默认 secret123456）
+     * @param delayMs  H2 离线模式模拟执行耗时（默认 60ms，高于默认 40ms 阈值）
      * @return 匹配的用户视图列表
      */
     @GetMapping("/slow-sql/trigger")
     public Result<List<UserDynamicVO>> triggerSlowSql(
             @RequestParam(defaultValue = "admin") String username,
-            @RequestParam(defaultValue = "secret123456") String password) {
-        return Result.success(slowSqlService.triggerSlowSqlWithPasswordParam(username, password));
+            @RequestParam(defaultValue = "secret123456") String password,
+            @RequestParam(defaultValue = "80") long delayMs) {
+        return Result.success(slowSqlService.triggerSlowSqlWithPasswordParam(username, password, delayMs));
     }
 
     /**
@@ -245,5 +249,19 @@ public class MpObservabilityAndAuditController {
     public Result<List<DataChangeAuditVO>> getAllAuditRecords() {
         List<DataChangeRecord> records = dataChangeAuditProvider.getRecords();
         return Result.success(records.stream().map(DataChangeAuditVO::fromRecord).toList());
+    }
+
+    /**
+     * 查询 Spring {@code @EventListener} 捕获到的 {@code SqlLogEvent} 与 {@code DataChangeEvent} 领域事件汇总计数
+     *
+     * @return 领域事件监听汇总指标
+     */
+    @GetMapping("/events/summary")
+    public Result<Map<String, Object>> getDomainEventsSummary() {
+        Map<String, Object> summary = new LinkedHashMap<>();
+        summary.put("sqlLogEventCount", extensionConfig.getSqlLogEventCount());
+        summary.put("dataChangeEventCount", extensionConfig.getDataChangeEventCount());
+        summary.put("slowSqlAlertCount", slowSqlAlertProvider.size());
+        return Result.success(summary);
     }
 }

@@ -33,7 +33,7 @@ public @interface AuditChange {
     String[] includeFields() default {};
 
     /**
-     * 需排除在外的审计字段集合（如 update_time、update_by 或敏感凭据字段）
+     * 需排除在外的审计字段集合（推荐 Java 驼峰属性名如 updateTime、updateBy，同时兼容下划线列名如 update_time、update_by）
      *
      * @return 排除属性列表
      */

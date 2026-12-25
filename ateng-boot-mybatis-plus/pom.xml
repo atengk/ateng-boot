@@ -41,6 +41,13 @@
             <artifactId>jackson-databind</artifactId>
         </dependency>
 
+        <!-- 可选依赖：Micrometer 低基数指标度量 -->
+        <dependency>
+            <groupId>io.micrometer</groupId>
+            <artifactId>micrometer-core</artifactId>
+            <optional>true</optional>
+        </dependency>
+
         <!-- 配置元数据处理器（编译期生成 IDE 提示，不传递） -->
         <dependency>
             <groupId>org.springframework.boot</groupId>

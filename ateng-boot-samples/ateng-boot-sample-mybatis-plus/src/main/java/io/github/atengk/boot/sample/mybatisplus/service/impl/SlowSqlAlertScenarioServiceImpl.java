@@ -3,6 +3,7 @@ package io.github.atengk.boot.sample.mybatisplus.service.impl;
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import io.github.atengk.boot.core.util.JsonUtil;
 import io.github.atengk.boot.mybatisplus.slowsql.SlowSqlEvent;
+import io.github.atengk.boot.sample.mybatisplus.config.SampleGovernanceExtensionConfig;
 import io.github.atengk.boot.sample.mybatisplus.entity.UserEntity;
 import io.github.atengk.boot.sample.mybatisplus.mapper.UserMapper;
 import io.github.atengk.boot.sample.mybatisplus.model.UserDynamicVO;
@@ -25,10 +26,15 @@ public class SlowSqlAlertScenarioServiceImpl implements SlowSqlAlertScenarioServ
 
     private final UserMapper userMapper;
     private final SampleSlowSqlAlertProvider alertProvider;
+    private final SampleGovernanceExtensionConfig extensionConfig;
 
-    public SlowSqlAlertScenarioServiceImpl(UserMapper userMapper, SampleSlowSqlAlertProvider alertProvider) {
+    public SlowSqlAlertScenarioServiceImpl(
+            UserMapper userMapper,
+            SampleSlowSqlAlertProvider alertProvider,
+            SampleGovernanceExtensionConfig extensionConfig) {
         this.userMapper = userMapper;
         this.alertProvider = alertProvider;
+        this.extensionConfig = extensionConfig;
     }
 
     @Override
@@ -64,7 +70,14 @@ public class SlowSqlAlertScenarioServiceImpl implements SlowSqlAlertScenarioServ
 
     @Override
     public List<UserDynamicVO> triggerSlowSqlWithPasswordParam(String username, String password) {
-        List<UserEntity> list = userMapper.selectByUsernameAndPassword(username, password);
+        return triggerSlowSqlWithPasswordParam(username, password, 0L);
+    }
+
+    @Override
+    public List<UserDynamicVO> triggerSlowSqlWithPasswordParam(String username, String password, long delayMs) {
+        List<UserEntity> list = (delayMs > 0L && extensionConfig != null && extensionConfig.isH2SleepAliasReady())
+                ? userMapper.selectByUsernameAndPasswordWithDelay(username, password, delayMs)
+                : userMapper.selectByUsernameAndPassword(username, password);
         if (list == null || list.isEmpty()) {
             return Collections.emptyList();
         }

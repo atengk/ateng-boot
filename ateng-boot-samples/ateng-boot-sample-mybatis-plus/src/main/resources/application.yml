@@ -41,10 +41,17 @@ ateng:
           include-select: true
           async: false
       crypto:
-        secret-key: "1234567890123456"
+        algorithm: AES_GCM
+        write-version: V2
+        active-key-id: k2
+        secret-key: "${MP_CRYPTO_LEGACY_SECRET_KEY:raw:sample-legacy-v1-compat-key-2026}"
+        keys:
+          k1: "raw:sample-crypto-key-v1-2025"
+          k2: "raw:sample-crypto-key-v2-2026"
       slow-sql:
         enabled: true
-        threshold: 1s
+        threshold: 40ms
+        cooldown: 0s
         format-sql: true
         mask-sensitive: true
       tenant:
@@ -55,7 +62,6 @@ ateng:
           - member_profile
           - task_queue
           - product_sku
-          - sys_dept
       data-permission:
         enabled: true
         failure-strategy: DENY_ALL
@@ -67,6 +73,8 @@ ateng:
         enabled: true
         locations:
           - classpath*:dynamic-sql/**/*.xml
+        allowed-result-type-packages:
+          - io.github.atengk.boot.sample.mybatisplus.model
       dynamic-query:
         enabled: true
       pagination:

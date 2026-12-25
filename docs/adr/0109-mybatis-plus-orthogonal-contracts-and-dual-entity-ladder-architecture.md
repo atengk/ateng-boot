@@ -1,6 +1,6 @@
 # ADR-0109: 持久层正交能力接口、双轨实体阶梯与统一占位软删架构决策 (MyBatis-Plus Orthogonal Entity Contracts & Dual Entity Ladder Architecture)
 
-- **状态**：`Accepted`（演进替代并净切取代 [ADR-0017](./0017-multi-tenant-row-level-isolation-architecture.md)、[ADR-0033](./0033-mybatis-plus-production-hardening-and-streaming-architecture.md) 与 [ADR-0056](./0056-mybatis-plus-lifecycle-completeness-and-concurrency-architecture.md) 中的旧实体基类、`TenantEntity`、`0/1` 软删双轨与 `version = 1` 初始补偿约定）
+- **状态**：`Accepted`（演进替代并净切取代 [ADR-0017](./0017-multi-tenant-row-level-isolation-architecture.md)、[ADR-0033](./0033-mybatis-plus-production-hardening-and-streaming-architecture.md) 与 [ADR-0056](./0056-mybatis-plus-lifecycle-completeness-and-concurrency-architecture.md) 中的旧实体基类、`TenantEntity`、`0/1` 软删双轨与 `version = 1` 初始补偿约定；`EntityContractHelper` `ClassValue` 缓存与受管 `IdentifierGenerator` 同步、`DefaultMetaObjectHandler` 写类型校验与全主键列名占位软删修正已由 [ADR-0124](./0124-mybatis-plus-security-concurrency-dialect-and-governance-hardening-architecture.md) 深化加固）
 - **日期**：2026-11-20
 - **作者**：Ateng
 - **归属模块**：`ateng-boot-mybatis-plus` / `samples` / `core`

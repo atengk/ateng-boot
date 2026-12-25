@@ -7,12 +7,16 @@ import com.baomidou.mybatisplus.core.metadata.TableInfo;
 import com.baomidou.mybatisplus.core.metadata.TableInfoHelper;
 import com.baomidou.mybatisplus.core.toolkit.StringUtils;
 import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
+import io.github.atengk.boot.core.code.CommonResultCode;
+import io.github.atengk.boot.core.exception.BusinessException;
 import io.github.atengk.boot.core.model.PageQuery;
 import io.github.atengk.boot.core.model.PageResult;
 import io.github.atengk.boot.core.model.SortItem;
 import io.github.atengk.boot.mybatisplus.annotation.FieldEncrypt;
 import io.github.atengk.boot.mybatisplus.dynamicquery.annotation.DynamicQueryIgnore;
+import io.github.atengk.boot.mybatisplus.handler.EncryptTypeHandler;
 
+import java.util.HashSet;
 import java.util.Locale;
 import java.util.Objects;
 import java.util.Set;
@@ -20,7 +24,16 @@ import java.util.function.Function;
 
 /**
  * MyBatis-Plus 分页模型与传输层契约转换工具
- * 封装持久层 IPage 与无侵入标准契约 PageResult、PageQuery 的双向映射，消除 ORM 内部属性向外部泄露
+ * <p>
+ * 封装持久层 {@link IPage} 与无侵入标准契约 {@link PageResult}、{@link PageQuery} 的双向映射，
+ * 具备以下纵深安全防线：
+ * <ul>
+ *   <li>单页容量上限截断与深分页偏移量（{@code (current - 1) * size}）整型溢出快速失败阻断；</li>
+ *   <li>排序字段数量上限（{@value #MAX_SORTS}）与列名去重防 ORDER BY 放大攻击；</li>
+ *   <li>多维度隐私列排序禁令：自动屏蔽 {@code @DynamicQueryIgnore}、{@code @FieldEncrypt}、{@link EncryptTypeHandler}、
+ *       {@code @TableLogic}、{@code @TableField(select = false)} 及敏感后缀词（password/pwd/secret/token/credential/salt 等）。</li>
+ * </ul>
+ * </p>
  *
  * @author Ateng
  * @since 2026-10-16
@@ -33,15 +46,22 @@ public final class PageUtil {
     public static final long DEFAULT_MAX_LIMIT = 500L;
 
     /**
+     * 单次分页请求允许的最大排序字段数（20），防御恶意构造海量 ORDER BY 列诱发排序 DoS
+     */
+    public static final int MAX_SORTS = 20;
+
+    /**
      * 可动态配置的全局默认单页最大允许记录数，默认初始化为 {@link #DEFAULT_MAX_LIMIT}
      */
     private static volatile long defaultMaxLimit = DEFAULT_MAX_LIMIT;
 
     /**
-     * 启发式敏感排序属性黑名单，禁止通过排序泄露信息
+     * 启发式敏感属性/列词根黑名单（按精确词或下划线/驼峰尾词段匹配），禁止通过动态过滤或 ORDER BY 侧信道探测敏感列
      */
-    private static final Set<String> SENSITIVE_PROPERTIES = Set.of(
-            "password", "pwd", "secret", "token", "credential"
+    private static final Set<String> SENSITIVE_PROPERTY_TOKENS = Set.of(
+            "password", "passwd", "pwd", "secret", "secretkey", "token",
+            "accesstoken", "refreshtoken", "credential", "salt",
+            "privatekey", "accesskey", "apikey", "passphrase"
     );
 
     private PageUtil() {
@@ -132,8 +152,7 @@ public final class PageUtil {
 
     /**
      * 将业务传输层分页入参 PageQuery 转换为无排序 MyBatis-Plus 分页对象 Page（默认开启 count 查询）
-     * 专供 DynamicQueryHelper、DynamicQueryTemplate 等已在 QueryWrapper 中接管排序与 AST 联表投影解析的链路调用，
-     * 杜绝因同时在 QueryWrapper 与 Page.orders 中重复填充排序列而引发重复 ORDER BY 或多表联表列名歧义
+     * 专供 DynamicQueryHelper、DynamicQueryTemplate 等已在 QueryWrapper 中接管排序与 AST 联表投影解析的链路调用
      *
      * @param query 分页入参（若为 null 则自动降级为默认第一页每页 10 条）
      * @param <T>   实体泛型
@@ -169,12 +188,13 @@ public final class PageUtil {
         long rawSize = (query == null || query.getSize() < 1L) ? 10L : query.getSize();
         long limit = maxLimit > 0 ? maxLimit : defaultMaxLimit;
         long size = Math.min(rawSize, limit);
+        validateOffsetOverflow(current, size);
         return new Page<>(current, size, searchCount);
     }
 
     /**
      * 将业务传输层分页入参 PageQuery 转换为 MyBatis-Plus 分页对象 Page，支持全维度参数定制与实体白名单安全转译
-     * 对非法非正整数页码与页容量实施前置防御性修正，限制单页最大条数，并安全转译 sorts 排序规则
+     * 对非法非正整数页码与页容量实施前置防御性修正，校验深分页偏移量溢出，限制单页最大条数与排序项上限，并安全转译去重 sorts 排序规则
      *
      * @param query       分页入参（若为 null 或非正数则自动降级为默认第 1 页每页 10 条）
      * @param entityClass 目标实体类型（若为 null 则退化为基础驼峰下划线转译）
@@ -188,11 +208,17 @@ public final class PageUtil {
         long rawSize = (query == null || query.getSize() < 1L) ? 10L : query.getSize();
         long limit = maxLimit > 0 ? maxLimit : defaultMaxLimit;
         long size = Math.min(rawSize, limit);
+        validateOffsetOverflow(current, size);
         Page<T> page = new Page<>(current, size, searchCount);
 
         if (query != null && query.getSorts() != null && !query.getSorts().isEmpty()) {
             TableInfo tableInfo = (entityClass != null) ? TableInfoHelper.getTableInfo(entityClass) : null;
+            Set<String> seenColumns = new HashSet<>();
+            int accepted = 0;
             for (SortItem sort : query.getSorts()) {
+                if (accepted >= MAX_SORTS) {
+                    break;
+                }
                 if (sort == null) {
                     continue;
                 }
@@ -203,9 +229,10 @@ public final class PageUtil {
                 }
                 String trimmedProp = property.trim();
                 String column = resolveColumn(trimmedProp, tableInfo);
-                if (column != null && !column.isEmpty()) {
+                if (column != null && !column.isEmpty() && seenColumns.add(column.toLowerCase(Locale.ROOT))) {
                     OrderItem orderItem = sort.isAsc() ? OrderItem.asc(column) : OrderItem.desc(column);
                     page.addOrder(orderItem);
+                    accepted++;
                 }
             }
         }
@@ -213,19 +240,27 @@ public final class PageUtil {
     }
 
     /**
+     * 校验 {@code (current - 1) * size} 是否超出 {@link Long#MAX_VALUE} 安全上限，防止负数偏移量下发至数据库报错
+     */
+    private static void validateOffsetOverflow(long current, long size) {
+        if (current > 1L && size > 0L && (current - 1L) > (Long.MAX_VALUE / size)) {
+            throw new BusinessException(CommonResultCode.BAD_REQUEST, "分页偏移量超出安全上限，请缩小页码或页容量");
+        }
+    }
+
+    /**
      * 将业务属性名安全解析为底层物理数据库列名
-     * 若提供了实体元数据，严格依托实体字段白名单映射（防御未授权列探测与注入）；否则默认采用驼峰转下划线规则
+     * 若提供了实体元数据，严格依托实体字段白名单映射并阻断隐藏/加密/逻辑删除列；否则采用驼峰转下划线规则并应用敏感词过滤
      *
      * @param property  排序属性名
      * @param tableInfo 实体元数据信息
-     * @return 映射后的物理列名；若存在实体元数据且属性未在白名单中则返回 null（平滑忽略）
+     * @return 映射后的物理列名；若非法或敏感则返回 null（平滑忽略）
      */
     private static String resolveColumn(String property, TableInfo tableInfo) {
         if (property == null || property.isBlank()) {
             return null;
         }
-        String normalized = property.toLowerCase(Locale.ROOT);
-        if (SENSITIVE_PROPERTIES.contains(normalized)) {
+        if (isSensitivePropertyName(property)) {
             return null;
         }
         if (tableInfo != null) {
@@ -236,15 +271,13 @@ public final class PageUtil {
             if (tableInfo.getKeyColumn() != null && tableInfo.getKeyColumn().equalsIgnoreCase(property)) {
                 return tableInfo.getKeyColumn();
             }
-            // 2. 匹配普通字段
+            // 2. 匹配普通字段，并联动屏蔽 @TableLogic / select=false / @DynamicQueryIgnore / @FieldEncrypt / EncryptTypeHandler
             if (tableInfo.getFieldList() != null) {
                 for (TableFieldInfo fieldInfo : tableInfo.getFieldList()) {
-                    if (fieldInfo.getProperty().equalsIgnoreCase(property) || fieldInfo.getColumn().equalsIgnoreCase(property)) {
-                        if (fieldInfo.getField() != null) {
-                            if (fieldInfo.getField().isAnnotationPresent(DynamicQueryIgnore.class)
-                                    || fieldInfo.getField().isAnnotationPresent(FieldEncrypt.class)) {
-                                return null;
-                            }
+                    if (fieldInfo.getProperty().equalsIgnoreCase(property)
+                            || fieldInfo.getColumn().equalsIgnoreCase(property)) {
+                        if (isDisallowedSortField(fieldInfo)) {
+                            return null;
                         }
                         return fieldInfo.getColumn();
                     }
@@ -255,6 +288,68 @@ public final class PageUtil {
         }
         // 未指定实体元数据时，默认执行驼峰转下划线清洗
         return StringUtils.camelToUnderline(property);
+    }
+
+    private static boolean isDisallowedSortField(TableFieldInfo fieldInfo) {
+        if (fieldInfo.isLogicDelete() || !fieldInfo.isSelect()) {
+            return true;
+        }
+        Class<?> typeHandler = fieldInfo.getTypeHandler();
+        if (typeHandler != null && EncryptTypeHandler.class.isAssignableFrom(typeHandler)) {
+            return true;
+        }
+        if (fieldInfo.getField() != null) {
+            if (fieldInfo.getField().isAnnotationPresent(DynamicQueryIgnore.class)
+                    || fieldInfo.getField().isAnnotationPresent(FieldEncrypt.class)) {
+                return true;
+            }
+        }
+        return isSensitivePropertyName(fieldInfo.getColumn());
+    }
+
+    /**
+     * 敏感属性/列名启发式判定（跨组件共享单一数据源）：
+     * 支持可选表别名前缀剥离（如 {@code u.password}）、精确词匹配及下划线/驼峰尾词段匹配
+     * （如 {@code user_password}、{@code apiSecret}、{@code privateKey}、{@code accessToken}）。
+     *
+     * @param rawName 待检测属性名或物理列名
+     * @return true 表示命中敏感凭据黑名单
+     */
+    public static boolean isSensitiveFieldName(String rawName) {
+        return isSensitivePropertyName(rawName);
+    }
+
+    /**
+     * 敏感排序属性名启发式判定：支持精确词匹配及下划线/驼峰分词尾词匹配（如 {@code user_password}、{@code apiSecret}、{@code privateKey}）
+     */
+    private static boolean isSensitivePropertyName(String rawName) {
+        if (rawName == null || rawName.isBlank()) {
+            return false;
+        }
+        String normalized = rawName.trim();
+        int dotIdx = normalized.lastIndexOf('.');
+        if (dotIdx >= 0 && dotIdx < normalized.length() - 1) {
+            normalized = normalized.substring(dotIdx + 1).trim();
+        }
+        String underlined = StringUtils.camelToUnderline(normalized).toLowerCase(Locale.ROOT);
+        String compact = underlined.replace("_", "");
+        if (SENSITIVE_PROPERTY_TOKENS.contains(compact)) {
+            return true;
+        }
+        String[] segments = underlined.split("_");
+        if (segments.length > 0) {
+            String last = segments[segments.length - 1];
+            if (SENSITIVE_PROPERTY_TOKENS.contains(last)) {
+                return true;
+            }
+            if (segments.length >= 2) {
+                String tailPair = segments[segments.length - 2] + last;
+                if (SENSITIVE_PROPERTY_TOKENS.contains(tailPair)) {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     /**

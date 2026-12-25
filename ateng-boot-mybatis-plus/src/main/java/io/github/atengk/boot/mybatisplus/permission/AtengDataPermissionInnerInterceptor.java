@@ -14,6 +14,7 @@ import net.sf.jsqlparser.expression.LongValue;
 import net.sf.jsqlparser.expression.NotExpression;
 import net.sf.jsqlparser.expression.operators.conditional.AndExpression;
 import net.sf.jsqlparser.expression.operators.conditional.OrExpression;
+import net.sf.jsqlparser.expression.operators.conditional.XorExpression;
 import net.sf.jsqlparser.expression.operators.relational.EqualsTo;
 import net.sf.jsqlparser.expression.operators.relational.ParenthesedExpressionList;
 import net.sf.jsqlparser.schema.Table;
@@ -28,13 +29,21 @@ import org.slf4j.LoggerFactory;
 
 import java.sql.Connection;
 import java.sql.SQLException;
-import java.util.Optional;
+import java.util.List;
+import java.util.Locale;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.Function;
 
 /**
  * 增强型细粒度数据权限拦截器
- * 继承 MyBatis-Plus DataPermissionInterceptor，提供 @DataScope 声明式解析、O(1) 纳秒级元数据缓存、
- * 超管及编程式闭包秒级短路放行、OrExpression 优先级防卫与 Fail-Closed 可配失败策略
+ * <p>
+ * 继承 MyBatis-Plus {@link DataPermissionInterceptor}，提供：
+ * <ol>
+ *     <li>声明式 {@link DataScope} 与可重复 {@code @DataScopes} 解析、外部动态 SQL 权限元数据扩展钩子与有界元数据缓存；</li>
+ *     <li>表别名与物理表名引号/方括号/schema 清洗比对，精准支持多表 JOIN 分别限权；</li>
+ *     <li>超管及编程式闭包秒级短路放行、{@link OrExpression}/{@link XorExpression} 递归优先级括号防卫（Copy-on-Write）与 Fail-Closed 可配失败策略。</li>
+ * </ol>
+ * </p>
  *
  * @author Ateng
  * @since 2026-10-16
@@ -43,10 +52,12 @@ public class AtengDataPermissionInnerInterceptor extends DataPermissionIntercept
 
     private static final Logger log = LoggerFactory.getLogger(AtengDataPermissionInnerInterceptor.class);
 
+    private static final int MAX_CACHE_SIZE = 4096;
+
     /**
-     * MappedStatement ID 到 @DataScope 注解元数据的纳秒级缓存（杜绝高频反射损耗）
+     * MappedStatement ID 到 @DataScope 规则集合的有界缓存（杜绝高频反射与无界膨胀）
      */
-    private final ConcurrentHashMap<String, Optional<DataScope>> scopeCache = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, List<DataScope>> scopeCache = new ConcurrentHashMap<>();
 
     /**
      * 自定义数据权限 SPI 处理器
@@ -57,6 +68,11 @@ public class AtengDataPermissionInnerInterceptor extends DataPermissionIntercept
      * 数据权限 SPI 异常失败策略（默认 DENY_ALL 安全拒止）
      */
     private final DataPermissionFailureStrategy failureStrategy;
+
+    /**
+     * 可选外部动态 SQL 数据权限元数据解析器（供 DynamicSqlRegistry 无循环依赖挂载外部 XML 的 dataScope 属性）
+     */
+    private volatile Function<String, List<DataScope>> externalScopeResolver;
 
     public AtengDataPermissionInnerInterceptor() {
         this(new DefaultDataPermissionHandler(), DataPermissionFailureStrategy.DENY_ALL);
@@ -77,7 +93,6 @@ public class AtengDataPermissionInnerInterceptor extends DataPermissionIntercept
         super();
         this.customHandler = customHandler != null ? customHandler : new DefaultDataPermissionHandler();
         this.failureStrategy = failureStrategy != null ? failureStrategy : DataPermissionFailureStrategy.DENY_ALL;
-        // 桥接注册 MultiDataPermissionHandler 适配器，激活父类 AST 多表遍历处理
         super.setDataPermissionHandler(new MultiDataPermissionHandler() {
             @Override
             public Expression getSqlSegment(Table table, Expression where, String mappedStatementId) {
@@ -93,6 +108,33 @@ public class AtengDataPermissionInnerInterceptor extends DataPermissionIntercept
      */
     public DataPermissionFailureStrategy getFailureStrategy() {
         return failureStrategy;
+    }
+
+    /**
+     * 注册外部动态 SQL 的 {@link DataScope} 元数据解析钩子（并同步失效旧缓存）
+     *
+     * @param resolver 按 mappedStatementId 解析外部数据权限注解集合的函数（可为 null）
+     */
+    public void setExternalScopeResolver(Function<String, List<DataScope>> resolver) {
+        this.externalScopeResolver = resolver;
+        this.scopeCache.clear();
+    }
+
+    /**
+     * 失效指定语句的数据权限元数据缓存（外部动态 SQL 热更新或卸载时联动清理）
+     *
+     * @param statementId 语句唯一标识（为 null 时清空全量缓存）
+     */
+    public void invalidateScopeCache(String statementId) {
+        if (statementId == null || statementId.isBlank()) {
+            scopeCache.clear();
+            return;
+        }
+        String key = statementId.trim();
+        scopeCache.remove(key);
+        scopeCache.remove(key + "_mpCount");
+        scopeCache.remove(key + "$dynamicAdaptive");
+        scopeCache.remove(key + "$dynamicAdaptive_mpCount");
     }
 
     @Override
@@ -115,60 +157,91 @@ public class AtengDataPermissionInnerInterceptor extends DataPermissionIntercept
 
     @Override
     public Expression buildTableExpression(Table table, Expression where, String whereSegment) {
-        if (customHandler == null || whereSegment == null) {
+        if (customHandler == null || whereSegment == null || table == null) {
             return null;
         }
 
-        // 1. 获取当前 MappedStatement 对应的 @DataScope 注解元数据
-        Optional<DataScope> optionalDataScope = scopeCache.computeIfAbsent(whereSegment, this::resolveDataScope);
-        if (optionalDataScope.isEmpty()) {
+        List<DataScope> scopes = resolveDataScopesCached(whereSegment);
+        if (scopes.isEmpty()) {
             return null;
         }
 
-        DataScope dataScope = optionalDataScope.get();
-        if (dataScope.ignore()) {
-            return null;
-        }
-
-        // 2. 表别名防御性校验：若显式指定了 alias，则仅对匹配该别名的表进行条件追加
-        String targetAlias = dataScope.alias();
-        if (targetAlias != null && !targetAlias.isBlank()) {
-            String currentAlias = table.getAlias() != null ? table.getAlias().getName() : table.getName();
-            if (!targetAlias.equalsIgnoreCase(currentAlias)) {
-                return null;
+        Expression combined = null;
+        for (DataScope dataScope : scopes) {
+            if (dataScope == null || dataScope.ignore()) {
+                continue;
+            }
+            if (!matchesTargetTable(table, dataScope)) {
+                continue;
+            }
+            Expression segment;
+            try {
+                Expression rawSegment = customHandler.getSqlSegment(table, where, whereSegment, dataScope);
+                segment = protectExpressionPrecedence(rawSegment);
+            } catch (BusinessException ex) {
+                // 业务 SPI 主动抛出的显式鉴权或校验异常必须原样透传，严禁降级吞咽
+                throw ex;
+            } catch (Exception ex) {
+                segment = handleFailure(table, whereSegment, ex);
+            }
+            if (segment != null) {
+                combined = (combined == null) ? segment : new AndExpression(combined, segment);
             }
         }
-
-        // 3. 委派业务 SPI 处理器构造 JSqlParser AST 条件表达式，执行 OrExpression 优先级防卫与可配失败策略
-        try {
-            Expression sqlSegment = customHandler.getSqlSegment(table, where, whereSegment, dataScope);
-            return protectExpressionPrecedence(sqlSegment);
-        } catch (BusinessException ex) {
-            // 业务 SPI 主动抛出的显式鉴权或校验异常必须原样透传，严禁降级吞咽
-            throw ex;
-        } catch (Exception ex) {
-            return handleFailure(table, whereSegment, ex);
-        }
+        return combined;
     }
 
     /**
-     * 递归保护数据权限 AST 表达式的运算符优先级
-     * <p>
-     * MyBatis-Plus {@code BaseMultiTableInnerInterceptor} 仅对既有 {@code where} 为 {@link OrExpression} 时自动加括号，
-     * 不会对 {@link #buildTableExpression} 新返回的 {@link OrExpression} 加括号。
-     * 本方法对顶层裸 {@link OrExpression} 以及 {@link AndExpression} / {@link NotExpression} 直接子分支内的裸 {@link OrExpression}
-     * 自动包裹 {@link ParenthesedExpressionList}，防止 {@code AND} 绑定优先级高于 {@code OR} 引发多租户与软删隔离穿透；
-     * 采用写时复制（Copy-on-Write）保证并发场景下不篡改业务处理器缓存的共享 AST 实例。
-     * </p>
-     *
-     * @param expression 原始 AST 条件表达式
-     * @return 优先级安全保护后的 AST 表达式
+     * 校验当前 AST 表节点是否匹配 {@link DataScope} 声明的 {@code alias} 与 {@code table} 限定条件
+     */
+    private static boolean matchesTargetTable(Table table, DataScope dataScope) {
+        String targetAlias = dataScope.alias();
+        if (targetAlias != null && !targetAlias.isBlank()) {
+            String expectedAlias = cleanIdentifier(targetAlias);
+            String currentAlias = table.getAlias() != null
+                    ? cleanIdentifier(table.getAlias().getName())
+                    : stripSchema(cleanIdentifier(table.getName()));
+            if (!expectedAlias.equalsIgnoreCase(currentAlias)) {
+                return false;
+            }
+        }
+        String targetTable = dataScope.table();
+        if (targetTable != null && !targetTable.isBlank()) {
+            String expectedTable = stripSchema(cleanIdentifier(targetTable));
+            String currentTable = stripSchema(cleanIdentifier(table.getName()));
+            if (!expectedTable.equalsIgnoreCase(currentTable)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static String cleanIdentifier(String raw) {
+        if (raw == null) {
+            return "";
+        }
+        return raw.replace("`", "")
+                .replace("\"", "")
+                .replace("[", "")
+                .replace("]", "")
+                .trim();
+    }
+
+    private static String stripSchema(String cleanedTableName) {
+        int dot = cleanedTableName.lastIndexOf('.');
+        return (dot >= 0 && dot < cleanedTableName.length() - 1)
+                ? cleanedTableName.substring(dot + 1).trim()
+                : cleanedTableName;
+    }
+
+    /**
+     * 递归保护数据权限 AST 表达式的运算符优先级（支持 OrExpression 与 XorExpression，Copy-on-Write）
      */
     private Expression protectExpressionPrecedence(Expression expression) {
         return normalizePrecedence(expression, true);
     }
 
-    private Expression normalizePrecedence(Expression expression, boolean wrapOr) {
+    private Expression normalizePrecedence(Expression expression, boolean wrapWeakOp) {
         if (expression == null) {
             return null;
         }
@@ -188,7 +261,15 @@ public class AtengDataPermissionInnerInterceptor extends DataPermissionIntercept
             OrExpression target = (left != orExpr.getLeftExpression() || right != orExpr.getRightExpression())
                     ? new OrExpression(left, right)
                     : orExpr;
-            return wrapOr ? new ParenthesedExpressionList<>(target) : target;
+            return wrapWeakOp ? new ParenthesedExpressionList<>(target) : target;
+        }
+        if (expression instanceof XorExpression xorExpr) {
+            Expression left = normalizePrecedence(xorExpr.getLeftExpression(), true);
+            Expression right = normalizePrecedence(xorExpr.getRightExpression(), true);
+            XorExpression target = (left != xorExpr.getLeftExpression() || right != xorExpr.getRightExpression())
+                    ? new XorExpression(left, right)
+                    : xorExpr;
+            return wrapWeakOp ? new ParenthesedExpressionList<>(target) : target;
         }
         if (expression instanceof AndExpression andExpr) {
             Expression left = normalizePrecedence(andExpr.getLeftExpression(), true);
@@ -239,37 +320,69 @@ public class AtengDataPermissionInnerInterceptor extends DataPermissionIntercept
      * @return true 表示跳过权限拦截；false 表示执行正常权限拦截与 AST 改写
      */
     protected boolean shouldIgnore(MappedStatement ms) {
-        // 1. 编程式 runWithoutPermission 闭包状态
-        if (DataPermissionContextHolder.isIgnore()) {
+        if (DataPermissionContextHolder.isIgnore() || DataPermissionContextHolder.isSuperAdmin()) {
             return true;
         }
-
-        // 2. 超级管理员身份秒级放行
-        if (DataPermissionContextHolder.isSuperAdmin()) {
-            return true;
-        }
-
         if (ms == null || ms.getId() == null) {
             return true;
         }
-
-        // 3. 检查 Mapper 接口或方法是否标注了 @DataScope
-        Optional<DataScope> optionalDataScope = scopeCache.computeIfAbsent(ms.getId(), this::resolveDataScope);
-        if (optionalDataScope.isEmpty()) {
+        List<DataScope> scopes = resolveDataScopesCached(ms.getId());
+        if (scopes.isEmpty()) {
             return true;
         }
-
-        return optionalDataScope.get().ignore();
+        // 当所有规则均声明 ignore=true 时跳过拦截
+        for (DataScope scope : scopes) {
+            if (scope != null && !scope.ignore()) {
+                return false;
+            }
+        }
+        return true;
     }
 
-    /**
-     * 反射解析 MappedStatement 对应的 Mapper 接口类与方法上的 @DataScope 注解
-     * 统一委托 MybatisInterceptorUtil 处理方法级优先与衍生后缀（_mpCount, $dynamicAdaptive）剥离
-     *
-     * @param mappedStatementId MyBatis 映射语句唯一标识（如 io.github.atengk.boot.sample.mapper.UserMapper.selectList）
-     * @return 包含 @DataScope 的 Optional，未标注时返回 Optional.empty()
-     */
-    private Optional<DataScope> resolveDataScope(String mappedStatementId) {
-        return MybatisInterceptorUtil.resolveMapperAnnotation(mappedStatementId, DataScope.class);
+    private List<DataScope> resolveDataScopesCached(String mappedStatementId) {
+        List<DataScope> cached = scopeCache.get(mappedStatementId);
+        if (cached != null) {
+            return cached;
+        }
+        List<DataScope> resolved = resolveDataScopes(mappedStatementId);
+        if (scopeCache.size() < MAX_CACHE_SIZE) {
+            scopeCache.putIfAbsent(mappedStatementId, resolved);
+        }
+        return resolved;
+    }
+
+    private List<DataScope> resolveDataScopes(String mappedStatementId) {
+        java.util.Set<DataScope> mapperScopes = MybatisInterceptorUtil.resolveRepeatableMapperAnnotations(mappedStatementId, DataScope.class);
+        if (!mapperScopes.isEmpty()) {
+            return List.copyOf(mapperScopes);
+        }
+        Function<String, List<DataScope>> resolver = this.externalScopeResolver;
+        if (resolver != null) {
+            String normalizedId = stripDerivedSuffixes(mappedStatementId);
+            List<DataScope> externalScopes = resolver.apply(normalizedId);
+            if (externalScopes != null && !externalScopes.isEmpty()) {
+                return List.copyOf(externalScopes);
+            }
+        }
+        return List.of();
+    }
+
+    private static String stripDerivedSuffixes(String statementId) {
+        String current = statementId;
+        boolean changed = true;
+        while (changed && current != null) {
+            changed = false;
+            if (current.endsWith("_mpCount")) {
+                current = current.substring(0, current.length() - "_mpCount".length());
+                changed = true;
+            } else if (current.endsWith("$dynamicAdaptive")) {
+                current = current.substring(0, current.length() - "$dynamicAdaptive".length());
+                changed = true;
+            } else if (current.toLowerCase(Locale.ROOT).endsWith("_count")) {
+                current = current.substring(0, current.length() - "_COUNT".length());
+                changed = true;
+            }
+        }
+        return current;
     }
 }

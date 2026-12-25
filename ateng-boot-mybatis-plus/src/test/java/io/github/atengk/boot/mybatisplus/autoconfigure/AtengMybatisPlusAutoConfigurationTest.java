@@ -56,11 +56,16 @@ class AtengMybatisPlusAutoConfigurationTest {
         UserContextHolder.clear();
         TenantContextHolder.clear();
         DataPermissionContextHolder.clear();
-        BatchUtil.setCurrentUserProvider(null);
-        BatchUtil.setAuditEnabled(true);
-        BatchUtil.setDefaultOperator(null);
-        BatchUtil.setDefaultBatchSize(0);
-        PageUtil.setDefaultMaxLimit(500L);
+        io.github.atengk.boot.mybatisplus.context.LogicDeleteContextHolder.clear();
+        io.github.atengk.boot.mybatisplus.audit.DataChangeAuditContextHolder.clear();
+        io.github.atengk.boot.mybatisplus.handler.EncryptTypeHandler.resetGlobalConfig();
+        io.github.atengk.boot.mybatisplus.util.PersistenceJsonSupport.reset();
+        io.github.atengk.boot.mybatisplus.util.EntityContractHelper.reset();
+        io.github.atengk.boot.mybatisplus.util.PessimisticLockUtil.resetDbType();
+        io.github.atengk.boot.mybatisplus.util.OptimisticLockTemplate.reset();
+        io.github.atengk.boot.mybatisplus.dynamicquery.DynamicQueryHelper.reset();
+        BatchUtil.reset();
+        PageUtil.setDefaultMaxLimit(PageUtil.DEFAULT_MAX_LIMIT);
     }
 
     @Test
