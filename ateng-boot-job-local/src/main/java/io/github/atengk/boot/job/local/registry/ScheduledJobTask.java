@@ -1686,7 +1686,7 @@ public class ScheduledJobTask implements Runnable {
         String jobName = definition.getJobName();
         Thread workerThread = Thread.currentThread();
         AttemptGuard guard = new AttemptGuard(workerThread);
-        bindAttemptCancellation(context, executionHandle, guard);
+        JobContext attemptContext = forkAttemptContext(context, executionHandle, guard);
         long startNanos = System.nanoTime();
         long timeoutNanos = timeout.toNanos();
         ScheduledFuture<?> timeoutTrigger = null;
@@ -1695,7 +1695,7 @@ public class ScheduledJobTask implements Runnable {
         }
 
         try {
-            Object result = handler.execute(context);
+            Object result = handler.execute(attemptContext);
             if (guard.isTimedOut() || (System.nanoTime() - startNanos) > timeoutNanos) {
                 throw new JobTimeoutException("Job [" + jobName + "] execution timed out after " + timeout, jobName, timeout, null);
             }
@@ -1714,15 +1714,15 @@ public class ScheduledJobTask implements Runnable {
             }
             // 在受 AttemptGuard 锁保护窗口内原子标记结束并清理超时中断位，彻底杜绝看门狗迟到误杀池中下一个无关任务
             guard.completeAndClearTimeoutInterrupt();
-            restoreExecutionCancellation(context, executionHandle);
         }
     }
 
-    private static void bindAttemptCancellation(JobContext context, ExecutionHandle executionHandle, AttemptGuard guard) {
-        if (context == null) {
-            return;
+    private static JobContext forkAttemptContext(JobContext parentContext, ExecutionHandle executionHandle, AttemptGuard guard) {
+        if (parentContext == null) {
+            return null;
         }
-        context.bindCancellation(
+        return parentContext.forkForAttempt(
+                parentContext.getAttempt(),
                 () -> (executionHandle != null && executionHandle.isCancelled()) || guard.isTimedOut(),
                 () -> {
                     if (executionHandle != null && executionHandle.isCancelled()) {
@@ -1733,17 +1733,6 @@ public class ScheduledJobTask implements Runnable {
         );
     }
 
-    private static void restoreExecutionCancellation(JobContext context, ExecutionHandle executionHandle) {
-        if (context == null) {
-            return;
-        }
-        if (executionHandle != null) {
-            context.bindCancellation(executionHandle::isCancelled, executionHandle::getCancelReason);
-        } else {
-            context.bindCancellation(null, null);
-        }
-    }
-
     private Object executeDirectly(JobContext context) throws Throwable {
         return handler.execute(context);
     }
@@ -1751,7 +1740,8 @@ public class ScheduledJobTask implements Runnable {
     private Object executeInWorker(JobContext context, Duration timeout, ExecutionHandle executionHandle) throws Throwable {
         String jobName = definition.getJobName();
         AttemptGuard attemptGuard = new AttemptGuard(null);
-        bindAttemptCancellation(context, executionHandle, attemptGuard);
+        // 派生独立尝试级上下文视图：永久绑定本轮 attemptGuard 超时态，即使主线程先返回或发起重试，超时 Worker 异步收尾仍确定性可见 CANCEL_REASON_TIMEOUT
+        JobContext attemptContext = forkAttemptContext(context, executionHandle, attemptGuard);
 
         Callable<Object> rawTask = () -> {
             Thread worker = Thread.currentThread();
@@ -1760,7 +1750,7 @@ public class ScheduledJobTask implements Runnable {
                 executionHandle.attachThread(worker);
             }
             try {
-                return handler.execute(context);
+                return handler.execute(attemptContext);
             } finally {
                 if (executionHandle != null) {
                     executionHandle.detachThread(worker);
@@ -1799,8 +1789,6 @@ public class ScheduledJobTask implements Runnable {
             attemptGuard.triggerTimeoutInterrupt();
             Thread.currentThread().interrupt();
             throw ie;
-        } finally {
-            restoreExecutionCancellation(context, executionHandle);
         }
     }
 

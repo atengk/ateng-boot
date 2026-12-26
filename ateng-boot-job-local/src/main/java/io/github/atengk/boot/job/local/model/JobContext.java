@@ -136,6 +136,10 @@ public class JobContext {
     @ToString.Exclude
     private final AtomicInteger attemptCounter = new AtomicInteger(1);
 
+    @Getter(AccessLevel.NONE)
+    @ToString.Exclude
+    private transient JobContext logDelegate;
+
     /**
      * 自定义 Builder 扩展，确保外部传入不可变或 null 日志列表时仍具备防御性可变拷贝
      */
@@ -220,11 +224,45 @@ public class JobContext {
     }
 
     /**
+     * 为单次尝试派生隔离的执行上下文视图（共享父上下文的有界日志缓冲，但独立永久绑定本次尝试的超时/取消信号与尝试序号）
+     * <p>
+     * 即使某次尝试超时后主线程迅速返回或进入下一次重试，已超时尝试的 Worker 线程在异步收尾期间仍能确定性观察到
+     * {@code isCancelled() == true} 与 {@code getCancelReason() == "TIMEOUT"}，彻底消除跨线程竞态与重试串扰。
+     * </p>
+     *
+     * @param attempt              当前 1-based 尝试序号
+     * @param cancelChecker        本次尝试专属取消探测器
+     * @param cancelReasonSupplier 本次尝试专属取消原因提供器
+     * @return 尝试级上下文视图
+     */
+    public JobContext forkForAttempt(int attempt,
+                                     BooleanSupplier cancelChecker,
+                                     Supplier<String> cancelReasonSupplier) {
+        JobContext forked = JobContext.builder()
+                .jobName(this.jobName)
+                .triggerType(this.triggerType)
+                .tenantId(this.tenantId)
+                .fireTime(this.fireTime)
+                .params(this.params)
+                .traceId(this.traceId)
+                .maxLogLines(this.maxLogLines)
+                .maxLogLineLength(this.maxLogLineLength)
+                .build();
+        forked.logDelegate = this.logDelegate != null ? this.logDelegate : this;
+        forked.updateAttempt(attempt);
+        forked.bindCancellation(cancelChecker, cancelReasonSupplier);
+        return forked;
+    }
+
+    /**
      * 获取本次执行已收集的实时日志只读快照（防御外部绕过有界上限直接修改内部缓冲）
      *
      * @return 不可变日志列表快照
      */
     public List<String> getLogs() {
+        if (logDelegate != null) {
+            return logDelegate.getLogs();
+        }
         logLock.lock();
         try {
             if (logs == null) {
@@ -245,6 +283,10 @@ public class JobContext {
      */
     public void log(String message) {
         if (message == null) {
+            return;
+        }
+        if (logDelegate != null) {
+            logDelegate.log(message);
             return;
         }
         String sanitized = truncateLineIfNeeded(message);

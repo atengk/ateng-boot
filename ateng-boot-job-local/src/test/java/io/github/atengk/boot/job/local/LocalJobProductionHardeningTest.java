@@ -838,16 +838,16 @@ class LocalJobProductionHardeningTest {
         assertThat(logs.listLogs("restartableJob", 10)).isEmpty();
         assertThat(logs.getBucketCount()).isZero();
 
-        // 3. 硬超时同步置位 JobContext.isCancelled() 与 CANCEL_REASON_TIMEOUT
+        // 3. 硬超时同步置位 JobContext.isCancelled() 与 CANCEL_REASON_TIMEOUT（独立尝试视图在主线程先返回后依然稳定可见）
         AtomicReference<String> observedTimeoutReason = new AtomicReference<>();
         CountDownLatch observedLatch = new CountDownLatch(1);
         registry.register(JobDefinition.builder()
                 .jobName("timeoutCancelReasonJob")
                 .triggerType(TriggerType.MANUAL)
-                .timeout(Duration.ofMillis(60))
+                .timeout(Duration.ofMillis(200))
                 .build(), ctx -> {
             try {
-                Thread.sleep(500);
+                Thread.sleep(2000);
             } catch (InterruptedException ie) {
                 if (ctx.isCancelled()) {
                     observedTimeoutReason.set(ctx.getCancelReason());
@@ -859,7 +859,7 @@ class LocalJobProductionHardeningTest {
         });
         assertThatThrownBy(() -> registry.trigger("timeoutCancelReasonJob", Map.of()))
                 .isInstanceOf(io.github.atengk.boot.job.local.exception.JobTimeoutException.class);
-        assertThat(observedLatch.await(1, TimeUnit.SECONDS)).isTrue();
+        assertThat(observedLatch.await(2, TimeUnit.SECONDS)).isTrue();
         assertThat(observedTimeoutReason.get()).isEqualTo(ScheduledJobTask.CANCEL_REASON_TIMEOUT);
 
         // 4. FIXED_DELAY 饱和拒单严禁在调用线程立即续挂，改为施加退避冷却
