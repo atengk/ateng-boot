@@ -70,6 +70,11 @@ public class UnifiedPayRequest implements Serializable {
     private String merchantKey;
 
     /**
+     * 微信直连场景单次收单应用 AppId 覆写 (可选，留空时回退商户默认 appId；支付宝直连忽略此字段)
+     */
+    private String appId;
+
+    /**
      * 异步通知回调地址 (Webhook URL，可选，未传时使用配置项)
      */
     private String notifyUrl;

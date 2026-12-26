@@ -99,6 +99,7 @@ public class PayTemplate {
                 }
                 WechatPayRequest wechatReq = WechatPayRequest.builder()
                         .merchantKey(request.getMerchantKey())
+                        .appId(request.getAppId())
                         .outTradeNo(request.getOutTradeNo())
                         .description(resolveSubject(request))
                         .amount(normalizedAmount)

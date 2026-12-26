@@ -219,6 +219,66 @@ class PayTemplateTest {
     }
 
     @Test
+    @DisplayName("微信单次 appId 覆写: JSAPI 与 APP 分支透传非空 appId，留空或空白原样透传由底层回退默认")
+    void testPay_wechatAppIdOverride() {
+        when(wechatPayTemplate.payJsapi(any(WechatPayRequest.class))).thenReturn(
+                PayResponse.builder().channel(PayChannel.WECHAT_PAY).tradeType(PayTradeType.JSAPI).success(true).build());
+        when(wechatPayTemplate.payApp(any(WechatPayRequest.class))).thenReturn(
+                PayResponse.builder().channel(PayChannel.WECHAT_PAY).tradeType(PayTradeType.APP).success(true).build());
+
+        // 1. JSAPI 显式覆写小程序 AppId
+        payTemplate.pay(UnifiedPayRequest.builder()
+                .channel(PayChannel.WECHAT_PAY)
+                .tradeType(PayTradeType.JSAPI)
+                .merchantKey("shared_mch")
+                .appId("wx_mini_override_001")
+                .outTradeNo("WX_JSAPI_OV_1")
+                .subject("小程序覆写订单")
+                .amount(new BigDecimal("12.00"))
+                .openid("oUpF8uMuAJO_M2pxb1Q9zNjWeS6o")
+                .build());
+
+        ArgumentCaptor<WechatPayRequest> jsapiCaptor = ArgumentCaptor.forClass(WechatPayRequest.class);
+        verify(wechatPayTemplate).payJsapi(jsapiCaptor.capture());
+        assertEquals("shared_mch", jsapiCaptor.getValue().getMerchantKey());
+        assertEquals("wx_mini_override_001", jsapiCaptor.getValue().getAppId());
+
+        // 2. APP 显式覆写移动应用 AppId
+        payTemplate.pay(UnifiedPayRequest.builder()
+                .channel(PayChannel.WECHAT_PAY)
+                .tradeType(PayTradeType.APP)
+                .merchantKey("shared_mch")
+                .appId("wx_open_app_override_002")
+                .outTradeNo("WX_APP_OV_2")
+                .subject("App 覆写订单")
+                .amount(new BigDecimal("28.00"))
+                .build());
+
+        // 3. appId 为 null 或空白时仍可正常路由，交给 WechatPayTemplate#resolveAppId 回退默认
+        payTemplate.pay(UnifiedPayRequest.builder()
+                .channel(PayChannel.WECHAT_PAY)
+                .tradeType(PayTradeType.APP)
+                .outTradeNo("WX_APP_NULL_3")
+                .subject("App 默认订单")
+                .amount(new BigDecimal("10.00"))
+                .build());
+        payTemplate.pay(UnifiedPayRequest.builder()
+                .channel(PayChannel.WECHAT_PAY)
+                .tradeType(PayTradeType.APP)
+                .appId("   ")
+                .outTradeNo("WX_APP_BLANK_4")
+                .subject("App 空白订单")
+                .amount(new BigDecimal("10.00"))
+                .build());
+
+        ArgumentCaptor<WechatPayRequest> appCaptor = ArgumentCaptor.forClass(WechatPayRequest.class);
+        verify(wechatPayTemplate, times(3)).payApp(appCaptor.capture());
+        assertEquals("wx_open_app_override_002", appCaptor.getAllValues().get(0).getAppId());
+        assertNull(appCaptor.getAllValues().get(1).getAppId());
+        assertEquals("   ", appCaptor.getAllValues().get(2).getAppId());
+    }
+
+    @Test
     @DisplayName("微信付款码条码支付: 成功路由 payBarcode")
     void testPay_wechatBarcode() {
         PayResponse expected = PayResponse.builder()
