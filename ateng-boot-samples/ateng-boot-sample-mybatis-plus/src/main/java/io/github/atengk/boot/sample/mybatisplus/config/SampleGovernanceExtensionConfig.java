@@ -8,18 +8,21 @@ import io.github.atengk.boot.mybatisplus.sqllog.SqlLogEvent;
 import org.springframework.boot.ApplicationRunner;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
-import org.springframework.context.annotation.Profile;
 import org.springframework.context.event.EventListener;
+import org.springframework.core.env.Environment;
 import org.springframework.jdbc.core.JdbcTemplate;
 
 import javax.sql.DataSource;
 import java.sql.Connection;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
+import java.util.Locale;
 import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * MyBatis-Plus 扩展点与治理机制全真装配配置
@@ -44,6 +47,7 @@ public class SampleGovernanceExtensionConfig {
     private final AtomicInteger sqlLogEventCount = new AtomicInteger(0);
     private final AtomicInteger dataChangeEventCount = new AtomicInteger(0);
     private final AtomicBoolean h2SleepAliasReady = new AtomicBoolean(false);
+    private final AtomicReference<String> detectedDatabaseKind = new AtomicReference<>("UNKNOWN");
 
     /**
      * 演示 Core {@link TenantIgnoreTableProvider} SPI：动态声明部门字典表 {@code sys_dept} 免多租户过滤
@@ -87,23 +91,35 @@ public class SampleGovernanceExtensionConfig {
     }
 
     /**
-     * 在默认离线 H2 模式（{@code !local}）下注册受控休眠 SQL 函数，支持慢 SQL 接口全真触发告警
+     * 启动期探测当前底层数据库类型（H2 / MySQL / PostgreSQL）；
+     * 在默认离线 H2 模式（非 {@code local} Profile）下额外注册受控休眠 SQL 函数 {@code SAMPLE_SLEEP}，
+     * 使慢 SQL 演示端点在 H2、MySQL 与 PostgreSQL 下均能 100% 全真触发阈值告警。
      *
      * @param dataSource   数据源
      * @param jdbcTemplate JDBC 模板
+     * @param environment  Spring 环境上下文
      * @return 启动初始化器
      */
     @Bean
-    @Profile("!local")
-    public ApplicationRunner h2SlowSqlFunctionInitializer(DataSource dataSource, JdbcTemplate jdbcTemplate) {
+    public ApplicationRunner databaseSlowSqlDialectInitializer(
+            DataSource dataSource, JdbcTemplate jdbcTemplate, Environment environment) {
         return args -> {
+            boolean localActive = Arrays.asList(environment.getActiveProfiles()).contains("local");
             try (Connection conn = dataSource.getConnection()) {
                 String url = conn.getMetaData().getURL();
-                if (url != null && url.toLowerCase().startsWith("jdbc:h2:")) {
-                    jdbcTemplate.execute(
-                            "CREATE ALIAS IF NOT EXISTS SAMPLE_SLEEP FOR "
-                                    + "\"io.github.atengk.boot.sample.mybatisplus.slowsql.SampleSqlFunctions.sleepMs\"");
-                    h2SleepAliasReady.set(true);
+                String lowerUrl = url != null ? url.toLowerCase(Locale.ROOT) : "";
+                if (lowerUrl.startsWith("jdbc:h2:")) {
+                    detectedDatabaseKind.set("H2");
+                    if (!localActive) {
+                        jdbcTemplate.execute(
+                                "CREATE ALIAS IF NOT EXISTS SAMPLE_SLEEP FOR "
+                                        + "\"io.github.atengk.boot.sample.mybatisplus.slowsql.SampleSqlFunctions.sleepMs\"");
+                        h2SleepAliasReady.set(true);
+                    }
+                } else if (lowerUrl.startsWith("jdbc:mysql:") || lowerUrl.startsWith("jdbc:mariadb:")) {
+                    detectedDatabaseKind.set("MYSQL");
+                } else if (lowerUrl.startsWith("jdbc:postgresql:")) {
+                    detectedDatabaseKind.set("POSTGRESQL");
                 }
             }
         };
@@ -151,6 +167,10 @@ public class SampleGovernanceExtensionConfig {
 
     public boolean isH2SleepAliasReady() {
         return h2SleepAliasReady.get();
+    }
+
+    public String getDetectedDatabaseKind() {
+        return detectedDatabaseKind.get();
     }
 
     public void resetEventCounters() {

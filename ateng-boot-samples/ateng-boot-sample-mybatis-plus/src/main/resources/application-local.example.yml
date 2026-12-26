@@ -1,29 +1,148 @@
-# 本地真实中间件联调模板文件（复制为 application-local.yml 并以 --spring.profiles.active=local 启动激活）
-# 严禁将真实凭据填入本 example 文件，真实配置文件 application-local.yml 已被 .gitignore 忽略
+# ==============================================================================
+# 本地真实数据库联调模板文件（复制为 application-local.yml 并以 -Dspring.profiles.active=local 激活）
+# 严禁将真实凭据填入本 example 文件；真实配置文件 application-local.yml 已被 .gitignore 忽略。
+# ==============================================================================
 spring:
+  config:
+    activate:
+      on-profile: local
   datasource:
-    # === MySQL 8 示例 ===
-    # driver-class-name: com.mysql.cj.jdbc.Driver
-    # url: jdbc:mysql://YOUR_MYSQL_HOST:YOUR_MYSQL_PORT/YOUR_DATABASE?useUnicode=true&characterEncoding=utf8&useSSL=false&serverTimezone=Asia/Shanghai&allowPublicKeyRetrieval=true
-    # username: YOUR_MYSQL_USERNAME
-    # password: YOUR_MYSQL_PASSWORD
+    # === MySQL 8.0+ / 8.4 示例 ===
+    driver-class-name: com.mysql.cj.jdbc.Driver
+    url: jdbc:mysql://YOUR_MYSQL_HOST:YOUR_MYSQL_PORT/YOUR_DATABASE?useUnicode=true&characterEncoding=utf8&useSSL=false&serverTimezone=Asia/Shanghai&allowPublicKeyRetrieval=true&rewriteBatchedStatements=true
+    username: YOUR_MYSQL_USERNAME
+    password: YOUR_MYSQL_PASSWORD
     #
-    # === PostgreSQL 15+ 示例 ===
+    # === PostgreSQL 15+ 示例（切换 PG 时注释上方 MySQL 配置并取消下方注释，同时将 pagination.db-type 改为 POSTGRE_SQL） ===
     # driver-class-name: org.postgresql.Driver
     # url: jdbc:postgresql://YOUR_PG_HOST:YOUR_PG_PORT/YOUR_DATABASE?currentSchema=public
     # username: YOUR_PG_USERNAME
     # password: YOUR_PG_PASSWORD
+    hikari:
+      pool-name: sample-mp-local-hikari
+      minimum-idle: 2
+      maximum-pool-size: 10
+      connection-timeout: 15000
+      idle-timeout: 300000
+      max-lifetime: 1200000
+      connection-test-query: SELECT 1
   sql:
     init:
-      # 首次接入空库可设为 always，已自行维护 DDL 后建议切换为 never
-      mode: never
+      # 首次接入空库可设为 always 自动执行 schema.sql；已自行维护 DDL 后建议切换为 never
+      mode: always
+      schema-locations: classpath:schema.sql
 
-# 生产或本地联调建议覆写为独立高熵密钥环（支持 base64: / hex: / raw: 前缀）
-# ateng:
-#   boot:
-#     mybatis-plus:
-#       crypto:
-#         active-key-id: k2
-#         keys:
-#           k1: "base64:YOUR_BASE64_KEY_K1"
-#           k2: "base64:YOUR_BASE64_KEY_K2"
+ateng:
+  boot:
+    mybatis-plus:
+      enabled: true
+      audit:
+        enabled: true
+        default-operator: SYSTEM
+      pagination:
+        enabled: true
+        db-type: MYSQL
+        max-limit: 500
+        overflow: false
+      block-attack:
+        enabled: true
+      optimistic-locker:
+        enabled: true
+        fail-on-active-transaction: false
+        default-max-attempts: 3
+        default-initial-delay: 50ms
+        jitter: true
+      pessimistic-lock:
+        require-transaction: false
+      batch:
+        default-size: 1000
+        max-parameters: 30000
+        # MySQL 8.0.20+ 开启行别名语法 AS _ateng_new 消除 Warning 1287（MySQL 5.7 / MariaDB / H2 请保持 false）
+        mysql-upsert-use-alias: true
+      streaming:
+        fetch-size: 1000
+        mysql-streaming-mode: AUTO
+        transaction-timeout: 10m
+        max-batch-size: 10000
+      crypto:
+        algorithm: AES_GCM
+        write-version: V2
+        active-key-id: k2
+        secret-key: "${MP_CRYPTO_LEGACY_SECRET_KEY:base64:YOUR_LEGACY_V1_BASE64_KEY}"
+        keys:
+          k1: "${MP_CRYPTO_KEY_K1:base64:YOUR_BASE64_KEY_K1}"
+          k2: "${MP_CRYPTO_KEY_K2:base64:YOUR_BASE64_KEY_K2}"
+        fail-on-decrypt-error: false
+        allow-insecure-dev-key: false
+        validate-entities-on-startup: true
+      tenant:
+        enabled: true
+        column: tenant_id
+        id-type: AUTO
+        missing-tenant-strategy: DENY_ALL
+        block-tenant-column-update: true
+        ignore-tables:
+          - sys_user
+          - member_profile
+          - task_queue
+          - product_sku
+      data-permission:
+        enabled: true
+        failure-strategy: DENY_ALL
+      logic-delete:
+        enabled: true
+        columns:
+          - deleted
+          - is_deleted
+          - del_flag
+      dynamic-query:
+        enabled: true
+        max-conditions: 50
+        max-in-size: 1000
+        max-or-groups: 10
+        max-sorts: 20
+        escape-like-wildcards: true
+        allow-left-like: true
+        max-like-value-length: 256
+        strict-type-conversion: true
+      dynamic-sql:
+        enabled: true
+        auto-script-wrap: true
+        locations:
+          - classpath*:dynamic-sql/**/*.xml
+        allowed-result-type-packages:
+          - io.github.atengk.boot.sample.mybatisplus.model
+        fail-fast-on-load-error: false
+      slow-sql:
+        enabled: true
+        threshold: 40ms
+        cooldown: 0s
+        max-sql-length: 4096
+        format-sql: true
+        mask-sensitive: true
+        async-enabled: false
+      sql-log:
+        enabled: true
+        console-enabled: true
+        level: INFO
+        format-sql: true
+        mask-sensitive: true
+        show-call-location: true
+        max-sql-length: 4096
+        storage:
+          enabled: true
+          include-select: true
+          async: false
+          max-sql-length: 8192
+          sample-rate: 1.0
+      audit-change:
+        enabled: true
+        max-diff-rows: 100
+        async: false
+        publish-event: true
+        mask-sensitive: true
+        max-snapshot-value-length: 1024
+      guard:
+        dynamic-datasource: true
+      metrics:
+        enabled: true

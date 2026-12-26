@@ -75,6 +75,40 @@ public interface UserMapper extends AtengBaseMapper<UserEntity> {
             @Param("delayMs") long delayMs);
 
     /**
+     * MySQL / MariaDB 真实数据库模式下使用原生 {@code SLEEP(seconds)} 的慢 SQL 演示查询
+     *
+     * @param username     用户名
+     * @param password     密码凭据
+     * @param delaySeconds 受控休眠秒数（已钳制上限）
+     * @return 匹配的用户列表
+     */
+    @Select("SELECT id, name, age, email, phone, dept_id FROM sys_user WHERE name = #{username} AND #{password} IS NOT NULL "
+            + "UNION ALL SELECT NULL, NULL, NULL, NULL, NULL, NULL FROM (SELECT 1 AS _one) _d WHERE SLEEP(#{delaySeconds}) = 1")
+    List<UserEntity> selectByUsernameAndPasswordWithMysqlDelay(
+            @Param("username") String username,
+            @Param("password") String password,
+            @Param("delaySeconds") double delaySeconds);
+
+    /**
+     * PostgreSQL 真实数据库模式下使用原生 {@code pg_sleep(seconds)} 的慢 SQL 演示查询
+     * <p>
+     * 严禁附加 {@code AND 1 = 0}，否则 PostgreSQL 优化器会直接常量折叠跳过 {@code pg_sleep} 执行；
+     * 利用 {@code pg_sleep}（VOLATILE 返回非空 void）配合 {@code IS NULL} 恒假，确保必然休眠且不产生脏行。
+     * </p>
+     *
+     * @param username     用户名
+     * @param password     密码凭据
+     * @param delaySeconds 受控休眠秒数（已钳制上限）
+     * @return 匹配的用户列表
+     */
+    @Select("SELECT id, name, age, email, phone, dept_id FROM sys_user WHERE name = #{username} AND #{password} IS NOT NULL "
+            + "UNION ALL SELECT NULL, NULL, NULL, NULL, NULL, NULL FROM (SELECT 1 AS _one) _d WHERE pg_sleep(#{delaySeconds}) IS NULL")
+    List<UserEntity> selectByUsernameAndPasswordWithPgDelay(
+            @Param("username") String username,
+            @Param("password") String password,
+            @Param("delaySeconds") double delaySeconds);
+
+    /**
      * 心跳探测查询方法（声明 @IgnoreSqlLog 豁免 SQL 审计拦截与控制台看板输出）
      *
      * @return 探测返回值 1

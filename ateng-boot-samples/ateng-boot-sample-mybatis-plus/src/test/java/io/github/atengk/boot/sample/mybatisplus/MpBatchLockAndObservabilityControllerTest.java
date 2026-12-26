@@ -18,6 +18,8 @@ import io.github.atengk.boot.sample.mybatisplus.model.SkuDeductDTO;
 import io.github.atengk.boot.sample.mybatisplus.service.HighPerfBatchScenarioService;
 import io.github.atengk.boot.sample.mybatisplus.slowsql.SampleSlowSqlAlertProvider;
 import io.github.atengk.boot.sample.mybatisplus.sqllog.MemorySqlLogStorageProvider;
+import org.apache.ibatis.mapping.MappedStatement;
+import org.apache.ibatis.session.SqlSessionFactory;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
@@ -32,6 +34,7 @@ import org.springframework.test.web.servlet.MockMvc;
 import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.hamcrest.Matchers.equalTo;
@@ -378,7 +381,8 @@ class MpBatchLockAndObservabilityControllerTest {
     @Test
     @DisplayName("10. 验证 BatchUtil 全局配置同步、upsertBatch 运行时方言切换及 updateBatch 强制刷新更新审计")
     void shouldSyncBatchConfigAndRouteDialectAndRefreshUpdateAudit(
-            @Autowired HighPerfBatchScenarioService batchScenarioService) {
+            @Autowired HighPerfBatchScenarioService batchScenarioService,
+            @Autowired SqlSessionFactory sqlSessionFactory) {
         // 10.1 验证 AtengMybatisPlusAutoConfiguration 将 YAML 配置同步至 BatchUtil
         assertThat(BatchUtil.isAuditEnabled()).isTrue();
         assertThat(BatchUtil.getDefaultOperator()).isEqualTo("SYSTEM");
@@ -386,8 +390,23 @@ class MpBatchLockAndObservabilityControllerTest {
 
         BatchSkuDTO seed = new BatchSkuDTO("SKU_DIALECT_001", "方言路由商品", new BigDecimal("199.00"));
         try {
-            // 10.2 在显式 MySQL 方言上下文中调用 upsertBatch（先插再更新）
-            PessimisticLockUtil.runWithDbType(DbType.MYSQL, () -> {
+            // 10.2 验证 DialectRoutingSqlSource 响应 ThreadLocal 方言上下文实时切换 MySQL / PostgreSQL Upsert 语法
+            MappedStatement upsertMs = sqlSessionFactory.getConfiguration()
+                    .getMappedStatement(ProductSkuMapper.class.getName() + ".upsertBatchSomeColumn");
+            ProductSkuEntity probeEntity = new ProductSkuEntity("SKU_DIALECT_001", "方言探测商品", "数码", new BigDecimal("99.00"));
+            Map<String, Object> probeParams = Map.of("list", List.of(probeEntity));
+
+            String mysqlUpsertSql = PessimisticLockUtil.callWithDbType(DbType.MYSQL,
+                    () -> upsertMs.getBoundSql(probeParams).getSql());
+            String pgUpsertSql = PessimisticLockUtil.callWithDbType(DbType.POSTGRE_SQL,
+                    () -> upsertMs.getBoundSql(probeParams).getSql());
+            assertThat(mysqlUpsertSql).containsIgnoringCase("ON DUPLICATE KEY UPDATE");
+            assertThat(pgUpsertSql).containsIgnoringCase("ON CONFLICT (sku_code, deleted) DO UPDATE SET");
+
+            // 10.3 按当前真实数据源方言显式进入 runWithDbType 上下文执行实库 Upsert（H2 兼容 MySQL 语法，PG 走 ON CONFLICT）
+            DbType activeDbType = PessimisticLockUtil.getDbType();
+            DbType liveUpsertDbType = activeDbType == DbType.POSTGRE_SQL ? DbType.POSTGRE_SQL : DbType.MYSQL;
+            PessimisticLockUtil.runWithDbType(liveUpsertDbType, () -> {
                 int inserted = batchScenarioService.upsertBatchSkus(List.of(seed));
                 assertThat(inserted).isGreaterThan(0);
             });

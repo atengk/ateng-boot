@@ -75,9 +75,21 @@ public class SlowSqlAlertScenarioServiceImpl implements SlowSqlAlertScenarioServ
 
     @Override
     public List<UserDynamicVO> triggerSlowSqlWithPasswordParam(String username, String password, long delayMs) {
-        List<UserEntity> list = (delayMs > 0L && extensionConfig != null && extensionConfig.isH2SleepAliasReady())
-                ? userMapper.selectByUsernameAndPasswordWithDelay(username, password, delayMs)
-                : userMapper.selectByUsernameAndPassword(username, password);
+        long clampedMs = Math.max(0L, Math.min(delayMs, 2000L));
+        List<UserEntity> list;
+        if (clampedMs > 0L && extensionConfig != null) {
+            if (extensionConfig.isH2SleepAliasReady()) {
+                list = userMapper.selectByUsernameAndPasswordWithDelay(username, password, clampedMs);
+            } else if ("MYSQL".equals(extensionConfig.getDetectedDatabaseKind())) {
+                list = userMapper.selectByUsernameAndPasswordWithMysqlDelay(username, password, clampedMs / 1000.0d);
+            } else if ("POSTGRESQL".equals(extensionConfig.getDetectedDatabaseKind())) {
+                list = userMapper.selectByUsernameAndPasswordWithPgDelay(username, password, clampedMs / 1000.0d);
+            } else {
+                list = userMapper.selectByUsernameAndPassword(username, password);
+            }
+        } else {
+            list = userMapper.selectByUsernameAndPassword(username, password);
+        }
         if (list == null || list.isEmpty()) {
             return Collections.emptyList();
         }

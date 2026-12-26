@@ -360,12 +360,14 @@ class MpGovernanceAndQueryControllerTest {
                 .andExpect(jsonPath("$.data.records[1].name", equalTo("张伟")));
 
         // 6.2 运行时注册 V1 动态 SQL（仅返回 id 与 name）
+        // 注：JsonUtil 会将 Long 序列化为字符串（防前端 JS 精度丢失），无类型 Map<String, Object> 反序列化后会变成 String；
+        // PostgreSQL 强类型校验禁止 bigint = varchar，因此测试载荷使用 Integer 1001 保持 JSON 数值类型跨方言兼容
         String statementId = "custom.webHotSwapDemo";
         DynamicSqlHotSwapDTO v1Dto = new DynamicSqlHotSwapDTO();
         v1Dto.setStatementId(statementId);
         v1Dto.setSqlScript("SELECT id, name FROM sys_user WHERE id = #{id}");
         v1Dto.setDescription("V1: 仅查询ID与姓名");
-        v1Dto.setSampleParams(Map.of("id", 1001L));
+        v1Dto.setSampleParams(Map.of("id", 1001));
 
         mockMvc.perform(post("/sample/mybatis-plus/query/dynamic-sql/hot-swap")
                         .contentType(MediaType.APPLICATION_JSON)
@@ -379,7 +381,7 @@ class MpGovernanceAndQueryControllerTest {
         v2Dto.setStatementId(statementId);
         v2Dto.setSqlScript("SELECT id, name, age, dept_id FROM sys_user <where><if test=\"id != null\">AND id = #{id}</if></where>");
         v2Dto.setDescription("V2: 扩展查询年龄与部门ID");
-        v2Dto.setSampleParams(Map.of("id", 1001L));
+        v2Dto.setSampleParams(Map.of("id", 1001));
 
         mockMvc.perform(post("/sample/mybatis-plus/query/dynamic-sql/hot-swap")
                         .contentType(MediaType.APPLICATION_JSON)
@@ -393,7 +395,7 @@ class MpGovernanceAndQueryControllerTest {
         brokenDto.setStatementId(statementId);
         brokenDto.setSqlScript("SELECT id, name FROM sys_user <where><if test=\"id != null\">AND id = #{id}</where>");
         brokenDto.setDescription("损坏的动态SQL脚本");
-        brokenDto.setSampleParams(Map.of("id", 1001L));
+        brokenDto.setSampleParams(Map.of("id", 1001));
 
         mockMvc.perform(post("/sample/mybatis-plus/query/dynamic-sql/hot-swap")
                         .contentType(MediaType.APPLICATION_JSON)
