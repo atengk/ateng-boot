@@ -5,6 +5,7 @@ import io.github.atengk.boot.social.factory.SocialAppFactory;
 import io.github.atengk.boot.social.http.RestClientSocialHttpClient;
 import io.github.atengk.boot.social.http.SocialHttpClient;
 import io.github.atengk.boot.social.properties.AtengSocialProperties;
+import io.github.atengk.boot.social.provider.AppleOAuthProvider;
 import io.github.atengk.boot.social.provider.DingtalkOAuthProvider;
 import io.github.atengk.boot.social.provider.FeishuOAuthProvider;
 import io.github.atengk.boot.social.provider.GiteeOAuthProvider;
@@ -16,6 +17,7 @@ import io.github.atengk.boot.social.provider.SocialProviderRegistry;
 import io.github.atengk.boot.social.provider.WechatOpenOAuthProvider;
 import io.github.atengk.boot.social.provider.WecomAccessTokenStore;
 import io.github.atengk.boot.social.provider.WecomOAuthProvider;
+import io.github.atengk.boot.social.provider.oidc.OidcMetadataManager;
 import io.github.atengk.boot.social.session.NoopSocialSessionManager;
 import io.github.atengk.boot.social.session.SocialSessionManager;
 import io.github.atengk.boot.social.spi.SocialAppConfigProvider;
@@ -164,15 +166,46 @@ public class AtengSocialAutoConfiguration {
     }
 
     /**
-     * 注册内置标准通用 OIDC (OpenID Connect) 适配器
+     * 共享 OIDC Discovery 与 JWKS 缓存及冷却防 DoS 管理器（供 OIDC 与 Apple 适配器复用）
      *
      * @param httpClient 受管 HTTP 客户端
+     * @return OidcMetadataManager 实例
+     */
+    @Bean
+    @ConditionalOnMissingBean(OidcMetadataManager.class)
+    public OidcMetadataManager oidcMetadataManager(SocialHttpClient httpClient) {
+        return new OidcMetadataManager(
+                httpClient,
+                properties.getOidc(),
+                properties.getMaxInMemoryCacheSize(),
+                java.time.Clock.systemUTC()
+        );
+    }
+
+    /**
+     * 注册内置标准通用 OIDC (OpenID Connect) 适配器
+     *
+     * @param httpClient      受管 HTTP 客户端
+     * @param metadataManager 共享 JWKS 与 Discovery 元数据管理器
      * @return OidcOAuthProvider 实例
      */
     @Bean
     @ConditionalOnMissingBean(OidcOAuthProvider.class)
-    public OidcOAuthProvider oidcOAuthProvider(SocialHttpClient httpClient) {
-        return new OidcOAuthProvider(httpClient, properties.getOidc(), properties.getMaxInMemoryCacheSize());
+    public OidcOAuthProvider oidcOAuthProvider(SocialHttpClient httpClient, OidcMetadataManager metadataManager) {
+        return new OidcOAuthProvider(httpClient, properties.getOidc(), metadataManager, java.time.Clock.systemUTC());
+    }
+
+    /**
+     * 注册内置 Sign in with Apple 原生登录与令牌吊销适配器
+     *
+     * @param httpClient      受管 HTTP 客户端
+     * @param metadataManager 共享 JWKS 元数据管理器
+     * @return AppleOAuthProvider 实例
+     */
+    @Bean
+    @ConditionalOnMissingBean(AppleOAuthProvider.class)
+    public AppleOAuthProvider appleOAuthProvider(SocialHttpClient httpClient, OidcMetadataManager metadataManager) {
+        return new AppleOAuthProvider(httpClient, properties.getOidc(), metadataManager, java.time.Clock.systemUTC());
     }
 
     /**

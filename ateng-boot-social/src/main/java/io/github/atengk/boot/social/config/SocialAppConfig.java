@@ -5,6 +5,7 @@ import lombok.AllArgsConstructor;
 import lombok.Builder;
 import lombok.Data;
 import lombok.NoArgsConstructor;
+import lombok.ToString;
 
 import java.io.Serializable;
 import java.time.Duration;
@@ -45,6 +46,7 @@ public class SocialAppConfig implements Serializable {
     /**
      * 客户端密钥（ClientSecret / AppSecret / CorpSecret）
      */
+    @ToString.Exclude
     private String clientSecret;
 
     /**
@@ -132,6 +134,12 @@ public class SocialAppConfig implements Serializable {
      */
     @Builder.Default
     private OidcAppConfig oidc = new OidcAppConfig();
+
+    /**
+     * Sign in with Apple 专有配置
+     */
+    @Builder.Default
+    private AppleAppConfig apple = new AppleAppConfig();
 
     /**
      * 面向自定义平台 SPI 的扩展属性字典

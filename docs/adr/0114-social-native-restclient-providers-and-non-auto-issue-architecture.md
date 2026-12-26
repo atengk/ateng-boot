@@ -213,3 +213,16 @@ flowchart TB
 3. **双层白名单安全权衡（Template 弹性放行 vs 内置 Controller Fail-Closed）**：
    - **`SocialAuthTemplate` 编程层**：复用 `ateng.boot.social.allowed-redirect-domains`，非空时强校，为空时放行，避免阻断由数据库驱动动态域名、无法在 YAML 静态穷举的多租户 SaaS 接入；
    - **内置公网端点 `SocialAuthController#renderAuthorizeUrl`**：当未鉴权的 HTTP 请求传入非空 `callbackRedirectUri` 时，强制要求 `allowed-redirect-domains` 至少包含一个非空白域名条目，否则直接抛出 `7008`（Fail-Closed），从架构上杜绝运维忘配白名单时公网接口沦为任意 `redirect_uri` 注入面。
+
+---
+
+## 6. 演进注记 (Incremental Addendum — #1292)
+
+围绕原生移动 App（iOS / Android）第三方登录、合规注销及多域配置源共存场景（详见 Issue [`#1292`](https://github.com/atengk/ateng-boot/issues/1292)），在保持既有 API 100% 向后兼容与零新增重型三方依赖前提下增量演进三项通用能力：
+
+1. **微信开放平台 App 直传换码（`WechatOpenOAuthProvider#directExchangeUser`）**：抽取公共 `exchangeByCode(config, code)`，跳过 `state` 与 `redirect_uri` 校验直接调用 `sns/oauth2/access_token`（沿用 `validateCallbackAndExtractCode` 在缺码/回调错误时抛出 `7003 SocialAuthException`）；默认继续拉取 `sns/userinfo`，并支持通过 `extra.fetchUserInfo=false` 跳过以兼容仅 `snsapi_base` 授权范围。
+2. **新增 Sign in with Apple 原生登录与令牌吊销适配器（`APPLE` / `AppleOAuthProvider`）**：
+   - **配置与敏感脱敏**：在 `SocialProviderType` 新增 `APPLE`，新增独立配置块 `AppleAppConfig`（挂载至 `SocialAppConfig.apple` / `SocialAppItemProperties.apple`，含 `teamId`、`keyId`、`@ToString.Exclude privateKeyPem`、默认官方端点及可选覆写项、`allowInsecureHttp`、`clockSkew` 与 `clientSecretTtl` 上限 `180d`），同步对 `SocialAppConfig.clientSecret` 补充 `@ToString.Exclude`；
+   - **纯 JDK 17 协议闭环**：复用 `OidcJwsVerifier` 与共享 `OidcMetadataManager`（扩展支持按实例传入 `allowInsecureHttp` 覆写）验证原生 `identityToken`（支持 `rawNonce` SHA-256 小写十六进制摘要比对与 `nonce` 字面恒定时间比对）；仅实现 `directExchangeUser` 与 `revokeToken`（`buildAuthorizeUrl`/`exchangeUser`/`refreshToken` 走 `7011`）；
+   - **安全防卫**：当同时携带 `authorizationCode` 且 `.p8` 三件套齐全时，依托纯 JDK 17 `SHA256withECDSAinP1363Format` 动态签发 `ES256` `client_secret` JWT 调用 `auth/token`（不传 `redirect_uri`），若响应携带 `id_token` 则强制验签并恒定时间校对其 `sub == identityToken.sub` 防混拼，上游失败或缺 `refresh_token` Fail-Fast 抛出 `SocialAuthException`；三件套均未配置时静默跳过换码，仅配置部分字段时 Fail-Fast 提示；`revokeToken` 强制要求三件套齐全并携带 `token_type_hint=refresh_token` 吊销，全程对私钥、`client_secret` 与令牌脱敏；本轮保持 `SocialDirectLoginRequest` 与内置 `SocialAuthController` 不变。
+3. **多 `SocialAppConfigProvider` 按 `@Order` 链式解析**：`SocialAppFactory#getAppConfig` 由 `getIfAvailable()` 升级为按 `orderedStream()` 顺序遍历，命中首个非 `null` 配置即返回（自动补齐空白 `appKey`），仅返回 `null` 时继续向后查找，异常直接 Fail-Fast 传播以防故障被静默吞咽或导致配置串源；全部未命中时平滑回退本地 YAML 静态配置。

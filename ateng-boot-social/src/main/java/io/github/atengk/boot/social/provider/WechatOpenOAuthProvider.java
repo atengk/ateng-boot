@@ -16,9 +16,10 @@ import java.util.List;
 import java.util.Map;
 
 /**
- * 微信开放平台网站应用扫码（{@code snsapi_login}）纯 Spring 6 RestClient 适配器
+ * 微信开放平台网站应用扫码（{@code snsapi_login}）与移动 App 原生直传换码纯 Spring 6 RestClient 适配器
  * <p>
- * 完整覆写网站扫码授权地址生成、授权码换取令牌、拉取用户信息及 {@code refreshToken} 续期，
+ * 完整覆写网站扫码授权地址生成、授权码换取令牌、App 原生 {@link #directExchangeUser} 直传换码、
+ * 拉取用户信息（支持 {@code extra.fetchUserInfo=false} 跳过）及 {@code refreshToken} 续期，
  * 同时提取跨应用 {@code unionid} 与应用内 {@code openid}（{@code providerUserId=openid}），
  * 并识别 {@code is_snapshotuser} 标记以联动 {@code SocialAuthTemplate} 触发 {@code 7009} 快照虚拟账号拦截。
  * </p>
@@ -60,6 +61,17 @@ public class WechatOpenOAuthProvider extends AbstractOAuth2Provider {
     @Override
     public SocialUser exchangeUser(SocialAppConfig config, SocialCallback callback, SocialExchangeContext context) {
         String code = validateCallbackAndExtractCode(config, callback);
+        return exchangeByCode(config, code);
+    }
+
+    @Override
+    public SocialUser directExchangeUser(SocialAppConfig config, SocialCallback callback) {
+        // 原生移动 App 通过微信 SDK 获取 code 后直传服务端，跳过 state 与 redirect_uri 阶段
+        String code = validateCallbackAndExtractCode(config, callback);
+        return exchangeByCode(config, code);
+    }
+
+    private SocialUser exchangeByCode(SocialAppConfig config, String code) {
         String appId = requireClientId(config, "appid");
         String secret = requireClientSecret(config, "secret");
 
@@ -88,29 +100,34 @@ public class WechatOpenOAuthProvider extends AbstractOAuth2Provider {
         String tokenUnionId = getString(tokenMap, "unionid");
         boolean tokenSnapshot = isTruthyFlag(tokenMap, "is_snapshotuser");
 
-        // 2. 拉取微信开放平台用户基础资料与跨端 unionid / 快照标记
-        String lang = config.getExtra() != null ? config.getExtra().get("lang") : null;
-        Map<String, String> userParams = new LinkedHashMap<>();
-        userParams.put("access_token", accessToken);
-        userParams.put("openid", tokenOpenId);
-        userParams.put("lang", firstNonBlank(lang, "zh_CN"));
+        // 2. 默认拉取微信开放平台用户基础资料与跨端 unionid；仅显式配置 extra.fetchUserInfo=false 时跳过以兼容 snsapi_base
+        Map<String, String> extra = config.getExtra();
+        boolean fetchUserInfo = extra == null || !"false".equalsIgnoreCase(extra.get("fetchUserInfo"));
+        Map<String, Object> userMap = Collections.emptyMap();
+        if (fetchUserInfo) {
+            String lang = extra != null ? extra.get("lang") : null;
+            Map<String, String> userParams = new LinkedHashMap<>();
+            userParams.put("access_token", accessToken);
+            userParams.put("openid", tokenOpenId);
+            userParams.put("lang", firstNonBlank(lang, "zh_CN"));
 
-        SocialHttpResponse userResp = httpClient.get(config.getAppKey(), USER_INFO_URL, userParams, null);
-        Map<String, Object> userMap = parseJsonObjectOrThrow(
-                userResp, config, "获取微信开放平台用户信息", secret, accessToken);
+            SocialHttpResponse userResp = httpClient.get(config.getAppKey(), USER_INFO_URL, userParams, null);
+            userMap = parseJsonObjectOrThrow(
+                    userResp, config, "获取微信开放平台用户信息", secret, accessToken);
 
-        long userErrcode = getLong(userMap, "errcode", 0L);
-        if (userErrcode != 0L) {
-            throw new SocialAuthException(SocialRandomUtil.maskSensitive(
-                    "获取微信开放平台用户信息失败: errcode=" + userErrcode + ", errmsg=" + getString(userMap, "errmsg"),
-                    secret, accessToken));
+            long userErrcode = getLong(userMap, "errcode", 0L);
+            if (userErrcode != 0L) {
+                throw new SocialAuthException(SocialRandomUtil.maskSensitive(
+                        "获取微信开放平台用户信息失败: errcode=" + userErrcode + ", errmsg=" + getString(userMap, "errmsg"),
+                        secret, accessToken));
+            }
         }
 
         String openId = firstNonBlank(getString(userMap, "openid"), tokenOpenId);
         String unionId = firstNonBlank(getString(userMap, "unionid"), tokenUnionId);
         boolean snapshotUser = tokenSnapshot || isTruthyFlag(userMap, "is_snapshotuser");
 
-        Map<String, Object> mergedRaw = new LinkedHashMap<>(userMap);
+        Map<String, Object> mergedRaw = new LinkedHashMap<>(userMap.isEmpty() ? tokenMap : userMap);
         if (tokenMap.containsKey("is_snapshotuser") && !mergedRaw.containsKey("is_snapshotuser")) {
             mergedRaw.put("is_snapshotuser", tokenMap.get("is_snapshotuser"));
         }

@@ -1,5 +1,6 @@
 package io.github.atengk.boot.social.factory;
 
+import io.github.atengk.boot.social.config.AppleAppConfig;
 import io.github.atengk.boot.social.config.DingtalkAppConfig;
 import io.github.atengk.boot.social.config.GiteeAppConfig;
 import io.github.atengk.boot.social.config.GithubAppConfig;
@@ -62,8 +63,13 @@ public class SocialAppFactory {
         }
 
         if (configProviderObjectProvider != null) {
-            SocialAppConfigProvider provider = configProviderObjectProvider.getIfAvailable();
-            if (provider != null) {
+            // 按 @Order 顺序链式解析，仅返回 null 表示继续向后查找；异常直接向上 Fail-Fast 传播防串源
+            Iterable<SocialAppConfigProvider> orderedProviders =
+                    configProviderObjectProvider.orderedStream()::iterator;
+            for (SocialAppConfigProvider provider : orderedProviders) {
+                if (provider == null) {
+                    continue;
+                }
                 SocialAppConfig dynamicConfig = provider.getAppConfig(appKey);
                 if (dynamicConfig != null) {
                     if (dynamicConfig.getAppKey() == null || dynamicConfig.getAppKey().isBlank()) {
@@ -182,6 +188,7 @@ public class SocialAppFactory {
                 .github(props.getGithub() != null ? props.getGithub() : new GithubAppConfig())
                 .gitee(props.getGitee() != null ? props.getGitee() : new GiteeAppConfig())
                 .oidc(props.getOidc() != null ? props.getOidc() : new OidcAppConfig())
+                .apple(props.getApple() != null ? props.getApple() : new AppleAppConfig())
                 .extra(props.getExtra() != null ? new LinkedHashMap<>(props.getExtra()) : new LinkedHashMap<>())
                 .build();
     }

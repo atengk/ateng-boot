@@ -155,11 +155,25 @@ public class OidcMetadataManager {
      * @return {@link OidcJwkSet} 公钥集
      */
     public OidcJwkSet getJwkSet(SocialAppConfig config, OidcDiscoveryMetadata metadata) {
+        return getJwkSet(config, metadata, null);
+    }
+
+    /**
+     * 读取或单飞加载 JWKS 公钥集（支持按调用方实例覆写 {@code allowInsecureHttp}，供 Apple 等非 {@code OidcAppConfig} 适配器复用）
+     *
+     * @param config                    应用配置
+     * @param metadata                  已解析元数据
+     * @param allowInsecureHttpOverride 是否允许明文 http:// 覆写（为空时回退 {@code config.oidc} 或全局配置）
+     * @return {@link OidcJwkSet} 公钥集
+     */
+    public OidcJwkSet getJwkSet(SocialAppConfig config,
+                                OidcDiscoveryMetadata metadata,
+                                Boolean allowInsecureHttpOverride) {
         String jwksUri = metadata != null ? metadata.getJwksUri() : null;
         if (!hasText(jwksUri)) {
             throw new SocialOidcTokenException("OIDC 缺少有效的 jwks_uri 端点");
         }
-        validateEndpointUrl(jwksUri, isAllowInsecureHttp(config), "jwks_uri");
+        validateEndpointUrl(jwksUri, resolveAllowInsecureHttp(config, allowInsecureHttpOverride), "jwks_uri");
 
         OidcJwkSet cached = jwksCache.get(jwksUri);
         if (cached != null) {
@@ -192,11 +206,27 @@ public class OidcMetadataManager {
     public OidcJwkSet forceRefreshJwkSetIfAllowed(SocialAppConfig config,
                                                   OidcDiscoveryMetadata metadata,
                                                   String missingKid) {
+        return forceRefreshJwkSetIfAllowed(config, metadata, missingKid, null);
+    }
+
+    /**
+     * 遇到未知 {@code kid} 时在单 {@code issuer} 冷却窗口保护下强制刷新 JWKS（支持覆写 {@code allowInsecureHttp}）
+     *
+     * @param config                    应用配置
+     * @param metadata                  已解析元数据
+     * @param missingKid                待查找的未知密钥标识
+     * @param allowInsecureHttpOverride 是否允许明文 http:// 覆写（为空时回退 {@code config.oidc} 或全局配置）
+     * @return 允许刷新时返回最新 {@link OidcJwkSet}；处于冷却窗口内时返回 {@code null} 阻止穿透上游
+     */
+    public OidcJwkSet forceRefreshJwkSetIfAllowed(SocialAppConfig config,
+                                                  OidcDiscoveryMetadata metadata,
+                                                  String missingKid,
+                                                  Boolean allowInsecureHttpOverride) {
         String jwksUri = metadata != null ? metadata.getJwksUri() : null;
         if (!hasText(jwksUri)) {
             throw new SocialOidcTokenException("OIDC 缺少有效的 jwks_uri 端点");
         }
-        validateEndpointUrl(jwksUri, isAllowInsecureHttp(config), "jwks_uri");
+        validateEndpointUrl(jwksUri, resolveAllowInsecureHttp(config, allowInsecureHttpOverride), "jwks_uri");
 
         String cooldownKey = firstNonBlank(trimToNull(metadata.getIssuer()), jwksUri);
         ReentrantLock lock = stripeLock(cooldownKey);
@@ -328,6 +358,13 @@ public class OidcMetadataManager {
         if (hasText(metadata.getRevocationEndpoint())) {
             validateEndpointUrl(metadata.getRevocationEndpoint(), allowInsecureHttp, "revocation_endpoint");
         }
+    }
+
+    private boolean resolveAllowInsecureHttp(SocialAppConfig config, Boolean allowInsecureHttpOverride) {
+        if (allowInsecureHttpOverride != null) {
+            return allowInsecureHttpOverride;
+        }
+        return isAllowInsecureHttp(config);
     }
 
     private boolean isAllowInsecureHttp(SocialAppConfig config) {

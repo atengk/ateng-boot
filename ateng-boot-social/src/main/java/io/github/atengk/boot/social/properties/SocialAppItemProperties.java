@@ -1,5 +1,6 @@
 package io.github.atengk.boot.social.properties;
 
+import io.github.atengk.boot.social.config.AppleAppConfig;
 import io.github.atengk.boot.social.config.DingtalkAppConfig;
 import io.github.atengk.boot.social.config.GiteeAppConfig;
 import io.github.atengk.boot.social.config.GithubAppConfig;
@@ -7,6 +8,7 @@ import io.github.atengk.boot.social.config.OidcAppConfig;
 import io.github.atengk.boot.social.config.WecomAppConfig;
 import io.github.atengk.boot.social.http.SocialProxyConfig;
 import lombok.Data;
+import lombok.ToString;
 import org.springframework.boot.context.properties.NestedConfigurationProperty;
 
 import java.time.Duration;
@@ -36,6 +38,7 @@ public class SocialAppItemProperties {
     /**
      * 客户端密钥（ClientSecret / AppSecret / CorpSecret）
      */
+    @ToString.Exclude
     private String clientSecret;
 
     /**
@@ -123,6 +126,12 @@ public class SocialAppItemProperties {
      */
     @NestedConfigurationProperty
     private OidcAppConfig oidc = new OidcAppConfig();
+
+    /**
+     * Sign in with Apple 专有配置块
+     */
+    @NestedConfigurationProperty
+    private AppleAppConfig apple = new AppleAppConfig();
 
     /**
      * 面向自定义平台 SPI 的自由扩展字典
