@@ -82,8 +82,10 @@ public class ExcelMultiSheetResult implements Serializable {
      * @param <T>     实体泛型
      * @return 强类型实体数据列表（不存在时保底返回空列表，绝不返回 null）
      */
+    @SuppressWarnings("unchecked")
     public <T> List<T> getSheetData(int sheetNo, Class<T> clazz) {
-        return getSheetData(sheetNo);
+        List<?> raw = safeListFromMap(indexDataMap, sheetNo);
+        return checkElementType(raw, clazz, "sheetNo=" + sheetNo);
     }
 
     /**
@@ -94,8 +96,27 @@ public class ExcelMultiSheetResult implements Serializable {
      * @param <T>       实体泛型
      * @return 强类型实体数据列表（不存在时保底返回空列表，绝不返回 null）
      */
+    @SuppressWarnings("unchecked")
     public <T> List<T> getSheetData(String sheetName, Class<T> clazz) {
-        return getSheetData(sheetName);
+        if (sheetName == null) {
+            return Collections.emptyList();
+        }
+        List<?> raw = safeListFromMap(nameDataMap, sheetName);
+        return checkElementType(raw, clazz, "sheetName=" + sheetName);
+    }
+
+    @SuppressWarnings("unchecked")
+    private static <T> List<T> checkElementType(List<?> raw, Class<T> clazz, String sheetDesc) {
+        if (raw.isEmpty() || clazz == null) {
+            return (List<T>) raw;
+        }
+        for (Object item : raw) {
+            if (item != null && !clazz.isInstance(item)) {
+                throw new ClassCastException("工作表 [" + sheetDesc + "] 实际元素类型 ["
+                        + item.getClass().getName() + "] 与期望类型 [" + clazz.getName() + "] 不匹配");
+            }
+        }
+        return (List<T>) raw;
     }
 
     /**

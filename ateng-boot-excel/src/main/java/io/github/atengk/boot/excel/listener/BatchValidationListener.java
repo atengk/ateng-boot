@@ -2,10 +2,11 @@ package io.github.atengk.boot.excel.listener;
 
 import io.github.atengk.boot.core.code.CommonResultCode;
 import io.github.atengk.boot.core.exception.BusinessException;
-import io.github.atengk.boot.core.util.SpringUtil;
+import io.github.atengk.boot.core.util.ValidatorUtil;
 import io.github.atengk.boot.excel.enums.HeaderValidationStrategy;
 import io.github.atengk.boot.excel.exception.ExcelCancelledException;
 import io.github.atengk.boot.excel.exception.ExcelValidationException;
+import io.github.atengk.boot.excel.metrics.ExcelMetricsRecorder;
 import io.github.atengk.boot.excel.model.ExcelErrorRow;
 import io.github.atengk.boot.excel.model.ExcelReadProgress;
 import io.github.atengk.boot.excel.model.ExcelReadResult;
@@ -13,28 +14,30 @@ import io.github.atengk.boot.excel.model.ExcelRowAware;
 import io.github.atengk.boot.excel.model.ExcelRowData;
 import io.github.atengk.boot.excel.util.ExcelColumnMetadataResolver;
 import jakarta.validation.ConstraintViolation;
-import jakarta.validation.Validation;
 import jakarta.validation.Validator;
-import jakarta.validation.ValidatorFactory;
 import org.apache.fesod.sheet.context.AnalysisContext;
 import org.apache.fesod.sheet.event.AnalysisEventListener;
+import org.apache.fesod.sheet.exception.ExcelDataConvertException;
+import org.apache.fesod.sheet.metadata.CellExtra;
+import org.apache.fesod.sheet.metadata.data.CellData;
+import org.apache.fesod.sheet.metadata.data.ReadCellData;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-import org.springframework.context.ApplicationContext;
-import org.springframework.context.ConfigurableApplicationContext;
 import org.springframework.util.Assert;
 
+import java.lang.reflect.Field;
 import java.util.*;
-import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 
 /**
  * Excel 行级数据校验与分批流式读取监听器
  * <p>
- * 基于 Jakarta Bean Validation (JSR-303/380) 规范逐行校验读取到的 Excel 数据实体，
- * 精确计算真实物理行号与列信息，集成前置表头契约校验 ({@link ExcelHeaderValidator})
- * 与错误行数熔断器 (Circuit Breaker)，支持错误聚合、快速失败与超限熔断。
+ * 基于 Jakarta Bean Validation (JSR-303/380，支持 {@code validationGroups} 分组校验)、自定义行级业务钩子
+ * ({@link RowValidator}) 与单元格类型转换异常捕获 ({@link ExcelDataConvertException}) 逐行校验 Excel 数据，
+ * 精确计算真实 1-based 物理行号与列信息，集成前置表头契约校验 ({@link ExcelHeaderValidator})、
+ * 合并单元格/批注/超链接附加事件透传与错误行数熔断器 (Circuit Breaker)。
+ * 兜底校验器直接复用 Core {@link ValidatorUtil#getValidator()}，零泄漏且自动感知活跃 Spring 容器。
  * </p>
  *
  * @param <T> 数据实体泛型
@@ -47,19 +50,13 @@ public class BatchValidationListener<T> extends AnalysisEventListener<T> {
 
     private static final int DEFAULT_BATCH_SIZE = 1000;
     public static final int DEFAULT_MAX_ERROR_ROWS = 500;
-
-    /**
-     * 默认校验器懒加载互斥锁（虚拟线程友好，防 Carrier Pinning）
-     */
-    private static final ReentrantLock VALIDATOR_INIT_LOCK = new ReentrantLock();
-
-    /**
-     * 纯 JSR-303 兜底校验器单例（仅缓存与 Spring 容器生命周期无关的默认实例，惰性初始化）
-     */
-    private static volatile Validator fallbackValidator;
+    private static final Class<?>[] EMPTY_GROUPS = new Class<?>[0];
 
     private final Validator validator;
     private final Class<T> targetClass;
+    private final Class<?>[] validationGroups;
+    private final RowValidator<T> rowValidator;
+    private final boolean captureConvertException;
     private final int batchSize;
     private final int maxErrorRows;
     private final boolean unlimitedErrorRows;
@@ -75,10 +72,14 @@ public class BatchValidationListener<T> extends AnalysisEventListener<T> {
     private final Consumer<ExcelReadProgress> progressConsumer;
     private final int progressInterval;
     private final BooleanSupplier cancelledChecker;
+    private final Consumer<CellExtra> extraConsumer;
+    private final boolean autoFillMergedRegion;
 
     private final List<T> validDataList = new ArrayList<>();
     private final List<ExcelRowData<T>> validRowRecords = new ArrayList<>();
     private final List<ExcelErrorRow> errorList = new ArrayList<>();
+    private final List<CellExtra> collectedMergedRegions = new ArrayList<>();
+    private final List<ExcelRowData<T>> pendingMergedRows = new ArrayList<>();
     private long totalReadRowCount = 0L;
     private long validRowCount = 0L;
     private long errorRowCountLong = 0L;
@@ -91,89 +92,34 @@ public class BatchValidationListener<T> extends AnalysisEventListener<T> {
     private volatile boolean cancelled = false;
     private boolean finalFlushed = false;
 
-    /**
-     * 构造默认错误聚合模式监听器（关闭表头校验，默认 500 行错误熔断）
-     *
-     * @param targetClass 读取映射的目标实体 Class（不可为空）
-     */
     public BatchValidationListener(Class<T> targetClass) {
         this(targetClass, DEFAULT_BATCH_SIZE, false, DEFAULT_MAX_ERROR_ROWS, HeaderValidationStrategy.DISABLED, null, null, null);
     }
 
-    /**
-     * 构造支持指定 failFast 模式的监听器
-     *
-     * @param targetClass 读取映射的目标实体 Class（不可为空）
-     * @param failFast    是否快速失败（true: 遇到第一个错误立即抛出异常中断；false: 聚合错误行）
-     */
     public BatchValidationListener(Class<T> targetClass, boolean failFast) {
         this(targetClass, DEFAULT_BATCH_SIZE, failFast, DEFAULT_MAX_ERROR_ROWS, HeaderValidationStrategy.DISABLED, null, null, null);
     }
 
-    /**
-     * 构造指定表头校验策略的监听器
-     *
-     * @param targetClass    读取映射的目标实体 Class（不可为空）
-     * @param headerStrategy 表头契约校验策略
-     */
     public BatchValidationListener(Class<T> targetClass, HeaderValidationStrategy headerStrategy) {
         this(targetClass, DEFAULT_BATCH_SIZE, false, DEFAULT_MAX_ERROR_ROWS, headerStrategy, null, null, null);
     }
 
-    /**
-     * 构造指定表头校验策略与错误熔断阈值的监听器
-     *
-     * @param targetClass    读取映射的目标实体 Class（不可为空）
-     * @param headerStrategy 表头契约校验策略
-     * @param maxErrorRows   错误行数熔断阈值
-     */
     public BatchValidationListener(Class<T> targetClass, HeaderValidationStrategy headerStrategy, int maxErrorRows) {
         this(targetClass, DEFAULT_BATCH_SIZE, false, maxErrorRows, headerStrategy, null, null, null);
     }
 
-    /**
-     * 构造支持注入 Validator 的监听器
-     *
-     * @param targetClass 读取映射的目标实体 Class（不可为空）
-     * @param validator   自定义 Validator 校验器
-     */
     public BatchValidationListener(Class<T> targetClass, Validator validator) {
         this(targetClass, DEFAULT_BATCH_SIZE, false, DEFAULT_MAX_ERROR_ROWS, HeaderValidationStrategy.DISABLED, null, null, validator);
     }
 
-    /**
-     * 构造支持注入 Validator 与指定 failFast 模式的监听器
-     *
-     * @param targetClass 读取映射的目标实体 Class（不可为空）
-     * @param validator   自定义 Validator 校验器
-     * @param failFast    是否快速失败
-     */
     public BatchValidationListener(Class<T> targetClass, Validator validator, boolean failFast) {
         this(targetClass, DEFAULT_BATCH_SIZE, failFast, DEFAULT_MAX_ERROR_ROWS, HeaderValidationStrategy.DISABLED, null, null, validator);
     }
 
-    /**
-     * 构造支持注入 Validator、指定 failFast 模式与错误熔断阈值的监听器
-     *
-     * @param targetClass  读取映射的目标实体 Class（不可为空）
-     * @param validator    自定义 Validator 校验器
-     * @param failFast     是否快速失败
-     * @param maxErrorRows 错误行数熔断阈值
-     */
     public BatchValidationListener(Class<T> targetClass, Validator validator, boolean failFast, int maxErrorRows) {
         this(targetClass, DEFAULT_BATCH_SIZE, failFast, maxErrorRows, HeaderValidationStrategy.DISABLED, null, null, validator);
     }
 
-    /**
-     * 构造分批校验监听器
-     *
-     * @param targetClass     读取映射的目标实体 Class（不可为空）
-     * @param batchSize       合法数据分批消费大小（大于 0）
-     * @param failFast        是否快速失败（true: 首错即抛中断；false: 聚合错误）
-     * @param dataConsumer    合法数据分批消费者（可为 null）
-     * @param errorConsumer   聚合错误消费者（可为 null）
-     * @param customValidator 自定义 Validator（为 null 时使用默认校验器单例）
-     */
     public BatchValidationListener(Class<T> targetClass, int batchSize, boolean failFast,
                                    Consumer<List<T>> dataConsumer,
                                    Consumer<List<ExcelErrorRow>> errorConsumer,
@@ -181,18 +127,6 @@ public class BatchValidationListener<T> extends AnalysisEventListener<T> {
         this(targetClass, batchSize, failFast, DEFAULT_MAX_ERROR_ROWS, HeaderValidationStrategy.DISABLED, dataConsumer, errorConsumer, customValidator);
     }
 
-    /**
-     * 构造全功能分批校验监听器
-     *
-     * @param targetClass     读取映射的目标实体 Class（不可为空）
-     * @param batchSize       合法数据分批消费大小（大于 0）
-     * @param failFast        是否快速失败（true: 首错即抛中断；false: 聚合错误）
-     * @param maxErrorRows    最大允许错误行数阈值（达到后触发熔断终止解析）
-     * @param headerStrategy  表头契约校验策略（为 null 时默认 DISABLED）
-     * @param dataConsumer    合法数据分批消费者（可为 null）
-     * @param errorConsumer   聚合错误消费者（可为 null）
-     * @param customValidator 自定义 Validator（为 null 时使用默认校验器单例）
-     */
     public BatchValidationListener(Class<T> targetClass, int batchSize, boolean failFast,
                                    int maxErrorRows, HeaderValidationStrategy headerStrategy,
                                    Consumer<List<T>> dataConsumer,
@@ -201,26 +135,14 @@ public class BatchValidationListener<T> extends AnalysisEventListener<T> {
         this(targetClass, batchSize, failFast, maxErrorRows, 0, headerStrategy, dataConsumer, errorConsumer, customValidator);
     }
 
-    /**
-     * 构造支持同步安全行数上限的全功能分批校验监听器
-     *
-     * @param targetClass     读取映射的目标实体 Class（不可为空）
-     * @param batchSize       合法数据分批消费大小（大于 0）
-     * @param failFast        是否快速失败（true: 首错即抛中断；false: 聚合错误）
-     * @param maxErrorRows    最大允许错误行数阈值（达到后触发熔断终止解析）
-     * @param maxSyncRows     同步全量聚合模式下的最大允许读取行数上限（<= 0 表示不限制，仅在 dataConsumer 为空时生效）
-     * @param headerStrategy  表头契约校验策略（为 null 时默认 DISABLED）
-     * @param dataConsumer    合法数据分批消费者（可为 null）
-     * @param errorConsumer   聚合错误消费者（可为 null）
-     * @param customValidator 自定义 Validator（为 null 时使用默认校验器单例）
-     */
     public BatchValidationListener(Class<T> targetClass, int batchSize, boolean failFast,
                                    int maxErrorRows, int maxSyncRows, HeaderValidationStrategy headerStrategy,
                                    Consumer<List<T>> dataConsumer,
                                    Consumer<List<ExcelErrorRow>> errorConsumer,
                                    Validator customValidator) {
         this(targetClass, batchSize, failFast, maxErrorRows, false, maxSyncRows, headerStrategy,
-                dataConsumer, null, errorConsumer, null, batchSize, null, batchSize, null, customValidator);
+                dataConsumer, null, errorConsumer, null, batchSize, null, batchSize, null, customValidator,
+                EMPTY_GROUPS, null, true, null, false);
     }
 
     private BatchValidationListener(Class<T> targetClass,
@@ -238,12 +160,22 @@ public class BatchValidationListener<T> extends AnalysisEventListener<T> {
                                     Consumer<ExcelReadProgress> progressConsumer,
                                     int progressInterval,
                                     BooleanSupplier cancelledChecker,
-                                    Validator customValidator) {
+                                    Validator customValidator,
+                                    Class<?>[] validationGroups,
+                                    RowValidator<T> rowValidator,
+                                    boolean captureConvertException,
+                                    Consumer<CellExtra> extraConsumer,
+                                    boolean autoFillMergedRegion) {
         Assert.notNull(targetClass, "targetClass 读取目标实体类型不可为空");
         Assert.state(!(dataConsumer != null && rowDataConsumer != null),
                 "dataConsumer 与 rowDataConsumer 互斥，不可同时配置");
         Assert.state(!(errorConsumer != null && streamingErrorConsumer != null),
                 "errorConsumer 与 streamingErrorConsumer 互斥，不可同时配置");
+        boolean streamingValidMode = (dataConsumer != null || rowDataConsumer != null);
+        if (autoFillMergedRegion && streamingValidMode) {
+            throw new IllegalArgumentException(
+                    "autoFillMergedRegion(true) 仅支持同步有界读取模式（.xlsx 的 <mergeCells> 位于工作表 XML 尾部，无法在无界流式分批消费前预先回填）");
+        }
         this.targetClass = targetClass;
         this.batchSize = batchSize > 0 ? batchSize : DEFAULT_BATCH_SIZE;
         this.unlimitedErrorRows = unlimitedErrorRows;
@@ -263,14 +195,17 @@ public class BatchValidationListener<T> extends AnalysisEventListener<T> {
         this.progressInterval = progressInterval > 0 ? progressInterval : this.batchSize;
         this.cancelledChecker = cancelledChecker;
         this.validator = customValidator != null ? customValidator : resolveDefaultValidator();
+        this.validationGroups = (validationGroups != null && validationGroups.length > 0)
+                ? Arrays.copyOf(validationGroups, validationGroups.length)
+                : EMPTY_GROUPS;
+        this.rowValidator = rowValidator;
+        this.captureConvertException = captureConvertException;
+        this.extraConsumer = extraConsumer;
+        this.autoFillMergedRegion = autoFillMergedRegion;
     }
 
     /**
-     * 创建支持 1-based 物理行号回调、流式错误消费、进度监听与实时取消探针的监听器构建器
-     *
-     * @param targetClass 读取映射的目标实体 Class（不可为空）
-     * @param <T>         数据实体泛型
-     * @return Fluent 构建器实例
+     * 创建支持物理行号回调、流式错误消费、分组校验、自定义行校验器、转换异常捕获与取消探针的构建器
      */
     public static <T> Builder<T> builder(Class<T> targetClass) {
         return new Builder<>(targetClass);
@@ -293,6 +228,48 @@ public class BatchValidationListener<T> extends AnalysisEventListener<T> {
     }
 
     @Override
+    public void onException(Exception exception, AnalysisContext context) throws Exception {
+        this.lastContext = context;
+        checkCancelled();
+        if (exception instanceof BusinessException || exception instanceof ExcelCancelledException) {
+            throw exception;
+        }
+        ExcelDataConvertException convertEx = findConvertException(exception);
+        if (!captureConvertException || convertEx == null) {
+            throw exception;
+        }
+
+        // 捕获单元格类型转换/严格枚举解析异常并转译为标准结构化 ExcelErrorRow
+        totalReadRowCount++;
+        updateApproximateTotalRows(context);
+        enforceSyncRowLimit();
+
+        int rowIndex = convertEx.getRowIndex() != null
+                ? convertEx.getRowIndex() + 1
+                : resolvePhysicalRowIndex(context);
+        Integer colIndex = convertEx.getColumnIndex();
+        ExcelColumnMetadataResolver.EntityColumnMetadata entityMeta = ExcelColumnMetadataResolver.resolve(targetClass);
+        ExcelColumnMetadataResolver.ColumnMetadata colMeta = resolveColumnMetadata(convertEx, entityMeta, colIndex);
+        String fieldName = colMeta != null ? colMeta.fieldName() : null;
+        String columnName = colMeta != null ? colMeta.leafHeaderName() : (colIndex != null ? "第" + (colIndex + 1) + "列" : "未知列");
+        Object invalidValue = extractRawCellValue(convertEx.getCellData());
+        String detailMessage = buildConvertErrorMessage(convertEx, columnName, invalidValue);
+
+        ExcelErrorRow errorRow = ExcelErrorRow.builder()
+                .rowIndex(rowIndex)
+                .columnIndex(colIndex != null ? colIndex : (colMeta != null ? colMeta.columnIndex() : null))
+                .columnName(columnName)
+                .fieldName(fieldName)
+                .invalidValue(invalidValue)
+                .message(detailMessage)
+                .rowData(null)
+                .build();
+
+        ExcelMetricsRecorder.Holder.get().recordValidationEvent("convert_error");
+        handleRowErrors(rowIndex, Collections.singletonList(errorRow), context);
+    }
+
+    @Override
     public void invoke(T data, AnalysisContext context) {
         this.lastContext = context;
         checkCancelled();
@@ -300,77 +277,196 @@ public class BatchValidationListener<T> extends AnalysisEventListener<T> {
             return;
         }
 
-        // 0. 同步全量聚合模式安全行数上限防卫（流式消费 dataConsumer / rowDataConsumer 任一启用时不限制）
+        // 0. 同步全量聚合模式安全行数上限防卫
         totalReadRowCount++;
         updateApproximateTotalRows(context);
-        boolean streamingValidMode = (dataConsumer != null || rowDataConsumer != null);
-        if (!streamingValidMode && maxSyncRows > 0 && totalReadRowCount > maxSyncRows) {
-            throw new BusinessException(CommonResultCode.BAD_REQUEST.getCode(),
-                    "Excel 数据行数超出同步读取安全上限（" + maxSyncRows + " 行），当前已读取 " + totalReadRowCount + " 行，请改用 readBatchWithValidation / readBatchRowsWithValidation 进行分批流式消费以防内存溢出");
-        }
+        enforceSyncRowLimit();
 
-        // 1. 获取当前物理行号（从 1 开始，如表头占 1 行则首行数据为 2；多级表头及跳过空行均由 Fesod 原生行号精确对齐）
+        // 1. 获取当前物理行号（1-based）
         int rowIndex = resolvePhysicalRowIndex(context);
         if (data instanceof ExcelRowAware rowAware) {
             rowAware.setRowIndex(rowIndex);
         }
 
-        // 2. 执行 JSR-303 规则校验
-        Set<ConstraintViolation<T>> violations = validator != null
-                ? validator.validate(data)
-                : Collections.emptySet();
-
-        if (violations.isEmpty()) {
-            // 校验通过：按流式物理行号视图、流式纯实体或同步全量模式分别收集/消费
-            validRowCount++;
-            if (rowDataConsumer != null) {
-                validRowRecords.add(new ExcelRowData<>(rowIndex, data));
-                if (validRowRecords.size() >= batchSize) {
-                    rowDataConsumer.accept(new ArrayList<>(validRowRecords));
-                    validRowRecords.clear();
-                }
-            } else if (dataConsumer != null) {
-                validDataList.add(data);
-                if (validDataList.size() >= batchSize) {
-                    dataConsumer.accept(new ArrayList<>(validDataList));
-                    validDataList.clear();
-                }
-            } else {
-                validDataList.add(data);
-                validRowRecords.add(new ExcelRowData<>(rowIndex, data));
-            }
-            notifyProgressIfNeeded(context);
+        // 若启用了同步模式合并单元格向下自动回填，先暂存原始行，待收尾完成合并区域填充后再统一执行 JSR-303 与业务校验
+        if (autoFillMergedRegion) {
+            pendingMergedRows.add(new ExcelRowData<>(rowIndex, data));
             return;
         }
 
-        // 3. 校验失败：解析结构化错误行信息
-        ExcelColumnMetadataResolver.EntityColumnMetadata entityMeta = ExcelColumnMetadataResolver.resolve(targetClass);
-        List<ExcelErrorRow> currentErrors = new ArrayList<>();
+        validateAndDispatchRow(rowIndex, data, context);
+    }
 
-        for (ConstraintViolation<T> violation : violations) {
-            String propertyName = violation.getPropertyPath().toString();
-            ExcelColumnMetadataResolver.ColumnMetadata meta = entityMeta.getColumnByFieldName(propertyName);
+    @Override
+    public void extra(CellExtra extra, AnalysisContext context) {
+        this.lastContext = context;
+        if (extra == null) {
+            return;
+        }
+        if (autoFillMergedRegion && extra.getType() == org.apache.fesod.sheet.enums.CellExtraTypeEnum.MERGE) {
+            collectedMergedRegions.add(extra);
+        }
+        if (extraConsumer != null) {
+            extraConsumer.accept(extra);
+        }
+    }
 
-            ExcelErrorRow errorRow = ExcelErrorRow.builder()
-                    .rowIndex(rowIndex)
-                    .columnIndex(meta != null ? meta.columnIndex() : null)
-                    .columnName(meta != null ? meta.leafHeaderName() : propertyName)
-                    .fieldName(propertyName)
-                    .invalidValue(violation.getInvalidValue())
-                    .message(violation.getMessage())
-                    .rowData(data)
-                    .build();
+    @Override
+    public void doAfterAllAnalysed(AnalysisContext context) {
+        this.lastContext = context;
+        checkCancelled();
+        flushFinalState(context);
+    }
 
-            currentErrors.add(errorRow);
+    /**
+     * 供直接单行驱动场景（如 CSV 引擎）按相同校验管线录入已解析实体行
+     */
+    public void invokeDirect(int physicalRowIndex, T data) {
+        checkCancelled();
+        if (circuitBroken || data == null) {
+            return;
+        }
+        totalReadRowCount++;
+        enforceSyncRowLimit();
+        if (data instanceof ExcelRowAware rowAware) {
+            rowAware.setRowIndex(physicalRowIndex);
+        }
+        validateAndDispatchRow(physicalRowIndex, data, null);
+    }
+
+    private void validateAndDispatchRow(int rowIndex, T data, AnalysisContext context) {
+        // 执行 JSR-303 规则校验（支持可选 validationGroups）
+        Set<ConstraintViolation<T>> violations = validator != null
+                ? validator.validate(data, validationGroups)
+                : Collections.emptySet();
+
+        List<ExcelErrorRow> currentErrors = null;
+        if (!violations.isEmpty()) {
+            ExcelColumnMetadataResolver.EntityColumnMetadata entityMeta = ExcelColumnMetadataResolver.resolve(targetClass);
+            currentErrors = new ArrayList<>(violations.size());
+            for (ConstraintViolation<T> violation : violations) {
+                String propertyName = violation.getPropertyPath().toString();
+                ExcelColumnMetadataResolver.ColumnMetadata meta = entityMeta.getColumnByFieldName(propertyName);
+                currentErrors.add(ExcelErrorRow.builder()
+                        .rowIndex(rowIndex)
+                        .columnIndex(meta != null ? meta.columnIndex() : null)
+                        .columnName(meta != null ? meta.leafHeaderName() : propertyName)
+                        .fieldName(propertyName)
+                        .invalidValue(violation.getInvalidValue())
+                        .message(violation.getMessage())
+                        .rowData(data)
+                        .build());
+            }
+            ExcelMetricsRecorder.Holder.get().recordValidationEvent("jsr303");
         }
 
-        // 4. 模式分支判断
+        // 若配置了自定义行级业务校验钩子，追加执行业务规则校验
+        if (rowValidator != null) {
+            ExcelRowData<T> rowRecord = new ExcelRowData<>(rowIndex, data);
+            List<ExcelErrorRow> customErrors = new ArrayList<>();
+            rowValidator.validate(rowRecord, err -> {
+                if (err != null) {
+                    customErrors.add(normalizeCustomError(err, rowIndex, data));
+                }
+            });
+            if (!customErrors.isEmpty()) {
+                if (currentErrors == null) {
+                    currentErrors = customErrors;
+                } else {
+                    currentErrors.addAll(customErrors);
+                }
+                ExcelMetricsRecorder.Holder.get().recordValidationEvent("row_validator");
+            }
+        }
+
+        if (currentErrors == null || currentErrors.isEmpty()) {
+            acceptValidRow(rowIndex, data, context);
+        } else {
+            handleRowErrors(rowIndex, currentErrors, context);
+        }
+    }
+
+    /**
+     * 供直接单行驱动场景（如 CSV 引擎）上报单元格转换失败错误
+     */
+    public void recordDirectConvertError(int physicalRowIndex,
+                                         Integer columnIndex,
+                                         String columnName,
+                                         String fieldName,
+                                         Object invalidValue,
+                                         String message) {
+        checkCancelled();
+        if (circuitBroken) {
+            return;
+        }
+        totalReadRowCount++;
+        enforceSyncRowLimit();
+        ExcelMetricsRecorder.Holder.get().recordValidationEvent("convert_error");
+        ExcelErrorRow errorRow = ExcelErrorRow.builder()
+                .rowIndex(physicalRowIndex)
+                .columnIndex(columnIndex)
+                .columnName(columnName)
+                .fieldName(fieldName)
+                .invalidValue(invalidValue)
+                .message(message)
+                .rowData(null)
+                .build();
+        handleRowErrors(physicalRowIndex, Collections.singletonList(errorRow), null);
+    }
+
+    /**
+     * 供直接单行驱动场景（如 CSV 引擎）校验表头行
+     */
+    public void validateDirectHeaderRow(Map<Integer, String> headMap) {
+        checkCancelled();
+        if (headerValidator != null) {
+            headerValidator.invokeHeadMap(headMap, null);
+        }
+    }
+
+    /**
+     * 当触发错误行数熔断且 Fesod 跳过 {@link #doAfterAllAnalysed(AnalysisContext)} 时，幂等执行末批合法数据、剩余错误与最终进度刷出
+     */
+    public void flushIfCircuitBroken() {
+        if (circuitBroken && !cancelled) {
+            flushFinalState(lastContext);
+        }
+    }
+
+    private void enforceSyncRowLimit() {
+        boolean streamingValidMode = (dataConsumer != null || rowDataConsumer != null);
+        if (!streamingValidMode && maxSyncRows > 0 && totalReadRowCount > maxSyncRows) {
+            throw new BusinessException(CommonResultCode.BAD_REQUEST.getCode(),
+                    "Excel 数据行数超出同步读取安全上限（" + maxSyncRows + " 行），当前已读取 " + totalReadRowCount + " 行，请改用 readBatchWithValidation / readBatchRowsWithValidation 进行分批流式消费以防内存溢出");
+        }
+    }
+
+    private void acceptValidRow(int rowIndex, T data, AnalysisContext context) {
+        validRowCount++;
+        if (rowDataConsumer != null) {
+            validRowRecords.add(new ExcelRowData<>(rowIndex, data));
+            if (validRowRecords.size() >= batchSize) {
+                rowDataConsumer.accept(new ArrayList<>(validRowRecords));
+                validRowRecords.clear();
+            }
+        } else if (dataConsumer != null) {
+            validDataList.add(data);
+            if (validDataList.size() >= batchSize) {
+                dataConsumer.accept(new ArrayList<>(validDataList));
+                validDataList.clear();
+            }
+        } else {
+            validDataList.add(data);
+            validRowRecords.add(new ExcelRowData<>(rowIndex, data));
+        }
+        notifyProgressIfNeeded(context);
+    }
+
+    private void handleRowErrors(int rowIndex, List<ExcelErrorRow> currentErrors, AnalysisContext context) {
         if (failFast) {
-            // 快速失败：立即中断读取并抛出异常
             throw new ExcelValidationException("Excel 第 " + rowIndex + " 行数据校验失败 (fail-fast)", currentErrors);
         }
 
-        // 错误聚合或流式错误消费模式：累计错误并按需触发分批刷出与熔断阈值探测
         errorRowCountLong++;
         errorList.addAll(currentErrors);
         bufferedErrorRows++;
@@ -385,25 +481,26 @@ public class BatchValidationListener<T> extends AnalysisEventListener<T> {
 
         if (!unlimitedErrorRows && errorRowCountLong >= maxErrorRows) {
             this.circuitBroken = true;
+            ExcelMetricsRecorder.Holder.get().recordValidationEvent("circuit_broken");
             log.warn("Excel 导入错误行数达到或超出熔断阈值 [errorRowCount={}, maxErrorRows={}]，触发紧急熔断阻断后续解析", errorRowCountLong, maxErrorRows);
             flushFinalState(context);
         }
     }
 
-    @Override
-    public void doAfterAllAnalysed(AnalysisContext context) {
-        this.lastContext = context;
-        checkCancelled();
-        flushFinalState(context);
-    }
-
-    /**
-     * 当触发错误行数熔断且 Fesod 跳过 {@link #doAfterAllAnalysed(AnalysisContext)} 时，幂等执行末批合法数据、剩余错误与最终进度刷出
-     */
-    public void flushIfCircuitBroken() {
-        if (circuitBroken && !cancelled) {
-            flushFinalState(lastContext);
-        }
+    private ExcelErrorRow normalizeCustomError(ExcelErrorRow raw, int rowIndex, T data) {
+        ExcelColumnMetadataResolver.EntityColumnMetadata entityMeta = ExcelColumnMetadataResolver.resolve(targetClass);
+        ExcelColumnMetadataResolver.ColumnMetadata meta = raw.getFieldName() != null
+                ? entityMeta.getColumnByFieldName(raw.getFieldName())
+                : null;
+        return ExcelErrorRow.builder()
+                .rowIndex(raw.getRowIndex() != null ? raw.getRowIndex() : rowIndex)
+                .columnIndex(raw.getColumnIndex() != null ? raw.getColumnIndex() : (meta != null ? meta.columnIndex() : null))
+                .columnName(raw.getColumnName() != null ? raw.getColumnName() : (meta != null ? meta.leafHeaderName() : raw.getFieldName()))
+                .fieldName(raw.getFieldName())
+                .invalidValue(raw.getInvalidValue())
+                .message(raw.getMessage() != null ? raw.getMessage() : "业务规则校验失败")
+                .rowData(raw.getRowData() != null ? raw.getRowData() : data)
+                .build();
     }
 
     private void flushFinalState(AnalysisContext context) {
@@ -412,12 +509,27 @@ public class BatchValidationListener<T> extends AnalysisEventListener<T> {
         }
         finalFlushed = true;
 
-        // 1. 若存在表头校验器，做收尾契约防卫
+        // 1. 表头校验收尾防卫
         if (headerValidator != null) {
             headerValidator.doAfterAllAnalysed(context);
         }
 
-        // 2. 消费剩余未满批的合法数据
+        // 2. 同步有界模式下，若启用合并单元格自动向下填充，先原地回填全部暂存行再执行 JSR-303 与自定义业务校验，
+        // 避免带 @NotBlank/@NotNull 注解的合并列在回填前被误判为校验错误
+        if (autoFillMergedRegion && !pendingMergedRows.isEmpty()) {
+            if (!collectedMergedRegions.isEmpty()) {
+                applyMergedRegionFill(targetClass, pendingMergedRows, collectedMergedRegions);
+            }
+            for (ExcelRowData<T> pending : pendingMergedRows) {
+                if (circuitBroken) {
+                    break;
+                }
+                validateAndDispatchRow(pending.rowIndex(), pending.data(), context);
+            }
+            pendingMergedRows.clear();
+        }
+
+        // 3. 消费剩余未满批的合法数据
         if (rowDataConsumer != null && !validRowRecords.isEmpty()) {
             rowDataConsumer.accept(new ArrayList<>(validRowRecords));
             validRowRecords.clear();
@@ -426,7 +538,7 @@ public class BatchValidationListener<T> extends AnalysisEventListener<T> {
             validDataList.clear();
         }
 
-        // 3. 消费剩余未满批或全量聚合的错误信息
+        // 4. 消费剩余未满批或全量聚合的错误信息
         if (streamingErrorConsumer != null && !errorList.isEmpty()) {
             streamingErrorConsumer.accept(new ArrayList<>(errorList));
             errorList.clear();
@@ -435,10 +547,149 @@ public class BatchValidationListener<T> extends AnalysisEventListener<T> {
             errorConsumer.accept(Collections.unmodifiableList(errorList));
         }
 
-        // 4. 完结兜底上报最终进度快照
+        // 5. 完结兜底上报最终进度快照与指标
         if (progressConsumer != null && (!progressEverReported || lastProgressReportedAtRow < totalReadRowCount)) {
             emitProgress(context);
         }
+        ExcelMetricsRecorder metrics = ExcelMetricsRecorder.Holder.get();
+        if (validRowCount > 0) {
+            metrics.recordRows("import", "valid", validRowCount);
+        }
+        if (errorRowCountLong > 0) {
+            metrics.recordRows("import", "error", errorRowCountLong);
+        }
+    }
+
+    /**
+     * 基于 Fesod 采集到的 {@link CellExtra} 合并单元格区间，将合并区首行主值回填至后续各行实体对应字段
+     */
+    public static <T> void applyMergedRegionFill(Class<T> targetClass,
+                                                 List<ExcelRowData<T>> rowRecords,
+                                                 List<CellExtra> mergedRegions) {
+        if (targetClass == null || rowRecords == null || rowRecords.isEmpty()
+                || mergedRegions == null || mergedRegions.isEmpty()) {
+            return;
+        }
+        ExcelColumnMetadataResolver.EntityColumnMetadata entityMeta = ExcelColumnMetadataResolver.resolve(targetClass);
+        Map<Integer, Field> colToField = new HashMap<>(entityMeta.columns().size() * 2);
+        for (ExcelColumnMetadataResolver.ColumnMetadata col : entityMeta.columns()) {
+            colToField.put(col.columnIndex(), col.field());
+        }
+        // 建立 0-based Excel 行号 -> 实体实例索引（ExcelRowData.rowIndex 为 1-based）
+        Map<Integer, T> rowIndexToBean = new HashMap<>(rowRecords.size() * 2);
+        for (ExcelRowData<T> record : rowRecords) {
+            if (record != null && record.data() != null) {
+                rowIndexToBean.put(record.rowIndex() - 1, record.data());
+            }
+        }
+
+        for (CellExtra region : mergedRegions) {
+            Integer firstRow = region.getFirstRowIndex();
+            Integer lastRow = region.getLastRowIndex();
+            Integer firstCol = region.getFirstColumnIndex();
+            Integer lastCol = region.getLastColumnIndex();
+            if (firstRow == null || lastRow == null || firstCol == null || lastCol == null) {
+                continue;
+            }
+            if (lastRow <= firstRow && lastCol <= firstCol) {
+                continue;
+            }
+            T anchorBean = rowIndexToBean.get(firstRow);
+            if (anchorBean == null) {
+                continue;
+            }
+            Field anchorField = colToField.get(firstCol);
+            if (anchorField == null) {
+                continue;
+            }
+            try {
+                anchorField.setAccessible(true);
+                Object anchorVal = anchorField.get(anchorBean);
+                if (anchorVal == null) {
+                    continue;
+                }
+                for (int r = firstRow; r <= lastRow; r++) {
+                    T targetBean = rowIndexToBean.get(r);
+                    if (targetBean == null) {
+                        continue;
+                    }
+                    for (int c = firstCol; c <= lastCol; c++) {
+                        if (r == firstRow && c == firstCol) {
+                            continue;
+                        }
+                        Field targetField = colToField.get(c);
+                        if (targetField != null && targetField.getType().isAssignableFrom(anchorVal.getClass())) {
+                            targetField.setAccessible(true);
+                            if (targetField.get(targetBean) == null) {
+                                targetField.set(targetBean, anchorVal);
+                            }
+                        }
+                    }
+                }
+            } catch (Exception ex) {
+                log.debug("合并单元格向下自动填充字段失败 [row={}..{}, col={}..{}]: {}",
+                        firstRow, lastRow, firstCol, lastCol, ex.getMessage());
+            }
+        }
+    }
+
+    private static ExcelDataConvertException findConvertException(Throwable ex) {
+        Throwable cursor = ex;
+        for (int depth = 0; cursor != null && depth < 16; depth++) {
+            if (cursor instanceof ExcelDataConvertException convertEx) {
+                return convertEx;
+            }
+            cursor = cursor.getCause();
+        }
+        return null;
+    }
+
+    private static ExcelColumnMetadataResolver.ColumnMetadata resolveColumnMetadata(
+            ExcelDataConvertException convertEx,
+            ExcelColumnMetadataResolver.EntityColumnMetadata entityMeta,
+            Integer colIndex) {
+        if (convertEx.getExcelContentProperty() != null && convertEx.getExcelContentProperty().getField() != null) {
+            String name = convertEx.getExcelContentProperty().getField().getName();
+            ExcelColumnMetadataResolver.ColumnMetadata byName = entityMeta.getColumnByFieldName(name);
+            if (byName != null) {
+                return byName;
+            }
+        }
+        if (colIndex != null) {
+            for (ExcelColumnMetadataResolver.ColumnMetadata col : entityMeta.columns()) {
+                if (col.columnIndex() == colIndex) {
+                    return col;
+                }
+            }
+        }
+        return null;
+    }
+
+    private static Object extractRawCellValue(CellData<?> cellData) {
+        if (cellData == null) {
+            return null;
+        }
+        if (cellData.getStringValue() != null) {
+            return cellData.getStringValue();
+        }
+        if (cellData.getNumberValue() != null) {
+            return cellData.getNumberValue();
+        }
+        if (cellData.getBooleanValue() != null) {
+            return cellData.getBooleanValue();
+        }
+        return cellData.getData();
+    }
+
+    private static String buildConvertErrorMessage(ExcelDataConvertException ex, String columnName, Object invalidValue) {
+        Throwable cause = ex.getCause();
+        String reason = (cause != null && cause.getMessage() != null && !cause.getMessage().isBlank())
+                ? cause.getMessage()
+                : (ex.getMessage() != null ? ex.getMessage() : "格式无法转换");
+        if (invalidValue != null) {
+            return "列 [" + columnName + "] 数据格式转换失败，原始值 [" + invalidValue + "]：" + reason;
+        }
+        return "列 [" + columnName + "] 数据格式转换失败：" + reason;
     }
 
     private void checkCancelled() {
@@ -457,6 +708,7 @@ public class BatchValidationListener<T> extends AnalysisEventListener<T> {
         validDataList.clear();
         validRowRecords.clear();
         errorList.clear();
+        collectedMergedRegions.clear();
         bufferedErrorRows = 0;
     }
 
@@ -490,141 +742,68 @@ public class BatchValidationListener<T> extends AnalysisEventListener<T> {
         ));
     }
 
-    /**
-     * 获取解析成功的合法数据列表
-     */
     public List<T> getValidDataList() {
         return Collections.unmodifiableList(validDataList);
     }
 
-    /**
-     * 获取携带 1-based 物理行号的合法数据只读记录视图列表
-     *
-     * @return {@link ExcelRowData} 只读列表
-     */
     public List<ExcelRowData<T>> getValidRowRecords() {
         return Collections.unmodifiableList(validRowRecords);
     }
 
-    /**
-     * 获取解析失败的全部结构化错误行集合
-     */
     public List<ExcelErrorRow> getErrorList() {
         return Collections.unmodifiableList(errorList);
     }
 
-    /**
-     * 是否存在校验错误（兼容终态聚合与流式已刷出清缓冲场景）
-     *
-     * @return true 若存在至少一条错误
-     */
     public boolean hasErrors() {
         return errorRowCountLong > 0L || !errorList.isEmpty();
     }
 
-    /**
-     * 获取当前校验失败的物理错误行数
-     *
-     * @return 错误行数计数
-     */
     public int getErrorRowCount() {
         return (int) Math.min(Integer.MAX_VALUE, errorRowCountLong);
     }
 
-    /**
-     * 是否触发了错误行数熔断
-     *
-     * @return true 若达到 maxErrorRows 阈值已熔断
-     */
     public boolean isCircuitBroken() {
         return circuitBroken;
     }
 
-    /**
-     * 获取当前生效的错误行熔断阈值
-     */
     public int getMaxErrorRows() {
         return maxErrorRows;
     }
 
-    /**
-     * 获取当前生效的同步全量读取安全行数上限
-     *
-     * @return 安全行数上限（<= 0 表示不限制）
-     */
     public int getMaxSyncRows() {
         return maxSyncRows;
     }
 
-    /**
-     * 获取累计解析的非空数据行总数
-     *
-     * @return 非空数据行总数
-     */
     public int getTotalReadRows() {
         return (int) Math.min(Integer.MAX_VALUE, totalReadRowCount);
     }
 
-    /**
-     * 获取累计解析的非空数据行总数（长整型）
-     *
-     * @return 非空数据行总数
-     */
     public long getTotalReadRowCount() {
         return totalReadRowCount;
     }
 
-    /**
-     * 获取累计通过校验的合法行数
-     *
-     * @return 合法行数
-     */
     public long getValidRowCount() {
         return validRowCount;
     }
 
-    /**
-     * 获取累计校验失败的物理错误行数（长整型）
-     *
-     * @return 物理错误行数
-     */
     public long getErrorRowCountLong() {
         return errorRowCountLong;
     }
 
-    /**
-     * 是否因取消探针或线程中断终止读取
-     *
-     * @return true 若已取消
-     */
     public boolean isCancelled() {
         return cancelled;
     }
 
-    /**
-     * 获取当前表头契约校验策略
-     */
     public HeaderValidationStrategy getHeaderStrategy() {
         return headerStrategy;
     }
 
-    /**
-     * 解析当前解析上下文对应的 1-based Excel 物理行号
-     *
-     * @param context Apache Fesod 解析上下文
-     * @return 1-based 物理行号（上下文缺失时保底返回 1）
-     */
     public static int resolvePhysicalRowIndex(AnalysisContext context) {
         return (context != null && context.readRowHolder() != null)
                 ? context.readRowHolder().getRowIndex() + 1
                 : 1;
     }
 
-    /**
-     * 将当前校验解析状态转换为只读的 ExcelReadResult 复合对象
-     *
-     * @return 结构化读取与校验结果
-     */
     public ExcelReadResult<T> toResult() {
         return ExcelReadResult.<T>builder()
                 .data(new ArrayList<>(validDataList))
@@ -635,72 +814,16 @@ public class BatchValidationListener<T> extends AnalysisEventListener<T> {
     }
 
     private static Validator resolveDefaultValidator() {
-        // 1. 优先尝试从当前活跃 Spring 容器动态获取受管 Validator Bean（禁止静态缓存，防止上下文切换或销毁后持有失效 BeanFactory）
         try {
-            if (SpringUtil.isInitialized()) {
-                ApplicationContext context = SpringUtil.getApplicationContext();
-                if (!(context instanceof ConfigurableApplicationContext configurable) || configurable.isActive()) {
-                    Validator springValidator = context.getBean(Validator.class);
-                    if (springValidator != null) {
-                        return springValidator;
-                    }
-                }
-            }
-        } catch (Throwable ignored) {
-            // Spring 上下文未就绪、已关闭或未注册 Validator，降级到纯 JSR-303 兜底校验器
-        }
-
-        // 2. 降级使用静态缓存的纯 JSR-303 兜底校验器
-        return getOrCreateFallbackValidator();
-    }
-
-    private static Validator getOrCreateFallbackValidator() {
-        if (fallbackValidator == null) {
-            VALIDATOR_INIT_LOCK.lock();
-            try {
-                if (fallbackValidator == null) {
-                    fallbackValidator = initFallbackValidator();
-                }
-            } finally {
-                if (VALIDATOR_INIT_LOCK.isHeldByCurrentThread()) {
-                    VALIDATOR_INIT_LOCK.unlock();
-                }
-            }
-        }
-        return fallbackValidator;
-    }
-
-    private static Validator initFallbackValidator() {
-        try {
-            ValidatorFactory factory = Validation.buildDefaultValidatorFactory();
-            return factory.getValidator();
-        } catch (Exception ex) {
-            try {
-                // 降级使用零 EL 依赖的 ParameterMessageInterpolator
-                Class<?> interpolatorClass = Class.forName("org.hibernate.validator.messageinterpolation.ParameterMessageInterpolator");
-                Object interpolator = interpolatorClass.getDeclaredConstructor().newInstance();
-                ValidatorFactory factory = Validation.byDefaultProvider()
-                        .configure()
-                        .messageInterpolator((jakarta.validation.MessageInterpolator) interpolator)
-                        .buildValidatorFactory();
-                return factory.getValidator();
-            } catch (Throwable innerEx) {
-                log.warn("未能初始化默认 Validator，JSR-303 行级校验将降级跳过: {}", ex.getMessage());
-                return null;
-            }
+            return ValidatorUtil.getValidator();
+        } catch (Throwable ex) {
+            log.warn("未能初始化默认 Validator，JSR-303 行级校验将降级跳过: {}", ex.getMessage());
+            return null;
         }
     }
 
     /**
      * 流式行级校验监听器 Fluent 构建器
-     * <p>
-     * 统一配置无侵入 1-based 物理行号回调（{@code rowDataConsumer}）、O(batchSize) 流式错误消费（{@code streamingErrorConsumer}）、
-     * 节流读取进度快照（{@code progressConsumer}）与实时取消探针（{@code cancelledChecker}）。
-     * </p>
-     *
-     * @param <T> 数据实体泛型
-     * @author Ateng
-     * @since 2026-12-14
      */
     public static final class Builder<T> {
 
@@ -721,24 +844,23 @@ public class BatchValidationListener<T> extends AnalysisEventListener<T> {
         private int progressInterval = 0;
         private BooleanSupplier cancelledChecker;
         private Validator validator;
+        private Class<?>[] validationGroups = EMPTY_GROUPS;
+        private RowValidator<T> rowValidator;
+        private boolean captureConvertException = true;
+        private Consumer<CellExtra> extraConsumer;
+        private boolean autoFillMergedRegion = false;
 
         private Builder(Class<T> targetClass) {
             Assert.notNull(targetClass, "targetClass 读取目标实体类型不可为空");
             this.targetClass = targetClass;
         }
 
-        /**
-         * 设置合法数据分批消费大小（必须大于 0，默认 1000）
-         */
         public Builder<T> batchSize(int batchSize) {
             Assert.isTrue(batchSize > 0, "batchSize 必须大于 0");
             this.batchSize = batchSize;
             return this;
         }
 
-        /**
-         * 设置最大允许错误行数熔断阈值（必须大于 0；如需关闭熔断请调用 {@link #unlimitedErrorRows()}）
-         */
         public Builder<T> maxErrorRows(int maxErrorRows) {
             Assert.isTrue(maxErrorRows > 0, "maxErrorRows 必须大于 0；如需关闭错误行数熔断请调用 unlimitedErrorRows()");
             this.maxErrorRows = maxErrorRows;
@@ -747,118 +869,113 @@ public class BatchValidationListener<T> extends AnalysisEventListener<T> {
             return this;
         }
 
-        /**
-         * 显式关闭错误行数熔断限制（适用于配合 {@link #streamingErrorConsumer(Consumer)} 全量流式落盘纠错文件的场景）
-         */
         public Builder<T> unlimitedErrorRows() {
             this.unlimitedErrorRows = true;
             return this;
         }
 
-        /**
-         * 设置同步全量聚合模式的最大允许读取行数上限（<= 0 表示不限制，仅在未设置流式消费回调时生效）
-         */
         public Builder<T> maxSyncRows(int maxSyncRows) {
             this.maxSyncRows = Math.max(0, maxSyncRows);
             return this;
         }
 
-        /**
-         * 设置是否遇到首个校验错误立即抛出 {@link ExcelValidationException}
-         */
         public Builder<T> failFast(boolean failFast) {
             this.failFast = failFast;
             return this;
         }
 
-        /**
-         * 设置前置表头契约校验策略
-         */
         public Builder<T> headerStrategy(HeaderValidationStrategy headerStrategy) {
             this.headerStrategy = (headerStrategy != null) ? headerStrategy : HeaderValidationStrategy.DISABLED;
             return this;
         }
 
-        /**
-         * 设置纯实体分批消费者（与 {@link #rowDataConsumer(Consumer)} 互斥）
-         */
         public Builder<T> dataConsumer(Consumer<List<T>> dataConsumer) {
             this.dataConsumer = dataConsumer;
             return this;
         }
 
-        /**
-         * 设置携带 1-based 物理行号的合法记录分批消费者（与 {@link #dataConsumer(Consumer)} 互斥，无需 DTO 实现 {@link ExcelRowAware}）
-         */
         public Builder<T> rowDataConsumer(Consumer<List<ExcelRowData<T>>> rowDataConsumer) {
             this.rowDataConsumer = rowDataConsumer;
             return this;
         }
 
-        /**
-         * 设置终态全量错误聚合消费者（仅在解析完结时一次性回调，与 {@link #streamingErrorConsumer(Consumer)} 互斥）
-         */
         public Builder<T> errorConsumer(Consumer<List<ExcelErrorRow>> errorConsumer) {
             this.errorConsumer = errorConsumer;
             return this;
         }
 
-        /**
-         * 设置 O(batchSize) 流式分批错误消费者（每累计满 {@link #errorBatchSize(int)} 个错误行立即回调并释放内存；
-         * 未显式调用 {@link #maxErrorRows(int)} 时默认不限错误行数）
-         */
         public Builder<T> streamingErrorConsumer(Consumer<List<ExcelErrorRow>> streamingErrorConsumer) {
             this.streamingErrorConsumer = streamingErrorConsumer;
             return this;
         }
 
-        /**
-         * 设置流式错误刷批大小（默认跟随 {@link #batchSize(int)}）
-         */
         public Builder<T> errorBatchSize(int errorBatchSize) {
             Assert.isTrue(errorBatchSize > 0, "errorBatchSize 必须大于 0");
             this.errorBatchSize = errorBatchSize;
             return this;
         }
 
-        /**
-         * 设置读取进度快照监听器（默认按 {@link #batchSize(int)} 节流触发并在完结时兜底上报）
-         */
         public Builder<T> progressConsumer(Consumer<ExcelReadProgress> progressConsumer) {
             this.progressConsumer = progressConsumer;
             return this;
         }
 
-        /**
-         * 设置读取进度回调的行数间隔（默认跟随 {@link #batchSize(int)}）
-         */
         public Builder<T> progressInterval(int progressInterval) {
             Assert.isTrue(progressInterval > 0, "progressInterval 必须大于 0");
             this.progressInterval = progressInterval;
             return this;
         }
 
-        /**
-         * 设置外部取消探针（同步联动 {@link Thread#isInterrupted()}；触发取消时立即中断读取并抛出 {@link ExcelCancelledException}）
-         */
         public Builder<T> cancelledChecker(BooleanSupplier cancelledChecker) {
             this.cancelledChecker = cancelledChecker;
             return this;
         }
 
-        /**
-         * 设置自定义 Jakarta {@link Validator}
-         */
         public Builder<T> validator(Validator validator) {
             this.validator = validator;
             return this;
         }
 
         /**
-         * 构建流式行级校验监听器实例
-         *
-         * @return {@link BatchValidationListener}
+         * 配置 JSR-303 分组校验接口数组（例如 {@code ValidationGroups.Create.class}，ADR-0027）
          */
+        public Builder<T> validationGroups(Class<?>... groups) {
+            this.validationGroups = (groups != null && groups.length > 0) ? Arrays.copyOf(groups, groups.length) : EMPTY_GROUPS;
+            return this;
+        }
+
+        /**
+         * 配置自定义行级业务规则校验钩子（用于跨字段关联与文件内重复判重）
+         */
+        public Builder<T> rowValidator(RowValidator<T> rowValidator) {
+            this.rowValidator = rowValidator;
+            return this;
+        }
+
+        /**
+         * 配置是否捕获单元格类型转换异常并转译为 {@link ExcelErrorRow}（默认 true）
+         */
+        public Builder<T> captureConvertException(boolean captureConvertException) {
+            this.captureConvertException = captureConvertException;
+            return this;
+        }
+
+        /**
+         * 配置附加单元格元数据（批注 / 超链接 / 合并单元格）回调消费者
+         */
+        public Builder<T> extraConsumer(Consumer<CellExtra> extraConsumer) {
+            this.extraConsumer = extraConsumer;
+            return this;
+        }
+
+        /**
+         * 配置同步有界模式下是否自动将合并单元格首行值向下填充至合并区其余行（仅同步有界模式可用）
+         */
+        public Builder<T> autoFillMergedRegion(boolean autoFillMergedRegion) {
+            this.autoFillMergedRegion = autoFillMergedRegion;
+            return this;
+        }
+
         public BatchValidationListener<T> build() {
             Assert.state(!(dataConsumer != null && rowDataConsumer != null),
                     "dataConsumer 与 rowDataConsumer 互斥，不可同时配置");
@@ -886,7 +1003,12 @@ public class BatchValidationListener<T> extends AnalysisEventListener<T> {
                     progressConsumer,
                     effectiveProgressInterval,
                     cancelledChecker,
-                    validator
+                    validator,
+                    validationGroups,
+                    rowValidator,
+                    captureConvertException,
+                    extraConsumer,
+                    autoFillMergedRegion
             );
         }
     }

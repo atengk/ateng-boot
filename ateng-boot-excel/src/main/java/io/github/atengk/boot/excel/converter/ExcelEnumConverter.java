@@ -10,12 +10,15 @@ import org.apache.fesod.sheet.metadata.data.WriteCellData;
 import org.apache.fesod.sheet.metadata.property.ExcelContentProperty;
 
 import java.lang.reflect.Field;
+import java.math.BigDecimal;
 
 /**
  * 通用枚举双向转义转换器
  * <p>
- * 既可在字段上由框架通过 {@code @ExcelEnum} 自动扫描装配，
- * 也支持在 {@code @ExcelProperty(converter = ExcelEnumConverter.class)} 中显式声明。
+ * 既可在字段上由框架通过 {@code IBaseEnum} / {@code @ExcelEnum} 自动扫描装配，
+ * 也支持在 {@code @ExcelProperty(converter = ExcelEnumConverter.class)} 中显式声明；
+ * 同时兼容文本（{@code STRING}）、数值（{@code NUMBER}，如 {@code 1} / {@code 0}）与布尔单元格读取。
+ * </p>
  *
  * @author Ateng
  * @since 2026-10-16
@@ -46,9 +49,9 @@ public class ExcelEnumConverter implements Converter<Object> {
     /**
      * 指定枚举类型、注解元数据与单元格类型 Key 的构造器
      *
-     * @param enumClass        绑定的枚举类
-     * @param excelEnum        注解配置
-     * @param excelTypeKey 单元格类型 Key (null 适配写入，STRING 适配读取)
+     * @param enumClass    绑定的枚举类
+     * @param excelEnum    注解配置
+     * @param excelTypeKey 单元格类型 Key (null 适配写入，STRING/NUMBER 适配读取)
      */
     public ExcelEnumConverter(Class<?> enumClass, ExcelEnum excelEnum, CellDataTypeEnum excelTypeKey) {
         this.boundEnumClass = enumClass;
@@ -71,7 +74,7 @@ public class ExcelEnumConverter implements Converter<Object> {
         if (cellData == null) {
             return null;
         }
-        String text = cellData.getStringValue();
+        String text = extractCellText(cellData);
         if (text == null || text.trim().isEmpty()) {
             return null;
         }
@@ -125,6 +128,30 @@ public class ExcelEnumConverter implements Converter<Object> {
             label = "";
         }
         return new WriteCellData<>(label);
+    }
+
+    /**
+     * 统一从文本/数值/布尔单元格提取规范化字符串（避免 Excel 数字编码单元格如 {@code 1} 读入变 {@code null}）
+     *
+     * @param cellData 单元格读取数据
+     * @return 规范化文本，无有效内容返回 null
+     */
+    public static String extractCellText(ReadCellData<?> cellData) {
+        if (cellData == null) {
+            return null;
+        }
+        if (cellData.getStringValue() != null) {
+            return cellData.getStringValue();
+        }
+        if (cellData.getNumberValue() != null) {
+            BigDecimal num = cellData.getNumberValue();
+            BigDecimal stripped = num.stripTrailingZeros();
+            return stripped.scale() <= 0 ? stripped.toPlainString() : num.toPlainString();
+        }
+        if (cellData.getBooleanValue() != null) {
+            return cellData.getBooleanValue().toString();
+        }
+        return null;
     }
 
     private EnumMappingCache.EnumMeta resolveEnumMeta(Field field) {

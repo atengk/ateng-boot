@@ -3,16 +3,22 @@ package io.github.atengk.boot.excel.handler;
 import io.github.atengk.boot.core.util.SpringUtil;
 import io.github.atengk.boot.excel.annotation.DropdownProvider;
 import io.github.atengk.boot.excel.annotation.ExcelDropdown;
+import io.github.atengk.boot.excel.annotation.ExcelEnum;
+import io.github.atengk.boot.excel.converter.EnumMappingCache;
 import io.github.atengk.boot.excel.util.ExcelColumnMetadataResolver;
+import org.apache.fesod.sheet.event.NotRepeatExecutor;
+import org.apache.fesod.sheet.metadata.Head;
 import org.apache.fesod.sheet.write.handler.SheetWriteHandler;
 import org.apache.fesod.sheet.write.handler.context.SheetWriteHandlerContext;
+import org.apache.fesod.sheet.write.metadata.holder.WriteSheetHolder;
+import org.apache.poi.hssf.usermodel.HSSFSheet;
 import org.apache.poi.ss.usermodel.*;
 import org.apache.poi.ss.util.CellRangeAddressList;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.lang.reflect.Field;
 import java.util.*;
-import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * 模板下拉数据约束写入处理器
@@ -20,16 +26,17 @@ import java.util.concurrent.ConcurrentHashMap;
  * 拦截工作表创建后阶段（{@link #afterSheetCreate}），根据实体字段上的 {@link ExcelDropdown} 注解，
  * 自动向目标列注册 Apache POI 的 {@link DataValidation} 原生下拉列表：
  * <ul>
- *     <li>动态 {@link DropdownProvider} 优先从 Spring 容器获取受管 Bean，无容器或未注册时平滑回退无参构造反射；</li>
- *     <li>当选项总长度突破 200 字符安全阈值或选项含英文逗号时，自动创建/复用隐藏字典工作表并注册工作簿级
- *     {@link Name} 跨表公式引用，突破 Excel 255 字符单行列表限制。</li>
+ *     <li>动态感知运行期列投影（{@code includeColumns} / {@code excludeColumns}），按实际字段名精确对齐投影后的物理列索引；</li>
+ *     <li>支持静态数组、动态 {@link DropdownProvider}（Spring Bean 优先）、以及直接从 {@link ExcelDropdown#enumClass()} 或字段关联 {@link ExcelEnum}/枚举类型自动派生选项；</li>
+ *     <li>兼容多级表头自动顺延起始行与 {@code .xls}（HSSF）下拉箭头反向语义；</li>
+ *     <li>超长序列（> 200 字符或含逗号）自动切换隐藏字典工作表与命名区域引用，突破 Excel 255 字符上限。</li>
  * </ul>
  * </p>
  *
  * @author Ateng
  * @since 2026-10-16
  */
-public class DropdownSheetWriteHandler implements SheetWriteHandler {
+public class DropdownSheetWriteHandler implements SheetWriteHandler, NotRepeatExecutor {
 
     private static final Logger log = LoggerFactory.getLogger(DropdownSheetWriteHandler.class);
 
@@ -43,7 +50,32 @@ public class DropdownSheetWriteHandler implements SheetWriteHandler {
      */
     private static final int INLINE_LIST_LENGTH_LIMIT = 200;
 
-    private static final Map<Class<?>, List<DropdownMeta>> DROPDOWN_META_CACHE = new ConcurrentHashMap<>();
+    private static final ClassValue<DropdownClassMeta> DROPDOWN_META_CACHE = new ClassValue<>() {
+        @Override
+        protected DropdownClassMeta computeValue(Class<?> type) {
+            ExcelColumnMetadataResolver.EntityColumnMetadata entityMeta = ExcelColumnMetadataResolver.resolve(type);
+            List<DropdownMeta> list = new ArrayList<>();
+            for (ExcelColumnMetadataResolver.ColumnMetadata col : entityMeta.columns()) {
+                Field field = col.field();
+                ExcelDropdown dropdown = field.getAnnotation(ExcelDropdown.class);
+                if (dropdown != null) {
+                    Class<?> resolvedEnum = resolveDropdownEnumClass(dropdown, field);
+                    ExcelEnum excelEnum = field.getAnnotation(ExcelEnum.class);
+                    list.add(new DropdownMeta(
+                            col.fieldName(),
+                            col.columnIndex(),
+                            dropdown.firstRow(),
+                            dropdown.lastRow(),
+                            dropdown.value(),
+                            dropdown.source(),
+                            resolvedEnum,
+                            excelEnum
+                    ));
+                }
+            }
+            return new DropdownClassMeta(entityMeta.maxHeadDepth(), Collections.unmodifiableList(list));
+        }
+    };
 
     private final Class<?> targetClass;
 
@@ -52,50 +84,124 @@ public class DropdownSheetWriteHandler implements SheetWriteHandler {
     }
 
     @Override
+    public String uniqueValue() {
+        return "AtengDropdownSheetWriteHandler:" + (targetClass != null ? targetClass.getName() : "null");
+    }
+
+    /**
+     * 判断目标实体类是否存在 {@link ExcelDropdown} 注解字段
+     *
+     * @param clazz 目标实体类
+     * @return 存在有效下拉注解返回 true
+     */
+    public static boolean hasDropdown(Class<?> clazz) {
+        return clazz != null && !DROPDOWN_META_CACHE.get(clazz).metas().isEmpty();
+    }
+
+    @Override
     public void afterSheetCreate(SheetWriteHandlerContext context) {
         if (targetClass == null || context == null || context.getWriteSheetHolder() == null) {
             return;
         }
 
-        Sheet sheet = context.getWriteSheetHolder().getSheet();
+        WriteSheetHolder sheetHolder = context.getWriteSheetHolder();
+        Sheet sheet = sheetHolder.getSheet();
         if (sheet == null) {
             return;
         }
 
-        List<DropdownMeta> metas = getDropdownMetas(targetClass);
-        if (metas.isEmpty()) {
+        DropdownClassMeta classMeta = DROPDOWN_META_CACHE.get(targetClass);
+        if (classMeta.metas().isEmpty()) {
             return;
         }
+
+        // 解析运行期实际列投影映射 (fieldName -> projectedColumnIndex)，兼容 include/exclude 列裁剪与重排
+        Map<String, Integer> runtimeFieldColumns = resolveRuntimeFieldColumns(sheetHolder);
+        int runtimeHeadRows = resolveHeadRowDepth(sheetHolder, classMeta.maxHeadDepth());
 
         Workbook workbook = (context.getWriteWorkbookHolder() != null && context.getWriteWorkbookHolder().getWorkbook() != null)
                 ? context.getWriteWorkbookHolder().getWorkbook()
                 : sheet.getWorkbook();
         DataValidationHelper helper = sheet.getDataValidationHelper();
+        boolean isHssf = sheet instanceof HSSFSheet;
 
-        for (DropdownMeta meta : metas) {
+        for (DropdownMeta meta : classMeta.metas()) {
+            Integer targetCol = resolveTargetColumnIndex(meta, runtimeFieldColumns);
+            if (targetCol == null || targetCol < 0) {
+                continue;
+            }
+
             String[] options = meta.resolveOptions();
             if (options == null || options.length == 0) {
                 continue;
             }
 
+            int effectiveFirstRow = (meta.firstRow() <= 1 && runtimeHeadRows > 1)
+                    ? runtimeHeadRows
+                    : Math.max(0, meta.firstRow());
+            int effectiveLastRow = Math.max(effectiveFirstRow, meta.lastRow());
+
             CellRangeAddressList addressList = new CellRangeAddressList(
-                    meta.firstRow(), meta.lastRow(), meta.columnIndex(), meta.columnIndex()
+                    effectiveFirstRow, effectiveLastRow, targetCol, targetCol
             );
 
             DataValidationConstraint constraint;
             if (workbook != null && requiresHiddenDictionarySheet(options)) {
-                constraint = createHiddenDictionaryConstraint(workbook, sheet, helper, meta.columnIndex(), options);
+                constraint = createHiddenDictionaryConstraint(workbook, sheet, helper, targetCol, options);
             } else {
                 constraint = helper.createExplicitListConstraint(options);
             }
 
             DataValidation validation = helper.createValidation(constraint, addressList);
-            validation.setSuppressDropDownArrow(true);
+            // XSSF/SXSSF 中 setSuppressDropDownArrow(true) 显示下拉箭头；HSSF (.xls) 语义相反，需设为 false 才显示箭头
+            validation.setSuppressDropDownArrow(!isHssf);
             validation.setShowErrorBox(true);
             validation.createErrorBox("输入不合法", "请从下拉列表中选择有效选项");
 
             sheet.addValidationData(validation);
         }
+    }
+
+    private static Map<String, Integer> resolveRuntimeFieldColumns(WriteSheetHolder sheetHolder) {
+        if (sheetHolder.getExcelWriteHeadProperty() == null
+                || sheetHolder.getExcelWriteHeadProperty().getHeadMap() == null
+                || sheetHolder.getExcelWriteHeadProperty().getHeadMap().isEmpty()) {
+            return Collections.emptyMap();
+        }
+        Map<Integer, Head> headMap = sheetHolder.getExcelWriteHeadProperty().getHeadMap();
+        Map<String, Integer> fieldToCol = new HashMap<>(headMap.size() * 2);
+        for (Map.Entry<Integer, Head> entry : headMap.entrySet()) {
+            Head head = entry.getValue();
+            if (head != null && head.getFieldName() != null) {
+                fieldToCol.put(head.getFieldName(), entry.getKey());
+            }
+        }
+        return fieldToCol;
+    }
+
+    private static int resolveHeadRowDepth(WriteSheetHolder sheetHolder, int fallbackDepth) {
+        if (sheetHolder.getExcelWriteHeadProperty() != null) {
+            int depth = sheetHolder.getExcelWriteHeadProperty().getHeadRowNumber();
+            if (depth > 0) {
+                return depth;
+            }
+        }
+        return Math.max(1, fallbackDepth);
+    }
+
+    private static Integer resolveTargetColumnIndex(DropdownMeta meta, Map<String, Integer> runtimeFieldColumns) {
+        if (!runtimeFieldColumns.isEmpty()) {
+            // 运行期已裁剪该列时返回 null 跳过注册，避免污染相邻列
+            return runtimeFieldColumns.get(meta.fieldName());
+        }
+        return meta.declaredColumnIndex();
+    }
+
+    private static Class<?> resolveDropdownEnumClass(ExcelDropdown dropdown, Field field) {
+        if (dropdown.enumClass() != null && dropdown.enumClass() != ExcelEnum.VoidEnum.class) {
+            return dropdown.enumClass();
+        }
+        return EnumMappingCache.resolveEnumClass(field);
     }
 
     private static boolean requiresHiddenDictionarySheet(String[] options) {
@@ -154,32 +260,18 @@ public class DropdownSheetWriteHandler implements SheetWriteHandler {
         return helper.createFormulaListConstraint(uniqueName);
     }
 
-    private static List<DropdownMeta> getDropdownMetas(Class<?> clazz) {
-        return DROPDOWN_META_CACHE.computeIfAbsent(clazz, c -> {
-            List<ExcelColumnMetadataResolver.ColumnMetadata> columns = ExcelColumnMetadataResolver.resolve(c).columns();
-            List<DropdownMeta> list = new ArrayList<>();
-            for (ExcelColumnMetadataResolver.ColumnMetadata col : columns) {
-                ExcelDropdown dropdown = col.field().getAnnotation(ExcelDropdown.class);
-                if (dropdown != null) {
-                    list.add(new DropdownMeta(
-                            col.columnIndex(),
-                            dropdown.firstRow(),
-                            dropdown.lastRow(),
-                            dropdown.value(),
-                            dropdown.source()
-                    ));
-                }
-            }
-            return Collections.unmodifiableList(list);
-        });
+    private record DropdownClassMeta(int maxHeadDepth, List<DropdownMeta> metas) {
     }
 
     private record DropdownMeta(
-            int columnIndex,
+            String fieldName,
+            int declaredColumnIndex,
             int firstRow,
             int lastRow,
             String[] staticOptions,
-            Class<? extends DropdownProvider> providerClass
+            Class<? extends DropdownProvider> providerClass,
+            Class<?> enumClass,
+            ExcelEnum excelEnum
     ) {
         public String[] resolveOptions() {
             if (staticOptions != null && staticOptions.length > 0) {
@@ -190,6 +282,9 @@ public class DropdownSheetWriteHandler implements SheetWriteHandler {
                 if (provider != null) {
                     return provider.getOptions();
                 }
+            }
+            if (enumClass != null && enumClass.isEnum()) {
+                return EnumMappingCache.getDisplayLabels(enumClass, excelEnum);
             }
             return new String[0];
         }

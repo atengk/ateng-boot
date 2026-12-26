@@ -64,6 +64,7 @@ public class StreamingFailSplitWriter<T> implements AutoCloseable, Closeable {
     private boolean enableCellComments = false;
     private int maxCommentRows = 0;
     private boolean writeHeaderWhenEmpty = false;
+    private boolean includeNullRowData = false;
 
     // 样式与安全配置
     private ExcelThemeEnum theme;
@@ -210,6 +211,15 @@ public class StreamingFailSplitWriter<T> implements AutoCloseable, Closeable {
      */
     public StreamingFailSplitWriter<T> writeHeaderWhenEmpty(boolean writeHeaderWhenEmpty) {
         this.writeHeaderWhenEmpty = writeHeaderWhenEmpty;
+        return this;
+    }
+
+    /**
+     * 设置当 {@link ExcelErrorRow} 的 {@code rowData} 为 {@code null}（如类型转换异常导致无法实例化完整实体）时，
+     * 是否尝试创建空实体占位行并将原始行号与失败原因写入纠错清单（默认 {@code false} 保持历史跳过行为）
+     */
+    public StreamingFailSplitWriter<T> includeNullRowData(boolean includeNullRowData) {
+        this.includeNullRowData = includeNullRowData;
         return this;
     }
 
@@ -384,14 +394,23 @@ public class StreamingFailSplitWriter<T> implements AutoCloseable, Closeable {
             ensureNotFinished();
             Map<RowGroupKey, RowGroup<T>> grouped = new LinkedHashMap<>();
             for (ExcelErrorRow err : batchErrors) {
-                if (err == null || err.getRowData() == null) {
+                if (err == null) {
                     continue;
                 }
-                T rowBean = (T) err.getRowData();
+                T rowBean = null;
+                if (err.getRowData() != null) {
+                    rowBean = (T) err.getRowData();
+                } else if (includeNullRowData) {
+                    rowBean = instantiateEmptyRowBean();
+                }
+                if (rowBean == null) {
+                    continue;
+                }
+                final T finalRowBean = rowBean;
                 RowGroupKey key = (err.getRowIndex() != null)
                         ? RowGroupKey.byRowIndex(err.getRowIndex())
-                        : RowGroupKey.byIdentity(rowBean);
-                RowGroup<T> group = grouped.computeIfAbsent(key, k -> new RowGroup<>(err.getRowIndex(), rowBean));
+                        : RowGroupKey.byIdentity(finalRowBean);
+                RowGroup<T> group = grouped.computeIfAbsent(key, k -> new RowGroup<>(err.getRowIndex(), finalRowBean));
                 group.addError(err);
                 capturePreviewError(err);
             }
@@ -584,6 +603,17 @@ public class StreamingFailSplitWriter<T> implements AutoCloseable, Closeable {
         }
     }
 
+    private T instantiateEmptyRowBean() {
+        try {
+            var ctor = headClass.getDeclaredConstructor();
+            ctor.setAccessible(true);
+            return ctor.newInstance();
+        } catch (Exception ex) {
+            log.debug("无法为类型 [{}] 构造空实体占位行: {}", headClass.getName(), ex.getMessage());
+            return null;
+        }
+    }
+
     private void appendRowsLocked(List<T> rows, List<FailSplitRowWriteHandler.RowErrorContext> contexts) {
         totalFailedRowCount += rows.size();
 
@@ -679,7 +709,7 @@ public class StreamingFailSplitWriter<T> implements AutoCloseable, Closeable {
 
             this.currentSheetIndex = 0;
             this.currentSheetRowCount = 0L;
-            String sheetName = sheetNameFormatter.format(baseSheetName, 0);
+            String sheetName = SheetNameFormatter.sanitize(sheetNameFormatter.format(baseSheetName, 0));
             ExcelWriterSheetBuilder sheetBuilder = FesodSheet.writerSheet(0, sheetName).head(headClass);
             applySheetConfigurations(sheetBuilder);
             this.currentWriteSheet = sheetBuilder.build();
@@ -716,7 +746,7 @@ public class StreamingFailSplitWriter<T> implements AutoCloseable, Closeable {
     private void openNextSheet() {
         currentSheetIndex++;
         currentSheetRowCount = 0L;
-        String nextSheetName = sheetNameFormatter.format(baseSheetName, currentSheetIndex);
+        String nextSheetName = SheetNameFormatter.sanitize(sheetNameFormatter.format(baseSheetName, currentSheetIndex));
         log.info("流式差错导出达到单表上限，自动开启新工作表 [{}] (序号: {})", nextSheetName, currentSheetIndex);
 
         ExcelWriterSheetBuilder sheetBuilder = FesodSheet.writerSheet(currentSheetIndex, nextSheetName).head(headClass);
@@ -727,15 +757,18 @@ public class StreamingFailSplitWriter<T> implements AutoCloseable, Closeable {
     }
 
     private void applySheetConfigurations(ExcelWriterSheetBuilder sheetBuilder) {
-        if (sheetConfigurator != null) {
-            sheetConfigurator.accept(sheetBuilder, headClass);
-        }
-        sheetBuilder.registerWriteHandler(new DropdownSheetWriteHandler(headClass));
-        StreamingWriteSupport.registerEnumConverters(sheetBuilder, headClass);
-
         if ((this.watermarkText != null && !this.watermarkText.isBlank())
                 || (this.protectionPassword != null && !this.protectionPassword.isBlank())) {
             sheetBuilder.registerWriteHandler(new WatermarkSheetWriteHandler(this.watermarkText, this.protectionPassword));
+        }
+        if (ColumnLockSheetWriteHandler.hasColumnLock(headClass)) {
+            sheetBuilder.registerWriteHandler(new ColumnLockSheetWriteHandler(headClass, this.protectionPassword));
+        }
+        if (sheetConfigurator != null) {
+            sheetConfigurator.accept(sheetBuilder, headClass);
+        }
+        if (DropdownSheetWriteHandler.hasDropdown(headClass)) {
+            sheetBuilder.registerWriteHandler(new DropdownSheetWriteHandler(headClass));
         }
 
         StreamingWriteSupport.applyStyle(
@@ -749,9 +782,6 @@ public class StreamingFailSplitWriter<T> implements AutoCloseable, Closeable {
                         minColumnWidth,
                         maxColumnWidth,
                         fontName));
-        if (ColumnLockSheetWriteHandler.hasColumnLock(headClass)) {
-            sheetBuilder.registerWriteHandler(new ColumnLockSheetWriteHandler(headClass, this.protectionPassword));
-        }
     }
 
     private void capturePreviewError(ExcelErrorRow error) {
@@ -887,10 +917,10 @@ public class StreamingFailSplitWriter<T> implements AutoCloseable, Closeable {
             }
             summaryBuilder.append(item);
             if (err.getColumnIndex() != null) {
-                byColIndex.put(err.getColumnIndex(), msg);
+                byColIndex.merge(err.getColumnIndex(), msg, (oldVal, newVal) -> oldVal + "；" + newVal);
             }
             if (err.getFieldName() != null) {
-                byFieldName.put(err.getFieldName(), msg);
+                byFieldName.merge(err.getFieldName(), msg, (oldVal, newVal) -> oldVal + "；" + newVal);
             }
         }
 

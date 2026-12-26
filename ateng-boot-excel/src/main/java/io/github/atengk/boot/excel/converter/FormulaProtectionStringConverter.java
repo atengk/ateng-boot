@@ -1,5 +1,6 @@
 package io.github.atengk.boot.excel.converter;
 
+import io.github.atengk.boot.excel.properties.ExcelSecurityProperties;
 import io.github.atengk.boot.excel.util.ExcelSecurityUtil;
 import io.github.atengk.boot.excel.util.ExcelUtil;
 import org.apache.fesod.sheet.converters.Converter;
@@ -40,8 +41,9 @@ public class FormulaProtectionStringConverter implements Converter<String> {
         if (value == null) {
             return null;
         }
-        if (ExcelUtil.getSecurityProperties().isFormulaProtection()) {
-            return ExcelSecurityUtil.unescapeFormulaLeading(value);
+        ExcelSecurityProperties security = ExcelUtil.getSecurityProperties();
+        if (security != null && security.isFormulaProtection()) {
+            return ExcelSecurityUtil.unescapeFormulaLeading(value, security.isFormulaProtectionPipeChar());
         }
         return value;
     }

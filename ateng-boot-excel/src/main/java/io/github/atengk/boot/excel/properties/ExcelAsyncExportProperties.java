@@ -1,5 +1,7 @@
 package io.github.atengk.boot.excel.properties;
 
+import io.github.atengk.boot.core.enums.AsyncExecutionMode;
+import io.github.atengk.boot.excel.enums.AsyncOwnerIsolation;
 import lombok.Data;
 import org.springframework.boot.context.properties.NestedConfigurationProperty;
 
@@ -38,6 +40,21 @@ public class ExcelAsyncExportProperties {
      * 任务单次执行租约超时时间（默认 30m，执行中定期自动续期，节点宕机超期后查询自动原子标记为 FAILED）
      */
     private Duration leaseTimeout = Duration.ofMinutes(30);
+
+    /**
+     * 单机内存任务中心最大保留任务数上限（默认 10,000，底层基于 Core ConcurrentLruCache 淘汰防 OOM）
+     */
+    private int maxMemoryTasks = 10_000;
+
+    /**
+     * 异步执行器线程模型（默认 AUTO：JDK 21+ 且开启虚拟线程时自动切虚拟线程，否则使用受管平台线程池）
+     */
+    private AsyncExecutionMode executionMode = AsyncExecutionMode.AUTO;
+
+    /**
+     * 任务查询、取消与下载的属主隔离策略（默认 NONE 保持向后兼容；多租户生产环境推荐配置 TENANT 或 USER_AND_TENANT）
+     */
+    private AsyncOwnerIsolation ownerIsolation = AsyncOwnerIsolation.NONE;
 
     /**
      * Redis 分布式任务中心配置

@@ -8,9 +8,11 @@ import io.github.atengk.boot.excel.annotation.ExcelTheme;
 import io.github.atengk.boot.excel.enums.ExcelThemeEnum;
 import io.github.atengk.boot.excel.enums.HeaderValidationStrategy;
 import io.github.atengk.boot.excel.builder.ExcelBuilder;
+import io.github.atengk.boot.excel.converter.AutoEnumDictDelegatingConverter;
 import io.github.atengk.boot.excel.converter.EnumMappingCache;
 import io.github.atengk.boot.excel.converter.ExcelEnumConverter;
 import io.github.atengk.boot.excel.converter.SmartImageConverter;
+import io.github.atengk.boot.excel.csv.ExcelCsvEngine;
 import io.github.atengk.boot.excel.exception.ExcelCancelledException;
 import io.github.atengk.boot.excel.exception.ExcelHeaderValidationException;
 import io.github.atengk.boot.excel.exception.ExcelValidationException;
@@ -19,6 +21,7 @@ import io.github.atengk.boot.excel.handler.ColumnLockSheetWriteHandler;
 import io.github.atengk.boot.excel.handler.DropdownSheetWriteHandler;
 import io.github.atengk.boot.excel.handler.ExcelThemeWriteHandler;
 import io.github.atengk.boot.excel.handler.FailSplitRowWriteHandler;
+import io.github.atengk.boot.excel.handler.ForceFormulaRecalcWorkbookWriteHandler;
 import io.github.atengk.boot.excel.handler.FormulaProtectionCellWriteHandler;
 import io.github.atengk.boot.excel.handler.I18nHeadWriteHandler;
 import io.github.atengk.boot.excel.handler.ImageRowHeightWriteHandler;
@@ -29,29 +32,35 @@ import io.github.atengk.boot.excel.handler.SmartAutoColumnWidthWriteHandler;
 import io.github.atengk.boot.excel.handler.WatermarkSheetWriteHandler;
 import io.github.atengk.boot.excel.listener.BatchValidationListener;
 import io.github.atengk.boot.excel.listener.ExcelHeaderValidator;
+import io.github.atengk.boot.excel.metrics.ExcelMetricsRecorder;
 import io.github.atengk.boot.excel.model.ExcelErrorRow;
 import io.github.atengk.boot.excel.model.ExcelReadProgress;
 import io.github.atengk.boot.excel.model.ExcelReadResult;
 import io.github.atengk.boot.excel.model.ExcelRowData;
+import io.github.atengk.boot.excel.properties.ExcelCsvProperties;
 import io.github.atengk.boot.excel.properties.ExcelI18nProperties;
 import io.github.atengk.boot.excel.properties.ExcelProperties;
 import io.github.atengk.boot.excel.properties.ExcelSecurityProperties;
 import io.github.atengk.boot.excel.properties.ExcelStreamingExportProperties;
 import io.github.atengk.boot.excel.properties.ExcelStyleProperties;
 import io.github.atengk.boot.excel.properties.ExcelValidationProperties;
+import io.github.atengk.boot.excel.streaming.SheetNameFormatter;
 import io.github.atengk.boot.excel.streaming.StreamingFailSplitWriter;
 import io.github.atengk.boot.excel.streaming.StreamingPageExportTemplate;
 import jakarta.servlet.http.HttpServletResponse;
+import org.apache.fesod.sheet.ExcelReader;
 import org.apache.fesod.sheet.ExcelWriter;
 import org.apache.fesod.sheet.FesodSheet;
 import org.apache.fesod.sheet.context.AnalysisContext;
 import org.apache.fesod.sheet.enums.CellDataTypeEnum;
+import org.apache.fesod.sheet.enums.WriteDirectionEnum;
 import org.apache.fesod.sheet.metadata.AbstractParameterBuilder;
 import io.github.atengk.boot.excel.builder.ExcelReaderBuilder;
 import org.apache.fesod.sheet.read.listener.ReadListener;
 import org.apache.fesod.sheet.write.builder.ExcelWriterBuilder;
 import org.apache.fesod.sheet.write.metadata.WriteSheet;
 import org.apache.fesod.sheet.write.metadata.fill.FillConfig;
+import org.apache.fesod.sheet.write.metadata.fill.FillWrapper;
 import org.springframework.util.Assert;
 
 import java.io.IOException;
@@ -61,6 +70,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
@@ -155,6 +165,16 @@ public final class ExcelUtil {
     private static volatile ExcelI18nProperties defaultI18nProperties = new ExcelI18nProperties();
 
     /**
+     * CSV 流式读写全局配置（可通过配置文件 ateng.boot.excel.csv.* 调整）
+     */
+    private static volatile ExcelCsvProperties defaultCsvProperties = new ExcelCsvProperties();
+
+    /**
+     * 当前持有全局静态配置归属权的 Spring 配置对象（用于多上下文防串扰精确释放）
+     */
+    private static volatile ExcelProperties activeProperties = null;
+
+    /**
      * 大文件磁盘缓存临时目录（留空时使用系统临时目录）
      */
     private static volatile Path configuredTempDir = null;
@@ -170,6 +190,7 @@ public final class ExcelUtil {
      */
     public static void initProperties(ExcelProperties properties) {
         if (properties != null) {
+            activeProperties = properties;
             if (properties.getDefaultBatchSize() > 0) {
                 defaultBatchSize = properties.getDefaultBatchSize();
             }
@@ -200,6 +221,29 @@ public final class ExcelUtil {
             if (properties.getI18n() != null) {
                 defaultI18nProperties = properties.getI18n();
             }
+            if (properties.getCsv() != null) {
+                defaultCsvProperties = properties.getCsv();
+            }
+        }
+    }
+
+    /**
+     * 仅当当前全局静态配置仍归属于指定 {@link ExcelProperties} 实例时重置为安全默认值（用于多 Spring 上下文优雅销毁）
+     *
+     * @param expectedOwner 预期归属的配置属性实例
+     */
+    public static void resetPropertiesIfOwned(ExcelProperties expectedOwner) {
+        if (expectedOwner != null && activeProperties == expectedOwner) {
+            activeProperties = null;
+            defaultBatchSize = 1000;
+            maxSyncRows = 100_000;
+            configuredTempDir = null;
+            defaultStyleProperties = new ExcelStyleProperties();
+            defaultStreamingExportProperties = new ExcelStreamingExportProperties();
+            defaultValidationProperties = new ExcelValidationProperties();
+            defaultSecurityProperties = new ExcelSecurityProperties();
+            defaultI18nProperties = new ExcelI18nProperties();
+            defaultCsvProperties = new ExcelCsvProperties();
         }
     }
 
@@ -264,6 +308,37 @@ public final class ExcelUtil {
      */
     public static ExcelSecurityProperties getSecurityProperties() {
         return defaultSecurityProperties;
+    }
+
+    /**
+     * 手动更新安全防护配置属性（主要用于测试与运行时动态覆盖）
+     *
+     * @param properties 安全防护配置属性
+     */
+    public static void setSecurityProperties(ExcelSecurityProperties properties) {
+        if (properties != null) {
+            defaultSecurityProperties = properties;
+        }
+    }
+
+    /**
+     * 获取当前生效的 CSV 读写配置属性对象
+     *
+     * @return CSV 配置属性对象
+     */
+    public static ExcelCsvProperties getCsvProperties() {
+        return defaultCsvProperties;
+    }
+
+    /**
+     * 手动更新 CSV 读写配置属性（主要用于测试与运行时动态覆盖）
+     *
+     * @param properties CSV 配置属性
+     */
+    public static void setCsvProperties(ExcelCsvProperties properties) {
+        if (properties != null) {
+            defaultCsvProperties = properties;
+        }
     }
 
     /**
@@ -538,13 +613,26 @@ public final class ExcelUtil {
         Assert.notNull(outputStream, "OutputStream 目标输出流不可为空");
         Assert.notNull(clazz, "导出的实体 Class 类型不可为空");
 
-        String targetSheetName = (sheetName != null && !sheetName.isBlank()) ? sheetName : DEFAULT_SHEET_NAME;
+        String targetSheetName = SheetNameFormatter.sanitize(
+                (sheetName != null && !sheetName.isBlank()) ? sheetName : DEFAULT_SHEET_NAME);
         List<T> exportList = (data != null) ? data : Collections.emptyList();
-
-        writeWithOptionalEncryption(outputStream, password, targetOut -> {
-            var writerBuilder = createStandardWriterBuilder(targetOut, clazz, includeColumns, excludeColumns);
-            writerBuilder.sheet(targetSheetName).doWrite(exportList);
-        });
+        long startNanos = System.nanoTime();
+        String outcome = "success";
+        try {
+            writeWithOptionalEncryption(outputStream, password, targetOut -> {
+                var writerBuilder = createStandardWriterBuilder(targetOut, clazz, includeColumns, excludeColumns);
+                writerBuilder.sheet(targetSheetName).doWrite(exportList);
+            });
+        } catch (Throwable t) {
+            outcome = "error";
+            throw ExcelSecurityUtil.translateWriteException(t, "Excel 导出失败");
+        } finally {
+            ExcelMetricsRecorder metrics = ExcelMetricsRecorder.Holder.get();
+            metrics.recordOperation("export", outcome, Duration.ofNanos(System.nanoTime() - startNanos));
+            if ("success".equals(outcome) && !exportList.isEmpty()) {
+                metrics.recordRows("export", "exported", exportList.size());
+            }
+        }
     }
 
     /**
@@ -935,18 +1023,51 @@ public final class ExcelUtil {
         Assert.notNull(inputStream, "InputStream 输入流不可为空");
         Assert.notNull(clazz, "读取的目标实体 Class 类型不可为空");
 
-        return withDecryptedStream(inputStream, password, effectiveStream -> {
-            var readerBuilder = FesodSheet.read(effectiveStream)
-                    .head(clazz);
-            registerEnumConverters(readerBuilder, clazz);
-            List<T> list = readerBuilder.sheet()
-                    .doReadSync();
-            if (maxSyncRows > 0 && list != null && list.size() > maxSyncRows) {
-                throw new BusinessException(CommonResultCode.BAD_REQUEST.getCode(),
-                        "Excel 数据行数超出同步读取安全上限（" + maxSyncRows + " 行），当前共 " + list.size() + " 行，请改用 readBatch 进行分批流式消费以防内存溢出");
+        long startNanos = System.nanoTime();
+        String outcome = "success";
+        int limit = maxSyncRows;
+        List<T> result = new ArrayList<>();
+        try {
+            return withDecryptedStream(inputStream, password, effectiveStream -> {
+                ReadListener<T> boundedListener = new ReadListener<>() {
+                    @Override
+                    public void invoke(T data, AnalysisContext context) {
+                        if (limit > 0 && result.size() >= limit) {
+                            ExcelMetricsRecorder.Holder.get().recordSecurityBlocked("max_sync_rows");
+                            throw new BusinessException(CommonResultCode.BAD_REQUEST.getCode(),
+                                    "Excel 数据行数超出同步读取安全上限（" + limit + " 行），已实时中断读取，请改用 readBatch 进行分批流式消费以防内存溢出");
+                        }
+                        if (data != null) {
+                            result.add(data);
+                        }
+                    }
+
+                    @Override
+                    public void doAfterAllAnalysed(AnalysisContext context) {
+                        // 流式有界读取完成
+                    }
+                };
+                var readerBuilder = FesodSheet.read(effectiveStream, clazz, boundedListener);
+                registerEnumConverters(readerBuilder, clazz);
+                try (ExcelReader excelReader = readerBuilder.build()) {
+                    var sheets = excelReader.excelExecutor().sheetList();
+                    ExcelSecurityUtil.validateSheetCount(sheets != null ? sheets.size() : 0);
+                    if (sheets != null && !sheets.isEmpty()) {
+                        excelReader.read(FesodSheet.readSheet(0).build());
+                    }
+                }
+                return result;
+            });
+        } catch (Throwable t) {
+            outcome = "error";
+            throw ExcelSecurityUtil.translateReadException(t, "读取 Excel 文件失败");
+        } finally {
+            ExcelMetricsRecorder metrics = ExcelMetricsRecorder.Holder.get();
+            metrics.recordOperation("import", outcome, Duration.ofNanos(System.nanoTime() - startNanos));
+            if (!result.isEmpty()) {
+                metrics.recordRows("import", "imported", result.size());
             }
-            return (list != null) ? list : Collections.emptyList();
-        });
+        }
     }
 
     /**
@@ -978,8 +1099,13 @@ public final class ExcelUtil {
         withDecryptedStream(inputStream, password, effectiveStream -> {
             var readerBuilder = FesodSheet.read(effectiveStream, clazz, listener);
             registerEnumConverters(readerBuilder, clazz);
-            readerBuilder.sheet()
-                    .doRead();
+            try (ExcelReader excelReader = readerBuilder.build()) {
+                var sheets = excelReader.excelExecutor().sheetList();
+                ExcelSecurityUtil.validateSheetCount(sheets != null ? sheets.size() : 0);
+                if (sheets != null && !sheets.isEmpty()) {
+                    excelReader.read(FesodSheet.readSheet(0).build());
+                }
+            }
             if (listener instanceof BatchValidationListener<?> validationListener
                     && validationListener.isCircuitBroken()
                     && !validationListener.isCancelled()) {
@@ -1215,7 +1341,16 @@ public final class ExcelUtil {
             );
             var readerBuilder = FesodSheet.read(effectiveStream, clazz, listener);
             registerEnumConverters(readerBuilder, clazz);
-            readerBuilder.sheet().doRead();
+            try (ExcelReader excelReader = readerBuilder.build()) {
+                var sheets = excelReader.excelExecutor().sheetList();
+                ExcelSecurityUtil.validateSheetCount(sheets != null ? sheets.size() : 0);
+                if (sheets != null && !sheets.isEmpty()) {
+                    excelReader.read(FesodSheet.readSheet(0).build());
+                }
+            }
+            if (listener.isCircuitBroken() && !listener.isCancelled()) {
+                listener.flushIfCircuitBroken();
+            }
 
             if (listener.hasErrors()) {
                 if (listener.isCircuitBroken()) {
@@ -1406,7 +1541,16 @@ public final class ExcelUtil {
         return withDecryptedStream(inputStream, password, effectiveStream -> {
             var readerBuilder = FesodSheet.read(effectiveStream, clazz, listener);
             registerEnumConverters(readerBuilder, clazz);
-            readerBuilder.sheet().doRead();
+            try (ExcelReader excelReader = readerBuilder.build()) {
+                var sheets = excelReader.excelExecutor().sheetList();
+                ExcelSecurityUtil.validateSheetCount(sheets != null ? sheets.size() : 0);
+                if (sheets != null && !sheets.isEmpty()) {
+                    excelReader.read(FesodSheet.readSheet(0).build());
+                }
+            }
+            if (listener.isCircuitBroken() && !listener.isCancelled()) {
+                listener.flushIfCircuitBroken();
+            }
             return listener.toResult();
         });
     }
@@ -1444,7 +1588,15 @@ public final class ExcelUtil {
         withDecryptedStream(inputStream, password, effectiveStream -> {
             ExcelHeaderValidator<?> validator = new ExcelHeaderValidator<>(clazz, strategy);
             var readerBuilder = FesodSheet.read(effectiveStream, validator);
-            readerBuilder.sheet().headRowNumber(validator.getExpectedHeadRowCount()).doRead();
+            try (ExcelReader excelReader = readerBuilder.build()) {
+                var sheets = excelReader.excelExecutor().sheetList();
+                ExcelSecurityUtil.validateSheetCount(sheets != null ? sheets.size() : 0);
+                if (sheets != null && !sheets.isEmpty()) {
+                    excelReader.read(FesodSheet.readSheet(0)
+                            .headRowNumber(validator.getExpectedHeadRowCount())
+                            .build());
+                }
+            }
         });
     }
 
@@ -1653,6 +1805,43 @@ public final class ExcelUtil {
     }
 
     /**
+     * 生成带错误标红与悬浮批注的反馈 Excel 文件（支持指定工作表索引与解密/再加密密码）
+     *
+     * @param originalExcelStream  原始上传的 Excel 输入流（不可为空）
+     * @param feedbackOutputStream 标红输出流（不可为空）
+     * @param sheetIndex           目标工作表索引（从 0 开始）
+     * @param errorRows            校验失败错误行集合
+     * @param password             原始文件解密密码（为空时按明文处理）
+     */
+    public static void exportErrorFeedback(InputStream originalExcelStream,
+                                          OutputStream feedbackOutputStream,
+                                          int sheetIndex,
+                                          List<ExcelErrorRow> errorRows,
+                                          String password) {
+        try {
+            ExcelFeedbackUtil.renderErrorFeedback(originalExcelStream, feedbackOutputStream, sheetIndex, password, errorRows);
+        } catch (IOException ex) {
+            throw new BusinessException(CommonResultCode.INTERNAL_SERVER_ERROR.getCode(),
+                    "生成 Excel 错误反馈文件失败: " + ex.getMessage(), ex);
+        }
+    }
+
+    /**
+     * 生成带错误标红与悬浮批注的反馈 Excel 文件（默认第 0 个工作表，支持解密受密码保护原文件）
+     *
+     * @param originalExcelStream  原始上传的 Excel 输入流（不可为空）
+     * @param feedbackOutputStream 标红输出流（不可为空）
+     * @param errorRows            校验失败错误行集合
+     * @param password             原始文件解密密码（为空时按明文处理）
+     */
+    public static void exportErrorFeedback(InputStream originalExcelStream,
+                                          OutputStream feedbackOutputStream,
+                                          List<ExcelErrorRow> errorRows,
+                                          String password) {
+        exportErrorFeedback(originalExcelStream, feedbackOutputStream, 0, errorRows, password);
+    }
+
+    /**
      * 生成带错误标红与悬浮批注的反馈 Excel 文件（支持指定工作表索引，适用于中小文件；大数据集请改用 {@link #streamingFailedRows}）
      *
      * @param originalExcelStream  原始上传的 Excel 输入流（不可为空）
@@ -1664,12 +1853,7 @@ public final class ExcelUtil {
                                           OutputStream feedbackOutputStream,
                                           int sheetIndex,
                                           List<ExcelErrorRow> errorRows) {
-        try {
-            ExcelFeedbackUtil.renderErrorFeedback(originalExcelStream, feedbackOutputStream, sheetIndex, errorRows);
-        } catch (IOException ex) {
-            throw new BusinessException(CommonResultCode.INTERNAL_SERVER_ERROR.getCode(),
-                    "生成 Excel 错误反馈文件失败: " + ex.getMessage(), ex);
-        }
+        exportErrorFeedback(originalExcelStream, feedbackOutputStream, sheetIndex, errorRows, null);
     }
 
     /**
@@ -1752,16 +1936,37 @@ public final class ExcelUtil {
      * @param <T>          实体数据泛型
      */
     public static <T> void exportFailedRows(OutputStream outputStream, Class<T> clazz, List<T> failedList, List<ExcelErrorRow> errorRows) {
+        exportFailedRows(outputStream, clazz, failedList, errorRows, null, null, null);
+    }
+
+    /**
+     * 差错数据隔离提取导出：支持动态列投影与整工作簿 AES-256 加密保护
+     *
+     * @param outputStream   目标输出流（不可为空）
+     * @param clazz          导出的实体类型 Class（不可为空）
+     * @param failedList     失败的实体对象列表
+     * @param errorRows      校验失败错误明细列表
+     * @param includeColumns 动态包含的属性字段名称集合（为空或 null 则不限制）
+     * @param excludeColumns 动态排除的属性字段名称集合（为空或 null 则不限制）
+     * @param password       整工作簿 AES-256 加密密码（为空时不加密）
+     * @param <T>            实体数据泛型
+     */
+    public static <T> void exportFailedRows(OutputStream outputStream,
+                                            Class<T> clazz,
+                                            List<T> failedList,
+                                            List<ExcelErrorRow> errorRows,
+                                            Collection<String> includeColumns,
+                                            Collection<String> excludeColumns,
+                                            String password) {
         Assert.notNull(outputStream, "OutputStream 输出流不可为空");
         Assert.notNull(clazz, "导出的实体 Class 类型不可为空");
         List<T> exportList = (failedList != null) ? failedList : Collections.emptyList();
 
-        var writerBuilder = createStandardWriterBuilder(outputStream, clazz);
-        // 挂载差错数据隔离与高亮拦截器
-        writerBuilder.registerWriteHandler(new FailSplitRowWriteHandler(errorRows));
-
-        writerBuilder.sheet("纠错清单")
-                .doWrite(exportList);
+        writeWithOptionalEncryption(outputStream, password, targetOut -> {
+            var writerBuilder = createStandardWriterBuilder(targetOut, clazz, includeColumns, excludeColumns);
+            writerBuilder.registerWriteHandler(new FailSplitRowWriteHandler(errorRows));
+            writerBuilder.sheet("纠错清单").doWrite(exportList);
+        });
     }
 
     /**
@@ -1816,20 +2021,48 @@ public final class ExcelUtil {
      * @param <T>                实体数据泛型
      */
     public static <T> void exportWithWatermark(OutputStream outputStream, String sheetName, List<T> data, Class<T> clazz, String watermarkText, String protectionPassword) {
+        exportWithWatermark(outputStream, sheetName, data, clazz, watermarkText, -30.0d, protectionPassword, null, null, null);
+    }
+
+    /**
+     * 流式导出带自定义角度半透明暗水印、只读锁定、动态列投影及整工作簿 AES-256 加密的 Excel
+     *
+     * @param outputStream       目标输出流（不可为空）
+     * @param sheetName          工作表名称
+     * @param data               待导出的数据集合
+     * @param clazz              导出的实体类型 Class（不可为空）
+     * @param watermarkText      水印文本
+     * @param watermarkAngle     水印旋转角度（默认 -30 度）
+     * @param protectionPassword 工作表只读保护密码（为空则不锁定）
+     * @param includeColumns     动态包含列（可为 null）
+     * @param excludeColumns     动态排除列（可为 null）
+     * @param encryptPassword    整工作簿 AES-256 加密密码（为空则不加密）
+     * @param <T>                实体数据泛型
+     */
+    public static <T> void exportWithWatermark(OutputStream outputStream,
+                                               String sheetName,
+                                               List<T> data,
+                                               Class<T> clazz,
+                                               String watermarkText,
+                                               double watermarkAngle,
+                                               String protectionPassword,
+                                               Collection<String> includeColumns,
+                                               Collection<String> excludeColumns,
+                                               String encryptPassword) {
         Assert.notNull(outputStream, "OutputStream 目标输出流不可为空");
         Assert.notNull(clazz, "导出的实体 Class 类型不可为空");
 
-        String targetSheetName = (sheetName != null && !sheetName.isBlank()) ? sheetName : DEFAULT_SHEET_NAME;
+        String targetSheetName = SheetNameFormatter.sanitize(
+                (sheetName != null && !sheetName.isBlank()) ? sheetName : DEFAULT_SHEET_NAME);
         List<T> exportList = (data != null) ? data : Collections.emptyList();
 
-        var writerBuilder = createStandardWriterBuilder(outputStream, clazz);
-
-        if ((watermarkText != null && !watermarkText.isBlank()) || (protectionPassword != null && !protectionPassword.isBlank())) {
-            writerBuilder.registerWriteHandler(new WatermarkSheetWriteHandler(watermarkText, protectionPassword));
-        }
-
-        writerBuilder.sheet(targetSheetName)
-                .doWrite(exportList);
+        writeWithOptionalEncryption(outputStream, encryptPassword, targetOut -> {
+            var writerBuilder = createStandardWriterBuilder(targetOut, clazz, includeColumns, excludeColumns);
+            if ((watermarkText != null && !watermarkText.isBlank()) || (protectionPassword != null && !protectionPassword.isBlank())) {
+                writerBuilder.registerWriteHandler(new WatermarkSheetWriteHandler(watermarkText, protectionPassword, watermarkAngle));
+            }
+            writerBuilder.sheet(targetSheetName).doWrite(exportList);
+        });
     }
 
     /**
@@ -1895,7 +2128,8 @@ public final class ExcelUtil {
     public static <T> void exportTemplate(OutputStream outputStream, String sheetName, Class<T> clazz) {
         Assert.notNull(outputStream, "OutputStream 目标输出流不可为空");
         Assert.notNull(clazz, "实体 Class 类型不可为空");
-        String targetSheetName = (sheetName != null && !sheetName.isBlank()) ? sheetName : DEFAULT_SHEET_NAME;
+        String targetSheetName = SheetNameFormatter.sanitize(
+                (sheetName != null && !sheetName.isBlank()) ? sheetName : DEFAULT_SHEET_NAME);
 
         var writerBuilder = FesodSheet.write(outputStream, clazz)
                 .registerWriteHandler(DEFAULT_I18N_HEAD_WRITE_HANDLER)
@@ -2057,26 +2291,189 @@ public final class ExcelUtil {
         Assert.notNull(templateIn, "templateIn 模板输入流不可为空");
 
         String targetSheetName = (sheetName != null && !sheetName.isBlank()) ? sheetName : DEFAULT_SHEET_NAME;
-        writeWithOptionalEncryption(out, password, targetOut -> {
-            try (ExcelWriter excelWriter = FesodSheet.write(targetOut).withTemplate(templateIn).build()) {
-                WriteSheet writeSheet = FesodSheet.writerSheet(targetSheetName).build();
+        long startNanos = System.nanoTime();
+        String outcome = "success";
+        try {
+            writeWithOptionalEncryption(out, password, targetOut -> {
+                var writerBuilder = createFillWriterBuilder(targetOut, templateIn, objectData, listData);
+                try (ExcelWriter excelWriter = writerBuilder.build()) {
+                    WriteSheet writeSheet = FesodSheet.writerSheet(targetSheetName).build();
 
-                // 1. 优先填充列表数据
-                if (listData != null && !listData.isEmpty()) {
-                    FillConfig config = (fillConfig != null) ? fillConfig : FillConfig.builder().forceNewRow(Boolean.TRUE).build();
-                    excelWriter.fill(listData, config, writeSheet);
+                    // 1. 优先填充列表数据
+                    if (listData != null && !listData.isEmpty()) {
+                        FillConfig config = (fillConfig != null) ? fillConfig : FillConfig.builder().forceNewRow(Boolean.TRUE).build();
+                        excelWriter.fill(listData, config, writeSheet);
+                    }
+
+                    // 2. 填充单对象/Map 占位符
+                    if (objectData != null) {
+                        excelWriter.fill(objectData, writeSheet);
+                    }
+
+                    excelWriter.finish();
+                } catch (Exception ex) {
+                    throw new BusinessException(CommonResultCode.INTERNAL_SERVER_ERROR.getCode(), "Excel 模板填充导出失败: " + ex.getMessage(), ex);
                 }
-
-                // 2. 填充单对象/Map 占位符
-                if (objectData != null) {
-                    excelWriter.fill(objectData, writeSheet);
-                }
-
-                excelWriter.finish();
-            } catch (Exception ex) {
-                throw new BusinessException(CommonResultCode.INTERNAL_SERVER_ERROR.getCode(), "Excel 模板填充导出失败: " + ex.getMessage(), ex);
+            });
+        } catch (Throwable t) {
+            outcome = "error";
+            throw ExcelSecurityUtil.translateWriteException(t, "Excel 模板填充导出失败");
+        } finally {
+            ExcelMetricsRecorder metrics = ExcelMetricsRecorder.Holder.get();
+            metrics.recordOperation("fill", outcome, Duration.ofNanos(System.nanoTime() - startNanos));
+            if ("success".equals(outcome) && listData != null && !listData.isEmpty()) {
+                metrics.recordRows("fill", "exported", listData.size());
             }
-        });
+        }
+    }
+
+    /**
+     * 多列表复合模板填充（基于 Fesod {@link FillWrapper}，支持单工作表内 {@code {prefix.field}} 多组命名列表 + 单对象占位符）
+     *
+     * @param out        目标输出流（不可为空）
+     * @param templateIn 模板输入流（不可为空）
+     * @param objectData 单对象/Map 占位符数据（可为 null）
+     * @param namedLists 命名列表映射（Key 为模板列表前缀名，Value 为对应数据集合）
+     */
+    public static void fillMulti(OutputStream out, InputStream templateIn, Object objectData, Map<String, ? extends Collection<?>> namedLists) {
+        fillMulti(out, templateIn, DEFAULT_SHEET_NAME, objectData, namedLists, null, null);
+    }
+
+    /**
+     * 多列表复合模板填充（全参数重载：支持指定工作表名、{@link FillConfig} 与 AES-256 加密）
+     *
+     * @param out        目标输出流（不可为空）
+     * @param templateIn 模板输入流（不可为空）
+     * @param sheetName  工作表名称（为空时默认 Sheet1）
+     * @param objectData 单对象/Map 占位符数据（可为 null）
+     * @param namedLists 命名列表映射（Key 为模板列表前缀名，如 {@code "orders"} 对应 {@code {orders.name}}）
+     * @param fillConfig 列表填充配置（为 null 时默认 {@code forceNewRow(true)}）
+     * @param password   工作簿加密密码（为空时不加密）
+     */
+    public static void fillMulti(OutputStream out,
+                                 InputStream templateIn,
+                                 String sheetName,
+                                 Object objectData,
+                                 Map<String, ? extends Collection<?>> namedLists,
+                                 FillConfig fillConfig,
+                                 String password) {
+        Assert.notNull(out, "OutputStream 目标输出流不可为空");
+        Assert.notNull(templateIn, "templateIn 模板输入流不可为空");
+
+        String targetSheetName = (sheetName != null && !sheetName.isBlank()) ? sheetName : DEFAULT_SHEET_NAME;
+        long startNanos = System.nanoTime();
+        String outcome = "success";
+        long totalRows = 0L;
+        if (namedLists != null) {
+            for (Collection<?> list : namedLists.values()) {
+                if (list != null) {
+                    totalRows += list.size();
+                }
+            }
+        }
+        try {
+            writeWithOptionalEncryption(out, password, targetOut -> {
+                var writerBuilder = createFillWriterBuilder(targetOut, templateIn, objectData,
+                        namedLists != null ? namedLists.values() : null);
+                try (ExcelWriter excelWriter = writerBuilder.build()) {
+                    WriteSheet writeSheet = FesodSheet.writerSheet(targetSheetName).build();
+                    FillConfig effectiveConfig = (fillConfig != null)
+                            ? fillConfig
+                            : FillConfig.builder().forceNewRow(Boolean.TRUE).build();
+
+                    if (namedLists != null) {
+                        for (Map.Entry<String, ? extends Collection<?>> entry : namedLists.entrySet()) {
+                            if (entry.getKey() != null && !entry.getKey().isBlank()
+                                    && entry.getValue() != null && !entry.getValue().isEmpty()) {
+                                excelWriter.fill(new FillWrapper(entry.getKey(), entry.getValue()), effectiveConfig, writeSheet);
+                            }
+                        }
+                    }
+                    if (objectData != null) {
+                        excelWriter.fill(objectData, writeSheet);
+                    }
+                    excelWriter.finish();
+                } catch (Exception ex) {
+                    throw new BusinessException(CommonResultCode.INTERNAL_SERVER_ERROR.getCode(), "Excel 多列表模板填充失败: " + ex.getMessage(), ex);
+                }
+            });
+        } catch (Throwable t) {
+            outcome = "error";
+            throw ExcelSecurityUtil.translateWriteException(t, "Excel 多列表模板填充失败");
+        } finally {
+            ExcelMetricsRecorder metrics = ExcelMetricsRecorder.Holder.get();
+            metrics.recordOperation("fill", outcome, Duration.ofNanos(System.nanoTime() - startNanos));
+            if ("success".equals(outcome) && totalRows > 0) {
+                metrics.recordRows("fill", "exported", totalRows);
+            }
+        }
+    }
+
+    /**
+     * 横向列表模板填充（自动设置 {@link WriteDirectionEnum#HORIZONTAL}，适用于月度/季度横向展开报表）
+     *
+     * @param out        目标输出流（不可为空）
+     * @param templateIn 模板输入流（不可为空）
+     * @param sheetName  工作表名称（为空时默认 Sheet1）
+     * @param objectData 单对象占位符数据（可为 null）
+     * @param listData   横向展开列表数据
+     * @param password   工作簿加密密码（为空时不加密）
+     */
+    public static void fillHorizontal(OutputStream out,
+                                      InputStream templateIn,
+                                      String sheetName,
+                                      Object objectData,
+                                      Collection<?> listData,
+                                      String password) {
+        FillConfig horizontalConfig = FillConfig.builder()
+                .direction(WriteDirectionEnum.HORIZONTAL)
+                .build();
+        fill(out, templateIn, sheetName, objectData, listData, horizontalConfig, password);
+    }
+
+    private static ExcelWriterBuilder createFillWriterBuilder(OutputStream targetOut,
+                                                              InputStream templateIn,
+                                                              Object objectData,
+                                                              Collection<?> listOrNestedLists) {
+        ExcelWriterBuilder writerBuilder = FesodSheet.write(targetOut)
+                .withTemplate(templateIn)
+                .registerWriteHandler(ForceFormulaRecalcWorkbookWriteHandler.INSTANCE)
+                .registerWriteHandler(DEFAULT_SENSITIVE_WRITE_HANDLER);
+        ExcelSecurityProperties security = getSecurityProperties();
+        if (security.isFormulaProtection() && security.isFormulaProtectionInFill()) {
+            writerBuilder.registerWriteHandler(DEFAULT_FORMULA_PROTECTION_WRITE_HANDLER);
+        }
+        Set<Class<?>> candidateClasses = new LinkedHashSet<>();
+        collectSampleClass(candidateClasses, objectData);
+        if (listOrNestedLists != null) {
+            for (Object elem : listOrNestedLists) {
+                if (elem instanceof Collection<?> nested) {
+                    for (Object sub : nested) {
+                        if (sub != null) {
+                            collectSampleClass(candidateClasses, sub);
+                            break;
+                        }
+                    }
+                } else if (elem != null) {
+                    collectSampleClass(candidateClasses, elem);
+                    break;
+                }
+            }
+        }
+        for (Class<?> clazz : candidateClasses) {
+            registerEnumConverters(writerBuilder, clazz);
+        }
+        return writerBuilder;
+    }
+
+    private static void collectSampleClass(Set<Class<?>> target, Object obj) {
+        if (obj == null || obj instanceof Map<?, ?> || obj instanceof Collection<?>) {
+            return;
+        }
+        Class<?> clazz = obj.getClass();
+        if (!clazz.getName().startsWith("java.")) {
+            target.add(clazz);
+        }
     }
 
     /**
@@ -2371,7 +2768,8 @@ public final class ExcelUtil {
     }
 
     private static void writeDynamicRows(OutputStream out, String sheetName, List<List<String>> fesodHead, List<?> rows, String password) {
-        String targetSheetName = (sheetName != null && !sheetName.isBlank()) ? sheetName : DEFAULT_SHEET_NAME;
+        String targetSheetName = SheetNameFormatter.sanitize(
+                (sheetName != null && !sheetName.isBlank()) ? sheetName : DEFAULT_SHEET_NAME);
         writeWithOptionalEncryption(out, password, targetOut -> {
             try {
                 var writerBuilder = FesodSheet.write(targetOut)
@@ -2388,6 +2786,254 @@ public final class ExcelUtil {
                         "Excel 动态表头导出失败: " + ex.getMessage(), ex);
             }
         });
+    }
+
+    // ==================== 一等公民 CSV 流式安全读写 (ExcelCsvEngine) ====================
+
+    /**
+     * 打开受管分批流式 CSV 写入器（默认 UTF-8 + BOM + 公式注入防护，支持百万行 O(1) 内存写出）
+     *
+     * @param outputStream 目标输出流（不可为空）
+     * @param clazz        实体类型 Class（不可为空）
+     * @param <T>          实体泛型
+     * @return 流式 CSV 写入器（配合 try-with-resources 使用）
+     */
+    public static <T> ExcelCsvEngine.CsvStreamWriter<T> openCsvWriter(OutputStream outputStream, Class<T> clazz) {
+        return ExcelCsvEngine.openWriter(outputStream, clazz, null);
+    }
+
+    /**
+     * 打开受管分批流式 CSV 写入器（自定义字符集、BOM、分隔符、动态列投影与安全开关）
+     *
+     * @param outputStream 目标输出流（不可为空）
+     * @param clazz        实体类型 Class（不可为空）
+     * @param options      CSV 导出配置选项（为 null 使用全局默认配置）
+     * @param <T>          实体泛型
+     * @return 流式 CSV 写入器（配合 try-with-resources 使用）
+     */
+    public static <T> ExcelCsvEngine.CsvStreamWriter<T> openCsvWriter(OutputStream outputStream, Class<T> clazz, ExcelCsvEngine.CsvExportOptions options) {
+        return ExcelCsvEngine.openWriter(outputStream, clazz, options);
+    }
+
+    /**
+     * 导出实体列表至 CSV 输出流（默认 UTF-8 + BOM，自动继承脱敏、公式防护、枚举/字典、国际化表头与格式化注解）
+     *
+     * @param outputStream 目标输出流（不可为空）
+     * @param data         待导出的数据集合
+     * @param clazz        实体类型 Class（不可为空）
+     * @param <T>          实体泛型
+     * @return 实际导出行数
+     */
+    public static <T> long exportCsv(OutputStream outputStream, List<T> data, Class<T> clazz) {
+        return ExcelCsvEngine.export(outputStream, clazz, data, null);
+    }
+
+    /**
+     * 导出实体列表至 CSV 输出流（支持自定义导出选项）
+     *
+     * @param outputStream 目标输出流（不可为空）
+     * @param data         待导出的数据集合
+     * @param clazz        实体类型 Class（不可为空）
+     * @param options      CSV 导出选项
+     * @param <T>          实体泛型
+     * @return 实际导出行数
+     */
+    public static <T> long exportCsv(OutputStream outputStream, List<T> data, Class<T> clazz, ExcelCsvEngine.CsvExportOptions options) {
+        return ExcelCsvEngine.export(outputStream, clazz, data, options);
+    }
+
+    /**
+     * 导出实体列表至 CSV 输出流（支持动态包含/排除列投影）
+     *
+     * @param outputStream   目标输出流（不可为空）
+     * @param data           待导出的数据集合
+     * @param clazz          实体类型 Class（不可为空）
+     * @param includeColumns 动态包含字段名集合
+     * @param excludeColumns 动态排除字段名集合
+     * @param <T>            实体泛型
+     * @return 实际导出行数
+     */
+    public static <T> long exportCsv(OutputStream outputStream, List<T> data, Class<T> clazz,
+                                     Collection<String> includeColumns, Collection<String> excludeColumns) {
+        return ExcelCsvEngine.export(outputStream, clazz, data,
+                ExcelCsvEngine.CsvExportOptions.defaults().includeColumns(includeColumns).excludeColumns(excludeColumns));
+    }
+
+    /**
+     * 无实体动态表头导出至 CSV 输出流
+     *
+     * @param outputStream 目标输出流（不可为空）
+     * @param headers      动态表头列
+     * @param rows         二维行数据
+     * @return 实际导出行数
+     */
+    public static long exportDynamicCsv(OutputStream outputStream, List<String> headers, Collection<? extends Collection<?>> rows) {
+        return ExcelCsvEngine.exportDynamic(outputStream, headers, rows, null);
+    }
+
+    /**
+     * 无实体动态表头导出至 CSV 输出流（自定义导出选项）
+     *
+     * @param outputStream 目标输出流（不可为空）
+     * @param headers      动态表头列
+     * @param rows         二维行数据
+     * @param options      CSV 导出选项
+     * @return 实际导出行数
+     */
+    public static long exportDynamicCsv(OutputStream outputStream, List<String> headers,
+                                        Collection<? extends Collection<?>> rows, ExcelCsvEngine.CsvExportOptions options) {
+        return ExcelCsvEngine.exportDynamic(outputStream, headers, rows, options);
+    }
+
+    /**
+     * Web 环境下导出 CSV 至 HttpServletResponse
+     */
+    public static <T> void exportCsv(HttpServletResponse response, String fileName, List<T> data, Class<T> clazz) {
+        ExcelWebUtil.exportCsv(response, fileName, data, clazz);
+    }
+
+    /**
+     * Web 环境下导出 CSV 至 HttpServletResponse（支持自定义选项）
+     */
+    public static <T> void exportCsv(HttpServletResponse response, String fileName, List<T> data, Class<T> clazz, ExcelCsvEngine.CsvExportOptions options) {
+        ExcelWebUtil.exportCsv(response, fileName, data, clazz, options);
+    }
+
+    /**
+     * 同步读取 CSV 为强类型实体列表（自动剥离 UTF-8 BOM、受上传大小与最大同步行数护栏保护、自动公式反转译）
+     *
+     * @param inputStream CSV 输入流（不可为空）
+     * @param clazz       目标实体 Class（不可为空）
+     * @param <T>         实体泛型
+     * @return 实体列表（无数据返回空集合）
+     */
+    public static <T> List<T> readCsv(InputStream inputStream, Class<T> clazz) {
+        return readCsv(inputStream, clazz, null);
+    }
+
+    /**
+     * 同步读取 CSV 为强类型实体列表（支持自定义字符集/分隔符/选项）
+     *
+     * @param inputStream CSV 输入流（不可为空）
+     * @param clazz       目标实体 Class（不可为空）
+     * @param options     CSV 读取选项
+     * @param <T>         实体泛型
+     * @return 实体列表（无数据返回空集合）
+     */
+    public static <T> List<T> readCsv(InputStream inputStream, Class<T> clazz, ExcelCsvEngine.CsvReadOptions<T> options) {
+        ExcelCsvEngine.CsvReadOptions<T> effective = options != null ? options : ExcelCsvEngine.CsvReadOptions.defaults();
+        return ExcelCsvEngine.read(inputStream, clazz, effective).getData();
+    }
+
+    /**
+     * 读取 CSV 并执行表头契约与 JSR-303 行级校验（存在错误时抛出 {@link ExcelValidationException}）
+     *
+     * @param inputStream CSV 输入流（不可为空）
+     * @param clazz       目标实体 Class（不可为空）
+     * @param <T>         实体泛型
+     * @return 全部校验通过的实体列表
+     */
+    public static <T> List<T> readCsvWithValidation(InputStream inputStream, Class<T> clazz) {
+        return readCsvWithValidation(inputStream, clazz, defaultValidationProperties.getHeaderStrategy(), false);
+    }
+
+    /**
+     * 读取 CSV 并执行表头契约与 JSR-303 行级校验（指定表头策略与是否快速失败）
+     *
+     * @param inputStream    CSV 输入流（不可为空）
+     * @param clazz          目标实体 Class（不可为空）
+     * @param headerStrategy 表头契约策略
+     * @param failFast       是否首错中断
+     * @param <T>            实体泛型
+     * @return 全部校验通过的实体列表
+     */
+    public static <T> List<T> readCsvWithValidation(InputStream inputStream, Class<T> clazz,
+                                                    HeaderValidationStrategy headerStrategy, boolean failFast) {
+        ExcelCsvEngine.CsvReadOptions<T> options = ExcelCsvEngine.CsvReadOptions.<T>defaults()
+                .validate(true)
+                .failFast(failFast)
+                .headerStrategy(headerStrategy != null ? headerStrategy : defaultValidationProperties.getHeaderStrategy())
+                .maxErrorRows(defaultValidationProperties.getMaxErrorRows());
+        ExcelReadResult<T> result = ExcelCsvEngine.read(inputStream, clazz, options);
+        if (result.hasErrors()) {
+            if (result.isCircuitBroken()) {
+                throw new ExcelValidationException(
+                        String.format("CSV 导入数据校验失败且达到熔断上限 [%d 行]，已终止后续解析", defaultValidationProperties.getMaxErrorRows()),
+                        result.getErrors());
+            }
+            throw new ExcelValidationException(result.getErrors());
+        }
+        return result.getData();
+    }
+
+    /**
+     * 读取 CSV 并返回包含合法数据、类型转换/校验错误行与熔断状态的结构化结果（不抛数据校验异常）
+     *
+     * @param inputStream CSV 输入流（不可为空）
+     * @param clazz       目标实体 Class（不可为空）
+     * @param <T>         实体泛型
+     * @return 结构化读取结果
+     */
+    public static <T> ExcelReadResult<T> readCsvWithResult(InputStream inputStream, Class<T> clazz) {
+        return readCsvWithResult(inputStream, clazz, ExcelCsvEngine.CsvReadOptions.<T>defaults()
+                .validate(true)
+                .headerStrategy(defaultValidationProperties.getHeaderStrategy())
+                .maxErrorRows(defaultValidationProperties.getMaxErrorRows()));
+    }
+
+    /**
+     * 读取 CSV 并返回结构化读取结果（支持全部自定义选项）
+     *
+     * @param inputStream CSV 输入流（不可为空）
+     * @param clazz       目标实体 Class（不可为空）
+     * @param options     CSV 读取选项
+     * @param <T>         实体泛型
+     * @return 结构化读取结果
+     */
+    public static <T> ExcelReadResult<T> readCsvWithResult(InputStream inputStream, Class<T> clazz, ExcelCsvEngine.CsvReadOptions<T> options) {
+        return ExcelCsvEngine.read(inputStream, clazz, options);
+    }
+
+    /**
+     * 分批流式读取 CSV 并回调消费（O(batchSize) 堆内存占用）
+     *
+     * @param inputStream CSV 输入流（不可为空）
+     * @param clazz       目标实体 Class（不可为空）
+     * @param batchSize   分批大小（大于 0）
+     * @param consumer    合法批次消费回调（不可为空）
+     * @param <T>         实体泛型
+     */
+    public static <T> void readCsvBatch(InputStream inputStream, Class<T> clazz, int batchSize, Consumer<List<T>> consumer) {
+        Assert.notNull(consumer, "批次数据消费者 Consumer 不可为空");
+        ExcelCsvEngine.read(inputStream, clazz, ExcelCsvEngine.CsvReadOptions.<T>defaults()
+                .batchSize(batchSize)
+                .maxSyncRows(0)
+                .dataConsumer(consumer));
+    }
+
+    /**
+     * 分批流式读取 CSV 并逐行执行 JSR-303 与类型转换校验
+     *
+     * @param inputStream   CSV 输入流（不可为空）
+     * @param clazz         目标实体 Class（不可为空）
+     * @param batchSize     分批大小（大于 0）
+     * @param dataConsumer  合法数据分批回调（可为 null）
+     * @param errorConsumer 错误数据流式分批回调（可为 null）
+     * @param <T>           实体泛型
+     */
+    public static <T> void readCsvBatchWithValidation(InputStream inputStream,
+                                                      Class<T> clazz,
+                                                      int batchSize,
+                                                      Consumer<List<T>> dataConsumer,
+                                                      Consumer<List<ExcelErrorRow>> errorConsumer) {
+        ExcelCsvEngine.read(inputStream, clazz, ExcelCsvEngine.CsvReadOptions.<T>defaults()
+                .validate(true)
+                .headerStrategy(defaultValidationProperties.getHeaderStrategy())
+                .batchSize(batchSize)
+                .maxSyncRows(0)
+                .maxErrorRows(defaultValidationProperties.getMaxErrorRows())
+                .dataConsumer(dataConsumer)
+                .streamingErrorConsumer(errorConsumer));
     }
 
     private static void writeWithOptionalEncryption(OutputStream outputStream, String password, java.util.function.Consumer<OutputStream> writer) {
@@ -2567,7 +3213,7 @@ public final class ExcelUtil {
     }
 
     /**
-     * 自动向 ParameterBuilder 注册实体类关联枚举类型的双向转换器（使用类级并发缓存）
+     * 自动向 ParameterBuilder 注册实体类关联枚举类型与标注了 {@code @ExcelEnum}/{@code @ExcelDict} 标量字段的零样板双向转换器
      *
      * @param builder ParameterBuilder (ExcelWriterBuilder 或 ExcelReaderBuilder)
      * @param clazz   实体 Class
@@ -2580,10 +3226,18 @@ public final class ExcelUtil {
         if (clazz == null) {
             return;
         }
-        Set<Class<?>> enumClasses = EnumMappingCache.getEntityEnumClasses(clazz);
-        for (Class<?> enumClass : enumClasses) {
+        EnumMappingCache.EntityConverterProfile profile = EnumMappingCache.getEntityConverterProfile(clazz);
+        for (Class<?> enumClass : profile.enumClasses()) {
             builder.registerConverter(new ExcelEnumConverter(enumClass, null, null));
             builder.registerConverter(new ExcelEnumConverter(enumClass, null, CellDataTypeEnum.STRING));
+            builder.registerConverter(new ExcelEnumConverter(enumClass, null, CellDataTypeEnum.NUMBER));
+            builder.registerConverter(new ExcelEnumConverter(enumClass, null, CellDataTypeEnum.BOOLEAN));
+        }
+        for (Class<?> scalarType : profile.annotatedScalarTypes()) {
+            builder.registerConverter(new AutoEnumDictDelegatingConverter(scalarType, null, false));
+            builder.registerConverter(new AutoEnumDictDelegatingConverter(scalarType, CellDataTypeEnum.STRING, true));
+            builder.registerConverter(new AutoEnumDictDelegatingConverter(scalarType, CellDataTypeEnum.NUMBER, true));
+            builder.registerConverter(new AutoEnumDictDelegatingConverter(scalarType, CellDataTypeEnum.BOOLEAN, true));
         }
     }
 
@@ -2594,9 +3248,8 @@ public final class ExcelUtil {
         if (sheetBuilder == null || headClass == null) {
             return;
         }
-        sheetBuilder.registerWriteHandler(new DropdownSheetWriteHandler(headClass));
-        if (ColumnLockSheetWriteHandler.hasColumnLock(headClass)) {
-            sheetBuilder.registerWriteHandler(new ColumnLockSheetWriteHandler(headClass));
+        if (DropdownSheetWriteHandler.hasDropdown(headClass)) {
+            sheetBuilder.registerWriteHandler(new DropdownSheetWriteHandler(headClass));
         }
         registerEnumConverters(sheetBuilder, headClass);
     }
@@ -2680,12 +3333,15 @@ public final class ExcelUtil {
         try {
             InputStream effectiveStream = ExcelSecurityUtil.decryptIfEncrypted(inputStream, password, cleanups::add);
             return readerAction.apply(effectiveStream);
-        } catch (RuntimeException ex) {
+        } catch (Throwable ex) {
+            if (ex instanceof Error err) {
+                throw err;
+            }
             BusinessException unwrapped = unwrapBusinessException(ex);
             if (unwrapped != null) {
                 throw unwrapped;
             }
-            throw ex;
+            throw ExcelSecurityUtil.translateReadException(ex, "读取 Excel 文件失败");
         } finally {
             for (AutoCloseable res : cleanups) {
                 try {

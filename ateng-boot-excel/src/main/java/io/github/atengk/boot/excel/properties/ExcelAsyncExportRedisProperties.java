@@ -27,4 +27,9 @@ public class ExcelAsyncExportRedisProperties {
      * 任务元数据在 Redis 中的保留与有效时长（默认 24h）
      */
     private Duration ttl = Duration.ofHours(24);
+
+    /**
+     * 单次定时巡检清理过期任务索引的最大分批条数（默认 200，防止单次 ZRANGEBYSCORE 全量拉取导致 OOM）
+     */
+    private int cleanupBatchSize = 200;
 }

@@ -1,7 +1,11 @@
 package io.github.atengk.boot.sample.excel.controller;
 
+import io.github.atengk.boot.core.model.Result;
 import io.github.atengk.boot.excel.builder.ExcelBuilder;
+import io.github.atengk.boot.excel.csv.ExcelCsvEngine;
 import io.github.atengk.boot.excel.enums.ExcelThemeEnum;
+import io.github.atengk.boot.excel.enums.SummaryAggregationType;
+import io.github.atengk.boot.excel.model.ExcelReadResult;
 import io.github.atengk.boot.excel.util.ExcelUtil;
 import io.github.atengk.boot.excel.util.ExcelWebUtil;
 import io.github.atengk.boot.sample.excel.enums.EmployeeStatusEnum;
@@ -11,14 +15,18 @@ import io.github.atengk.boot.sample.excel.vo.EmployeeRosterVO;
 import io.github.atengk.boot.sample.excel.vo.I18nUserExcelVO;
 import io.github.atengk.boot.web.annotation.WebLog;
 import jakarta.servlet.http.HttpServletResponse;
+import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
+import org.springframework.web.multipart.MultipartFile;
 import org.springframework.web.servlet.mvc.method.annotation.StreamingResponseBody;
 
 import java.io.IOException;
+import java.io.InputStream;
 import java.math.BigDecimal;
 import java.time.LocalDate;
 import java.util.List;
@@ -147,6 +155,66 @@ public class EmployeeRosterController {
             @RequestParam(value = "fileName", defaultValue = "部门考勤纵向合并统计表.xlsx") String fileName) throws IOException {
         List<DepartmentAttendanceMergeVO> data = createSampleAttendanceMerge();
         ExcelWebUtil.export(response, fileName, data, DepartmentAttendanceMergeVO.class);
+    }
+
+    /**
+     * 端点 6：一等公民 CSV 流式导出（默认 UTF-8 + BOM + 公式防注入 + 脱敏 + 枚举转义，支持自定义分隔符与动态列裁剪）
+     */
+    @GetMapping("/export-csv")
+    @WebLog(value = "花名册 CSV 安全流式导出", printParams = true, printResult = false, printCostTime = true)
+    public ResponseEntity<StreamingResponseBody> exportCsv(
+            @RequestParam(value = "delimiter", defaultValue = ",") String delimiter,
+            @RequestParam(value = "includeColumns", required = false) List<String> includeColumns,
+            @RequestParam(value = "excludeColumns", required = false) List<String> excludeColumns,
+            @RequestParam(value = "fileName", defaultValue = "员工花名册.csv") String fileName) {
+        char sep = (delimiter != null && !delimiter.isEmpty()) ? delimiter.charAt(0) : ',';
+        ExcelCsvEngine.CsvExportOptions options = ExcelCsvEngine.CsvExportOptions.defaults()
+                .delimiter(sep)
+                .includeColumns(includeColumns)
+                .excludeColumns(excludeColumns);
+        return ExcelWebUtil.toCsvResponseEntity(fileName, createSampleRoster(), EmployeeRosterVO.class, options);
+    }
+
+    /**
+     * 端点 7：一等公民 CSV 校验导入（自动剥离 UTF-8 BOM、公式对称反转译与枚举还原）
+     */
+    @PostMapping(value = "/import-csv", consumes = MediaType.MULTIPART_FORM_DATA_VALUE)
+    @WebLog(value = "花名册 CSV 安全导入校验", printParams = false, printResult = true, printCostTime = true)
+    public Result<ExcelReadResult<EmployeeRosterVO>> importCsv(
+            @RequestParam("file") MultipartFile file,
+            @RequestParam(value = "delimiter", defaultValue = ",") String delimiter) throws IOException {
+        char sep = (delimiter != null && !delimiter.isEmpty()) ? delimiter.charAt(0) : ',';
+        try (InputStream in = file.getInputStream()) {
+            ExcelReadResult<EmployeeRosterVO> result = ExcelUtil.readCsvWithResult(in, EmployeeRosterVO.class,
+                    ExcelCsvEngine.CsvReadOptions.<EmployeeRosterVO>defaults()
+                            .delimiter(sep)
+                            .validate(true));
+            return Result.success(result);
+        }
+    }
+
+    /**
+     * 端点 8：企业级高级财务花名册导出（首行冻结 + 自动筛选 + 动态薪资汇总公式 + 自定义倾斜暗水印）
+     */
+    @GetMapping("/export-summary-report")
+    @WebLog(value = "花名册冻结筛选汇总报表导出", printParams = false, printResult = false, printCostTime = true)
+    public ResponseEntity<StreamingResponseBody> exportSummaryReport(
+            @RequestParam(value = "fileName", defaultValue = "员工花名册_冻结汇总报表.xlsx") String fileName) {
+        List<EmployeeRosterVO> data = createSampleRoster();
+        return ExcelWebUtil.toResponseEntity(fileName, out -> {
+            try (ExcelBuilder builder = ExcelUtil.builder(out)) {
+                builder.theme(ExcelThemeEnum.BUSINESS_BLUE)
+                        .zebraStripe(true)
+                        .autoColumnWidth(12, 60)
+                        .watermark("内部机密 · 人力财务汇总")
+                        .watermarkAngle(-35.0d)
+                        .freezePane()
+                        .autoFilter()
+                        .summaryLabel("薪资合计", 0)
+                        .summaryFormula("salary", SummaryAggregationType.SUM)
+                        .sheet("花名册汇总", EmployeeRosterVO.class, data);
+            }
+        });
     }
 
     // ==================== 业务模拟数据生成 ====================

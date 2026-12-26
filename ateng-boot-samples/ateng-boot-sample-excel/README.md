@@ -36,6 +36,9 @@
 | **花名册企业主题渲染导出** | `EmployeeRosterController` | `GET /sample/excel/roster/export-theme` | `curl -i "http://localhost:8080/sample/excel/roster/export-theme?theme=WARM_ORANGE" -o 花名册_暖阳橙.xlsx` |
 | **花名册国际化动态表头导出** | `EmployeeRosterController` | `GET /sample/excel/roster/export-i18n` | `curl -i -H "Accept-Language: en-US" "http://localhost:8080/sample/excel/roster/export-i18n" -o 员工花名册_英文表头.xlsx` |
 | **部门考勤纵向单元格合并导出** | `EmployeeRosterController` | `GET /sample/excel/roster/export-merge` | `curl -i "http://localhost:8080/sample/excel/roster/export-merge" -o 部门考勤纵向合并统计表.xlsx` |
+| **花名册 CSV 安全流式导出 (UTF-8 BOM+脱敏+公式防护)** | `EmployeeRosterController` | `GET /sample/excel/roster/export-csv` | `curl -i "http://localhost:8080/sample/excel/roster/export-csv?delimiter=," -o 员工花名册.csv` |
+| **花名册 CSV 安全校验导入 (去 BOM+反转译)** | `EmployeeRosterController` | `POST /sample/excel/roster/import-csv` | `curl -X POST "http://localhost:8080/sample/excel/roster/import-csv" -F "file=@员工花名册.csv"` |
+| **花名册冻结筛选+页脚合计公式+倾角水印导出** | `EmployeeRosterController` | `GET /sample/excel/roster/export-summary-report` | `curl -i "http://localhost:8080/sample/excel/roster/export-summary-report" -o 员工花名册_冻结汇总报表.xlsx` |
 | **入职防呆导入模板下载** | `OnboardingImportController` | `GET /sample/excel/onboarding/template` | `curl -i "http://localhost:8080/sample/excel/onboarding/template" -o 入职防呆导入模板.xlsx` |
 | **超长动态下拉导入模板下载 (>200 字符)** | `OnboardingImportController` | `GET /sample/excel/onboarding/template-long-dropdown` | `curl -i "http://localhost:8080/sample/excel/onboarding/template-long-dropdown" -o 入职防呆导入模板_超长下拉.xlsx` |
 | **下载合规入职测试样本** | `OnboardingImportController` | `GET /sample/excel/onboarding/sample-valid` | `curl -i "http://localhost:8080/sample/excel/onboarding/sample-valid" -o 入职合规测试样本.xlsx` |
@@ -50,6 +53,7 @@
 | **海量入职数据流式分批校验消费** | `OnboardingImportController` | `POST /sample/excel/onboarding/import-batch` | `curl -X POST "http://localhost:8080/sample/excel/onboarding/import-batch?batchSize=100" -F "file=@入职合规测试样本.xlsx"` |
 | **流式物理行号回调、进度与取消预览** | `OnboardingImportController` | `POST /sample/excel/onboarding/import-streaming-rows` | `curl -X POST "http://localhost:8080/sample/excel/onboarding/import-streaming-rows?batchSize=50&maxPreviewErrors=20" -F "file=@入职含错测试样本.xlsx"` |
 | **抗 OOM 流式差错隔离 Excel 导出** | `OnboardingImportController` | `POST /sample/excel/onboarding/export-streaming-failed-rows` | `curl -X POST "http://localhost:8080/sample/excel/onboarding/export-streaming-failed-rows?batchSize=100" -F "file=@入职含错测试样本.xlsx" -o 员工入职流式差错清单.xlsx` |
+| **高级组合校验导入 (类型转换异常捕获+RowValidator 去重+合并回填)** | `OnboardingImportController` | `POST /sample/excel/onboarding/import-advanced` | `curl -X POST "http://localhost:8080/sample/excel/onboarding/import-advanced?autoFillMerged=false" -F "file=@入职含错测试样本.xlsx"` |
 | **异构多 Sheet 联合报表写出** | `WorkbookReportController` | `GET /sample/excel/report/multi-sheet` | `curl -i "http://localhost:8080/sample/excel/report/multi-sheet" -o 经营综合分析多表报表.xlsx` |
 | **异构多 Sheet AES-256 加密写出** | `WorkbookReportController` | `GET /sample/excel/report/multi-sheet-encrypt` | `curl -i "http://localhost:8080/sample/excel/report/multi-sheet-encrypt?password=YOUR_REPORT_PASSWORD" -o 经营综合分析多表报表_AES256.xlsx` |
 | **多 Sheet 解密读取与分 Sheet 校验** | `WorkbookReportController` | `POST /sample/excel/report/multi-sheet-validate` | `curl -X POST "http://localhost:8080/sample/excel/report/multi-sheet-validate?password=YOUR_REPORT_PASSWORD&headerStrategy=STRICT&maxErrorRows=10" -F "file=@经营综合分析多表报表_AES256.xlsx"` |
@@ -60,6 +64,8 @@
 | **空白差旅报销单模板下载** | `WorkbookReportController` | `GET /sample/excel/report/template-blank` | `curl -i "http://localhost:8080/sample/excel/report/template-blank" -o 差旅报销结算单_空白模板.xlsx` |
 | **报销单占位符与列表循环填充** | `WorkbookReportController` | `GET /sample/excel/report/fill` | `curl -i "http://localhost:8080/sample/excel/report/fill" -o 差旅报销结算单_已填充.xlsx` |
 | **模板填充导出 (`ResponseEntity` + 可选加密)** | `WorkbookReportController` | `GET /sample/excel/report/fill-response-entity` | `curl -i "http://localhost:8080/sample/excel/report/fill-response-entity?password=YOUR_REPORT_PASSWORD" -o 差旅报销结算单_Entity.xlsx` |
+| **多组命名列表复合模板填充 (`FillWrapper` + 公式重算)** | `WorkbookReportController` | `GET /sample/excel/report/fill-multi` | `curl -i "http://localhost:8080/sample/excel/report/fill-multi" -o 季度采购与审批联合报表.xlsx` |
+| **横向列表模板填充 (`WriteDirectionEnum.HORIZONTAL`)** | `WorkbookReportController` | `GET /sample/excel/report/fill-horizontal` | `curl -i "http://localhost:8080/sample/excel/report/fill-horizontal" -o 年度分季度横向营收报表.xlsx` |
 | **脱敏与公式防注入对照导出** | `PayrollSecurityController` | `GET /sample/excel/security/export-contrast` | `curl -i "http://localhost:8080/sample/excel/security/export-contrast" -o 薪酬敏感信息与公式防护对照表.xlsx` |
 | **-30° 暗水印与工作表只读保护导出** | `PayrollSecurityController` | `GET /sample/excel/security/export-watermark` | `curl -i "http://localhost:8080/sample/excel/security/export-watermark" -o 薪酬机密_防拍照暗水印锁定.xlsx` |
 | **整工作簿 AES-256 强加密导出** | `PayrollSecurityController` | `GET /sample/excel/security/export-encrypt` | `curl -i "http://localhost:8080/sample/excel/security/export-encrypt?password=YOUR_EXCEL_PASSWORD" -o 薪酬机密_AES256加密.xlsx` |
@@ -86,7 +92,11 @@
 ## 4. 全真自动化回归命令
 
 ```bash
+# 离线自洽模式（CI 默认）
 mvn test -pl ateng-boot-excel,ateng-boot-samples/ateng-boot-sample-excel -am -T 1C -nsu -B
+
+# 本地真实 Redis 分布式联调模式（需预先基于 application-local.example.yml 创建 application-local.yml）
+mvn test -pl ateng-boot-samples/ateng-boot-sample-excel "-Dspring.profiles.active=local" -nsu -B
 ```
 
 > 详细原理机制、配置清单与扩展定制，请参阅核心 Starter 文档：[ateng-boot-excel README](../../ateng-boot-excel/README.md)。

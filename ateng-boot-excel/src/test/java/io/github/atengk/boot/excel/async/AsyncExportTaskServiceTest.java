@@ -100,8 +100,10 @@ class AsyncExportTaskServiceTest {
         assertNotNull(task);
         assertEquals(ExportTaskStatus.SUCCESS, task.getStatus(), "任务状态应为 SUCCESS");
         assertEquals(100, task.getProgress(), "完成进度应为 100%");
-        assertNotNull(task.getFilePath(), "产物文件路径不应为空");
-        assertTrue(new File(task.getFilePath()).exists(), "导出的产物 Excel 文件应真实存在");
+        assertNotNull(task.getStorageKey(), "产物相对存储键不应为空");
+        assertFalse(Paths.get(task.getStorageKey()).isAbsolute(), "storageKey 与 filePath 不应泄露宿主机绝对路径");
+        assertEquals(task.getStorageKey(), task.getFilePath(), "filePath 应收敛为相对存储键");
+        assertTrue(Files.exists(tempStorageDir.resolve(task.getStorageKey())), "导出的产物 Excel 文件应真实存在");
         assertTrue(task.getFileSize() > 0, "文件大小应大于 0");
         assertNotNull(task.getFinishTime(), "完成时间不应为空");
     }
@@ -184,8 +186,10 @@ class AsyncExportTaskServiceTest {
 
         assertNotNull(task);
         assertEquals(ExportTaskStatus.SUCCESS, task.getStatus());
-        String filePath = task.getFilePath();
-        assertTrue(new File(filePath).exists());
+        String storageKey = task.getStorageKey();
+        assertNotNull(storageKey);
+        Path physicalFile = tempStorageDir.resolve(storageKey);
+        assertTrue(Files.exists(physicalFile));
 
         // 人工模拟将完成时间修改为 24 小时之前
         task.setFinishTime(LocalDateTime.now().minusHours(24));
@@ -195,7 +199,7 @@ class AsyncExportTaskServiceTest {
 
         // 验证内存记录与物理文件均已清理
         assertNull(taskService.getTask(taskId), "过期任务应从内存映射中移除");
-        assertFalse(new File(filePath).exists(), "过期任务对应的物理 Excel 文件应被同步删除");
+        assertFalse(Files.exists(physicalFile), "过期任务对应的物理 Excel 文件应被同步删除");
     }
 
     @Test

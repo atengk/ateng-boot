@@ -1,6 +1,7 @@
 package io.github.atengk.boot.excel.handler;
 
 import io.github.atengk.boot.excel.annotation.ExcelMerge;
+import org.apache.fesod.sheet.event.NotRepeatExecutor;
 import org.apache.fesod.sheet.metadata.data.WriteCellData;
 import org.apache.fesod.sheet.metadata.property.ExcelContentProperty;
 import org.apache.fesod.sheet.write.handler.CellWriteHandler;
@@ -12,6 +13,7 @@ import org.apache.poi.ss.util.CellRangeAddress;
 
 import java.lang.reflect.Field;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Map;
 import java.util.Objects;
@@ -21,17 +23,35 @@ import java.util.concurrent.ConcurrentHashMap;
 /**
  * Excel 相邻行单元格纵向动态合并处理器
  * <p>
- * 基于 {@link CellWriteHandler} 和 {@link SheetWriteHandler} 拦截写出事件，
- * 对声明了 {@link ExcelMerge} 或指定列索引的相邻相同值单元格执行纵向合并，消除手工合并代码。
+ * 基于 {@link CellWriteHandler} 和 {@link SheetWriteHandler} 流式追踪相邻行相同值区间，
+ * 在值切换或 Sheet 收尾时通过 {@code addMergedRegionUnsafe} 实时落地合并元数据（100% 兼容 SXSSFWorkbook 100 行滑窗）。
+ * 字段注解元数据基于 {@link ClassValue} 一次性建表，彻底杜绝非合并列的重复反射与 ClassLoader 泄漏。
  * </p>
  *
  * @author Ateng
  * @since 2026-10-16
  */
-public class MergeCellWriteHandler implements CellWriteHandler, SheetWriteHandler {
+public class MergeCellWriteHandler implements CellWriteHandler, SheetWriteHandler, NotRepeatExecutor {
 
-    private static final Map<Class<?>, Boolean> MERGE_CLASS_CACHE = new ConcurrentHashMap<>();
-    private static final Map<Field, ExcelMerge> MERGE_FIELD_CACHE = new ConcurrentHashMap<>();
+    private static final ClassValue<MergeClassMeta> MERGE_META_CACHE = new ClassValue<>() {
+        @Override
+        protected MergeClassMeta computeValue(Class<?> type) {
+            Map<Field, ExcelMerge> map = new HashMap<>();
+            boolean anyMerge = false;
+            Class<?> current = type;
+            while (current != null && current != Object.class) {
+                for (Field field : current.getDeclaredFields()) {
+                    ExcelMerge merge = field.getAnnotation(ExcelMerge.class);
+                    if (merge != null && merge.value()) {
+                        map.put(field, merge);
+                        anyMerge = true;
+                    }
+                }
+                current = current.getSuperclass();
+            }
+            return new MergeClassMeta(anyMerge, Collections.unmodifiableMap(map));
+        }
+    };
 
     private final Set<Integer> explicitMergeColumns;
     private final Map<Sheet, Map<Integer, ColumnTracker>> sheetTrackers = new ConcurrentHashMap<>();
@@ -60,8 +80,13 @@ public class MergeCellWriteHandler implements CellWriteHandler, SheetWriteHandle
         }
     }
 
+    @Override
+    public String uniqueValue() {
+        return "AtengMergeCellWriteHandler:" + explicitMergeColumns;
+    }
+
     /**
-     * 判断目标实体类继承树中是否存在标记了 {@link ExcelMerge} 的有效字段（带高并发缓存保护）
+     * 判断目标实体类继承树中是否存在标记了 {@link ExcelMerge} 的有效字段（抗类加载器泄漏缓存）
      *
      * @param clazz 待检查的实体类
      * @return 若存在合并字段返回 {@code true}，否则返回 {@code false}
@@ -70,19 +95,7 @@ public class MergeCellWriteHandler implements CellWriteHandler, SheetWriteHandle
         if (clazz == null || clazz == Object.class) {
             return false;
         }
-        return MERGE_CLASS_CACHE.computeIfAbsent(clazz, c -> {
-            Class<?> current = c;
-            while (current != null && current != Object.class) {
-                for (Field field : current.getDeclaredFields()) {
-                    ExcelMerge merge = field.getAnnotation(ExcelMerge.class);
-                    if (merge != null && merge.value()) {
-                        return true;
-                    }
-                }
-                current = current.getSuperclass();
-            }
-            return false;
-        });
+        return MERGE_META_CACHE.get(clazz).hasAnyMerge();
     }
 
     @Override
@@ -212,7 +225,11 @@ public class MergeCellWriteHandler implements CellWriteHandler, SheetWriteHandle
             return null;
         }
         Field field = contentProperty.getField();
-        return MERGE_FIELD_CACHE.computeIfAbsent(field, f -> f.getAnnotation(ExcelMerge.class));
+        Class<?> declaringClass = field.getDeclaringClass();
+        return MERGE_META_CACHE.get(declaringClass).mergeFields().get(field);
+    }
+
+    private record MergeClassMeta(boolean hasAnyMerge, Map<Field, ExcelMerge> mergeFields) {
     }
 
     /**

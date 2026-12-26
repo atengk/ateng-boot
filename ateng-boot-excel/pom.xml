@@ -70,6 +70,13 @@
             <optional>true</optional>
         </dependency>
 
+        <!-- Micrometer 低基数指标体系 (可选零强依赖，按需装配) -->
+        <dependency>
+            <groupId>io.micrometer</groupId>
+            <artifactId>micrometer-core</artifactId>
+            <optional>true</optional>
+        </dependency>
+
         <!-- 配置元数据处理器（编译期生成 IDE 提示，不传递） -->
         <dependency>
             <groupId>org.springframework.boot</groupId>

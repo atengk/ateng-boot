@@ -24,6 +24,54 @@ public interface AsyncExportTaskService {
     String submit(String taskName, ExportTaskExecutor executor);
 
     /**
+     * 提交一个上下文感知的异步导出任务（推荐：原生注入 {@link ExportTaskContext}，直接支持进度上报与取消感知）
+     *
+     * @param taskName 任务名称或业务描述（不可为空）
+     * @param executor 上下文感知的 Excel/CSV 写出执行逻辑
+     * @return 任务唯一 ID
+     */
+    default String submit(String taskName, ContextualExportTaskExecutor executor) {
+        if (executor == null) {
+            throw new IllegalArgumentException("ContextualExportTaskExecutor 不可为空");
+        }
+        return submit(taskName, (ExportTaskExecutor) out -> executor.execute(out, new ExportTaskContext() {
+            @Override
+            public String getTaskId() {
+                return null;
+            }
+
+            @Override
+            public String getTaskName() {
+                return taskName;
+            }
+
+            @Override
+            public void updateProgress(int progress) {
+            }
+
+            @Override
+            public boolean isCancelled() {
+                return Thread.currentThread().isInterrupted();
+            }
+
+            @Override
+            public String getUserId() {
+                return null;
+            }
+
+            @Override
+            public String getTenantId() {
+                return null;
+            }
+
+            @Override
+            public String getTraceId() {
+                return null;
+            }
+        }));
+    }
+
+    /**
      * 根据任务 ID 获取任务当前执行状态与详情
      *
      * @param taskId 任务唯一 ID

@@ -27,7 +27,6 @@ import java.nio.charset.StandardCharsets;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReentrantLock;
 
 /**
@@ -118,36 +117,21 @@ public class ExcelAsyncExportController {
         }
 
         final String finalCallerTraceId = callerTraceId;
-        final AtomicReference<String> taskIdHolder = new AtomicReference<>();
 
-        String taskId = taskService.submit(taskName, out -> {
+        String taskId = taskService.submit(taskName, (out, ctx) -> {
+            String tid = ctx.getTaskId();
             String workerTraceId = MDC.get("traceId");
-            log.info("[AsyncExport] 后台工作线程开始流式生成报表: taskName={}, count={}, workerTraceId={}",
-                    taskName, count, workerTraceId);
-
-            // 等待外层设置 taskIdHolder 以精准映射
-            int retries = 0;
-            while (taskIdHolder.get() == null && retries < 50) {
-                try {
-                    Thread.sleep(10);
-                } catch (InterruptedException ignored) {
-                    Thread.currentThread().interrupt();
-                    break;
-                }
-                retries++;
-            }
-
-            String tid = taskIdHolder.get();
+            log.info("[AsyncExport] 后台工作线程开始流式生成报表: taskId={}, taskName={}, count={}, workerTraceId={}",
+                    tid, taskName, count, workerTraceId);
             recordTrace(taskWorkerTraceMap, tid, workerTraceId);
 
-            // 流式游标分页写出并实时同步百分比进度至 AsyncExportTaskService (0~99 -> finish 后 100)
+            // 流式游标分页写出并实时同步百分比进度至 ExportTaskContext (0~99 -> finish 后 100)，同时联动取消探针
             int batchSize = Math.max(1, Math.min(50, Math.max(1, count / 4)));
             try (StreamingPageExportTemplate<OrderBillVO> template = ExcelUtil.streaming(out, OrderBillVO.class)) {
                 template.baseSheetName("交易账单")
-                        .expectedTotalRows(count);
-                if (tid != null) {
-                    template.onProgress(taskService, tid);
-                }
+                        .expectedTotalRows(count)
+                        .onProgress(taskService, tid)
+                        .cancelledChecker(ctx::isCancelled);
                 long exported = template.exportByCursor(
                         0L,
                         batchSize,
@@ -158,7 +142,6 @@ public class ExcelAsyncExportController {
             }
         });
 
-        taskIdHolder.set(taskId);
         recordTrace(taskCallerTraceMap, taskId, finalCallerTraceId);
 
         Map<String, Object> resp = new LinkedHashMap<>();

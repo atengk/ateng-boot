@@ -7,15 +7,14 @@ import org.apache.fesod.sheet.annotation.ExcelProperty;
 import java.lang.reflect.Field;
 import java.lang.reflect.Modifier;
 import java.util.*;
-import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * Excel 实体列索引与属性元数据统一解析器
  * <p>
  * 收敛跨读写链路的实体字段扫描与列序解析规则，严格对齐 Apache Fesod 运行时列映射模型：
- * 自动忽略 {@code static}、{@code transient}、{@link ExcelIgnore} 字段，支持类级
- * {@link ExcelIgnoreUnannotated} 与乱序 {@link ExcelProperty#index()} 显式列定位，
- * 并内置类级并发安全缓存。
+ * 自动忽略 {@code static}、{@code synthetic}、未标注 {@link ExcelProperty} 的 {@code transient} 及 {@link ExcelIgnore} 字段，
+ * 支持类级 {@link ExcelIgnoreUnannotated}、乱序 {@link ExcelProperty#index()} 显式列定位与动态列投影重映射，
+ * 并基于 {@link ClassValue} 提供抗类加载器泄漏的无锁缓存。
  * </p>
  *
  * @author Ateng
@@ -23,14 +22,19 @@ import java.util.concurrent.ConcurrentHashMap;
  */
 public final class ExcelColumnMetadataResolver {
 
-    private static final Map<Class<?>, EntityColumnMetadata> METADATA_CACHE = new ConcurrentHashMap<>();
-
     private static final EntityColumnMetadata EMPTY_METADATA = new EntityColumnMetadata(
             1,
             Collections.emptyList(),
             Collections.emptyMap(),
             Collections.emptyList()
     );
+
+    private static final ClassValue<EntityColumnMetadata> METADATA_CACHE = new ClassValue<>() {
+        @Override
+        protected EntityColumnMetadata computeValue(Class<?> type) {
+            return scanMetadata(type);
+        }
+    };
 
     private ExcelColumnMetadataResolver() {
     }
@@ -45,7 +49,64 @@ public final class ExcelColumnMetadataResolver {
         if (clazz == null || clazz == Object.class) {
             return EMPTY_METADATA;
         }
-        return METADATA_CACHE.computeIfAbsent(clazz, ExcelColumnMetadataResolver::scanMetadata);
+        return METADATA_CACHE.get(clazz);
+    }
+
+    /**
+     * 基于动态列白名单 / 黑名单解析投影后的有序有效列元数据（列索引重映射为 0..k-1 或按 include 排序）
+     *
+     * @param clazz               目标实体类 Class
+     * @param includeFieldNames   白名单字段集合（可为空）
+     * @param excludeFieldNames   黑名单字段集合（可为空，优先级高于白名单）
+     * @param orderByInclude      是否按 {@code includeFieldNames} 顺序重排
+     * @return 投影后的有序只读列元数据列表
+     */
+    public static List<ColumnMetadata> resolveProjectedColumns(Class<?> clazz,
+                                                               Collection<String> includeFieldNames,
+                                                               Collection<String> excludeFieldNames,
+                                                               boolean orderByInclude) {
+        EntityColumnMetadata base = resolve(clazz);
+        if (base.columns().isEmpty()) {
+            return Collections.emptyList();
+        }
+        boolean hasInclude = includeFieldNames != null && !includeFieldNames.isEmpty();
+        boolean hasExclude = excludeFieldNames != null && !excludeFieldNames.isEmpty();
+        if (!hasInclude && !hasExclude) {
+            return base.columns();
+        }
+
+        Set<String> includeSet = hasInclude ? new LinkedHashSet<>(includeFieldNames) : Collections.emptySet();
+        Set<String> excludeSet = hasExclude ? new HashSet<>(excludeFieldNames) : Collections.emptySet();
+
+        List<ColumnMetadata> selected = new ArrayList<>();
+        if (hasInclude && orderByInclude) {
+            for (String fieldName : includeSet) {
+                if (excludeSet.contains(fieldName)) {
+                    continue;
+                }
+                ColumnMetadata col = base.getColumnByFieldName(fieldName);
+                if (col != null) {
+                    selected.add(col);
+                }
+            }
+        } else {
+            for (ColumnMetadata col : base.columns()) {
+                if (hasInclude && !includeSet.contains(col.fieldName())) {
+                    continue;
+                }
+                if (hasExclude && excludeSet.contains(col.fieldName())) {
+                    continue;
+                }
+                selected.add(col);
+            }
+        }
+
+        List<ColumnMetadata> reindexed = new ArrayList<>(selected.size());
+        for (int i = 0; i < selected.size(); i++) {
+            ColumnMetadata src = selected.get(i);
+            reindexed.add(new ColumnMetadata(i, src.field(), src.fieldName(), src.headerPath(), src.leafHeaderName()));
+        }
+        return Collections.unmodifiableList(reindexed);
     }
 
     /**
@@ -156,11 +217,15 @@ public final class ExcelColumnMetadataResolver {
         for (Class<?> clz : hierarchy) {
             for (Field field : clz.getDeclaredFields()) {
                 int modifiers = field.getModifiers();
-                if (Modifier.isStatic(modifiers) || Modifier.isTransient(modifiers)) {
+                if (Modifier.isStatic(modifiers) || field.isSynthetic()) {
+                    continue;
+                }
+                boolean hasExcelProperty = field.isAnnotationPresent(ExcelProperty.class);
+                if (Modifier.isTransient(modifiers) && !hasExcelProperty) {
                     continue;
                 }
                 if (field.isAnnotationPresent(ExcelIgnore.class)
-                        || (ignoreUnannotated && !field.isAnnotationPresent(ExcelProperty.class))) {
+                        || (ignoreUnannotated && !hasExcelProperty)) {
                     // 子类显式忽略或在 ignoreUnannotated 模式下移除父类同名字段遮蔽
                     fieldByName.remove(field.getName());
                     continue;

@@ -3,7 +3,9 @@ package io.github.atengk.boot.excel.util;
 import io.github.atengk.boot.core.code.CommonResultCode;
 import io.github.atengk.boot.core.exception.BusinessException;
 import io.github.atengk.boot.core.model.PageResult;
+import io.github.atengk.boot.core.util.FileUtil;
 import io.github.atengk.boot.excel.builder.ExcelBuilder;
+import io.github.atengk.boot.excel.csv.ExcelCsvEngine;
 import io.github.atengk.boot.excel.model.ExcelErrorRow;
 import io.github.atengk.boot.excel.streaming.StreamingPageExportTemplate;
 import jakarta.servlet.http.HttpServletResponse;
@@ -23,9 +25,12 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.Collection;
+import java.util.Collections;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.function.BiFunction;
 import java.util.function.Function;
 
@@ -66,6 +71,23 @@ public final class ExcelWebUtil {
      */
     public static final String XLSX_EXTENSION = ".xlsx";
 
+    /**
+     * 标准 CSV MIME 类型字符串（UTF-8 字符集）
+     */
+    public static final String CSV_CONTENT_TYPE = "text/csv;charset=utf-8";
+
+    /**
+     * 标准 CSV MediaType 实例
+     */
+    public static final MediaType CSV_MEDIA_TYPE = MediaType.parseMediaType(CSV_CONTENT_TYPE);
+
+    /**
+     * 标准 CSV 文件后缀
+     */
+    public static final String CSV_EXTENSION = ".csv";
+
+    private static final int MAX_CAUSE_DEPTH = 32;
+
     private ExcelWebUtil() {
     }
 
@@ -90,8 +112,10 @@ public final class ExcelWebUtil {
         if (throwable == null) {
             return false;
         }
+        Set<Throwable> visited = Collections.newSetFromMap(new IdentityHashMap<>());
         Throwable current = throwable;
-        while (current != null) {
+        int depth = 0;
+        while (current != null && depth < MAX_CAUSE_DEPTH && visited.add(current)) {
             String className = current.getClass().getName();
             String simpleName = current.getClass().getSimpleName();
 
@@ -121,6 +145,7 @@ public final class ExcelWebUtil {
                 }
             }
             current = current.getCause();
+            depth++;
         }
         return false;
     }
@@ -128,22 +153,54 @@ public final class ExcelWebUtil {
     // ==================== HTTP 响应头装配 ====================
 
     /**
+     * 安全清洗下载文件名（复用 Core {@link FileUtil#cleanFilename} 防御目录穿越、控制字符与非法字符），并补全目标扩展名
+     *
+     * @param fileName  原始文件名
+     * @param extension 期望后缀（如 {@code .xlsx} 或 {@code .csv}）
+     * @return 安全的最终文件名
+     */
+    public static String sanitizeDownloadFileName(String fileName, String extension) {
+        Assert.hasText(fileName, "导出文件名不可为空");
+        String cleaned = FileUtil.cleanFilename(fileName);
+        if (cleaned.isEmpty()) {
+            cleaned = "export";
+        }
+        if (extension != null && !extension.isEmpty()
+                && !cleaned.toLowerCase(Locale.ROOT).endsWith(extension.toLowerCase(Locale.ROOT))) {
+            return cleaned + extension;
+        }
+        return cleaned;
+    }
+
+    /**
      * 构造遵循 RFC 5987 / RFC 6266 标准的 Excel 下载 HTTP 响应头
      *
-     * @param fileName 下载文件名（不可为空，缺失 .xlsx 后缀时自动补齐）
+     * @param fileName 下载文件名（不可为空，自动清洗非法字符并在缺失 .xlsx 后缀时自动补齐）
      * @return 预置完整防乱码与安全缓存策略的 HttpHeaders
      */
     public static HttpHeaders createDownloadHeaders(String fileName) {
-        Assert.hasText(fileName, "导出文件名不可为空");
+        return createDownloadHeaders(fileName, XLSX_EXTENSION, XLSX_MEDIA_TYPE);
+    }
 
-        String safeFileName = fileName.endsWith(XLSX_EXTENSION) ? fileName : fileName + XLSX_EXTENSION;
+    /**
+     * 构造遵循 RFC 5987 / RFC 6266 标准的 CSV 下载 HTTP 响应头
+     *
+     * @param fileName 下载文件名（不可为空，自动清洗非法字符并在缺失 .csv 后缀时自动补齐）
+     * @return 预置完整防乱码与安全缓存策略的 HttpHeaders
+     */
+    public static HttpHeaders createCsvDownloadHeaders(String fileName) {
+        return createDownloadHeaders(fileName, CSV_EXTENSION, CSV_MEDIA_TYPE);
+    }
+
+    private static HttpHeaders createDownloadHeaders(String fileName, String extension, MediaType mediaType) {
+        String safeFileName = sanitizeDownloadFileName(fileName, extension);
         ContentDisposition disposition = ContentDisposition.attachment()
                 .filename(safeFileName, StandardCharsets.UTF_8)
                 .build();
 
         HttpHeaders headers = new HttpHeaders();
         headers.setContentDisposition(disposition);
-        headers.setContentType(XLSX_MEDIA_TYPE);
+        headers.setContentType(mediaType);
         headers.set(HttpHeaders.CACHE_CONTROL, "no-cache, no-store, must-revalidate");
         headers.setPragma("no-cache");
         headers.setExpires(0L);
@@ -154,16 +211,29 @@ public final class ExcelWebUtil {
      * 对原生 HttpServletResponse 配置遵循 RFC 5987 / RFC 6266 标准的 Excel 下载响应头与 MIME 类型
      *
      * @param response 响应对象（不可为空）
-     * @param fileName 下载文件名（不可为空，缺失 .xlsx 后缀时自动补齐）
+     * @param fileName 下载文件名（不可为空，自动清洗非法字符并在缺失 .xlsx 后缀时自动补齐）
      */
     public static void prepareWebResponse(HttpServletResponse response, String fileName) {
-        Assert.notNull(response, "HttpServletResponse 响应对象不可为空");
-        Assert.hasText(fileName, "导出文件名不可为空");
+        prepareWebResponse(response, fileName, XLSX_EXTENSION, XLSX_CONTENT_TYPE);
+    }
 
-        response.setContentType(XLSX_CONTENT_TYPE);
+    /**
+     * 对原生 HttpServletResponse 配置遵循 RFC 5987 / RFC 6266 标准的 CSV 下载响应头与 MIME 类型
+     *
+     * @param response 响应对象（不可为空）
+     * @param fileName 下载文件名（不可为空，自动清洗非法字符并在缺失 .csv 后缀时自动补齐）
+     */
+    public static void prepareCsvWebResponse(HttpServletResponse response, String fileName) {
+        prepareWebResponse(response, fileName, CSV_EXTENSION, CSV_CONTENT_TYPE);
+    }
+
+    private static void prepareWebResponse(HttpServletResponse response, String fileName, String extension, String contentType) {
+        Assert.notNull(response, "HttpServletResponse 响应对象不可为空");
+        String safeFileName = sanitizeDownloadFileName(fileName, extension);
+
+        response.setContentType(contentType);
         response.setCharacterEncoding(StandardCharsets.UTF_8.name());
 
-        String safeFileName = fileName.endsWith(XLSX_EXTENSION) ? fileName : fileName + XLSX_EXTENSION;
         ContentDisposition disposition = ContentDisposition.attachment()
                 .filename(safeFileName, StandardCharsets.UTF_8)
                 .build();
@@ -196,16 +266,62 @@ public final class ExcelWebUtil {
      * @return Spring 强类型响应实体
      */
     public static ResponseEntity<StreamingResponseBody> toResponseEntity(String fileName, StreamingResponseBody body, Runnable cleanupHook) {
-        Assert.hasText(fileName, "导出文件名不可为空");
-        Assert.notNull(body, "StreamingResponseBody 响应体不可为空");
+        return buildStreamingResponseEntity(createDownloadHeaders(fileName), XLSX_MEDIA_TYPE, body, cleanupHook);
+    }
 
-        HttpHeaders headers = createDownloadHeaders(fileName);
+    /**
+     * 将自定义流式 CSV 写出逻辑包装为 Spring 原生 {@link ResponseEntity}
+     */
+    public static ResponseEntity<StreamingResponseBody> toCsvResponseEntity(String fileName, StreamingResponseBody body) {
+        return toCsvResponseEntity(fileName, body, null);
+    }
+
+    /**
+     * 将自定义流式 CSV 写出逻辑包装为带确定性清理钩子的 Spring 原生 {@link ResponseEntity}
+     */
+    public static ResponseEntity<StreamingResponseBody> toCsvResponseEntity(String fileName, StreamingResponseBody body, Runnable cleanupHook) {
+        return buildStreamingResponseEntity(createCsvDownloadHeaders(fileName), CSV_MEDIA_TYPE, body, cleanupHook);
+    }
+
+    /**
+     * 将实体数据集流式导出为 CSV {@link ResponseEntity}
+     */
+    public static <T> ResponseEntity<StreamingResponseBody> toCsvResponseEntity(String fileName, List<T> data, Class<T> clazz) {
+        return toCsvResponseEntity(fileName, data, clazz, null);
+    }
+
+    /**
+     * 将实体数据集流式导出为 CSV {@link ResponseEntity}（支持自定义 CSV 选项）
+     */
+    public static <T> ResponseEntity<StreamingResponseBody> toCsvResponseEntity(String fileName, List<T> data, Class<T> clazz, ExcelCsvEngine.CsvExportOptions options) {
+        Assert.notNull(clazz, "导出的实体 Class 类型不可为空");
+        return toCsvResponseEntity(fileName, outputStream -> ExcelUtil.exportCsv(outputStream, data, clazz, options));
+    }
+
+    /**
+     * 将动态表头数据集流式导出为 CSV {@link ResponseEntity}
+     */
+    public static ResponseEntity<StreamingResponseBody> toCsvResponseEntityDynamic(String fileName,
+                                                                                   List<String> headers,
+                                                                                   Collection<? extends Collection<?>> rows,
+                                                                                   ExcelCsvEngine.CsvExportOptions options) {
+        return toCsvResponseEntity(fileName, outputStream -> ExcelUtil.exportDynamicCsv(outputStream, headers, rows, options));
+    }
+
+    private static ResponseEntity<StreamingResponseBody> buildStreamingResponseEntity(HttpHeaders headers,
+                                                                                      MediaType mediaType,
+                                                                                      StreamingResponseBody body,
+                                                                                      Runnable cleanupHook) {
+        Assert.notNull(body, "StreamingResponseBody 响应体不可为空");
         StreamingResponseBody safeBody = outputStream -> {
             try {
                 body.writeTo(outputStream);
             } catch (Throwable t) {
+                if (t instanceof Error err) {
+                    throw err;
+                }
                 if (isClientAbortException(t)) {
-                    log.debug("客户端提前中止/重置 Excel 下载网络连接: {}", t.getMessage());
+                    log.debug("客户端提前中止/重置导出下载网络连接: {}", t.getMessage());
                     return;
                 }
                 if (t instanceof IOException ioEx) {
@@ -214,13 +330,16 @@ public final class ExcelWebUtil {
                 if (t instanceof RuntimeException runEx) {
                     throw runEx;
                 }
-                throw new IOException("Excel 流式写出失败: " + t.getMessage(), t);
+                throw new IOException("流式写出失败: " + t.getMessage(), t);
             } finally {
                 if (cleanupHook != null) {
                     try {
                         cleanupHook.run();
                     } catch (Throwable hookEx) {
-                        log.warn("执行 Excel 下载清理钩子 (cleanupHook) 失败: {}", hookEx.getMessage(), hookEx);
+                        if (hookEx instanceof Error err) {
+                            throw err;
+                        }
+                        log.warn("执行导出下载清理钩子 (cleanupHook) 失败: {}", hookEx.getMessage(), hookEx);
                     }
                 }
             }
@@ -228,7 +347,7 @@ public final class ExcelWebUtil {
 
         return ResponseEntity.ok()
                 .headers(headers)
-                .contentType(XLSX_MEDIA_TYPE)
+                .contentType(mediaType)
                 .body(safeBody);
     }
 
@@ -650,6 +769,35 @@ public final class ExcelWebUtil {
     }
 
     /**
+     * 基于 Excel 模板执行多命名列表复合填充并导出为 Spring 原生 {@link ResponseEntity}
+     */
+    public static ResponseEntity<StreamingResponseBody> toResponseEntityFillMulti(String fileName,
+                                                                                  String sheetName,
+                                                                                  InputStream templateIn,
+                                                                                  Object objectData,
+                                                                                  Map<String, ? extends Collection<?>> namedLists,
+                                                                                  FillConfig fillConfig,
+                                                                                  String password) {
+        Assert.notNull(templateIn, "templateIn 模板输入流不可为空");
+        return toResponseEntity(fileName, outputStream ->
+                ExcelUtil.fillMulti(outputStream, templateIn, sheetName, objectData, namedLists, fillConfig, password));
+    }
+
+    /**
+     * 基于 Excel 模板执行横向列表填充并导出为 Spring 原生 {@link ResponseEntity}
+     */
+    public static ResponseEntity<StreamingResponseBody> toResponseEntityFillHorizontal(String fileName,
+                                                                                       String sheetName,
+                                                                                       InputStream templateIn,
+                                                                                       Object objectData,
+                                                                                       Collection<?> listData,
+                                                                                       String password) {
+        Assert.notNull(templateIn, "templateIn 模板输入流不可为空");
+        return toResponseEntity(fileName, outputStream ->
+                ExcelUtil.fillHorizontal(outputStream, templateIn, sheetName, objectData, listData, password));
+    }
+
+    /**
      * 基于 PageResult 分页驱动流式分页导出为 Spring 原生 {@link ResponseEntity}
      *
      * @param fileName   导出的文件名（自动补充 .xlsx 后缀）
@@ -883,10 +1031,38 @@ public final class ExcelWebUtil {
      */
     public static <T> void export(HttpServletResponse response, String fileName, String sheetName, List<T> data, Class<T> clazz,
                                   Collection<String> includeColumns, Collection<String> excludeColumns, String password) {
-        prepareWebResponse(response, fileName);
         Assert.notNull(clazz, "导出的实体 Class 类型不可为空");
+        prepareWebResponse(response, fileName);
         executeWithClientAbortDefense("Excel 导出写入响应流失败",
                 () -> ExcelUtil.export(response.getOutputStream(), sheetName, data, clazz, includeColumns, excludeColumns, password));
+    }
+
+    /**
+     * Web 环境下流式导出 CSV 并直接写入 HttpServletResponse
+     */
+    public static <T> void exportCsv(HttpServletResponse response, String fileName, List<T> data, Class<T> clazz) {
+        exportCsv(response, fileName, data, clazz, null);
+    }
+
+    /**
+     * Web 环境下流式导出 CSV 并直接写入 HttpServletResponse（支持自定义选项）
+     */
+    public static <T> void exportCsv(HttpServletResponse response, String fileName, List<T> data, Class<T> clazz, ExcelCsvEngine.CsvExportOptions options) {
+        Assert.notNull(clazz, "导出的实体 Class 类型不可为空");
+        prepareCsvWebResponse(response, fileName);
+        executeWithClientAbortDefense("CSV 导出写入响应流失败",
+                () -> ExcelUtil.exportCsv(response.getOutputStream(), data, clazz, options));
+    }
+
+    /**
+     * Web 环境下动态表头导出 CSV 并直接写入 HttpServletResponse
+     */
+    public static void exportDynamicCsv(HttpServletResponse response, String fileName, List<String> headers,
+                                        Collection<? extends Collection<?>> rows, ExcelCsvEngine.CsvExportOptions options) {
+        Assert.notNull(headers, "headers 动态表头列表不可为空");
+        prepareCsvWebResponse(response, fileName);
+        executeWithClientAbortDefense("动态 CSV 导出写入响应流失败",
+                () -> ExcelUtil.exportDynamicCsv(response.getOutputStream(), headers, rows, options));
     }
 
     /**
@@ -938,6 +1114,7 @@ public final class ExcelWebUtil {
      * @param password  工作簿访问密码（为空时不加密）
      */
     public static void exportDynamic(HttpServletResponse response, String fileName, String sheetName, List<?> headList, List<?> dataList, String password) {
+        Assert.notNull(headList, "headList 动态表头列表不可为空");
         prepareWebResponse(response, fileName);
         executeWithClientAbortDefense("Web 动态导出 Excel 失败",
                 () -> ExcelUtil.exportDynamic(response.getOutputStream(), sheetName, headList, dataList, password));
@@ -969,6 +1146,8 @@ public final class ExcelWebUtil {
      * @param password  工作簿访问密码（为空时不加密）
      */
     public static void exportDynamic(HttpServletResponse response, String fileName, String sheetName, List<String> headList, List<String> dataKeys, List<Map<String, Object>> dataList, String password) {
+        Assert.notNull(headList, "headList 动态表头列表不可为空");
+        Assert.notNull(dataKeys, "dataKeys 列键映射列表不可为空");
         prepareWebResponse(response, fileName);
         executeWithClientAbortDefense("Web 动态导出 Excel 失败",
                 () -> ExcelUtil.exportDynamic(response.getOutputStream(), sheetName, headList, dataKeys, dataList, password));
@@ -983,9 +1162,17 @@ public final class ExcelWebUtil {
      * @param errorRows           校验失败错误行集合
      */
     public static void exportErrorFeedback(HttpServletResponse response, String fileName, InputStream originalExcelStream, List<ExcelErrorRow> errorRows) {
+        exportErrorFeedback(response, fileName, originalExcelStream, errorRows, null);
+    }
+
+    /**
+     * Web 环境下基于原文件（支持加密原文件解密）回写批注与高亮流式导出错误反馈 Excel
+     */
+    public static void exportErrorFeedback(HttpServletResponse response, String fileName, InputStream originalExcelStream, List<ExcelErrorRow> errorRows, String password) {
+        Assert.notNull(originalExcelStream, "原始上传的 Excel 输入流不可为空");
         prepareWebResponse(response, fileName);
         executeWithClientAbortDefense("Web 导出 Excel 错误反馈文件失败",
-                () -> ExcelUtil.exportErrorFeedback(originalExcelStream, response.getOutputStream(), errorRows));
+                () -> ExcelUtil.exportErrorFeedback(originalExcelStream, response.getOutputStream(), errorRows, password));
     }
 
     /**
@@ -997,8 +1184,16 @@ public final class ExcelWebUtil {
      * @return Spring 响应实体
      */
     public static ResponseEntity<StreamingResponseBody> toResponseEntityErrorFeedback(String fileName, InputStream originalExcelStream, List<ExcelErrorRow> errorRows) {
+        return toResponseEntityErrorFeedback(fileName, originalExcelStream, errorRows, null);
+    }
+
+    /**
+     * 将基于原文件（支持加密原文件解密）回写批注与高亮的错误反馈文件导出为 Spring 原生 {@link ResponseEntity}
+     */
+    public static ResponseEntity<StreamingResponseBody> toResponseEntityErrorFeedback(String fileName, InputStream originalExcelStream, List<ExcelErrorRow> errorRows, String password) {
+        Assert.notNull(originalExcelStream, "原始上传的 Excel 输入流不可为空");
         return toResponseEntity(fileName, outputStream -> {
-            ExcelUtil.exportErrorFeedback(originalExcelStream, outputStream, errorRows);
+            ExcelUtil.exportErrorFeedback(originalExcelStream, outputStream, errorRows, password);
         });
     }
 
@@ -1012,6 +1207,7 @@ public final class ExcelWebUtil {
      * @param <T>       实体数据泛型
      */
     public static <T> void exportFailedRows(HttpServletResponse response, String fileName, Class<T> clazz, List<ExcelErrorRow> errorRows) {
+        Assert.notNull(clazz, "导出的实体 Class 类型不可为空");
         prepareWebResponse(response, fileName);
         executeWithClientAbortDefense("Excel 差错导出写入响应流失败",
                 () -> ExcelUtil.exportFailedRows(response.getOutputStream(), clazz, errorRows));
@@ -1028,6 +1224,7 @@ public final class ExcelWebUtil {
      * @param <T>        实体数据泛型
      */
     public static <T> void exportFailedRows(HttpServletResponse response, String fileName, Class<T> clazz, List<T> failedList, List<ExcelErrorRow> errorRows) {
+        Assert.notNull(clazz, "导出的实体 Class 类型不可为空");
         prepareWebResponse(response, fileName);
         executeWithClientAbortDefense("Excel 差错导出写入响应流失败",
                 () -> ExcelUtil.exportFailedRows(response.getOutputStream(), clazz, failedList, errorRows));
@@ -1059,6 +1256,7 @@ public final class ExcelWebUtil {
      * @param <T>                实体数据泛型
      */
     public static <T> void exportWithWatermark(HttpServletResponse response, String fileName, List<T> data, Class<T> clazz, String watermarkText, String protectionPassword) {
+        Assert.notNull(clazz, "导出的实体 Class 类型不可为空");
         prepareWebResponse(response, fileName);
         executeWithClientAbortDefense("Excel 水印导出写入响应流失败",
                 () -> ExcelUtil.exportWithWatermark(response.getOutputStream(), DEFAULT_SHEET_NAME, data, clazz, watermarkText, protectionPassword));
@@ -1118,6 +1316,7 @@ public final class ExcelWebUtil {
      * @param <T>       实体泛型
      */
     public static <T> void exportTemplate(HttpServletResponse response, String fileName, String sheetName, Class<T> clazz) {
+        Assert.notNull(clazz, "导出的实体 Class 类型不可为空");
         prepareWebResponse(response, fileName);
         executeWithClientAbortDefense("Excel 模板导出写入响应流失败",
                 () -> ExcelUtil.exportTemplate(response.getOutputStream(), sheetName, clazz));
@@ -1201,6 +1400,7 @@ public final class ExcelWebUtil {
      * @param password   工作簿访问密码（为空时不加密）
      */
     public static void fill(HttpServletResponse response, String fileName, String sheetName, InputStream templateIn, Object data, FillConfig fillConfig, String password) {
+        Assert.notNull(templateIn, "templateIn 模板输入流不可为空");
         prepareWebResponse(response, fileName);
         executeWithClientAbortDefense("Excel 模板填充写出失败",
                 () -> ExcelUtil.fill(response.getOutputStream(), templateIn, sheetName, data, fillConfig, password));
@@ -1234,9 +1434,43 @@ public final class ExcelWebUtil {
      * @param password   工作簿访问密码（为空时不加密）
      */
     public static void fill(HttpServletResponse response, String fileName, String sheetName, InputStream templateIn, Object objectData, Collection<?> listData, FillConfig fillConfig, String password) {
+        Assert.notNull(templateIn, "templateIn 模板输入流不可为空");
         prepareWebResponse(response, fileName);
         executeWithClientAbortDefense("Excel 模板填充写出失败",
                 () -> ExcelUtil.fill(response.getOutputStream(), templateIn, sheetName, objectData, listData, fillConfig, password));
+    }
+
+    /**
+     * Web 环境下基于 Excel 模板执行多命名列表复合填充并直接写入 HttpServletResponse
+     */
+    public static void fillMulti(HttpServletResponse response,
+                                 String fileName,
+                                 String sheetName,
+                                 InputStream templateIn,
+                                 Object objectData,
+                                 Map<String, ? extends Collection<?>> namedLists,
+                                 FillConfig fillConfig,
+                                 String password) {
+        Assert.notNull(templateIn, "templateIn 模板输入流不可为空");
+        prepareWebResponse(response, fileName);
+        executeWithClientAbortDefense("Excel 多列表模板填充写出失败",
+                () -> ExcelUtil.fillMulti(response.getOutputStream(), templateIn, sheetName, objectData, namedLists, fillConfig, password));
+    }
+
+    /**
+     * Web 环境下基于 Excel 模板执行横向列表填充并直接写入 HttpServletResponse
+     */
+    public static void fillHorizontal(HttpServletResponse response,
+                                      String fileName,
+                                      String sheetName,
+                                      InputStream templateIn,
+                                      Object objectData,
+                                      Collection<?> listData,
+                                      String password) {
+        Assert.notNull(templateIn, "templateIn 模板输入流不可为空");
+        prepareWebResponse(response, fileName);
+        executeWithClientAbortDefense("Excel 横向模板填充写出失败",
+                () -> ExcelUtil.fillHorizontal(response.getOutputStream(), templateIn, sheetName, objectData, listData, password));
     }
 
     /**
@@ -1274,6 +1508,7 @@ public final class ExcelWebUtil {
      * @return 流式分页导出模板实例
      */
     public static <T> StreamingPageExportTemplate<T> streaming(HttpServletResponse response, String fileName, Class<T> clazz) {
+        Assert.notNull(clazz, "导出的实体 Class 类型不可为空");
         prepareWebResponse(response, fileName);
         return executeWithClientAbortDefense("创建流式分页导出模板失败", null,
                 () -> ExcelUtil.streaming(response.getOutputStream(), clazz));
@@ -1307,6 +1542,8 @@ public final class ExcelWebUtil {
      */
     public static <T> long exportStreaming(HttpServletResponse response, String fileName, String sheetName, Class<T> clazz,
                                           Function<Integer, PageResult<T>> pageLoader) {
+        Assert.notNull(clazz, "导出的实体 Class 类型不可为空");
+        Assert.notNull(pageLoader, "pageLoader 分页查询函数不可为空");
         prepareWebResponse(response, fileName);
         return executeWithClientAbortDefense("Web 流式分页导出执行失败", 0L,
                 () -> ExcelUtil.exportStreaming(response.getOutputStream(), sheetName, clazz, pageLoader));
@@ -1361,6 +1598,10 @@ public final class ExcelWebUtil {
             int pageSize,
             BiFunction<K, Integer, List<T>> cursorLoader,
             Function<T, K> cursorExtractor) {
+        Assert.notNull(clazz, "导出的实体 Class 类型不可为空");
+        Assert.isTrue(pageSize > 0, "pageSize 必须大于 0");
+        Assert.notNull(cursorLoader, "cursorLoader 游标拉取函数不可为空");
+        Assert.notNull(cursorExtractor, "cursorExtractor 游标提取器不可为空");
         prepareWebResponse(response, fileName);
         return executeWithClientAbortDefense("Web 游标流式分页导出执行失败", 0L,
                 () -> ExcelUtil.exportStreamingByCursor(response.getOutputStream(), sheetName, clazz, initialCursor, pageSize, cursorLoader, cursorExtractor));
@@ -1387,6 +1628,9 @@ public final class ExcelWebUtil {
         try {
             return action.execute();
         } catch (Throwable t) {
+            if (t instanceof Error err) {
+                throw err;
+            }
             if (isClientAbortException(t)) {
                 log.debug("客户端提前中止/重置 Excel 下载网络连接: {}", t.getMessage());
                 return defaultFallback;

@@ -3,10 +3,14 @@ package io.github.atengk.boot.excel.builder;
 import io.github.atengk.boot.core.code.CommonResultCode;
 import io.github.atengk.boot.core.exception.BusinessException;
 import io.github.atengk.boot.excel.enums.HeaderValidationStrategy;
+import io.github.atengk.boot.excel.exception.ExcelCancelledException;
 import io.github.atengk.boot.excel.listener.BatchValidationListener;
 import io.github.atengk.boot.excel.listener.ExcelHeaderValidator;
+import io.github.atengk.boot.excel.listener.RowValidator;
+import io.github.atengk.boot.excel.metrics.ExcelMetricsRecorder;
 import io.github.atengk.boot.excel.model.ExcelErrorRow;
 import io.github.atengk.boot.excel.model.ExcelMultiSheetResult;
+import io.github.atengk.boot.excel.model.ExcelReadProgress;
 import io.github.atengk.boot.excel.model.ExcelRowAware;
 import io.github.atengk.boot.excel.model.ExcelRowData;
 import io.github.atengk.boot.excel.util.ExcelSecurityUtil;
@@ -14,7 +18,9 @@ import io.github.atengk.boot.excel.util.ExcelUtil;
 import org.apache.fesod.sheet.ExcelReader;
 import org.apache.fesod.sheet.FesodSheet;
 import org.apache.fesod.sheet.context.AnalysisContext;
+import org.apache.fesod.sheet.enums.CellExtraTypeEnum;
 import org.apache.fesod.sheet.event.AnalysisEventListener;
+import org.apache.fesod.sheet.metadata.CellExtra;
 import org.apache.fesod.sheet.read.builder.ExcelReaderSheetBuilder;
 import org.apache.fesod.sheet.read.listener.ReadListener;
 import org.apache.fesod.sheet.read.metadata.ReadSheet;
@@ -25,13 +31,17 @@ import org.springframework.util.Assert;
 import java.io.Closeable;
 import java.io.IOException;
 import java.io.InputStream;
+import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.EnumSet;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 
 /**
@@ -63,6 +73,16 @@ public class ExcelReaderBuilder implements AutoCloseable, Closeable {
     private boolean defaultFailFast = false;
     private HeaderValidationStrategy defaultHeaderStrategy = HeaderValidationStrategy.DISABLED;
     private int defaultMaxErrorRows = BatchValidationListener.DEFAULT_MAX_ERROR_ROWS;
+    private Class<?>[] defaultValidationGroups;
+    private boolean defaultCaptureConvertException = true;
+    private Consumer<List<ExcelErrorRow>> streamingErrorConsumer;
+    private int errorBatchSize = 0;
+    private Consumer<ExcelReadProgress> progressConsumer;
+    private int progressInterval = 0;
+    private BooleanSupplier cancelledChecker;
+    private final Set<CellExtraTypeEnum> extraReadTypes = EnumSet.noneOf(CellExtraTypeEnum.class);
+    private Consumer<CellExtra> extraConsumer;
+    private boolean autoFillMergedRegion = false;
     private boolean closed = false;
     private final List<AutoCloseable> cleanupResources = new ArrayList<>();
 
@@ -214,6 +234,125 @@ public class ExcelReaderBuilder implements AutoCloseable, Closeable {
         Assert.isTrue(maxErrorRows > 0, "maxErrorRows 必须大于 0");
         this.defaultMaxErrorRows = maxErrorRows;
         return this;
+    }
+
+    /**
+     * 配置全局默认 JSR-303 分组校验接口数组（例如 {@code ValidationGroups.Create.class}）
+     */
+    public ExcelReaderBuilder validationGroups(Class<?>... groups) {
+        this.defaultValidationGroups = (groups != null && groups.length > 0) ? Arrays.copyOf(groups, groups.length) : null;
+        return this;
+    }
+
+    /**
+     * 配置开启校验时是否捕获单元格类型转换异常并转译为结构化 {@link ExcelErrorRow}（默认 true）
+     */
+    public ExcelReaderBuilder captureConvertException(boolean captureConvertException) {
+        this.defaultCaptureConvertException = captureConvertException;
+        return this;
+    }
+
+    /**
+     * 配置 O(batchSize) 流式错误分批消费者（避免海量错误行在内存中全量堆积）
+     */
+    public ExcelReaderBuilder streamingErrorConsumer(Consumer<List<ExcelErrorRow>> streamingErrorConsumer) {
+        this.streamingErrorConsumer = streamingErrorConsumer;
+        return this;
+    }
+
+    /**
+     * 配置流式错误刷批大小（默认跟随 {@code defaultBatchSize}）
+     */
+    public ExcelReaderBuilder errorBatchSize(int errorBatchSize) {
+        Assert.isTrue(errorBatchSize > 0, "errorBatchSize 必须大于 0");
+        this.errorBatchSize = errorBatchSize;
+        return this;
+    }
+
+    /**
+     * 配置流式读取进度监听器
+     */
+    public ExcelReaderBuilder progressConsumer(Consumer<ExcelReadProgress> progressConsumer) {
+        this.progressConsumer = progressConsumer;
+        return this;
+    }
+
+    /**
+     * 配置读取进度回调间隔行数
+     */
+    public ExcelReaderBuilder progressInterval(int progressInterval) {
+        Assert.isTrue(progressInterval > 0, "progressInterval 必须大于 0");
+        this.progressInterval = progressInterval;
+        return this;
+    }
+
+    /**
+     * 配置外部实时取消探针（同步联动 {@link Thread#isInterrupted()}）
+     */
+    public ExcelReaderBuilder cancelledChecker(BooleanSupplier cancelledChecker) {
+        this.cancelledChecker = cancelledChecker;
+        return this;
+    }
+
+    /**
+     * 开启读取工作表附加元数据（合并单元格 {@code MERGE}、批注 {@code COMMENT}、超链接 {@code HYPERLINK}）
+     */
+    public ExcelReaderBuilder extraRead(CellExtraTypeEnum... extraTypes) {
+        if (extraTypes != null) {
+            for (CellExtraTypeEnum type : extraTypes) {
+                if (type != null) {
+                    this.extraReadTypes.add(type);
+                }
+            }
+        }
+        return this;
+    }
+
+    /**
+     * 注册工作表附加元数据（合并单元格/批注/超链接）回调消费者
+     */
+    public ExcelReaderBuilder extraConsumer(Consumer<CellExtra> extraConsumer) {
+        this.extraConsumer = extraConsumer;
+        return this;
+    }
+
+    /**
+     * 同步有界模式下开启合并单元格值自动向下填充（自动启用 {@code CellExtraTypeEnum.MERGE}；无界流式分批模式下将 Fail-Fast 拒绝）
+     */
+    public ExcelReaderBuilder autoFillMergedRegion(boolean autoFillMergedRegion) {
+        this.autoFillMergedRegion = autoFillMergedRegion;
+        if (autoFillMergedRegion) {
+            this.extraReadTypes.add(CellExtraTypeEnum.MERGE);
+        }
+        return this;
+    }
+
+    /**
+     * 按工作表索引注册强类型模型、行级物理行号分批消费回调（防 OOM 流式消费）
+     */
+    public <T> ExcelReaderBuilder sheetRows(int sheetNo, Class<T> clazz, int batchSize, Consumer<List<ExcelRowData<T>>> rowDataConsumer) {
+        return sheetInternal(sheetNo, null, clazz, null, batchSize, null, rowDataConsumer, null, null, null, null, null);
+    }
+
+    /**
+     * 按工作表名称注册强类型模型、行级物理行号分批消费回调（防 OOM 流式消费）
+     */
+    public <T> ExcelReaderBuilder sheetRows(String sheetName, Class<T> clazz, int batchSize, Consumer<List<ExcelRowData<T>>> rowDataConsumer) {
+        return sheetInternal(null, sheetName, clazz, null, batchSize, null, rowDataConsumer, null, null, null, null, null);
+    }
+
+    /**
+     * 按工作表索引注册强类型实体模型并挂载自定义行级业务校验器（自动启用校验）
+     */
+    public <T> ExcelReaderBuilder sheetWithRowValidator(int sheetNo, Class<T> clazz, RowValidator<T> rowValidator) {
+        return sheetInternal(sheetNo, null, clazz, null, null, null, null, null, true, null, null, rowValidator);
+    }
+
+    /**
+     * 按工作表名称注册强类型实体模型并挂载自定义行级业务校验器（自动启用校验）
+     */
+    public <T> ExcelReaderBuilder sheetWithRowValidator(String sheetName, Class<T> clazz, RowValidator<T> rowValidator) {
+        return sheetInternal(null, sheetName, clazz, null, null, null, null, null, true, null, null, rowValidator);
     }
 
     // ==================== 聚合同步模式 Sheet 绑定 ====================
@@ -637,6 +776,22 @@ public class ExcelReaderBuilder implements AutoCloseable, Closeable {
                                          Boolean validate,
                                          Boolean failFast,
                                          HeaderValidationStrategy headerStrategy) {
+        return sheetInternal(sheetNo, sheetName, clazz, headRowNumber, batchSize,
+                batchConsumer, null, customListener, validate, failFast, headerStrategy, null);
+    }
+
+    private <T> ExcelReaderBuilder sheetInternal(Integer sheetNo,
+                                                 String sheetName,
+                                                 Class<T> clazz,
+                                                 Integer headRowNumber,
+                                                 Integer batchSize,
+                                                 Consumer<List<T>> batchConsumer,
+                                                 Consumer<List<ExcelRowData<T>>> rowDataConsumer,
+                                                 ReadListener<T> customListener,
+                                                 Boolean validate,
+                                                 Boolean failFast,
+                                                 HeaderValidationStrategy headerStrategy,
+                                                 RowValidator<T> rowValidator) {
         Assert.isTrue(sheetNo != null || (sheetName != null && !sheetName.isBlank()), "工作表索引 sheetNo 与工作表名称 sheetName 不可同时为空");
         if (sheetNo != null) {
             Assert.isTrue(sheetNo >= 0, "工作表索引 sheetNo 必须大于等于 0");
@@ -646,7 +801,7 @@ public class ExcelReaderBuilder implements AutoCloseable, Closeable {
             Assert.isTrue(batchSize > 0, "batchSize 必须大于 0");
         }
         sheetDefinitions.add(new SheetDefinition<>(sheetNo, sheetName, clazz, headRowNumber, batchSize,
-                batchConsumer, customListener, validate, failFast, headerStrategy));
+                batchConsumer, rowDataConsumer, customListener, validate, failFast, headerStrategy, rowValidator));
         return this;
     }
 
@@ -684,6 +839,8 @@ public class ExcelReaderBuilder implements AutoCloseable, Closeable {
         Assert.state(!sheetDefinitions.isEmpty(), "至少需要配置一个目标 Sheet 的读取规则");
         Assert.state(!closed, "当前 ExcelReaderBuilder 已关闭，不可重复执行读取操作");
 
+        long startNanos = System.nanoTime();
+        String outcome = "success";
         ExcelMultiSheetResult result = new ExcelMultiSheetResult();
         AtomicInteger totalRowsCounter = new AtomicInteger(0);
         List<ReadSheet> readSheets = new ArrayList<>(sheetDefinitions.size());
@@ -695,30 +852,42 @@ public class ExcelReaderBuilder implements AutoCloseable, Closeable {
 
         InputStream effectiveStream = ExcelSecurityUtil.decryptIfEncrypted(this.inputStream, this.password, cleanupResources::add);
         var fesodReaderBuilder = FesodSheet.read(effectiveStream);
-        if (this.password != null && !this.password.isBlank()) {
-            fesodReaderBuilder.password(this.password);
+        // decryptIfEncrypted 已完成 OOXML (.xlsx) 与 BIFF8 (.xls) 的透明解密，无需再向 Fesod 重复传递 password
+        for (CellExtraTypeEnum extraType : extraReadTypes) {
+            fesodReaderBuilder.extraRead(extraType);
         }
         fesodReaderBuilder.autoCloseStream(false);
         ExcelReader fesodReader = fesodReaderBuilder.build();
 
         try {
+            // 校验工作簿实际 Sheet 数量不超过安全上限
+            List<ReadSheet> actualSheets = fesodReader.excelExecutor().sheetList();
+            if (actualSheets != null) {
+                ExcelSecurityUtil.validateSheetCount(actualSheets.size());
+            }
+
             fesodReader.read(readSheets);
             // 兜底刷新：当某 Sheet 触发 maxErrorRows 熔断导致 Fesod 提前停止且跳过 doAfterAllAnalysed 时，仍确保数据、错误与熔断态落盘
             for (Runnable flusher : postReadFlushers) {
                 flusher.run();
             }
-        } catch (Exception e) {
+        } catch (ExcelCancelledException cancelledEx) {
+            outcome = "cancelled";
+            throw cancelledEx;
+        } catch (Throwable e) {
+            outcome = "error";
             BusinessException unwrapped = unwrapBusinessException(e);
             if (unwrapped != null) {
                 throw unwrapped;
             }
-            throw new BusinessException(CommonResultCode.INTERNAL_SERVER_ERROR.getCode(),
-                    "Excel 多工作表流式解析失败: " + e.getMessage(), e);
+            throw ExcelSecurityUtil.translateReadException(e, "Excel 多工作表流式解析失败");
         } finally {
             try {
                 fesodReader.finish();
             } finally {
                 releaseTempCleanupResources();
+                ExcelMetricsRecorder.Holder.get().recordOperation("import", outcome,
+                        Duration.ofNanos(System.nanoTime() - startNanos));
             }
         }
 
@@ -751,6 +920,11 @@ public class ExcelReaderBuilder implements AutoCloseable, Closeable {
         HeaderValidationStrategy effectiveHeaderStrategy = def.headerStrategy != null
                 ? def.headerStrategy
                 : this.defaultHeaderStrategy;
+        boolean streamingMode = (def.batchConsumer != null || def.rowDataConsumer != null);
+        if (this.autoFillMergedRegion && streamingMode) {
+            throw new IllegalArgumentException(
+                    "autoFillMergedRegion(true) 仅支持同步有界读取模式（.xlsx 的 <mergeCells> 位于工作表 XML 尾部，无法在无界流式分批消费前预先回填）");
+        }
 
         // 注册监听器
         if (def.customListener != null) {
@@ -758,15 +932,22 @@ public class ExcelReaderBuilder implements AutoCloseable, Closeable {
                 sheetBuilder.registerReadListener(new ExcelHeaderValidator(def.clazz, effectiveHeaderStrategy, false));
             }
             sheetBuilder.registerReadListener(def.customListener);
-        } else if (effectiveValidate) {
+        } else if (effectiveValidate || def.rowValidator != null) {
             int batch = (def.batchSize != null && def.batchSize > 0) ? def.batchSize : this.defaultBatchSize;
             AbstractValidatedListener validatedListener;
-            if (def.batchConsumer != null) {
+            if (streamingMode) {
                 validatedListener = new ValidatedStreamingBatchListener(
-                        def, result, batch, effectiveFailFast, this.defaultMaxErrorRows, effectiveHeaderStrategy, def.batchConsumer);
+                        def, result, batch, effectiveFailFast, this.defaultMaxErrorRows, effectiveHeaderStrategy,
+                        this.defaultValidationGroups, this.defaultCaptureConvertException,
+                        this.streamingErrorConsumer, this.errorBatchSize,
+                        this.progressConsumer, this.progressInterval, this.cancelledChecker, this.extraConsumer);
             } else {
                 validatedListener = new ValidatedAggregatedListener(
                         def, result, batch, effectiveFailFast, this.defaultMaxErrorRows, effectiveHeaderStrategy,
+                        this.defaultValidationGroups, this.defaultCaptureConvertException,
+                        this.streamingErrorConsumer, this.errorBatchSize,
+                        this.progressConsumer, this.progressInterval, this.cancelledChecker,
+                        this.extraConsumer, this.autoFillMergedRegion,
                         this.maxRows, this.maxTotalRows, totalRowsCounter);
             }
             sheetBuilder.registerReadListener(validatedListener);
@@ -775,11 +956,15 @@ public class ExcelReaderBuilder implements AutoCloseable, Closeable {
             if (effectiveHeaderStrategy != HeaderValidationStrategy.DISABLED) {
                 sheetBuilder.registerReadListener(new ExcelHeaderValidator(def.clazz, effectiveHeaderStrategy, false));
             }
-            if (def.batchConsumer != null) {
+            if (streamingMode) {
                 int batch = (def.batchSize != null && def.batchSize > 0) ? def.batchSize : this.defaultBatchSize;
-                sheetBuilder.registerReadListener(new StreamingBatchListener(def, result, batch, def.batchConsumer));
+                sheetBuilder.registerReadListener(new StreamingBatchListener(
+                        def, result, batch, def.batchConsumer, def.rowDataConsumer,
+                        this.cancelledChecker, this.extraConsumer));
             } else {
-                sheetBuilder.registerReadListener(new AggregatedListener(def, result, this.maxRows, this.maxTotalRows, totalRowsCounter));
+                sheetBuilder.registerReadListener(new AggregatedListener(
+                        def, result, this.maxRows, this.maxTotalRows, totalRowsCounter,
+                        this.cancelledChecker, this.extraConsumer, this.autoFillMergedRegion));
             }
         }
 
@@ -832,10 +1017,12 @@ public class ExcelReaderBuilder implements AutoCloseable, Closeable {
             Integer headRowNumber,
             Integer batchSize,
             Consumer<List<T>> batchConsumer,
+            Consumer<List<ExcelRowData<T>>> rowDataConsumer,
             ReadListener<T> customListener,
             Boolean validate,
             Boolean failFast,
-            HeaderValidationStrategy headerStrategy
+            HeaderValidationStrategy headerStrategy,
+            RowValidator<T> rowValidator
     ) {}
 
     private record SheetKeys(Set<Integer> sheetNos, Set<String> sheetNames) {}
@@ -902,24 +1089,37 @@ public class ExcelReaderBuilder implements AutoCloseable, Closeable {
         private final int maxRows;
         private final int maxTotalRows;
         private final AtomicInteger totalRowsCounter;
+        private final BooleanSupplier cancelledChecker;
+        private final Consumer<CellExtra> extraConsumer;
+        private final boolean autoFillMergedRegion;
         private final List<T> dataList = new ArrayList<>();
         private final List<ExcelRowData<T>> rowRecords = new ArrayList<>();
+        private final List<CellExtra> mergedRegions = new ArrayList<>();
         private int currentSheetRows = 0;
 
         AggregatedListener(SheetDefinition<T> definition,
                            ExcelMultiSheetResult result,
                            int maxRows,
                            int maxTotalRows,
-                           AtomicInteger totalRowsCounter) {
+                           AtomicInteger totalRowsCounter,
+                           BooleanSupplier cancelledChecker,
+                           Consumer<CellExtra> extraConsumer,
+                           boolean autoFillMergedRegion) {
             this.definition = definition;
             this.result = result;
             this.maxRows = maxRows;
             this.maxTotalRows = maxTotalRows;
             this.totalRowsCounter = totalRowsCounter;
+            this.cancelledChecker = cancelledChecker;
+            this.extraConsumer = extraConsumer;
+            this.autoFillMergedRegion = autoFillMergedRegion;
         }
 
         @Override
         public void invoke(T data, AnalysisContext context) {
+            if ((cancelledChecker != null && cancelledChecker.getAsBoolean()) || Thread.currentThread().isInterrupted()) {
+                throw new ExcelCancelledException(ExcelCancelledException.Operation.IMPORT, currentSheetRows);
+            }
             if (data == null) {
                 return;
             }
@@ -934,7 +1134,23 @@ public class ExcelReaderBuilder implements AutoCloseable, Closeable {
         }
 
         @Override
+        public void extra(CellExtra extra, AnalysisContext context) {
+            if (extra == null) {
+                return;
+            }
+            if (autoFillMergedRegion && extra.getType() == CellExtraTypeEnum.MERGE) {
+                mergedRegions.add(extra);
+            }
+            if (extraConsumer != null) {
+                extraConsumer.accept(extra);
+            }
+        }
+
+        @Override
         public void doAfterAllAnalysed(AnalysisContext context) {
+            if (autoFillMergedRegion && !mergedRegions.isEmpty() && !rowRecords.isEmpty()) {
+                BatchValidationListener.applyMergedRegionFill(definition.clazz(), rowRecords, mergedRegions);
+            }
             SheetKeys keys = resolveSheetKeys(definition, context);
             result.recordSheetData(this.dataList, keys.sheetNos(), keys.sheetNames());
             result.recordSheetRowRecords(this.rowRecords, keys.sheetNos(), keys.sheetNames());
@@ -946,39 +1162,72 @@ public class ExcelReaderBuilder implements AutoCloseable, Closeable {
         private final ExcelMultiSheetResult result;
         private final int batchSize;
         private final Consumer<List<T>> batchConsumer;
+        private final Consumer<List<ExcelRowData<T>>> rowDataConsumer;
+        private final BooleanSupplier cancelledChecker;
+        private final Consumer<CellExtra> extraConsumer;
         private final List<T> buffer;
+        private final List<ExcelRowData<T>> rowBuffer;
         private int rowCount = 0;
 
         StreamingBatchListener(SheetDefinition<T> definition,
                                ExcelMultiSheetResult result,
                                int batchSize,
-                               Consumer<List<T>> batchConsumer) {
+                               Consumer<List<T>> batchConsumer,
+                               Consumer<List<ExcelRowData<T>>> rowDataConsumer,
+                               BooleanSupplier cancelledChecker,
+                               Consumer<CellExtra> extraConsumer) {
             this.definition = definition;
             this.result = result;
             this.batchSize = batchSize;
             this.batchConsumer = batchConsumer;
-            this.buffer = new ArrayList<>(batchSize);
+            this.rowDataConsumer = rowDataConsumer;
+            this.cancelledChecker = cancelledChecker;
+            this.extraConsumer = extraConsumer;
+            this.buffer = batchConsumer != null ? new ArrayList<>(batchSize) : null;
+            this.rowBuffer = rowDataConsumer != null ? new ArrayList<>(batchSize) : null;
         }
 
         @Override
         public void invoke(T data, AnalysisContext context) {
+            if ((cancelledChecker != null && cancelledChecker.getAsBoolean()) || Thread.currentThread().isInterrupted()) {
+                throw new ExcelCancelledException(ExcelCancelledException.Operation.IMPORT, rowCount);
+            }
             if (data == null) {
                 return;
             }
+            int rowIndex = BatchValidationListener.resolvePhysicalRowIndex(context);
             if (data instanceof ExcelRowAware rowAware) {
-                rowAware.setRowIndex(BatchValidationListener.resolvePhysicalRowIndex(context));
+                rowAware.setRowIndex(rowIndex);
             }
-            buffer.add(data);
             rowCount++;
-            if (buffer.size() >= batchSize) {
-                batchConsumer.accept(new ArrayList<>(buffer));
-                buffer.clear(); // 关键：清空缓冲区，交由 GC 回收，保障常数级内存占用
+            if (rowDataConsumer != null) {
+                rowBuffer.add(new ExcelRowData<>(rowIndex, data));
+                if (rowBuffer.size() >= batchSize) {
+                    rowDataConsumer.accept(new ArrayList<>(rowBuffer));
+                    rowBuffer.clear();
+                }
+            } else if (batchConsumer != null) {
+                buffer.add(data);
+                if (buffer.size() >= batchSize) {
+                    batchConsumer.accept(new ArrayList<>(buffer));
+                    buffer.clear();
+                }
+            }
+        }
+
+        @Override
+        public void extra(CellExtra extra, AnalysisContext context) {
+            if (extra != null && extraConsumer != null) {
+                extraConsumer.accept(extra);
             }
         }
 
         @Override
         public void doAfterAllAnalysed(AnalysisContext context) {
-            if (!buffer.isEmpty()) {
+            if (rowDataConsumer != null && !rowBuffer.isEmpty()) {
+                rowDataConsumer.accept(new ArrayList<>(rowBuffer));
+                rowBuffer.clear();
+            } else if (batchConsumer != null && !buffer.isEmpty()) {
                 batchConsumer.accept(new ArrayList<>(buffer));
                 buffer.clear();
             }
@@ -1014,6 +1263,18 @@ public class ExcelReaderBuilder implements AutoCloseable, Closeable {
         }
 
         @Override
+        public void onException(Exception exception, AnalysisContext context) throws Exception {
+            this.lastContext = context;
+            delegate.onException(exception, context);
+        }
+
+        @Override
+        public void extra(CellExtra extra, AnalysisContext context) {
+            this.lastContext = context;
+            delegate.extra(extra, context);
+        }
+
+        @Override
         public final void invoke(T data, AnalysisContext context) {
             this.lastContext = context;
             handleRow(data, context);
@@ -1046,6 +1307,63 @@ public class ExcelReaderBuilder implements AutoCloseable, Closeable {
         protected abstract void recordValidatedResult(SheetKeys keys);
     }
 
+    private static <T> BatchValidationListener<T> createSheetBatchListener(
+            SheetDefinition<T> definition,
+            int batchSize,
+            boolean failFast,
+            int maxErrorRows,
+            HeaderValidationStrategy headerStrategy,
+            Class<?>[] validationGroups,
+            boolean captureConvertException,
+            Consumer<List<T>> dataConsumer,
+            Consumer<List<ExcelRowData<T>>> rowDataConsumer,
+            Consumer<List<ExcelErrorRow>> streamingErrorConsumer,
+            int errorBatchSize,
+            Consumer<ExcelReadProgress> progressConsumer,
+            int progressInterval,
+            BooleanSupplier cancelledChecker,
+            Consumer<CellExtra> extraConsumer,
+            boolean autoFillMergedRegion) {
+        BatchValidationListener.Builder<T> builder = BatchValidationListener.builder(definition.clazz())
+                .batchSize(batchSize)
+                .failFast(failFast)
+                .maxErrorRows(maxErrorRows)
+                .headerStrategy(headerStrategy)
+                .captureConvertException(captureConvertException)
+                .autoFillMergedRegion(autoFillMergedRegion);
+        if (validationGroups != null && validationGroups.length > 0) {
+            builder.validationGroups(validationGroups);
+        }
+        if (definition.rowValidator() != null) {
+            builder.rowValidator(definition.rowValidator());
+        }
+        if (dataConsumer != null) {
+            builder.dataConsumer(dataConsumer);
+        }
+        if (rowDataConsumer != null) {
+            builder.rowDataConsumer(rowDataConsumer);
+        }
+        if (streamingErrorConsumer != null) {
+            builder.streamingErrorConsumer(streamingErrorConsumer);
+            if (errorBatchSize > 0) {
+                builder.errorBatchSize(errorBatchSize);
+            }
+        }
+        if (progressConsumer != null) {
+            builder.progressConsumer(progressConsumer);
+            if (progressInterval > 0) {
+                builder.progressInterval(progressInterval);
+            }
+        }
+        if (cancelledChecker != null) {
+            builder.cancelledChecker(cancelledChecker);
+        }
+        if (extraConsumer != null) {
+            builder.extraConsumer(extraConsumer);
+        }
+        return builder.build();
+    }
+
     private static class ValidatedAggregatedListener<T> extends AbstractValidatedListener<T> {
         private final int maxRows;
         private final int maxTotalRows;
@@ -1058,11 +1376,23 @@ public class ExcelReaderBuilder implements AutoCloseable, Closeable {
                                     boolean failFast,
                                     int maxErrorRows,
                                     HeaderValidationStrategy headerStrategy,
+                                    Class<?>[] validationGroups,
+                                    boolean captureConvertException,
+                                    Consumer<List<ExcelErrorRow>> streamingErrorConsumer,
+                                    int errorBatchSize,
+                                    Consumer<ExcelReadProgress> progressConsumer,
+                                    int progressInterval,
+                                    BooleanSupplier cancelledChecker,
+                                    Consumer<CellExtra> extraConsumer,
+                                    boolean autoFillMergedRegion,
                                     int maxRows,
                                     int maxTotalRows,
                                     AtomicInteger totalRowsCounter) {
-            super(definition, result, new BatchValidationListener<>(
-                    definition.clazz(), batchSize, failFast, maxErrorRows, headerStrategy, null, null, null));
+            super(definition, result, createSheetBatchListener(
+                    definition, batchSize, failFast, maxErrorRows, headerStrategy,
+                    validationGroups, captureConvertException,
+                    null, null, streamingErrorConsumer, errorBatchSize,
+                    progressConsumer, progressInterval, cancelledChecker, extraConsumer, autoFillMergedRegion));
             this.maxRows = maxRows;
             this.maxTotalRows = maxTotalRows;
             this.totalRowsCounter = totalRowsCounter;
@@ -1094,8 +1424,17 @@ public class ExcelReaderBuilder implements AutoCloseable, Closeable {
                                         boolean failFast,
                                         int maxErrorRows,
                                         HeaderValidationStrategy headerStrategy,
-                                        Consumer<List<T>> batchConsumer) {
-            this(definition, result, batchSize, failFast, maxErrorRows, headerStrategy, batchConsumer, new AtomicInteger(0));
+                                        Class<?>[] validationGroups,
+                                        boolean captureConvertException,
+                                        Consumer<List<ExcelErrorRow>> streamingErrorConsumer,
+                                        int errorBatchSize,
+                                        Consumer<ExcelReadProgress> progressConsumer,
+                                        int progressInterval,
+                                        BooleanSupplier cancelledChecker,
+                                        Consumer<CellExtra> extraConsumer) {
+            this(definition, result, batchSize, failFast, maxErrorRows, headerStrategy,
+                    validationGroups, captureConvertException, streamingErrorConsumer, errorBatchSize,
+                    progressConsumer, progressInterval, cancelledChecker, extraConsumer, new AtomicInteger(0));
         }
 
         private ValidatedStreamingBatchListener(SheetDefinition<T> definition,
@@ -1104,22 +1443,42 @@ public class ExcelReaderBuilder implements AutoCloseable, Closeable {
                                                 boolean failFast,
                                                 int maxErrorRows,
                                                 HeaderValidationStrategy headerStrategy,
-                                                Consumer<List<T>> batchConsumer,
+                                                Class<?>[] validationGroups,
+                                                boolean captureConvertException,
+                                                Consumer<List<ExcelErrorRow>> streamingErrorConsumer,
+                                                int errorBatchSize,
+                                                Consumer<ExcelReadProgress> progressConsumer,
+                                                int progressInterval,
+                                                BooleanSupplier cancelledChecker,
+                                                Consumer<CellExtra> extraConsumer,
                                                 AtomicInteger streamedValidRows) {
-            super(definition, result, new BatchValidationListener<>(
-                    definition.clazz(),
+            super(definition, result, createSheetBatchListener(
+                    definition,
                     batchSize,
                     failFast,
                     maxErrorRows,
                     headerStrategy,
-                    batch -> {
+                    validationGroups,
+                    captureConvertException,
+                    definition.batchConsumer() != null ? batch -> {
                         if (batch != null && !batch.isEmpty()) {
                             streamedValidRows.addAndGet(batch.size());
-                            batchConsumer.accept(batch);
+                            definition.batchConsumer().accept(batch);
                         }
-                    },
-                    null,
-                    null));
+                    } : null,
+                    definition.rowDataConsumer() != null ? batch -> {
+                        if (batch != null && !batch.isEmpty()) {
+                            streamedValidRows.addAndGet(batch.size());
+                            definition.rowDataConsumer().accept(batch);
+                        }
+                    } : null,
+                    streamingErrorConsumer,
+                    errorBatchSize,
+                    progressConsumer,
+                    progressInterval,
+                    cancelledChecker,
+                    extraConsumer,
+                    false));
             this.streamedValidRows = streamedValidRows;
         }
 

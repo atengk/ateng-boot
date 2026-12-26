@@ -26,7 +26,7 @@ public enum ExcelThemeEnum {
     BUSINESS_BLUE(IndexedColors.PALE_BLUE.getIndex(), IndexedColors.WHITE.getIndex(), IndexedColors.LIGHT_TURQUOISE.getIndex()),
 
     /**
-     * 经典沉稳灰（石墨灰 - 方案 B-2）：表头厚重石墨灰(#B0B7C0)，正文白底与清晰浅灰(#DEE2E6)斑马纹交替，黑色加粗字体，立体分明
+     * 经典沉稳灰（石墨灰）：表头厚重石墨灰(#B0B7C0)，正文白底与清晰浅灰(#DEE2E6)斑马纹交替，黑色加粗字体，立体分明
      */
     CLASSIC_GREY(IndexedColors.GREY_25_PERCENT.getIndex(), IndexedColors.WHITE.getIndex(), IndexedColors.GREY_25_PERCENT.getIndex(),
             new byte[]{(byte) 0xB0, (byte) 0xB7, (byte) 0xC0}, new byte[]{(byte) 0xDE, (byte) 0xE2, (byte) 0xE6}),

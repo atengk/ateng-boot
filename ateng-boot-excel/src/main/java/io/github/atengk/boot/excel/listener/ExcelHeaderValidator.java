@@ -2,22 +2,24 @@ package io.github.atengk.boot.excel.listener;
 
 import io.github.atengk.boot.excel.enums.HeaderValidationStrategy;
 import io.github.atengk.boot.excel.exception.ExcelHeaderValidationException;
+import io.github.atengk.boot.excel.handler.I18nHeadWriteHandler;
+import io.github.atengk.boot.excel.metrics.ExcelMetricsRecorder;
 import io.github.atengk.boot.excel.util.ExcelColumnMetadataResolver;
+import io.github.atengk.boot.excel.util.ExcelUtil;
 import org.apache.fesod.sheet.context.AnalysisContext;
 import org.apache.fesod.sheet.event.AnalysisEventListener;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
+import org.springframework.context.i18n.LocaleContextHolder;
 import org.springframework.util.Assert;
 
 import java.util.*;
-import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * Excel 导入表头契约前置校验监听拦截器
  * <p>
  * 在流式解析初始阶段比对表头列名与顺序，支持 {@link HeaderValidationStrategy#STRICT}（严格一致）
- * 与 {@link HeaderValidationStrategy#LOOSE}（必填列匹配）策略。
- * 首行表头失配即刻抛出 {@link ExcelHeaderValidationException} 触发毫秒级 Fail-Fast 阻断，杜绝无效脏数据穿透后续解析。
+ * 与 {@link HeaderValidationStrategy#LOOSE}（必填列全包含 + 重复表头防卫）策略，
+ * 并自动解析实体表头中的 {@code {i18n:code:default}} 多语言占位符，确保国际化导出模板再导入无缝通过校验。
+ * 首行表头失配即刻抛出 {@link ExcelHeaderValidationException} 触发毫秒级 Fail-Fast 阻断。
  * </p>
  *
  * @param <T> 数据实体泛型
@@ -26,49 +28,55 @@ import java.util.concurrent.ConcurrentHashMap;
  */
 public class ExcelHeaderValidator<T> extends AnalysisEventListener<T> {
 
-    private static final Logger log = LoggerFactory.getLogger(ExcelHeaderValidator.class);
+    private static final I18nHeadWriteHandler SHARED_I18N_TRANSLATOR = I18nHeadWriteHandler.unmodifiable();
 
-    private static final Map<Class<?>, ModelHeaderMeta> MODEL_HEADER_CACHE = new ConcurrentHashMap<>();
+    private static final ClassValue<ModelHeaderMeta> MODEL_HEADER_CACHE = new ClassValue<>() {
+        @Override
+        protected ModelHeaderMeta computeValue(Class<?> type) {
+            ExcelColumnMetadataResolver.EntityColumnMetadata entityMeta = ExcelColumnMetadataResolver.resolve(type);
+            List<ModelHeaderColumn> columns = new ArrayList<>(entityMeta.columns().size());
+            for (ExcelColumnMetadataResolver.ColumnMetadata col : entityMeta.columns()) {
+                columns.add(new ModelHeaderColumn(
+                        col.columnIndex(),
+                        col.fieldName(),
+                        col.headerPath().toArray(String[]::new),
+                        col.leafHeaderName()
+                ));
+            }
+            return new ModelHeaderMeta(entityMeta.maxHeadDepth(), Collections.unmodifiableList(columns));
+        }
+    };
 
     private final Class<T> targetClass;
     private final HeaderValidationStrategy strategy;
     private final int expectedHeadRowCount;
     private final boolean stopAfterHeadValidation;
+    private final Locale locale;
     private final List<Map<Integer, String>> actualHeadRows = new ArrayList<>();
     private boolean validated = false;
 
-    /**
-     * 构造默认宽松校验（LOOSE）模式的表头拦截器
-     *
-     * @param targetClass 数据模型 Class（不可为空）
-     */
     public ExcelHeaderValidator(Class<T> targetClass) {
-        this(targetClass, HeaderValidationStrategy.LOOSE, true);
+        this(targetClass, HeaderValidationStrategy.LOOSE, true, null);
     }
 
-    /**
-     * 构造指定策略的表头拦截器（校验完成即停止扫描后续行）
-     *
-     * @param targetClass 数据模型 Class（不可为空）
-     * @param strategy    表头契约校验策略（不可为空）
-     */
     public ExcelHeaderValidator(Class<T> targetClass, HeaderValidationStrategy strategy) {
-        this(targetClass, strategy, true);
+        this(targetClass, strategy, true, null);
     }
 
-    /**
-     * 构造支持控制表头校验后是否终止扫描的拦截器
-     *
-     * @param targetClass             数据模型 Class（不可为空）
-     * @param strategy                表头契约校验策略（不可为空）
-     * @param stopAfterHeadValidation true 表示独立使用时表头校验通过即终止后续行扫描；false 表示仅作为前置契约门禁继续放行数据行
-     */
     public ExcelHeaderValidator(Class<T> targetClass, HeaderValidationStrategy strategy, boolean stopAfterHeadValidation) {
+        this(targetClass, strategy, stopAfterHeadValidation, null);
+    }
+
+    public ExcelHeaderValidator(Class<T> targetClass,
+                                HeaderValidationStrategy strategy,
+                                boolean stopAfterHeadValidation,
+                                Locale locale) {
         Assert.notNull(targetClass, "targetClass 数据模型类型不可为空");
         Assert.notNull(strategy, "HeaderValidationStrategy 表头校验策略不可为空");
         this.targetClass = targetClass;
         this.strategy = strategy;
         this.stopAfterHeadValidation = stopAfterHeadValidation;
+        this.locale = locale;
         ModelHeaderMeta meta = getOrComputeModelHeader(targetClass);
         this.expectedHeadRowCount = meta.headRowCount();
     }
@@ -90,7 +98,7 @@ public class ExcelHeaderValidator<T> extends AnalysisEventListener<T> {
                 : expectedHeadRowCount;
 
         if (actualHeadRows.size() >= currentSheetHeadRowCount) {
-            validate(targetClass, actualHeadRows, strategy);
+            validate(targetClass, actualHeadRows, strategy, locale);
             validated = true;
         }
     }
@@ -102,56 +110,53 @@ public class ExcelHeaderValidator<T> extends AnalysisEventListener<T> {
 
     @Override
     public boolean hasNext(AnalysisContext context) {
-        // 独立作为监听器使用时，表头校验通过后立即终止后续数据行流式扫描；作为构建器协同门禁时不阻断后续数据行
         return !(stopAfterHeadValidation && validated);
     }
 
     @Override
     public void doAfterAllAnalysed(AnalysisContext context) {
         if (!validated && strategy != HeaderValidationStrategy.DISABLED) {
-            validate(targetClass, actualHeadRows, strategy);
+            validate(targetClass, actualHeadRows, strategy, locale);
             validated = true;
         }
     }
 
-    /**
-     * 获取预期表头行数
-     */
     public int getExpectedHeadRowCount() {
         return expectedHeadRowCount;
     }
 
-    /**
-     * 是否已完成表头校验
-     */
     public boolean isValidated() {
         return validated;
     }
 
-    /**
-     * 获取当前生效的校验策略
-     */
     public HeaderValidationStrategy getStrategy() {
         return strategy;
     }
 
     /**
-     * 静态执行表头契约比对
-     *
-     * @param targetClass    实体 Class
-     * @param actualHeadRows 实际读取到的各行表头 Map 列表
-     * @param strategy       校验策略
+     * 静态执行表头契约比对（自动感知当前上下文 Locale 并解析 {@code {i18n:...}} 占位符）
      */
     public static void validate(Class<?> targetClass, List<Map<Integer, String>> actualHeadRows, HeaderValidationStrategy strategy) {
+        validate(targetClass, actualHeadRows, strategy, null);
+    }
+
+    /**
+     * 静态执行表头契约比对（支持显式指定多语言 {@link Locale}）
+     */
+    public static void validate(Class<?> targetClass,
+                                List<Map<Integer, String>> actualHeadRows,
+                                HeaderValidationStrategy strategy,
+                                Locale explicitLocale) {
         if (strategy == null || strategy == HeaderValidationStrategy.DISABLED || targetClass == null) {
             return;
         }
 
         ModelHeaderMeta meta = getOrComputeModelHeader(targetClass);
-        List<ModelHeaderColumn> expectedColumns = meta.columns();
+        List<ModelHeaderColumn> expectedColumns = resolveLocalizedColumns(meta.columns(), explicitLocale);
 
         if (actualHeadRows == null || actualHeadRows.isEmpty()) {
             List<String> expectedNames = expectedColumns.stream().map(ModelHeaderColumn::leafName).toList();
+            ExcelMetricsRecorder.Holder.get().recordValidationEvent("header_error");
             throw new ExcelHeaderValidationException(
                     "Excel 表头契约校验失败: 上传文件未包含有效表头行",
                     strategy,
@@ -166,6 +171,53 @@ public class ExcelHeaderValidator<T> extends AnalysisEventListener<T> {
         } else if (strategy == HeaderValidationStrategy.LOOSE) {
             validateLoose(expectedColumns, actualHeadRows);
         }
+    }
+
+    private static List<ModelHeaderColumn> resolveLocalizedColumns(List<ModelHeaderColumn> rawColumns, Locale explicitLocale) {
+        if (rawColumns.isEmpty() || !ExcelUtil.getI18nProperties().isEnabled()) {
+            return rawColumns;
+        }
+        boolean hasAnyPlaceholder = false;
+        for (ModelHeaderColumn col : rawColumns) {
+            for (String segment : col.path()) {
+                if (segment != null && segment.contains("{i18n:")) {
+                    hasAnyPlaceholder = true;
+                    break;
+                }
+            }
+            if (hasAnyPlaceholder) {
+                break;
+            }
+        }
+        if (!hasAnyPlaceholder) {
+            return rawColumns;
+        }
+        Locale targetLocale = resolveEffectiveLocale(explicitLocale);
+        List<ModelHeaderColumn> translated = new ArrayList<>(rawColumns.size());
+        for (ModelHeaderColumn col : rawColumns) {
+            String[] rawPath = col.path();
+            String[] localizedPath = new String[rawPath.length];
+            for (int i = 0; i < rawPath.length; i++) {
+                localizedPath[i] = SHARED_I18N_TRANSLATOR.translate(rawPath[i], targetLocale);
+            }
+            String localizedLeaf = localizedPath[localizedPath.length - 1];
+            translated.add(new ModelHeaderColumn(col.columnIndex(), col.fieldName(), localizedPath, localizedLeaf));
+        }
+        return translated;
+    }
+
+    private static Locale resolveEffectiveLocale(Locale explicitLocale) {
+        if (explicitLocale != null) {
+            return explicitLocale;
+        }
+        try {
+            Locale ctxLocale = LocaleContextHolder.getLocale();
+            if (ctxLocale != null) {
+                return ctxLocale;
+            }
+        } catch (Throwable ignored) {
+        }
+        return Locale.getDefault();
     }
 
     private static void validateStrict(List<ModelHeaderColumn> expectedColumns, List<Map<Integer, String>> actualHeadRows) {
@@ -190,6 +242,7 @@ public class ExcelHeaderValidator<T> extends AnalysisEventListener<T> {
                 String expectedVal = expectedPath[r].trim();
 
                 if (!expectedVal.equals(actualVal)) {
+                    ExcelMetricsRecorder.Holder.get().recordValidationEvent("header_error");
                     throw new ExcelHeaderValidationException(
                             String.format("Excel 表头契约校验失败 (STRICT 模式)：第 %d 列表头不匹配。期望: [%s]，实际为: [%s]（预期表头: %s，实际表头: %s）",
                                     colIdx + 1, expectedVal, actualVal, expectedSummary, actualSummary),
@@ -202,7 +255,6 @@ public class ExcelHeaderValidator<T> extends AnalysisEventListener<T> {
             }
         }
 
-        // 校验是否存在多余冗余列（STRICT 模式严禁多列，按真实列索引集合比对以兼容稀疏 @ExcelProperty(index)）
         List<String> redundantColumns = new ArrayList<>();
         for (int colIndex = 0; colIndex <= maxActualCol; colIndex++) {
             if (expectedColIndices.contains(colIndex)) {
@@ -217,6 +269,7 @@ public class ExcelHeaderValidator<T> extends AnalysisEventListener<T> {
             }
         }
         if (!redundantColumns.isEmpty()) {
+            ExcelMetricsRecorder.Holder.get().recordValidationEvent("header_error");
             throw new ExcelHeaderValidationException(
                     String.format("Excel 表头契约校验失败 (STRICT 模式)：检测到多余的未知表头列 %s（预期总列数: %d，实际多出: %d 列。预期表头: %s，实际表头: %s）",
                             redundantColumns, expectedColumns.size(), redundantColumns.size(), expectedSummary, actualSummary),
@@ -231,28 +284,50 @@ public class ExcelHeaderValidator<T> extends AnalysisEventListener<T> {
     private static void validateLoose(List<ModelHeaderColumn> expectedColumns, List<Map<Integer, String>> actualHeadRows) {
         List<String> expectedLeafNames = expectedColumns.stream().map(ModelHeaderColumn::leafName).toList();
 
-        Set<String> actualNamesSet = new HashSet<>();
-        List<String> actualSummary = new ArrayList<>();
+        // 统计预期各叶子表头出现次数（兼容多级表头下不同父组含同名子列场景）
+        Map<String, Integer> expectedCounts = new LinkedHashMap<>();
+        for (String leaf : expectedLeafNames) {
+            expectedCounts.merge(leaf.trim(), 1, Integer::sum);
+        }
 
-        for (Map<Integer, String> rowMap : actualHeadRows) {
-            for (String val : rowMap.values()) {
+        // 统计实际叶子表头行（末行优先）及全部表头行出现次数
+        Map<Integer, String> leafRow = actualHeadRows.get(actualHeadRows.size() - 1);
+        Map<String, Integer> actualLeafCounts = new LinkedHashMap<>();
+        List<String> actualSummary = new ArrayList<>();
+        for (String val : leafRow.values()) {
+            if (val != null && !val.isBlank()) {
+                String trimmed = val.trim();
+                actualLeafCounts.merge(trimmed, 1, Integer::sum);
+                actualSummary.add(trimmed);
+            }
+        }
+
+        // 兼容部分自定义合并单层表头文本落在上层行的情况：补齐仅存在于非末行的表头名
+        Set<String> allRowHeaderNames = new HashSet<>(actualLeafCounts.keySet());
+        for (int i = 0; i < actualHeadRows.size() - 1; i++) {
+            for (String val : actualHeadRows.get(i).values()) {
                 if (val != null && !val.isBlank()) {
-                    actualNamesSet.add(val.trim());
-                    if (!actualSummary.contains(val.trim())) {
-                        actualSummary.add(val.trim());
-                    }
+                    allRowHeaderNames.add(val.trim());
                 }
             }
         }
 
         List<String> missingHeaders = new ArrayList<>();
-        for (String expectedLeaf : expectedLeafNames) {
-            if (!actualNamesSet.contains(expectedLeaf)) {
-                missingHeaders.add(expectedLeaf);
+        for (Map.Entry<String, Integer> entry : expectedCounts.entrySet()) {
+            String expectedLeaf = entry.getKey();
+            int needed = entry.getValue();
+            int presentInLeaf = actualLeafCounts.getOrDefault(expectedLeaf, 0);
+            if (presentInLeaf >= needed) {
+                continue;
             }
+            if (needed == 1 && allRowHeaderNames.contains(expectedLeaf)) {
+                continue;
+            }
+            missingHeaders.add(expectedLeaf);
         }
 
         if (!missingHeaders.isEmpty()) {
+            ExcelMetricsRecorder.Holder.get().recordValidationEvent("header_error");
             throw new ExcelHeaderValidationException(
                     String.format("Excel 表头契约校验失败 (LOOSE 模式)：缺少必要列 %s。预期必填列: %s，实际表头包含: %s",
                             missingHeaders, expectedLeafNames, actualSummary),
@@ -262,20 +337,34 @@ public class ExcelHeaderValidator<T> extends AnalysisEventListener<T> {
                     missingHeaders
             );
         }
+
+        // 检测上传文件中是否存在超过模型预期的重复同名必填列（防止列映射静默歧义覆盖）
+        List<String> duplicateHeaders = new ArrayList<>();
+        for (Map.Entry<String, Integer> entry : expectedCounts.entrySet()) {
+            String expectedLeaf = entry.getKey();
+            int actualCount = actualLeafCounts.getOrDefault(expectedLeaf, 0);
+            if (actualCount > entry.getValue()) {
+                duplicateHeaders.add(expectedLeaf + "(出现 " + actualCount + " 次)");
+            }
+        }
+        if (!duplicateHeaders.isEmpty()) {
+            ExcelMetricsRecorder.Holder.get().recordValidationEvent("header_error");
+            throw new ExcelHeaderValidationException(
+                    String.format("Excel 表头契约校验失败 (LOOSE 模式)：检测到重复表头列 %s，存在字段映射歧义（实际表头: %s）",
+                            duplicateHeaders, actualSummary),
+                    HeaderValidationStrategy.LOOSE,
+                    expectedLeafNames,
+                    actualSummary,
+                    Collections.emptyList()
+            );
+        }
     }
 
     public static ModelHeaderMeta getOrComputeModelHeader(Class<?> clazz) {
         if (clazz == null) {
             return new ModelHeaderMeta(1, Collections.emptyList());
         }
-        return MODEL_HEADER_CACHE.computeIfAbsent(clazz, c -> {
-            ExcelColumnMetadataResolver.EntityColumnMetadata entityMeta = ExcelColumnMetadataResolver.resolve(c);
-            List<ModelHeaderColumn> columns = new ArrayList<>(entityMeta.columns().size());
-            for (ExcelColumnMetadataResolver.ColumnMetadata col : entityMeta.columns()) {
-                columns.add(new ModelHeaderColumn(col.columnIndex(), col.fieldName(), col.headerPath().toArray(String[]::new), col.leafHeaderName()));
-            }
-            return new ModelHeaderMeta(entityMeta.maxHeadDepth(), Collections.unmodifiableList(columns));
-        });
+        return MODEL_HEADER_CACHE.get(clazz);
     }
 
     public record ModelHeaderColumn(int columnIndex, String fieldName, String[] path, String leafName) {}
