@@ -5,6 +5,7 @@ import io.github.atengk.boot.job.local.model.JobResult;
 import io.github.atengk.boot.job.local.model.LocalJobRuntimeInfo;
 import io.github.atengk.boot.job.local.sync.LocalJobClusterSyncProvider;
 import io.github.atengk.boot.job.local.template.LocalJobTemplate;
+import io.github.atengk.boot.job.local.util.DurationParser;
 import io.github.atengk.boot.job.local.util.JobIdentitySupport;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -14,6 +15,7 @@ import org.springframework.boot.actuate.endpoint.annotation.Selector;
 import org.springframework.boot.actuate.endpoint.annotation.WriteOperation;
 import org.springframework.lang.Nullable;
 
+import java.time.Duration;
 import java.time.Instant;
 import java.time.ZoneId;
 import java.util.Collections;
@@ -174,17 +176,32 @@ public class LocalJobEndpoint {
         return response;
     }
 
+    private static final String SUPPORTED_ACTIONS =
+            "trigger, triggerAsync, pause, resume, reload, interrupt, updateCron, updateFixedRate, updateFixedDelay";
+
     /**
      * 对指定任务执行动态运维操作
      * <p>POST /actuator/localjobs/{jobName}</p>
+     * <p>
+     * 兼容 Spring Boot Actuator HTTP Web 端点的扁平标量 JSON 入参约束（如 {@code {"action":"updateCron","cron":"0 0 3 * * ?"}}）
+     * 以及编程式 {@code params} Map 传参。
+     * </p>
      *
-     * @param jobName 任务名称
-     * @param action  操作指令：trigger (立即触发) / pause (暂停) / resume (恢复)
-     * @param params  当 action 为 trigger 时支持传入自定义业务参数
-     * @return 操作结果
+     * @param jobName    任务名称
+     * @param action     操作指令：trigger / triggerAsync / pause / resume / reload / interrupt / updateCron / updateFixedRate / updateFixedDelay
+     * @param params     可选附加业务参数（直调或无嵌套扩展参数）
+     * @param cron       可选 Cron 表达式（供 {@code action=updateCron} 扁平 HTTP 传入）
+     * @param fixedRate  可选固定频率文本（供 {@code action=updateFixedRate} 扁平 HTTP 传入，如 {@code 10s}）
+     * @param fixedDelay 可选固定延迟文本（供 {@code action=updateFixedDelay} 扁平 HTTP 传入，如 {@code 15s}）
+     * @return 结构化操作结果（自动拦截并封装业务/校验/超时异常，杜绝裸 HTTP 500）
      */
     @WriteOperation
-    public Map<String, Object> executeAction(@Selector String jobName, String action, @Nullable Map<String, Object> params) {
+    public Map<String, Object> executeAction(@Selector String jobName,
+                                             String action,
+                                             @Nullable Map<String, Object> params,
+                                             @Nullable String cron,
+                                             @Nullable String fixedRate,
+                                             @Nullable String fixedDelay) {
         Map<String, Object> response = new LinkedHashMap<>();
         response.put("jobName", jobName);
         response.put("action", action);
@@ -197,7 +214,7 @@ public class LocalJobEndpoint {
 
         if (action == null || action.isBlank()) {
             response.put("success", false);
-            response.put("message", "Action must not be empty. Supported actions: trigger, triggerAsync, pause, resume, reload");
+            response.put("message", "Action must not be empty. Supported actions: " + SUPPORTED_ACTIONS);
             return response;
         }
 
@@ -206,11 +223,18 @@ public class LocalJobEndpoint {
 
         switch (normalizedAction) {
             case "trigger":
-                JobResult result = jobTemplate.trigger(normalizedJobName, params != null ? params : Collections.emptyMap());
-                response.put("success", result.isSuccess());
-                response.put("message", result.getMessage());
-                if (result.getData() != null) {
-                    response.put("data", result.getData());
+                try {
+                    JobResult result = jobTemplate.trigger(normalizedJobName, params != null ? params : Collections.emptyMap());
+                    response.put("success", result != null && result.isSuccess());
+                    response.put("message", result != null ? result.getMessage() : "No result returned");
+                    if (result != null && result.getData() != null) {
+                        response.put("data", result.getData());
+                    }
+                } catch (RuntimeException ex) {
+                    log.warn("Synchronous trigger via Actuator failed for job [{}]: {}", normalizedJobName, ex.getMessage());
+                    response.put("success", false);
+                    response.put("errorType", ex.getClass().getSimpleName());
+                    response.put("message", ex.getMessage() != null ? ex.getMessage() : ex.getClass().getSimpleName());
                 }
                 return response;
 
@@ -257,16 +281,116 @@ public class LocalJobEndpoint {
                 return response;
 
             case "reload":
-                boolean reloaded = jobTemplate.reload(normalizedJobName);
-                response.put("success", reloaded);
-                response.put("message", reloaded ? "Job [" + normalizedJobName + "] reloaded successfully"
-                        : "Job [" + normalizedJobName + "] failed to reload or no LocalJobDynamicReloadHandler registered");
+                try {
+                    boolean reloaded = jobTemplate.reload(normalizedJobName);
+                    response.put("success", reloaded);
+                    response.put("message", reloaded ? "Job [" + normalizedJobName + "] reloaded successfully"
+                            : "Job [" + normalizedJobName + "] failed to reload or no LocalJobDynamicReloadHandler registered");
+                } catch (RuntimeException ex) {
+                    response.put("success", false);
+                    response.put("errorType", ex.getClass().getSimpleName());
+                    response.put("message", "Failed to reload job [" + normalizedJobName + "]: " + ex.getMessage());
+                }
                 return response;
+
+            case "interrupt":
+                try {
+                    boolean interrupted = jobTemplate.interrupt(normalizedJobName);
+                    response.put("success", interrupted);
+                    response.put("message", interrupted
+                            ? "Interrupt signal dispatched for job [" + normalizedJobName + "]"
+                            : "Job [" + normalizedJobName + "] not found or has no active execution to interrupt");
+                } catch (RuntimeException ex) {
+                    response.put("success", false);
+                    response.put("errorType", ex.getClass().getSimpleName());
+                    response.put("message", "Failed to interrupt job [" + normalizedJobName + "]: " + ex.getMessage());
+                }
+                return response;
+
+            case "updatecron":
+                return handleUpdateCron(normalizedJobName, cron != null ? cron : extractStringParam(params, "cron"), response);
+
+            case "updatefixedrate":
+                return handleUpdateDuration(normalizedJobName,
+                        fixedRate != null ? fixedRate : extractStringParam(params, "fixedRate"), "fixedRate", true, response);
+
+            case "updatefixeddelay":
+                return handleUpdateDuration(normalizedJobName,
+                        fixedDelay != null ? fixedDelay : extractStringParam(params, "fixedDelay"), "fixedDelay", false, response);
 
             default:
                 response.put("success", false);
-                response.put("message", "Unsupported action: " + action + ". Supported actions: trigger, triggerAsync, pause, resume, reload");
+                response.put("message", "Unsupported action: " + action + ". Supported actions: " + SUPPORTED_ACTIONS);
                 return response;
         }
+    }
+
+    /**
+     * 兼容 3 参数 Java 编程式调用重载
+     *
+     * @param jobName 任务名称
+     * @param action  操作指令
+     * @param params  附加操作参数
+     * @return 结构化操作结果
+     */
+    public Map<String, Object> executeAction(String jobName, String action, @Nullable Map<String, Object> params) {
+        return executeAction(jobName, action, params, null, null, null);
+    }
+
+    private Map<String, Object> handleUpdateCron(String jobName, @Nullable String cron, Map<String, Object> response) {
+        if (cron == null || cron.isBlank()) {
+            response.put("success", false);
+            response.put("message", "Parameter [cron] is required for action [updateCron]");
+            return response;
+        }
+        try {
+            boolean updated = jobTemplate.updateCron(jobName, cron.trim());
+            response.put("success", updated);
+            response.put("cron", cron.trim());
+            response.put("message", updated ? "Job [" + jobName + "] cron updated successfully"
+                    : "Job [" + jobName + "] not found");
+        } catch (RuntimeException ex) {
+            response.put("success", false);
+            response.put("errorType", ex.getClass().getSimpleName());
+            response.put("message", "Failed to update cron for job [" + jobName + "]: " + ex.getMessage());
+        }
+        return response;
+    }
+
+    private Map<String, Object> handleUpdateDuration(String jobName, @Nullable String raw,
+                                                     String paramKey, boolean fixedRate, Map<String, Object> response) {
+        if (raw == null || raw.isBlank()) {
+            response.put("success", false);
+            response.put("message", "Parameter [" + paramKey + "] is required for action [" + (fixedRate ? "updateFixedRate" : "updateFixedDelay") + "]");
+            return response;
+        }
+        try {
+            Duration parsed = DurationParser.parse(raw.trim());
+            if (parsed == null || parsed.isZero() || parsed.isNegative()) {
+                response.put("success", false);
+                response.put("message", "Parameter [" + paramKey + "] must be a positive duration: " + raw);
+                return response;
+            }
+            boolean updated = fixedRate
+                    ? jobTemplate.updateFixedRate(jobName, parsed)
+                    : jobTemplate.updateFixedDelay(jobName, parsed);
+            response.put("success", updated);
+            response.put(paramKey, parsed.toString());
+            response.put("message", updated ? "Job [" + jobName + "] " + paramKey + " updated successfully"
+                    : "Job [" + jobName + "] not found");
+        } catch (RuntimeException ex) {
+            response.put("success", false);
+            response.put("errorType", ex.getClass().getSimpleName());
+            response.put("message", "Failed to update " + paramKey + " for job [" + jobName + "]: " + ex.getMessage());
+        }
+        return response;
+    }
+
+    private static String extractStringParam(@Nullable Map<String, Object> params, String key) {
+        if (params == null || params.isEmpty()) {
+            return null;
+        }
+        Object val = params.get(key);
+        return val != null ? String.valueOf(val) : null;
     }
 }

@@ -29,6 +29,8 @@ public class RedisJobAlertStateStore implements JobAlertStateStore {
 
     private static final Logger log = LoggerFactory.getLogger(RedisJobAlertStateStore.class);
     private static final long MIN_STATE_TTL_MS = Duration.ofHours(24).toMillis();
+    private static final int MAX_REDIS_ERROR_MSG_LENGTH = 2000;
+    private static final int MAX_REDIS_TRACE_ID_LENGTH = 128;
 
     @SuppressWarnings("rawtypes")
     private static final DefaultRedisScript<List> RECORD_FAILURE_SCRIPT;
@@ -129,9 +131,10 @@ public class RedisJobAlertStateStore implements JobAlertStateStore {
         Instant effectiveNow = now != null ? now : Instant.now();
         long nowMs = effectiveNow.toEpochMilli();
         long silenceMs = normalizeSilenceMs(silenceWindow);
-        long ttlMs = Math.max(silenceMs * 3L, MIN_STATE_TTL_MS);
-        String safeErrorMsg = errorMsg != null ? errorMsg : "";
-        String safeTraceId = traceId != null ? traceId : "";
+        long tripleSilenceMs = (silenceMs > Long.MAX_VALUE / 3L) ? Long.MAX_VALUE : silenceMs * 3L;
+        long ttlMs = Math.max(tripleSilenceMs, MIN_STATE_TTL_MS);
+        String safeErrorMsg = truncateValue(errorMsg, MAX_REDIS_ERROR_MSG_LENGTH);
+        String safeTraceId = truncateValue(traceId, MAX_REDIS_TRACE_ID_LENGTH);
 
         try {
             List<?> raw = redisTemplate.execute(
@@ -166,6 +169,9 @@ public class RedisJobAlertStateStore implements JobAlertStateStore {
             log.warn("Redis alert state Lua script returned unexpected payload for job [{}], falling back to local memory",
                     trimmedJobName);
         } catch (Throwable ex) {
+            if (ex instanceof VirtualMachineError || ex instanceof LinkageError) {
+                throw (Error) ex;
+            }
             log.warn("Failed to record job [{}] alert state in Redis (Fail-Open degrading to local memory): {}",
                     trimmedJobName, ex.getMessage());
         }
@@ -204,6 +210,9 @@ public class RedisJobAlertStateStore implements JobAlertStateStore {
             }
             return fallbackStore.clearOnSuccess(trimmedJobName);
         } catch (Throwable ex) {
+            if (ex instanceof VirtualMachineError || ex instanceof LinkageError) {
+                throw (Error) ex;
+            }
             log.warn("Failed to clear job [{}] alert state from Redis (Fail-Open checking local fallback): {}",
                     trimmedJobName, ex.getMessage());
             return fallbackStore.clearOnSuccess(trimmedJobName);
@@ -231,6 +240,9 @@ public class RedisJobAlertStateStore implements JobAlertStateStore {
             }
             return fallbackStore.getState(trimmedJobName);
         } catch (Throwable ex) {
+            if (ex instanceof VirtualMachineError || ex instanceof LinkageError) {
+                throw (Error) ex;
+            }
             log.warn("Failed to query job [{}] alert state from Redis (Fail-Open checking local fallback): {}",
                     trimmedJobName, ex.getMessage());
             return fallbackStore.getState(trimmedJobName);
@@ -247,6 +259,9 @@ public class RedisJobAlertStateStore implements JobAlertStateStore {
         try {
             redisTemplate.delete(buildRedisKey(trimmedJobName));
         } catch (Throwable ex) {
+            if (ex instanceof VirtualMachineError || ex instanceof LinkageError) {
+                throw (Error) ex;
+            }
             log.warn("Failed to delete job [{}] alert state from Redis: {}", trimmedJobName, ex.getMessage());
         }
     }
@@ -317,5 +332,15 @@ public class RedisJobAlertStateStore implements JobAlertStateStore {
 
     private static String emptyToNull(String value) {
         return StringUtils.hasText(value) ? value : null;
+    }
+
+    private static String truncateValue(String raw, int maxLength) {
+        if (raw == null) {
+            return "";
+        }
+        if (raw.length() <= maxLength) {
+            return raw;
+        }
+        return raw.substring(0, maxLength) + "...";
     }
 }

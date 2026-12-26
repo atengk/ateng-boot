@@ -4,6 +4,7 @@ import io.github.atengk.boot.core.util.IdUtil;
 import io.github.atengk.boot.job.local.util.JobIdentitySupport;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.data.redis.core.RedisCallback;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.script.RedisScript;
 
@@ -67,10 +68,10 @@ public class RedisJobClusterLockProvider implements JobClusterLockProvider {
 
     public RedisJobClusterLockProvider(StringRedisTemplate redisTemplate, String keyPrefix, String nodeId, Duration defaultLeaseTime) {
         this.redisTemplate = redisTemplate;
-        this.keyPrefix = (keyPrefix != null && !keyPrefix.isBlank()) ? keyPrefix.trim() : DEFAULT_KEY_PREFIX;
+        this.keyPrefix = normalizeKeyPrefix(keyPrefix);
         this.nodeId = (nodeId != null && !nodeId.isBlank()) ? nodeId.trim() : resolveDefaultNodeId();
         this.defaultLeaseTime = (defaultLeaseTime != null && !defaultLeaseTime.isNegative() && !defaultLeaseTime.isZero())
-                ? defaultLeaseTime
+                ? clampMinMillis(defaultLeaseTime)
                 : DEFAULT_LEASE_TIME;
     }
 
@@ -88,7 +89,7 @@ public class RedisJobClusterLockProvider implements JobClusterLockProvider {
 
         String rawJobName = jobName.trim();
         Duration effectiveLease = (leaseTime != null && !leaseTime.isZero() && !leaseTime.isNegative())
-                ? leaseTime
+                ? clampMinMillis(leaseTime)
                 : defaultLeaseTime;
 
         String redisKey = buildRedisKey(rawJobName);
@@ -166,15 +167,34 @@ public class RedisJobClusterLockProvider implements JobClusterLockProvider {
 
     @Override
     public boolean renew(JobLockHandle handle, Duration leaseTime) {
+        return renewWithResult(handle, leaseTime).isRenewed();
+    }
+
+    @Override
+    public RenewResult renewWithResult(JobLockHandle handle, Duration leaseTime) {
         if (ClusterLockSupport.isInvalidHandle(handle)
                 || leaseTime == null || leaseTime.isZero() || leaseTime.isNegative()) {
+            return RenewResult.notHeld();
+        }
+        long leaseMs = Math.max(1L, leaseTime.toMillis());
+        return executePexpireDetailed(handle.getLockKey().trim(), handle.getLockOwner(), leaseMs, "renew");
+    }
+
+    @Override
+    public boolean checkHealth() {
+        if (redisTemplate == null) {
             return false;
         }
-        long leaseMs = leaseTime.toMillis();
-        if (leaseMs <= 0) {
+        try {
+            String pong = redisTemplate.execute((RedisCallback<String>) connection -> connection.ping());
+            return pong != null && !pong.isBlank();
+        } catch (Throwable ex) {
+            if (ex instanceof VirtualMachineError || ex instanceof LinkageError) {
+                throw (Error) ex;
+            }
+            log.debug("Redis cluster lock health probe failed: {}", ex.getMessage());
             return false;
         }
-        return executePexpireWithOwnerCheck(handle.getLockKey().trim(), handle.getLockOwner(), leaseMs, "renew");
     }
 
     @Override
@@ -194,32 +214,53 @@ public class RedisJobClusterLockProvider implements JobClusterLockProvider {
     }
 
     private boolean executePexpireWithOwnerCheck(String rawJobName, String expectedOwner, long ttlMillis, String actionLabel) {
+        return executePexpireDetailed(rawJobName, expectedOwner, ttlMillis, actionLabel).isRenewed();
+    }
+
+    private RenewResult executePexpireDetailed(String rawJobName, String expectedOwner, long ttlMillis, String actionLabel) {
         if (redisTemplate == null) {
             log.warn("StringRedisTemplate is null, cannot {} Redis cluster lock for job [{}]", actionLabel, rawJobName);
-            return false;
+            return RenewResult.error(new IllegalStateException("StringRedisTemplate is null"));
         }
         String redisKey = buildRedisKey(rawJobName);
+        long safeTtlMs = Math.max(1L, ttlMillis);
         try {
             Long result = redisTemplate.execute(
                     PEXPIRE_SCRIPT,
                     Collections.singletonList(redisKey),
                     expectedOwner,
-                    String.valueOf(ttlMillis)
+                    String.valueOf(safeTtlMs)
             );
             boolean succeeded = result != null && result > 0;
             if (succeeded) {
                 log.debug("Node [{}] successfully executed Redis lock {} for job [{}] (key: [{}], ttlMs: {})",
-                        nodeId, actionLabel, rawJobName, redisKey, ttlMillis);
+                        nodeId, actionLabel, rawJobName, redisKey, safeTtlMs);
+                return RenewResult.renewed();
             } else {
                 log.warn("Redis cluster lock {} ignored for job [{}] (key: [{}]): owner mismatch or key expired",
                         actionLabel, rawJobName, redisKey);
+                return RenewResult.notHeld();
             }
-            return succeeded;
-        } catch (Exception ex) {
+        } catch (Throwable ex) {
+            if (ex instanceof VirtualMachineError || ex instanceof LinkageError) {
+                throw (Error) ex;
+            }
             log.error("Failed to {} Redis cluster lock for job [{}] (key: [{}]): {}",
                     actionLabel, rawJobName, redisKey, ex.getMessage(), ex);
-            return false;
+            return RenewResult.error(ex);
         }
+    }
+
+    private static String normalizeKeyPrefix(String rawPrefix) {
+        if (rawPrefix == null || rawPrefix.isBlank()) {
+            return DEFAULT_KEY_PREFIX;
+        }
+        String trimmed = rawPrefix.trim();
+        return trimmed.endsWith(":") ? trimmed : trimmed + ":";
+    }
+
+    private static Duration clampMinMillis(Duration duration) {
+        return duration.toMillis() < 1L ? Duration.ofMillis(1) : duration;
     }
 
     /**

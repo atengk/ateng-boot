@@ -2,10 +2,19 @@
 # 本地真实中间件联调模板 (Local Profile Example Template)
 # 使用说明：
 # 1. 复制本文件为 application-local.yml 并填入真实的中间件连接信息（已被 .gitignore 忽略）
-# 2. 激活 local Profile 或直接启动应用即可直连真实 Redis 验证轻量集群互斥锁与 Pub/Sub 集群动态同步
+# 2. 按需激活不同 Profile 直连真实中间件执行全链路回归：
+#    - 真实 Redis（锁 + 续期 + Pub/Sub 同步 + 分布式防风暴）+ MySQL JDBC 锁验证：
+#      mvn test -pl ateng-boot-samples/ateng-boot-sample-job-local -Dspring.profiles.active=local
+#    - 切换容器主集群锁为 MySQL JDBC 锁：
+#      mvn test -pl ateng-boot-samples/ateng-boot-sample-job-local -Dspring.profiles.active=local,local-jdbc
+#    - 切换容器主集群锁为 PostgreSQL JDBC 锁：
+#      mvn test -pl ateng-boot-samples/ateng-boot-sample-job-local -Dspring.profiles.active=local,local-jdbc,local-pg
 # ==============================================================================
 
 spring:
+  config:
+    activate:
+      on-profile: local
   data:
     redis:
       host: YOUR_REDIS_HOST
@@ -13,6 +22,11 @@ spring:
       password: YOUR_REDIS_PASSWORD
       database: 0
       timeout: 3s
+  datasource:
+    driver-class-name: com.mysql.cj.jdbc.Driver
+    url: "jdbc:mysql://YOUR_MYSQL_HOST:3306/YOUR_MYSQL_DATABASE?useUnicode=true&characterEncoding=utf8&serverTimezone=Asia/Shanghai"
+    username: YOUR_MYSQL_USERNAME
+    password: YOUR_MYSQL_PASSWORD
 
 ateng:
   boot:
@@ -20,23 +34,55 @@ ateng:
       local:
         node-id: "SAMPLE_NODE_01"
         zone: "Asia/Shanghai"
+        health:
+          enabled: true
+          cache-ttl: 10s
+          probe-dependencies: true
+          probe-timeout: 1s
         cluster-lock:
-          type: REDIS # 显式声明使用 Redis 轻量集群互斥锁（无 Redis 双活可改设为 JDBC 并配置 datasource）
+          type: REDIS # 默认在 local 下使用 Redis 轻量集群锁；激活 local-jdbc 时切换为 JDBC
           key-prefix: "ateng:job:lock:"
           default-lease-time: 5m
           default-min-hold-time: 0s
           failure-policy: FAIL_CLOSED
           auto-renew: true
           max-renew-duration: 2h
-          # jdbc:
-          #   table-name: ateng_job_lock
-          #   auto-create-table: false
         cluster-sync:
           enabled: true # 开启轻量 Redis Pub/Sub 集群动态同步
           type: REDIS   # 强制校验 Redis 基础设施就绪，缺失则启动期 Fail-Fast
           topic: "ateng:job:local:sync"
           verify-from-repository: true
+          max-message-bytes: 64KB
+          interrupt-max-age: 60s
         alert:
+          slow-alert-enabled: true
           anti-storm:
             store-type: REDIS
             key-prefix: "ateng:job:alert:"
+
+---
+spring:
+  config:
+    activate:
+      on-profile: local-jdbc
+
+ateng:
+  boot:
+    job:
+      local:
+        cluster-lock:
+          type: JDBC
+          jdbc:
+            table-name: ateng_job_lock
+            auto-create-table: true
+
+---
+spring:
+  config:
+    activate:
+      on-profile: local-pg
+  datasource:
+    driver-class-name: org.postgresql.Driver
+    url: "jdbc:postgresql://YOUR_PG_HOST:5432/YOUR_PG_DATABASE"
+    username: YOUR_PG_USERNAME
+    password: YOUR_PG_PASSWORD

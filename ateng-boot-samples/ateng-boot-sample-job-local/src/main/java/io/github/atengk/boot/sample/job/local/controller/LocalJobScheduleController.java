@@ -166,4 +166,22 @@ public class LocalJobScheduleController {
         JobResult result = localJobTemplate.trigger("manualOrderBackfillJob", runtimeParams);
         return Result.success(JobResultVO.from(result));
     }
+
+    /**
+     * 触发商户周期批量清算任务（演示 slowThreshold 软慢任务预警与协作式取消检查）
+     *
+     * @param batchCount  清算批次数（默认 4）
+     * @param stepDelayMs 单批处理耗时毫秒（默认 40ms；当总耗时超过 120ms 将触发 JobSlowEvent 预警但不强杀）
+     * @return 任务执行结果视图对象
+     */
+    @PostMapping("/trigger/batch-settlement")
+    public Result<JobResultVO> triggerBatchSettlement(
+            @RequestParam(defaultValue = "4") int batchCount,
+            @RequestParam(defaultValue = "40") long stepDelayMs) {
+        log.info("[LocalJobScheduleController] 触发商户周期批量清算任务: batchCount={}, stepDelayMs={}",
+                batchCount, stepDelayMs);
+        JobResult result = localJobTemplate.trigger("batchSettlementSlowCancelJob",
+                Map.of("batchCount", batchCount, "stepDelayMs", stepDelayMs));
+        return Result.success(JobResultVO.from(result));
+    }
 }

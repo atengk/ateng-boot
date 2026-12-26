@@ -61,6 +61,37 @@ public interface JobClusterLockProvider {
     }
 
     /**
+     * 对已持有的集群互斥锁执行带根因诊断信息的租约续期
+     * <p>
+     * 区分正常续期成功（{@link RenewStatus#RENEWED}）、属主失配/锁已过期（{@link RenewStatus#NOT_HELD}）
+     * 与底层存储异常（{@link RenewStatus#ERROR}，完整保留根因 {@code cause} 供 {@code JobClusterLockRenewFailedEvent} 上报）。
+     * </p>
+     *
+     * @param handle    锁持有句柄
+     * @param leaseTime 新的续期租约时长
+     * @return 结构化续期结果
+     */
+    default RenewResult renewWithResult(JobLockHandle handle, Duration leaseTime) {
+        try {
+            return renew(handle, leaseTime) ? RenewResult.renewed() : RenewResult.notHeld();
+        } catch (Throwable ex) {
+            if (ex instanceof VirtualMachineError || ex instanceof LinkageError) {
+                throw (Error) ex;
+            }
+            return RenewResult.error(ex);
+        }
+    }
+
+    /**
+     * 执行轻量无副作用的锁存储连通性探活（供云原生健康探针调用）
+     *
+     * @return true 表示底层锁存储连通可用；false 表示不可达或异常
+     */
+    default boolean checkHealth() {
+        return true;
+    }
+
+    /**
      * 判断指定任务的集群互斥锁当前是否处于有效锁定状态
      *
      * @param jobName 任务唯一标识名称
@@ -80,5 +111,48 @@ public interface JobClusterLockProvider {
      */
     default String getProviderName() {
         return "CUSTOM";
+    }
+
+    /**
+     * 集群锁续期结果状态枚举
+     */
+    enum RenewStatus {
+        /**
+         * 续期成功
+         */
+        RENEWED,
+        /**
+         * 属主不匹配、锁已过期或入参非法（非存储故障）
+         */
+        NOT_HELD,
+        /**
+         * 底层存储通信或执行异常
+         */
+        ERROR
+    }
+
+    /**
+     * 带根因异常的集群锁续期结构化结果
+     */
+    record RenewResult(RenewStatus status, Throwable cause) {
+
+        private static final RenewResult RENEWED_INSTANCE = new RenewResult(RenewStatus.RENEWED, null);
+        private static final RenewResult NOT_HELD_INSTANCE = new RenewResult(RenewStatus.NOT_HELD, null);
+
+        public static RenewResult renewed() {
+            return RENEWED_INSTANCE;
+        }
+
+        public static RenewResult notHeld() {
+            return NOT_HELD_INSTANCE;
+        }
+
+        public static RenewResult error(Throwable cause) {
+            return new RenewResult(RenewStatus.ERROR, cause);
+        }
+
+        public boolean isRenewed() {
+            return status == RenewStatus.RENEWED;
+        }
     }
 }

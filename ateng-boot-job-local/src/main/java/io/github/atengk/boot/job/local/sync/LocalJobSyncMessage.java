@@ -127,4 +127,13 @@ public class LocalJobSyncMessage {
                 .eventTimestamp(System.currentTimeMillis())
                 .build();
     }
+
+    public static LocalJobSyncMessage ofInterrupt(String sourceNodeId, String jobName) {
+        return LocalJobSyncMessage.builder()
+                .sourceNodeId(sourceNodeId)
+                .eventType(LocalJobSyncEventType.INTERRUPT)
+                .jobName(jobName)
+                .eventTimestamp(System.currentTimeMillis())
+                .build();
+    }
 }

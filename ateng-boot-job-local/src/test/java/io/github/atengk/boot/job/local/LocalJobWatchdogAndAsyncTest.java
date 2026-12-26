@@ -217,12 +217,29 @@ class LocalJobWatchdogAndAsyncTest {
             assertThat(counter).isNotNull();
             assertThat(counter.count()).isGreaterThanOrEqualTo(1.0);
 
-            // 2. 开启 interruptOnRenewFailure=true：失锁时立即中断 Worker
+            // 2. 开启 interruptOnRenewFailure=true：失锁时立即中断 Worker（等待 Worker 实际进入执行体后再令续期失败，消除高负载抢跑抖动）
+            AtomicBoolean workerEnteredStrict = new AtomicBoolean(false);
+            JobClusterLockProvider gatedFailingRenewLock = new JobClusterLockProvider() {
+                @Override
+                public JobLockHandle tryLock(String jobName, Duration leaseTime) {
+                    return JobLockHandle.success(jobName, "node-1@owner", Instant.now().plus(leaseTime));
+                }
+
+                @Override
+                public boolean unlock(JobLockHandle handle) {
+                    return true;
+                }
+
+                @Override
+                public boolean renew(JobLockHandle handle, Duration leaseTime) {
+                    return !workerEnteredStrict.get();
+                }
+            };
             JobLocalProperties strictProps = new JobLocalProperties();
             strictProps.getClusterLock().setInterruptOnRenewFailure(true);
             LocalJobRegistry strictRegistry = new LocalJobRegistry(
                     scheduler, worker, new InMemoryJobMetadataRepository(), new InMemoryJobLogStorageProvider(10),
-                    failingRenewLock, strictProps);
+                    gatedFailingRenewLock, strictProps);
             AtomicBoolean interruptedStrict = new AtomicBoolean(false);
             CountDownLatch interruptedLatch = new CountDownLatch(1);
             strictRegistry.register(JobDefinition.builder()
@@ -231,6 +248,7 @@ class LocalJobWatchdogAndAsyncTest {
                     .clusterLock(true)
                     .clusterLockLeaseTime(Duration.ofMillis(150))
                     .build(), ctx -> {
+                workerEnteredStrict.set(true);
                 try {
                     Thread.sleep(2000);
                 } catch (InterruptedException ie) {

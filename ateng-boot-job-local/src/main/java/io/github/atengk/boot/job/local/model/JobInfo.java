@@ -70,6 +70,11 @@ public class JobInfo {
     private Duration timeout;
 
     /**
+     * 单次任务软性慢任务预警阈值
+     */
+    private Duration slowThreshold;
+
+    /**
      * 失败最大重试次数
      */
     private int maxRetries;

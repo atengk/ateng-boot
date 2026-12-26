@@ -9,6 +9,7 @@ import io.github.atengk.boot.job.local.util.DurationParser;
 import io.github.atengk.boot.sample.job.local.dto.JobCronUpdateRequest;
 import io.github.atengk.boot.sample.job.local.dto.JobDelayUpdateRequest;
 import io.github.atengk.boot.sample.job.local.dto.JobDynamicRegisterRequest;
+import io.github.atengk.boot.sample.job.local.dto.JobManualRegisterRequest;
 import io.github.atengk.boot.sample.job.local.dto.JobRateUpdateRequest;
 import io.github.atengk.boot.sample.job.local.interceptor.SampleMaintenanceInterceptor;
 import jakarta.validation.Valid;
@@ -148,6 +149,39 @@ public class LocalJobManageController {
                 () -> log.info("Dynamic registered job [{}] executed successfully", request.getJobName())
         );
         return Result.success(success);
+    }
+
+    /**
+     * 编程式动态注册纯手动运维任务（TriggerType.MANUAL，免写周期表达式）
+     *
+     * @param request 手动任务注册请求
+     * @return 操作是否成功
+     */
+    @PostMapping("/dynamic/register-manual")
+    public Result<Boolean> registerManualDynamicJob(@Valid @RequestBody JobManualRegisterRequest request) {
+        log.info("[LocalJobManageController] 编程式动态注册纯手动任务: jobName={}, desc={}",
+                request.getJobName(), request.getDescription());
+        boolean success = localJobTemplate.registerManual(
+                request.getJobName(),
+                ctx -> {
+                    ctx.log("动态手动运维任务 [{}] 开始执行", ctx.getJobName());
+                    return "手动任务 [" + ctx.getJobName() + "] 执行完成";
+                }
+        );
+        return Result.success(success);
+    }
+
+    /**
+     * 主动协作式中止正在运行中的指定任务并向集群广播 {@code INTERRUPT} 信号
+     *
+     * @param jobName 任务标识名称
+     * @return 是否成功下发中止信号（存在运行实例或集群同步已开启）
+     */
+    @PostMapping("/interrupt/{jobName}")
+    public Result<Boolean> interruptJob(@PathVariable @NotBlank(message = "任务标识不能为空") String jobName) {
+        log.info("[LocalJobManageController] 主动协作式中止运行中任务: jobName={}", jobName);
+        boolean interrupted = localJobTemplate.interrupt(jobName);
+        return Result.success(interrupted);
     }
 
     /**

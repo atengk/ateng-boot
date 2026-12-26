@@ -1,8 +1,10 @@
 package io.github.atengk.boot.sample.job.local.listener;
 
+import io.github.atengk.boot.job.local.event.JobClusterLockRenewFailedEvent;
 import io.github.atengk.boot.job.local.event.JobDiscardedEvent;
 import io.github.atengk.boot.job.local.event.JobEvent;
 import io.github.atengk.boot.job.local.event.JobFailedEvent;
+import io.github.atengk.boot.job.local.event.JobSlowEvent;
 import io.github.atengk.boot.job.local.event.JobStartingEvent;
 import io.github.atengk.boot.job.local.event.JobSuccessEvent;
 import io.github.atengk.boot.job.local.event.JobTimeoutEvent;
@@ -55,6 +57,20 @@ public class SampleJobEventListener {
     @EventListener
     public void onJobDiscarded(JobDiscardedEvent event) {
         log.warn("Domain Event [JobDiscardedEvent]: jobName={}", event.getJobName());
+        capturedEvents.add(event);
+    }
+
+    @EventListener
+    public void onJobSlow(JobSlowEvent event) {
+        log.warn("Domain Event [JobSlowEvent]: jobName={}, elapsedMs={}, threshold={}",
+                event.getJobName(), event.getElapsedMs(), event.getSlowThreshold());
+        capturedEvents.add(event);
+    }
+
+    @EventListener
+    public void onJobClusterLockRenewFailed(JobClusterLockRenewFailedEvent event) {
+        log.warn("Domain Event [JobClusterLockRenewFailedEvent]: jobName={}, error={}",
+                event.getJobName(), event.getErrorMsg());
         capturedEvents.add(event);
     }
 

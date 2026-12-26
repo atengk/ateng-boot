@@ -9,13 +9,19 @@ import lombok.AccessLevel;
 import lombok.Builder;
 import lombok.Getter;
 import lombok.ToString;
+import org.slf4j.helpers.MessageFormatter;
 
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.BooleanSupplier;
+import java.util.function.Supplier;
 
 /**
  * 任务运行时执行上下文
@@ -100,7 +106,7 @@ public class JobContext {
      */
     @Getter(AccessLevel.NONE)
     @Builder.Default
-    private final List<String> logs = new ArrayList<>();
+    private List<String> logs = new ArrayList<>();
 
     @Getter(AccessLevel.NONE)
     @ToString.Exclude
@@ -110,6 +116,109 @@ public class JobContext {
     @ToString.Exclude
     private transient boolean logTruncated;
 
+    @Getter(AccessLevel.NONE)
+    @ToString.Exclude
+    private final AtomicBoolean localCancelled = new AtomicBoolean(false);
+
+    @Getter(AccessLevel.NONE)
+    @ToString.Exclude
+    private final AtomicReference<String> localCancelReason = new AtomicReference<>();
+
+    @Getter(AccessLevel.NONE)
+    @ToString.Exclude
+    private transient volatile BooleanSupplier cancelChecker;
+
+    @Getter(AccessLevel.NONE)
+    @ToString.Exclude
+    private transient volatile Supplier<String> cancelReasonSupplier;
+
+    @Getter(AccessLevel.NONE)
+    @ToString.Exclude
+    private final AtomicInteger attemptCounter = new AtomicInteger(1);
+
+    /**
+     * 自定义 Builder 扩展，确保外部传入不可变或 null 日志列表时仍具备防御性可变拷贝
+     */
+    public static class JobContextBuilder {
+
+        public JobContextBuilder logs(List<String> logs) {
+            this.logs$value = logs == null ? new ArrayList<>() : new ArrayList<>(logs);
+            this.logs$set = true;
+            return this;
+        }
+    }
+
+    /**
+     * 判断当前任务执行是否已收到协作式取消信号（含人工主动中断、优雅停机排空、硬超时或集群锁续期失败）
+     * <p>
+     * 建议长循环或大批量处理任务在每轮迭代前主动轮询本方法，及时完成资源收尾并提前退出。
+     * </p>
+     *
+     * @return true 表示任务已被请求取消
+     */
+    public boolean isCancelled() {
+        if (localCancelled.get()) {
+            return true;
+        }
+        BooleanSupplier checker = this.cancelChecker;
+        return checker != null && checker.getAsBoolean();
+    }
+
+    /**
+     * 获取当前协作式取消的原因说明（未取消时返回 null）
+     *
+     * @return 取消原因（如 {@code MANUAL_INTERRUPT}、{@code SHUTDOWN}、{@code TIMEOUT}、{@code LOCK_RENEW_FAILED}、{@code OVERLAPPING_INTERRUPT}）
+     */
+    public String getCancelReason() {
+        String localReason = localCancelReason.get();
+        if (localReason != null) {
+            return localReason;
+        }
+        Supplier<String> supplier = this.cancelReasonSupplier;
+        return supplier != null ? supplier.get() : null;
+    }
+
+    /**
+     * 获取当前执行的尝试序号（从 {@code 1} 开始计数：首次执行为 1，第 1 次退避重试为 2，以此类推）
+     *
+     * @return 当前尝试序号（恒 >= 1）
+     */
+    public int getAttempt() {
+        return Math.max(1, attemptCounter.get());
+    }
+
+    /**
+     * 标记当前上下文进入协作取消状态（供调度引擎内部与测试调用）
+     *
+     * @param reason 取消原因标识
+     */
+    public void markCancelled(String reason) {
+        if (reason != null && !reason.isBlank()) {
+            localCancelReason.compareAndSet(null, reason.trim());
+        }
+        localCancelled.set(true);
+    }
+
+    /**
+     * 绑定外部共享的协作取消探测句柄（供调度引擎在父/子上下文间共享同一取消信号）
+     *
+     * @param cancelChecker        取消状态探测器
+     * @param cancelReasonSupplier 取消原因提供器
+     */
+    public void bindCancellation(BooleanSupplier cancelChecker, Supplier<String> cancelReasonSupplier) {
+        this.cancelChecker = cancelChecker;
+        this.cancelReasonSupplier = cancelReasonSupplier;
+    }
+
+    /**
+     * 更新当前执行的尝试序号（供调度引擎重试循环递增维护）
+     *
+     * @param attempt 当前尝试序号（最小钳位为 1）
+     */
+    public void updateAttempt(int attempt) {
+        attemptCounter.set(Math.max(1, attempt));
+    }
+
     /**
      * 获取本次执行已收集的实时日志只读快照（防御外部绕过有界上限直接修改内部缓冲）
      *
@@ -118,6 +227,9 @@ public class JobContext {
     public List<String> getLogs() {
         logLock.lock();
         try {
+            if (logs == null) {
+                return Collections.emptyList();
+            }
             return Collections.unmodifiableList(new ArrayList<>(logs));
         } finally {
             if (logLock.isHeldByCurrentThread()) {
@@ -139,18 +251,51 @@ public class JobContext {
         int limit = maxLogLines > 0 ? maxLogLines : DEFAULT_MAX_LOG_LINES;
         logLock.lock();
         try {
+            if (logs == null) {
+                logs = new ArrayList<>();
+            }
             if (logs.size() < limit) {
-                logs.add("[" + Instant.now() + "] " + sanitized);
+                try {
+                    logs.add("[" + Instant.now() + "] " + sanitized);
+                } catch (UnsupportedOperationException ex) {
+                    // 防御反射或外部构造传入不可变 List 的极端情况
+                    logs = new ArrayList<>(logs);
+                    logs.add("[" + Instant.now() + "] " + sanitized);
+                }
             } else if (!logTruncated) {
                 logTruncated = true;
-                logs.add("[" + Instant.now() + "] " + LOG_TRUNCATED_MARKER
-                        + " Max log lines per execution (" + limit + ") reached, subsequent logs are omitted");
+                String markerLine = "[" + Instant.now() + "] " + LOG_TRUNCATED_MARKER
+                        + " Max log lines per execution (" + limit + ") reached, subsequent logs are omitted";
+                try {
+                    logs.add(markerLine);
+                } catch (UnsupportedOperationException ex) {
+                    logs = new ArrayList<>(logs);
+                    logs.add(markerLine);
+                }
             }
         } finally {
             if (logLock.isHeldByCurrentThread()) {
                 logLock.unlock();
             }
         }
+    }
+
+    /**
+     * 使用 SLF4J {@code {}} 占位符模板记录本次执行的业务日志
+     *
+     * @param format 含 {@code {}} 占位符的日志模板
+     * @param args   模板参数数组
+     */
+    public void log(String format, Object... args) {
+        if (format == null) {
+            return;
+        }
+        if (args == null || args.length == 0) {
+            log(format);
+            return;
+        }
+        String formatted = MessageFormatter.arrayFormat(format, args).getMessage();
+        log(formatted);
     }
 
     private String truncateLineIfNeeded(String message) {
@@ -184,11 +329,13 @@ public class JobContext {
                 }
             }
         } else {
-            // 1. 若 params 中某个属性值直接就是目标类型实例，直接复用
-            for (Object val : params.values()) {
-                if (val != null && targetClass.isInstance(val)) {
-                    instance = targetClass.cast(val);
-                    break;
+            // 1. 若 params 中某个属性值直接就是目标强类型 DTO 实例，直接复用（跳过 Object/Map/CharSequence/基本包装类避免误命中任意参数值）
+            if (!isBroadRawBindType(targetClass)) {
+                for (Object val : params.values()) {
+                    if (val != null && targetClass.isInstance(val)) {
+                        instance = targetClass.cast(val);
+                        break;
+                    }
                 }
             }
             // 2. 若 params 只有一个键值对且值为 JSON 格式字符串，尝试按 JSON 字符串反序列化
@@ -223,5 +370,15 @@ public class JobContext {
         // 4. JSR-303 Fail-Fast 校验
         ValidatorUtil.validate(instance);
         return instance;
+    }
+
+    private static boolean isBroadRawBindType(Class<?> targetClass) {
+        return targetClass == Object.class
+                || targetClass.isPrimitive()
+                || CharSequence.class.isAssignableFrom(targetClass)
+                || Number.class.isAssignableFrom(targetClass)
+                || targetClass == Boolean.class
+                || Map.class.isAssignableFrom(targetClass)
+                || Iterable.class.isAssignableFrom(targetClass);
     }
 }

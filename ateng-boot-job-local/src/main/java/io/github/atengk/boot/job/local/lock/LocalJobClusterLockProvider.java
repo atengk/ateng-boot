@@ -9,6 +9,7 @@ import java.time.Instant;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * 单机内存轻量集群互斥锁默认实现
@@ -23,8 +24,12 @@ public class LocalJobClusterLockProvider implements JobClusterLockProvider {
 
     private static final Logger log = LoggerFactory.getLogger(LocalJobClusterLockProvider.class);
 
+    private static final int CLEANUP_STRIDE = 64;
+    private static final int CLEANUP_MIN_ENTRIES = 128;
+
     private final String nodeId;
     private final ConcurrentMap<String, LockEntry> lockStore;
+    private final AtomicInteger opCounter = new AtomicInteger(0);
 
     public LocalJobClusterLockProvider() {
         this(resolveDefaultNodeId(), new ConcurrentHashMap<>());
@@ -66,10 +71,20 @@ public class LocalJobClusterLockProvider implements JobClusterLockProvider {
         });
 
         if (acquired.get()) {
+            maybeEvictExpiredEntries();
             log.debug("Node [{}] acquired cluster lock for job [{}] with lease [{}]", nodeId, jobName, effectiveLease);
             return JobLockHandle.success(jobName.trim(), owner, expireAt, now);
         }
         return JobLockHandle.failed(jobName.trim());
+    }
+
+    /**
+     * 按步长惰性清理已过期的动态任务锁条目，防止高频动态任务长期运行引发内存累积
+     */
+    private void maybeEvictExpiredEntries() {
+        if (lockStore.size() >= CLEANUP_MIN_ENTRIES && (opCounter.incrementAndGet() % CLEANUP_STRIDE == 0)) {
+            lockStore.entrySet().removeIf(entry -> entry.getValue() != null && entry.getValue().isExpired());
+        }
     }
 
     @Override
@@ -162,8 +177,16 @@ public class LocalJobClusterLockProvider implements JobClusterLockProvider {
         if (jobName == null || jobName.isBlank()) {
             return false;
         }
-        LockEntry entry = lockStore.get(jobName.trim());
-        return entry != null && !entry.isExpired();
+        String key = jobName.trim();
+        LockEntry entry = lockStore.get(key);
+        if (entry == null) {
+            return false;
+        }
+        if (entry.isExpired()) {
+            lockStore.remove(key, entry);
+            return false;
+        }
+        return true;
     }
 
     /**

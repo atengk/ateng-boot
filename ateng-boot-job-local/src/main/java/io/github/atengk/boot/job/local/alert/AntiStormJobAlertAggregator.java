@@ -28,6 +28,9 @@ public class AntiStormJobAlertAggregator {
 
     private static final Logger log = LoggerFactory.getLogger(AntiStormJobAlertAggregator.class);
 
+    public static final String BUCKET_SUFFIX_SLOW = "#SLOW";
+    public static final String BUCKET_SUFFIX_LOCK_RENEW = "#LOCK_RENEW";
+
     private final JobAlertHandler delegate;
     private final boolean enabled;
     private final Duration silenceWindow;
@@ -73,10 +76,11 @@ public class AntiStormJobAlertAggregator {
         }
 
         String jobName = context.getJobName();
+        String bucketKey = resolveBucketKey(jobName, context.getAlertType());
         Instant now = context.getTimestamp() != null ? context.getTimestamp() : Instant.now();
 
         JobAlertStateStore.AlertDecision decision = stateStore.recordFailure(
-                jobName,
+                bucketKey,
                 now,
                 silenceWindow,
                 context.getErrorMsg(),
@@ -124,6 +128,21 @@ public class AntiStormJobAlertAggregator {
      * @param durationMs  执行耗时
      */
     public void handleSuccess(String jobName, TriggerType triggerType, String traceId, long durationMs) {
+        handleSuccess(jobName, triggerType, traceId, durationMs, null, null);
+    }
+
+    /**
+     * 处理任务执行成功事件（携带服务命名空间与节点标识以透传至自愈恢复通知）
+     *
+     * @param jobName     任务名称
+     * @param triggerType 触发方式
+     * @param traceId     链路追踪号
+     * @param durationMs  执行耗时
+     * @param namespace   应用命名空间
+     * @param nodeId      执行实例节点标识
+     */
+    public void handleSuccess(String jobName, TriggerType triggerType, String traceId,
+                              long durationMs, String namespace, String nodeId) {
         if (jobName == null || jobName.isBlank() || !enabled) {
             return;
         }
@@ -143,6 +162,8 @@ public class AntiStormJobAlertAggregator {
 
                 JobAlertContext recoveryContext = JobAlertContext.builder()
                         .jobName(jobName)
+                        .namespace(namespace)
+                        .nodeId(nodeId)
                         .triggerType(triggerType)
                         .traceId(traceId)
                         .alertType(JobAlertContext.ALERT_TYPE_RECOVERY)
@@ -155,6 +176,9 @@ public class AntiStormJobAlertAggregator {
                 try {
                     delegate.handleAlert(recoveryContext);
                 } catch (Throwable t) {
+                    if (t instanceof VirtualMachineError || t instanceof LinkageError) {
+                        throw (Error) t;
+                    }
                     log.warn("Failed to dispatch recovery notice for job [{}]: {}", jobName, t.getMessage());
                 }
             }
@@ -209,7 +233,10 @@ public class AntiStormJobAlertAggregator {
      */
     public void reset(String jobName) {
         if (jobName != null && !jobName.isBlank()) {
-            stateStore.reset(jobName);
+            String trimmed = jobName.trim();
+            stateStore.reset(trimmed);
+            stateStore.reset(trimmed + BUCKET_SUFFIX_SLOW);
+            stateStore.reset(trimmed + BUCKET_SUFFIX_LOCK_RENEW);
         }
     }
 
@@ -236,8 +263,22 @@ public class AntiStormJobAlertAggregator {
         return stateStore;
     }
 
+    /**
+     * 按告警事件维度隔离防风暴桶键，防止 SLOW / LOCK_RENEW_FAILED 误触发自愈恢复或遮蔽真实执行失败告警
+     */
+    static String resolveBucketKey(String jobName, String alertType) {
+        String trimmed = jobName.trim();
+        if (JobAlertContext.ALERT_TYPE_SLOW.equalsIgnoreCase(alertType)) {
+            return trimmed + BUCKET_SUFFIX_SLOW;
+        }
+        if (JobAlertContext.ALERT_TYPE_LOCK_RENEW_FAILED.equalsIgnoreCase(alertType)) {
+            return trimmed + BUCKET_SUFFIX_LOCK_RENEW;
+        }
+        return trimmed;
+    }
+
     private static String formatDuration(Duration duration) {
-        if (duration == null) {
+        if (duration == null || duration.isNegative()) {
             return "0 秒";
         }
         long seconds = duration.toSeconds();

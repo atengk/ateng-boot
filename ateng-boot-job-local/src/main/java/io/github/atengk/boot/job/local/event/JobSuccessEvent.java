@@ -25,9 +25,20 @@ public class JobSuccessEvent extends JobEvent {
      */
     private final Object result;
 
+    /**
+     * 本次执行成功前实际发生的退避重试次数
+     */
+    private final int retryCount;
+
     public JobSuccessEvent(Object source, String jobName, TriggerType triggerType, String traceId, long durationMs, Object result) {
+        this(source, jobName, triggerType, traceId, durationMs, result, 0);
+    }
+
+    public JobSuccessEvent(Object source, String jobName, TriggerType triggerType, String traceId,
+                           long durationMs, Object result, int retryCount) {
         super(source, jobName, triggerType, traceId);
         this.durationMs = durationMs;
         this.result = result;
+        this.retryCount = Math.max(0, retryCount);
     }
 }

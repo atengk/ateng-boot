@@ -151,6 +151,32 @@ public class DefaultLocalJobTemplate implements LocalJobTemplate {
         return register(definition, adaptRunnable(runnable));
     }
 
+    @Override
+    public boolean registerManual(String jobName, Runnable runnable) {
+        Assert.hasText(jobName, "jobName must not be empty");
+        Assert.notNull(runnable, "runnable must not be null");
+        return registerManual(jobName, adaptRunnable(runnable));
+    }
+
+    @Override
+    public boolean registerManual(String jobName, JobHandler handler) {
+        Assert.hasText(jobName, "jobName must not be empty");
+        Assert.notNull(handler, "handler must not be null");
+        JobDefinition definition = JobDefinition.builder()
+                .jobName(jobName)
+                .triggerType(TriggerType.MANUAL)
+                .strategy(OverlappingStrategy.DISCARD)
+                .enabled(true)
+                .build();
+        return register(definition, handler);
+    }
+
+    @Override
+    public boolean interrupt(String jobName) {
+        Assert.hasText(jobName, "jobName must not be empty");
+        return registry.interrupt(jobName);
+    }
+
     private static JobHandler adaptRunnable(Runnable runnable) {
         return context -> {
             runnable.run();

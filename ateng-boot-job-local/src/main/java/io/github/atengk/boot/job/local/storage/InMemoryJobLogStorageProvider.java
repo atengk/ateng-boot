@@ -9,6 +9,7 @@ import java.util.Collections;
 import java.util.Deque;
 import java.util.Iterator;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.locks.ReentrantLock;
@@ -41,18 +42,23 @@ public class InMemoryJobLogStorageProvider implements JobLogStorageProvider {
         if (record == null || record.getJobName() == null) {
             return;
         }
-        LogBucket bucket = logMap.computeIfAbsent(record.getJobName(), k -> new LogBucket());
-        bucket.lock.lock();
-        try {
-            bucket.queue.addFirst(record);
-            while (bucket.queue.size() > capacity) {
-                bucket.queue.removeLast();
+        String jobName = record.getJobName();
+        // 使用 compute 保证与空桶回收之间无丢失写入竞态
+        logMap.compute(jobName, (k, existing) -> {
+            LogBucket bucket = existing != null ? existing : new LogBucket();
+            bucket.lock.lock();
+            try {
+                bucket.queue.addFirst(record);
+                while (bucket.queue.size() > capacity) {
+                    bucket.queue.removeLast();
+                }
+            } finally {
+                if (bucket.lock.isHeldByCurrentThread()) {
+                    bucket.lock.unlock();
+                }
             }
-        } finally {
-            if (bucket.lock.isHeldByCurrentThread()) {
-                bucket.lock.unlock();
-            }
-        }
+            return bucket;
+        });
     }
 
     @Override
@@ -89,7 +95,10 @@ public class InMemoryJobLogStorageProvider implements JobLogStorageProvider {
             return 0;
         }
         int cleaned = 0;
-        for (LogBucket bucket : logMap.values()) {
+        for (Map.Entry<String, LogBucket> entry : logMap.entrySet()) {
+            String jobName = entry.getKey();
+            LogBucket bucket = entry.getValue();
+            boolean shouldRemoveBucket = false;
             bucket.lock.lock();
             try {
                 Iterator<JobExecutionRecord> iterator = bucket.queue.iterator();
@@ -100,13 +109,50 @@ public class InMemoryJobLogStorageProvider implements JobLogStorageProvider {
                         cleaned++;
                     }
                 }
+                shouldRemoveBucket = bucket.queue.isEmpty();
             } finally {
                 if (bucket.lock.isHeldByCurrentThread()) {
                     bucket.lock.unlock();
                 }
             }
+            if (shouldRemoveBucket) {
+                // 在 computeIfPresent 原子复核空桶，避免与并发 saveLog 产生写入丢失
+                logMap.computeIfPresent(jobName, (k, current) -> {
+                    if (current != bucket) {
+                        return current;
+                    }
+                    current.lock.lock();
+                    try {
+                        return current.queue.isEmpty() ? null : current;
+                    } finally {
+                        if (current.lock.isHeldByCurrentThread()) {
+                            current.lock.unlock();
+                        }
+                    }
+                });
+            }
         }
         return cleaned;
+    }
+
+    /**
+     * 按任务名称移除对应内存日志桶（在动态任务注销下线时释放堆内存）
+     *
+     * @param jobName 任务名称
+     */
+    public void removeJobLogs(String jobName) {
+        if (jobName != null && !jobName.isBlank()) {
+            logMap.remove(jobName.trim());
+        }
+    }
+
+    /**
+     * 获取当前内存中持有的任务日志桶数量（用于测试与内存防爆监控）
+     *
+     * @return 日志桶数量
+     */
+    public int getBucketCount() {
+        return logMap.size();
     }
 
     /**

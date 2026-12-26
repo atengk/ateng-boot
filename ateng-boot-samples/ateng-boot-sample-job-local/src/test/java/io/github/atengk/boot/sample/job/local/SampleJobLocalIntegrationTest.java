@@ -1,12 +1,15 @@
 package io.github.atengk.boot.sample.job.local;
 
 import io.github.atengk.boot.core.context.TenantContextHolder;
+import io.github.atengk.boot.job.local.alert.AntiStormJobAlertAggregator;
 import io.github.atengk.boot.job.local.alert.JobAlertContext;
 import io.github.atengk.boot.job.local.enums.DiscardReason;
 import io.github.atengk.boot.job.local.enums.JobStatus;
 import io.github.atengk.boot.job.local.enums.TriggerType;
 import io.github.atengk.boot.job.local.event.JobDiscardedEvent;
 import io.github.atengk.boot.job.local.event.JobEvent;
+import io.github.atengk.boot.job.local.event.JobFailedEvent;
+import io.github.atengk.boot.job.local.event.JobSlowEvent;
 import io.github.atengk.boot.job.local.event.JobStartingEvent;
 import io.github.atengk.boot.job.local.event.JobSuccessEvent;
 import io.github.atengk.boot.job.local.event.JobTimeoutEvent;
@@ -21,6 +24,7 @@ import io.github.atengk.boot.sample.job.local.handler.SampleCustomJobAlertHandle
 import io.github.atengk.boot.sample.job.local.handler.SampleDynamicReportReloadHandler;
 import io.github.atengk.boot.sample.job.local.handler.SampleGlobalTimeoutFallbackHandler;
 import io.github.atengk.boot.sample.job.local.interceptor.SampleMaintenanceInterceptor;
+import io.github.atengk.boot.sample.job.local.job.BatchSettlementSlowCancelScenarioJob;
 import io.github.atengk.boot.sample.job.local.job.ClusterDeduplicationScenarioJob;
 import io.github.atengk.boot.sample.job.local.job.DailyReconciliationScenarioJob;
 import io.github.atengk.boot.sample.job.local.job.MultiTenantBillingScenarioJob;
@@ -29,20 +33,26 @@ import io.github.atengk.boot.sample.job.local.job.PaymentReconcileFallbackScenar
 import io.github.atengk.boot.sample.job.local.job.SystemMetricsSamplingScenarioJob;
 import io.github.atengk.boot.sample.job.local.job.TypedParamArchivingScenarioJob;
 import io.github.atengk.boot.sample.job.local.listener.SampleJobEventListener;
+import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.core.instrument.Timer;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.slf4j.MDC;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
 import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.core.env.Environment;
 import org.springframework.http.MediaType;
 import org.springframework.test.web.servlet.MockMvc;
 
+import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -113,6 +123,27 @@ class SampleJobLocalIntegrationTest {
     @Autowired
     private MeterRegistry meterRegistry;
 
+    @Autowired
+    private Environment environment;
+
+    @Autowired
+    private BatchSettlementSlowCancelScenarioJob batchSettlementSlowCancelScenarioJob;
+
+    @Autowired
+    private ObjectProvider<AntiStormJobAlertAggregator> alertAggregatorProvider;
+
+    private boolean isLocalProfile() {
+        return Arrays.asList(environment.getActiveProfiles()).contains("local");
+    }
+
+    private String expectedClusterLockProvider() {
+        List<String> profiles = Arrays.asList(environment.getActiveProfiles());
+        if (profiles.contains("local-jdbc")) {
+            return "JDBC";
+        }
+        return profiles.contains("local") ? "REDIS" : "LOCAL";
+    }
+
     @AfterEach
     void tearDown() throws InterruptedException {
         MDC.clear();
@@ -128,8 +159,19 @@ class SampleJobLocalIntegrationTest {
         multiTenantBillingScenarioJob.setSimulatedFailedTenant(null);
         multiTenantBillingScenarioJob.clearExecutedTenants();
         sampleDynamicReportReloadHandler.resetDefaults();
+        batchSettlementSlowCancelScenarioJob.resetState();
+        AntiStormJobAlertAggregator aggregator = alertAggregatorProvider.getIfAvailable();
+        if (aggregator != null) {
+            aggregator.reset("orderTimeoutCancelJob");
+            aggregator.reset("batchSettlementSlowCancelJob");
+            aggregator.reset("typedParamArchivingJob");
+            aggregator.reset("paymentReconcileFallbackJob");
+        }
         if (localJobTemplate.exists(SampleDynamicReportReloadHandler.DYNAMIC_SALES_REPORT_JOB)) {
             localJobTemplate.remove(SampleDynamicReportReloadHandler.DYNAMIC_SALES_REPORT_JOB);
+        }
+        if (localJobTemplate.exists("manualDynamicAuditJob")) {
+            localJobTemplate.remove("manualDynamicAuditJob");
         }
         // 等待集群互斥锁最小持有防时钟漂移窗口自然过期，避免跨用例间抢锁相互干扰
         long deadline = System.currentTimeMillis() + 1500;
@@ -152,7 +194,8 @@ class SampleJobLocalIntegrationTest {
                 "systemMetricsSamplingJob",
                 "typedParamArchivingJob",
                 "clusterDeduplicationJob",
-                "paymentReconcileFallbackJob"
+                "paymentReconcileFallbackJob",
+                "batchSettlementSlowCancelJob"
         );
     }
 
@@ -311,24 +354,27 @@ class SampleJobLocalIntegrationTest {
     @Test
     @DisplayName("运维端点：Actuator /actuator/localjobs 完整查询、时序预演与启停触发交互")
     void testActuatorLocalJobsEndpoints() throws Exception {
-        // 1. GET /actuator/localjobs 任务清单查询（含 clusterSync 与 runtimeInfo 只读摘要）
+        // 1. GET /actuator/localjobs 任务清单查询（多模自适应：离线 LOCAL/NOOP vs local REDIS/REDIS vs local-jdbc JDBC/REDIS）
+        boolean local = isLocalProfile();
+        String expectedLock = expectedClusterLockProvider();
         mockMvc.perform(get("/actuator/localjobs"))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.status").value("UP"))
                 .andExpect(jsonPath("$.total").isNumber())
                 .andExpect(jsonPath("$.jobs").isArray())
-                .andExpect(jsonPath("$.clusterSync.enabled").value(false))
-                .andExpect(jsonPath("$.clusterSync.provider").value("NOOP"))
+                .andExpect(jsonPath("$.clusterSync.enabled").value(local))
+                .andExpect(jsonPath("$.clusterSync.provider").value(local ? "REDIS" : "NOOP"))
                 .andExpect(jsonPath("$.clusterSync.topic").value("ateng:job:local:sync:ateng-boot-sample-job-local"))
                 .andExpect(jsonPath("$.clusterSync.nodeId").isNotEmpty())
                 .andExpect(jsonPath("$.runtimeInfo.namespace").value("ateng-boot-sample-job-local"))
                 .andExpect(jsonPath("$.runtimeInfo.nodeId").isNotEmpty())
                 .andExpect(jsonPath("$.runtimeInfo.zone").value("Asia/Shanghai"))
-                .andExpect(jsonPath("$.runtimeInfo.clusterLockProvider").value("LOCAL"))
+                .andExpect(jsonPath("$.runtimeInfo.clusterLockProvider").value(expectedLock))
                 .andExpect(jsonPath("$.runtimeInfo.clusterLockAutoRenew").value(true))
                 .andExpect(jsonPath("$.jobs[?(@.jobName == 'dailyReconciliationJob')]").exists())
                 .andExpect(jsonPath("$.jobs[?(@.jobName == 'manualOrderBackfillJob')]").exists())
-                .andExpect(jsonPath("$.jobs[?(@.jobName == 'multiTenantBillingJob')]").exists());
+                .andExpect(jsonPath("$.jobs[?(@.jobName == 'multiTenantBillingJob')]").exists())
+                .andExpect(jsonPath("$.jobs[?(@.jobName == 'batchSettlementSlowCancelJob')]").exists());
 
         // 2. GET /actuator/localjobs 带 Cron 表达式时序预演
         mockMvc.perform(get("/actuator/localjobs")
@@ -654,13 +700,14 @@ class SampleJobLocalIntegrationTest {
                 .andExpect(jsonPath("$.data.nextExecutionTimes.length()").value(3));
 
         // 4.5 GET /sample/job-local/audit/runtime-info 查询节点统一运行态自省快照
+        String expectedLock = expectedClusterLockProvider();
         mockMvc.perform(get("/sample/job-local/audit/runtime-info"))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.code").value(200))
                 .andExpect(jsonPath("$.data.namespace").value("ateng-boot-sample-job-local"))
                 .andExpect(jsonPath("$.data.nodeId").isNotEmpty())
                 .andExpect(jsonPath("$.data.zone").value("Asia/Shanghai"))
-                .andExpect(jsonPath("$.data.clusterLockProvider").value("LOCAL"))
+                .andExpect(jsonPath("$.data.clusterLockProvider").value(expectedLock))
                 .andExpect(jsonPath("$.data.workerMode").isNotEmpty());
 
         // 5. DELETE /sample/job-local/audit/logs/expired 滚动清理过期历史记录
@@ -676,12 +723,13 @@ class SampleJobLocalIntegrationTest {
     void testClusterSyncStatusAndDynamicReloadEndpoints() throws Exception {
         String dynamicJobName = SampleDynamicReportReloadHandler.DYNAMIC_SALES_REPORT_JOB;
 
-        // 1. GET /sample/job-local/audit/cluster-sync 查询默认离线 Noop 集群同步运行态
+        // 1. GET /sample/job-local/audit/cluster-sync 查询双模集群同步运行态（离线 NOOP vs local REDIS）
+        boolean local = isLocalProfile();
         mockMvc.perform(get("/sample/job-local/audit/cluster-sync"))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.code").value(200))
-                .andExpect(jsonPath("$.data.enabled").value(false))
-                .andExpect(jsonPath("$.data.provider").value("NOOP"))
+                .andExpect(jsonPath("$.data.enabled").value(local))
+                .andExpect(jsonPath("$.data.provider").value(local ? "REDIS" : "NOOP"))
                 .andExpect(jsonPath("$.data.topic").value("ateng:job:local:sync:ateng-boot-sample-job-local"))
                 .andExpect(jsonPath("$.data.nodeId").isNotEmpty());
 
@@ -736,5 +784,142 @@ class SampleJobLocalIntegrationTest {
                 .andExpect(jsonPath("$.action").value("reload"));
 
         assertThat(localJobTemplate.exists(dynamicJobName)).isTrue();
+    }
+
+    @Test
+    @DisplayName("场景 8：慢任务软预警 (JobSlowEvent + SLOW 孤立桶告警)、SLF4J 格式化日志与协作式中止 (interrupt -> CANCELLED)")
+    void testScenario8SlowJobWarningAndCooperativeInterrupt() throws Exception {
+        // 1. 校验慢任务阈值已在元数据 VO 正确暴露
+        mockMvc.perform(get("/sample/job-local/audit/jobs/batchSettlementSlowCancelJob"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code").value(200))
+                .andExpect(jsonPath("$.data.triggerType").value("MANUAL"))
+                .andExpect(jsonPath("$.data.slowThreshold").value("PT0.12S"));
+
+        // 2. 触发耗时超过 120ms 的批量清算：触发 JobSlowEvent + SLOW 告警，但任务仍正常完成不强杀，且绝不触发假 RECOVERY
+        AntiStormJobAlertAggregator aggregator = alertAggregatorProvider.getIfAvailable();
+        if (aggregator != null) {
+            aggregator.reset("batchSettlementSlowCancelJob");
+        }
+        sampleJobEventListener.clearEvents();
+        sampleCustomJobAlertHandler.clearAlerts();
+        mockMvc.perform(post("/sample/job-local/schedule/trigger/batch-settlement")
+                        .param("batchCount", "4")
+                        .param("stepDelayMs", "55"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code").value(200))
+                .andExpect(jsonPath("$.data.success").value(true))
+                .andExpect(jsonPath("$.data.message").value(org.hamcrest.Matchers.containsString("共处理 4 个批次")));
+
+        assertThat(sampleJobEventListener.getCapturedEvents())
+                .anyMatch(e -> e instanceof JobSlowEvent && "batchSettlementSlowCancelJob".equals(e.getJobName()));
+        assertThat(sampleCustomJobAlertHandler.getHandledAlerts())
+                .anyMatch(a -> "batchSettlementSlowCancelJob".equals(a.getJobName())
+                        && JobAlertContext.ALERT_TYPE_SLOW.equals(a.getAlertType()));
+        assertThat(sampleCustomJobAlertHandler.getHandledAlerts())
+                .noneMatch(a -> "batchSettlementSlowCancelJob".equals(a.getJobName())
+                        && "RECOVERY".equals(a.getAlertType()));
+
+        Counter slowCounter = meterRegistry.find("ateng.job.local.slow")
+                .tag("jobName", "batchSettlementSlowCancelJob")
+                .counter();
+        assertThat(slowCounter).isNotNull();
+        assertThat(slowCounter.count()).isGreaterThanOrEqualTo(1.0);
+
+        List<JobExecutionRecord> slowLogs = localJobTemplate.listRecentLogs("batchSettlementSlowCancelJob", 1);
+        assertThat(slowLogs).hasSize(1);
+        assertThat(slowLogs.get(0).getLogs()).anyMatch(l -> l.contains("清算第 1/4 批商户交易流水完成"));
+
+        // 3. 异步拉起长耗时批量清算，通过 ManageController 主动协作式 interrupt 优雅止血
+        sampleJobEventListener.clearEvents();
+        CompletableFuture<JobResult> future = localJobTemplate.triggerAsync("batchSettlementSlowCancelJob",
+                Map.of("batchCount", 20, "stepDelayMs", 120));
+
+        // 等待进入运行态
+        long waitDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
+        while (!localJobTemplate.isExecuting("batchSettlementSlowCancelJob") && System.nanoTime() < waitDeadline) {
+            Thread.sleep(20);
+        }
+        assertThat(localJobTemplate.isExecuting("batchSettlementSlowCancelJob")).isTrue();
+
+        mockMvc.perform(post("/sample/job-local/manage/interrupt/batchSettlementSlowCancelJob"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code").value(200))
+                .andExpect(jsonPath("$.data").value(true));
+
+        JobResult interruptedResult = future.get(3, TimeUnit.SECONDS);
+        assertThat(interruptedResult.isSuccess()).isFalse();
+        assertThat(localJobTemplate.getJob("batchSettlementSlowCancelJob").getLastStatus()).isEqualTo("CANCELLED");
+        assertThat(sampleJobEventListener.getCapturedEvents())
+                .noneMatch(e -> e instanceof JobFailedEvent && "batchSettlementSlowCancelJob".equals(e.getJobName()));
+    }
+
+    @Test
+    @DisplayName("增强治理闭环：registerManual 动态纯手动任务、/actuator/health 健康探针与 Actuator 动态周期/结构化异常响应")
+    void testRegisterManualHealthIndicatorAndActuatorEnhancements() throws Exception {
+        // 1. 编程式动态注册纯手动运维任务并触发验证
+        mockMvc.perform(post("/sample/job-local/manage/dynamic/register-manual")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"jobName\":\"manualDynamicAuditJob\",\"description\":\"动态手动核查任务\"}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code").value(200))
+                .andExpect(jsonPath("$.data").value(true));
+
+        assertThat(localJobTemplate.getJob("manualDynamicAuditJob").getTriggerType()).isEqualTo(TriggerType.MANUAL);
+        mockMvc.perform(post("/sample/job-local/schedule/trigger/manualDynamicAuditJob"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.success").value(true))
+                .andExpect(jsonPath("$.data.message").value(org.hamcrest.Matchers.containsString("manualDynamicAuditJob")));
+
+        // 2. /actuator/health 集成 LocalJobHealthIndicator 健康探针
+        boolean local = isLocalProfile();
+        String expectedLock = expectedClusterLockProvider();
+        mockMvc.perform(get("/actuator/health"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("UP"))
+                .andExpect(jsonPath("$.components.localJob.status").value("UP"))
+                .andExpect(jsonPath("$.components.localJob.details.clusterLockProvider").value(expectedLock))
+                .andExpect(jsonPath("$.components.localJob.details.clusterSyncProvider").value(local ? "REDIS" : "NOOP"))
+                .andExpect(jsonPath("$.components.localJob.details.registeredJobs").isNumber());
+
+        // 3. Actuator 动态周期更新 (updateCron / updateFixedRate / updateFixedDelay) 与 interrupt
+        mockMvc.perform(post("/actuator/localjobs/dailyReconciliationJob")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"action\":\"updateCron\",\"cron\":\"0 15 3 * * ?\"}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.success").value(true))
+                .andExpect(jsonPath("$.action").value("updateCron"));
+        assertThat(localJobTemplate.getJob("dailyReconciliationJob").getCron()).isEqualTo("0 15 3 * * ?");
+
+        mockMvc.perform(post("/actuator/localjobs/systemMetricsSamplingJob")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"action\":\"updateFixedRate\",\"fixedRate\":\"12s\"}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.success").value(true));
+
+        mockMvc.perform(post("/actuator/localjobs/orderTimeoutCancelJob")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"action\":\"updateFixedDelay\",\"fixedDelay\":\"20s\"}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.success").value(true));
+
+        mockMvc.perform(post("/actuator/localjobs/batchSettlementSlowCancelJob")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"action\":\"interrupt\"}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.action").value("interrupt"));
+
+        // 4. Actuator 触发超时返回结构化失败 JSON（绝不裸抛 HTTP 500）
+        orderTimeoutCancelScenarioJob.setSimulateTimeout(true);
+        try {
+            mockMvc.perform(post("/actuator/localjobs/orderTimeoutCancelJob")
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content("{\"action\":\"trigger\"}"))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.success").value(false))
+                    .andExpect(jsonPath("$.errorType").value("JobTimeoutException"));
+        } finally {
+            orderTimeoutCancelScenarioJob.setSimulateTimeout(false);
+        }
     }
 }

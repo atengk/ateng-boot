@@ -20,9 +20,19 @@ import java.util.concurrent.locks.ReentrantLock;
 public class InMemoryJobAlertStateStore implements JobAlertStateStore {
 
     private static final int LOCK_STRIPES = 64;
+    private static final int DEFAULT_MAX_ENTRIES = 4096;
 
+    private final int maxEntries;
     private final ConcurrentMap<String, JobAlertState> stateMap = new ConcurrentHashMap<>();
     private final ReentrantLock[] stripeLocks = createStripeLocks();
+
+    public InMemoryJobAlertStateStore() {
+        this(DEFAULT_MAX_ENTRIES);
+    }
+
+    public InMemoryJobAlertStateStore(int maxEntries) {
+        this.maxEntries = maxEntries > 0 ? maxEntries : DEFAULT_MAX_ENTRIES;
+    }
 
     private static ReentrantLock[] createStripeLocks() {
         ReentrantLock[] locks = new ReentrantLock[LOCK_STRIPES];
@@ -56,6 +66,7 @@ public class InMemoryJobAlertStateStore implements JobAlertStateStore {
         try {
             JobAlertState existing = stateMap.get(key);
             if (existing == null) {
+                evictOldestIfFull();
                 JobAlertState created = new JobAlertState(key, effectiveNow, errorMsg, throwable, traceId);
                 stateMap.put(key, created);
                 return new AlertDecision(
@@ -150,6 +161,25 @@ public class InMemoryJobAlertStateStore implements JobAlertStateStore {
     @Override
     public String getStoreName() {
         return "LOCAL";
+    }
+
+    private void evictOldestIfFull() {
+        if (stateMap.size() < maxEntries) {
+            return;
+        }
+        String oldestKey = null;
+        Instant oldestTime = null;
+        for (java.util.Map.Entry<String, JobAlertState> entry : stateMap.entrySet()) {
+            JobAlertState st = entry.getValue();
+            Instant lastTime = st != null ? st.getLastFailureTime() : null;
+            if (oldestKey == null || (lastTime != null && (oldestTime == null || lastTime.isBefore(oldestTime)))) {
+                oldestKey = entry.getKey();
+                oldestTime = lastTime;
+            }
+        }
+        if (oldestKey != null) {
+            stateMap.remove(oldestKey);
+        }
     }
 
     private static Duration normalizeWindow(Duration silenceWindow) {

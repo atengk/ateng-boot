@@ -18,7 +18,7 @@ import java.lang.annotation.Target;
  * @author Ateng
  * @since 2026-10-25
  */
-@Target(ElementType.METHOD)
+@Target({ElementType.METHOD, ElementType.ANNOTATION_TYPE})
 @Retention(RetentionPolicy.RUNTIME)
 @Documented
 public @interface LocalJob {
@@ -85,6 +85,17 @@ public @interface LocalJob {
     String timeout() default "";
 
     /**
+     * 单次任务执行的软性慢任务预警阈值（支持强类型时间字符串，如 {@code 10s}、{@code 30s}，缺省为空表示不启用）
+     * <p>
+     * 与 {@link #timeout()} 硬超时强制中断不同，达到该阈值时仅发布 {@code JobSlowEvent} 与慢任务指标（可选联动防风暴告警），
+     * 绝不中断业务线程；若同时配置了 {@link #timeout()}，必须严格满足 {@code slowThreshold < timeout}。
+     * </p>
+     *
+     * @return 软性慢任务预警时长
+     */
+    String slowThreshold() default "";
+
+    /**
      * 任务执行失败后的最大自适应退避重试次数（默认 0，表示不重试）
      *
      * @return 最大重试次数
@@ -106,11 +117,11 @@ public @interface LocalJob {
     boolean clusterLock() default false;
 
     /**
-     * 集群互斥锁的安全租约防死锁时长（默认 {@code 5m}）
+     * 集群互斥锁的安全租约防死锁时长（缺省为空，运行时自动沿用全局配置 {@code ateng.boot.job.local.cluster-lock.default-lease-time}，默认 {@code 5m}）
      *
      * @return 锁租约时长
      */
-    String clusterLockLeaseTime() default "5m";
+    String clusterLockLeaseTime() default "";
 
     /**
      * 集群互斥锁的最小持有时长（支持强类型时间字符串，如 {@code 5s}，默认空表示不启用最小持有窗口）

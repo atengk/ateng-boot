@@ -97,19 +97,21 @@ class LocalJobOverlappingAndFacadeTest {
     void testConcurrentOverlappingStrategy() throws Exception {
         String jobName = "concurrentJob";
         concurrencyTasks.concurrentCount.set(0);
+        concurrencyTasks.concurrentMaxActive.set(0);
+        concurrencyTasks.concurrentActive.set(0);
+        concurrencyTasks.concurrentBothEnteredLatch = new CountDownLatch(2);
 
-        long start = System.currentTimeMillis();
         CompletableFuture<JobResult> f1 = CompletableFuture.supplyAsync(() -> jobTemplate.trigger(jobName));
         CompletableFuture<JobResult> f2 = CompletableFuture.supplyAsync(() -> jobTemplate.trigger(jobName));
 
-        CompletableFuture.allOf(f1, f2).get(3, TimeUnit.SECONDS);
-        long elapsed = System.currentTimeMillis() - start;
+        CompletableFuture.allOf(f1, f2).get(5, TimeUnit.SECONDS);
 
         assertThat(f1.get().isSuccess()).isTrue();
         assertThat(f2.get().isSuccess()).isTrue();
         assertThat(concurrencyTasks.concurrentCount.get()).isEqualTo(2);
-        // 2 个任务各自耗时 200ms，并发执行下总耗时显著小于串行（小于 380ms）
-        assertThat(elapsed).isLessThan(380);
+        // 借助同步栅栏确定性证明 2 个实例真实并发重叠进入执行体（免受 CI/并行构建 OS 调度抖动误报）
+        assertThat(concurrencyTasks.concurrentBothEnteredLatch.getCount()).isZero();
+        assertThat(concurrencyTasks.concurrentMaxActive.get()).isEqualTo(2);
     }
 
     @Test
@@ -239,6 +241,9 @@ class LocalJobOverlappingAndFacadeTest {
 
         final AtomicInteger queueCount = new AtomicInteger(0);
         final AtomicInteger concurrentCount = new AtomicInteger(0);
+        final AtomicInteger concurrentActive = new AtomicInteger(0);
+        final AtomicInteger concurrentMaxActive = new AtomicInteger(0);
+        volatile CountDownLatch concurrentBothEnteredLatch;
 
         volatile CountDownLatch interruptStartedLatch;
         final AtomicBoolean interruptedFlag = new AtomicBoolean(false);
@@ -269,10 +274,19 @@ class LocalJobOverlappingAndFacadeTest {
 
         @LocalJob(name = "concurrentJob", strategy = OverlappingStrategy.CONCURRENT, fixedDelay = "1h", initialDelay = "1h")
         public void executeConcurrent() {
+            int active = concurrentActive.incrementAndGet();
+            concurrentMaxActive.accumulateAndGet(active, Math::max);
             try {
-                Thread.sleep(200);
+                if (concurrentBothEnteredLatch != null) {
+                    concurrentBothEnteredLatch.countDown();
+                    concurrentBothEnteredLatch.await(3, TimeUnit.SECONDS);
+                } else {
+                    Thread.sleep(200);
+                }
             } catch (InterruptedException ignored) {
                 Thread.currentThread().interrupt();
+            } finally {
+                concurrentActive.decrementAndGet();
             }
             concurrentCount.incrementAndGet();
         }
