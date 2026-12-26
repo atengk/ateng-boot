@@ -20,16 +20,44 @@ import java.util.Set;
  */
 public final class RealtimeWebSocketEndpointSupport {
 
+    private static final String DEFAULT_LOGIN_TYPE = "login";
+
     private RealtimeWebSocketEndpointSupport() {
     }
 
     /**
-     * 校验全部 WebSocket 端点路径唯一性与跨域配置合法性（启动期 Fail-Fast）
+     * 校验全部 WebSocket 端点路径唯一性、保留端点名冲突与跨域配置合法性（启动期 Fail-Fast）
      *
      * @param properties 实时底座配置属性
      */
     public static void validate(RealtimeProperties properties) {
         resolveEndpoints(properties);
+    }
+
+    /**
+     * 汇总全局与全部 WebSocket 附加端点纳管的 Sa-Token {@code loginType} 集合（自动归一默认 {@code "login"}）
+     *
+     * @param properties 实时底座配置属性
+     * @return 非空不可变账号体系集合
+     */
+    public static Set<String> resolveManagedLoginTypes(RealtimeProperties properties) {
+        Set<String> types = new LinkedHashSet<>();
+        String globalType = (properties != null && properties.getAuth() != null
+                && properties.getAuth().getLoginType() != null
+                && !properties.getAuth().getLoginType().isBlank())
+                ? properties.getAuth().getLoginType().trim()
+                : DEFAULT_LOGIN_TYPE;
+        types.add(globalType);
+
+        if (properties != null && properties.getWebsocket() != null
+                && properties.getWebsocket().getEndpoints() != null) {
+            for (RealtimeProperties.WebSocketEndpointProperties ep : properties.getWebsocket().getEndpoints().values()) {
+                if (ep != null && ep.getLoginType() != null && !ep.getLoginType().isBlank()) {
+                    types.add(ep.getLoginType().trim());
+                }
+            }
+        }
+        return Collections.unmodifiableSet(types);
     }
 
     /**
@@ -46,11 +74,21 @@ public final class RealtimeWebSocketEndpointSupport {
         if (!wsProps.isEnabled()) {
             return Collections.emptyList();
         }
+        boolean allowCookieAuth = actualProps.getAuth() == null || actualProps.getAuth().isAllowCookieAuth();
 
         Map<String, RealtimeProperties.WebSocketEndpointProperties> configured = wsProps.getEndpoints();
-        RealtimeProperties.WebSocketEndpointProperties defaultOverride = configured != null
-                ? configured.get(RealtimeHandshakeContext.DEFAULT_WEBSOCKET_ENDPOINT_ID)
-                : null;
+        RealtimeProperties.WebSocketEndpointProperties defaultOverride = null;
+        if (configured != null) {
+            for (Map.Entry<String, RealtimeProperties.WebSocketEndpointProperties> entry : configured.entrySet()) {
+                String rawId = entry.getKey();
+                if (rawId != null && RealtimeHandshakeContext.DEFAULT_WEBSOCKET_ENDPOINT_ID.equals(rawId.trim())) {
+                    if (defaultOverride != null) {
+                        throw new IllegalStateException("Duplicate WebSocket endpoint configuration for [default]");
+                    }
+                    defaultOverride = entry.getValue();
+                }
+            }
+        }
 
         String rawDefaultPath = (defaultOverride != null && defaultOverride.getPath() != null && !defaultOverride.getPath().isBlank())
                 ? defaultOverride.getPath()
@@ -62,7 +100,7 @@ public final class RealtimeWebSocketEndpointSupport {
         pathOwners.put(defaultPath, RealtimeHandshakeContext.DEFAULT_WEBSOCKET_ENDPOINT_ID);
         byId.put(
                 RealtimeHandshakeContext.DEFAULT_WEBSOCKET_ENDPOINT_ID,
-                buildPolicy(RealtimeHandshakeContext.DEFAULT_WEBSOCKET_ENDPOINT_ID, defaultPath, defaultOverride, wsProps)
+                buildPolicy(RealtimeHandshakeContext.DEFAULT_WEBSOCKET_ENDPOINT_ID, defaultPath, defaultOverride, wsProps, allowCookieAuth)
         );
 
         if (configured != null && !configured.isEmpty()) {
@@ -72,8 +110,15 @@ public final class RealtimeWebSocketEndpointSupport {
                     throw new IllegalStateException("Invalid WebSocket endpoint configuration: endpointId must not be blank");
                 }
                 String endpointId = rawId.trim();
+                if (RealtimeHandshakeContext.DEFAULT_SSE_ENDPOINT_ID.equalsIgnoreCase(endpointId)) {
+                    throw new IllegalStateException(
+                            "Invalid WebSocket endpoint configuration: endpointId [sse] is reserved for SSE channel");
+                }
                 if (RealtimeHandshakeContext.DEFAULT_WEBSOCKET_ENDPOINT_ID.equals(endpointId)) {
                     continue;
+                }
+                if (byId.containsKey(endpointId)) {
+                    throw new IllegalStateException("Duplicate WebSocket endpointId [" + endpointId + "]");
                 }
                 RealtimeProperties.WebSocketEndpointProperties cfg = entry.getValue();
                 if (cfg == null) {
@@ -86,7 +131,7 @@ public final class RealtimeWebSocketEndpointSupport {
                             "Duplicate WebSocket endpoint path [" + path + "] declared by ["
                                     + existingOwner + "] and [" + endpointId + "]");
                 }
-                byId.put(endpointId, buildPolicy(endpointId, path, cfg, wsProps));
+                byId.put(endpointId, buildPolicy(endpointId, path, cfg, wsProps, allowCookieAuth));
             }
         }
 
@@ -109,7 +154,7 @@ public final class RealtimeWebSocketEndpointSupport {
             RealtimeProperties.WebSocketProperties wsProps = (properties != null && properties.getWebsocket() != null)
                     ? properties.getWebsocket()
                     : new RealtimeProperties.WebSocketProperties();
-            return buildPolicy(RealtimeHandshakeContext.DEFAULT_WEBSOCKET_ENDPOINT_ID, "/ws/realtime", null, wsProps);
+            return buildPolicy(RealtimeHandshakeContext.DEFAULT_WEBSOCKET_ENDPOINT_ID, "/ws/realtime", null, wsProps, false);
         }
         if (explicitEndpointId != null && !explicitEndpointId.isBlank()) {
             String targetId = explicitEndpointId.trim();
@@ -139,7 +184,8 @@ public final class RealtimeWebSocketEndpointSupport {
     private static EndpointPolicy buildPolicy(String endpointId,
                                               String normalizedPath,
                                               RealtimeProperties.WebSocketEndpointProperties cfg,
-                                              RealtimeProperties.WebSocketProperties globalWsProps) {
+                                              RealtimeProperties.WebSocketProperties globalWsProps,
+                                              boolean allowCookieAuth) {
         RealtimeProperties.SubprotocolProperties effectiveSubprotocol =
                 (cfg != null && cfg.getSubprotocol() != null)
                         ? cfg.getSubprotocol()
@@ -147,12 +193,15 @@ public final class RealtimeWebSocketEndpointSupport {
         if (cfg == null) {
             return new EndpointPolicy(
                     endpointId, normalizedPath, Collections.emptySet(),
-                    null, null, null, false, null, null, effectiveSubprotocol);
+                    null, null, null, null, false, null, null, effectiveSubprotocol);
         }
         if (cfg.getCors() != null) {
-            RealtimeCorsSupport.validate(cfg.getCors());
+            RealtimeCorsSupport.validate(cfg.getCors(), allowCookieAuth);
         }
         Set<String> allowedAuthTypes = sanitizeSet(cfg.getAllowedAuthTypes());
+        String loginType = (cfg.getLoginType() != null && !cfg.getLoginType().isBlank())
+                ? cfg.getLoginType().trim()
+                : null;
         String tokenName = (cfg.getTokenName() != null && !cfg.getTokenName().isBlank())
                 ? cfg.getTokenName().trim()
                 : null;
@@ -167,6 +216,7 @@ public final class RealtimeWebSocketEndpointSupport {
                 normalizedPath,
                 allowedAuthTypes,
                 cfg.getAllowAnonymous(),
+                loginType,
                 tokenName,
                 queryParams,
                 cfg.isReadOnly(),
@@ -184,7 +234,7 @@ public final class RealtimeWebSocketEndpointSupport {
         return normalizePath(rawPath);
     }
 
-    static String normalizePath(String rawPath) {
+    public static String normalizePath(String rawPath) {
         String trimmed = rawPath.trim();
         if (!trimmed.startsWith("/")) {
             trimmed = "/" + trimmed;
@@ -229,6 +279,7 @@ public final class RealtimeWebSocketEndpointSupport {
             String path,
             Set<String> allowedAuthTypes,
             Boolean allowAnonymous,
+            String loginType,
             String tokenName,
             List<String> tokenQueryParamNames,
             boolean readOnly,
@@ -236,5 +287,22 @@ public final class RealtimeWebSocketEndpointSupport {
             RealtimeProperties.CorsProperties cors,
             RealtimeProperties.SubprotocolProperties subprotocol
     ) {
+        /**
+         * 兼容旧版 10 参构造（无独立 loginType 覆盖）
+         */
+        public EndpointPolicy(
+                String endpointId,
+                String path,
+                Set<String> allowedAuthTypes,
+                Boolean allowAnonymous,
+                String tokenName,
+                List<String> tokenQueryParamNames,
+                boolean readOnly,
+                Integer maxConnectionsPerUser,
+                RealtimeProperties.CorsProperties cors,
+                RealtimeProperties.SubprotocolProperties subprotocol) {
+            this(endpointId, path, allowedAuthTypes, allowAnonymous, null,
+                    tokenName, tokenQueryParamNames, readOnly, maxConnectionsPerUser, cors, subprotocol);
+        }
     }
 }

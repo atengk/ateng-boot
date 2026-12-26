@@ -236,7 +236,7 @@ class AtengRealtimeAutoConfigurationTest {
         public RedissonClient mockRedissonClient() {
             RedissonClient client = mock(RedissonClient.class);
             RTopic topic = mock(RTopic.class);
-            when(client.getTopic(anyString())).thenReturn(topic);
+            when(client.getTopic(anyString(), eq(org.redisson.client.codec.StringCodec.INSTANCE))).thenReturn(topic);
             RMap<String, String> map = mock(RMap.class);
             when(client.<String, String>getMap(anyString(), any(org.redisson.client.codec.Codec.class))).thenReturn(map);
             org.redisson.api.RSet<String> set = mock(org.redisson.api.RSet.class);

@@ -82,6 +82,9 @@ public class DefaultRealtimeStpLogicResolver implements RealtimeStpLogicResolver
                 }
             }
         } catch (Throwable t) {
+            if (t instanceof VirtualMachineError err) {
+                throw err;
+            }
             log.debug("[Realtime] 遍历容器 StpLogic Bean 异常: {}", t.getMessage());
         }
         return null;
@@ -90,7 +93,10 @@ public class DefaultRealtimeStpLogicResolver implements RealtimeStpLogicResolver
     private StpLogic findInSaManager(String targetType) {
         try {
             return SaManager.getStpLogic(targetType, false);
-        } catch (Throwable ignored) {
+        } catch (Throwable t) {
+            if (t instanceof VirtualMachineError err) {
+                throw err;
+            }
             return SaManager.stpLogicMap != null ? SaManager.stpLogicMap.get(targetType) : null;
         }
     }

@@ -3,6 +3,8 @@
 ## 状态
 `Accepted`
 
+> **演进注记**：在本文档确立的分布式群组、离线消息、限流与 `#1224` 多端点/短票据/合流架构之上，后续围绕全量安全协议加固、高并发分段锁与单调时钟限流、集群 `StringCodec`/前缀隔离/纯只读 CQS 心跳 CAS/死节点群组级联清场、离线 Lua 原子拉删、`RealtimeTemplate` 全对称门面以及 10 项低基数 Micrometer 指标与双轨健康探针的工业级深度演进，请一并参阅 [ADR-0130](./0130-realtime-security-concurrency-cluster-and-observability-hardening-architecture.md)。
+
 ---
 
 ## 背景与痛点 (Context & Problem Statement)

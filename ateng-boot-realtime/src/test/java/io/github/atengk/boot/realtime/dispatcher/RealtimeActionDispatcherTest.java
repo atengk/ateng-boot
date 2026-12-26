@@ -8,6 +8,7 @@ import io.github.atengk.boot.core.util.JsonUtil;
 import io.github.atengk.boot.realtime.annotation.RealtimeAction;
 import io.github.atengk.boot.realtime.model.RealtimeMessage;
 import io.github.atengk.boot.realtime.model.SessionKey;
+import io.github.atengk.boot.realtime.properties.RealtimeProperties;
 import io.github.atengk.boot.realtime.session.RealtimeSession;
 import jakarta.validation.ConstraintViolationException;
 import jakarta.validation.constraints.Min;
@@ -380,7 +381,7 @@ class RealtimeActionDispatcherTest {
     }
 
     @Test
-    @DisplayName("系统未捕获非受控异常时返回 false 并绝对清理上下文")
+    @DisplayName("系统未捕获非受控异常时返回 false、默认回传脱敏 500 帧且绝对清理上下文（支持关闭回传）")
     void testSystemExceptionReturnsFalseAndCleansContext() throws Exception {
         GenericApplicationContext context = new GenericApplicationContext();
         SampleActionService service = new SampleActionService();
@@ -402,19 +403,35 @@ class RealtimeActionDispatcherTest {
         RealtimeMessage<?> msg = RealtimeMessage.of("req-sys-001", "system:error", null);
         boolean handled = dispatcher.dispatch(session, msg);
 
-        // 系统异常时返回 false
+        // 1. 默认 replyOnSystemError=true：返回 false，回传脱敏 500 错误帧且严禁泄露内部堆栈/异常明文
         assertThat(handled).isFalse();
-        // 未回发业务消息
-        verify(ws, never()).sendMessage(any());
+        ArgumentCaptor<TextMessage> errCaptor = ArgumentCaptor.forClass(TextMessage.class);
+        verify(ws, times(1)).sendMessage(errCaptor.capture());
+        String errPayload = errCaptor.getValue().getPayload();
+        assertThat(errPayload).contains("500").doesNotContain("NullPointerException").doesNotContain("Unexpected system crash");
 
-        // 验证即使发生系统未受控异常，上下文也必须绝对清理
+        // 2. 验证即使发生系统未受控异常，上下文也必须绝对清理
         assertThat(MDC.get("traceId")).isNull();
         assertThat(UserContextHolder.getUserId()).isNull();
         assertThat(TenantContextHolder.getTenantId()).isNull();
+
+        // 3. 显式关闭 replyOnSystemError=false 时静默不回发错误帧
+        RealtimeProperties silentProps = new RealtimeProperties();
+        silentProps.getWebsocket().setReplyOnSystemError(false);
+        RealtimeMessageDispatcher silentDispatcher = new RealtimeMessageDispatcher(
+                beanFactory.getBeanProvider(RealtimeMessageListener.class),
+                null, silentProps, null, null
+        );
+        silentDispatcher.setApplicationContext(context);
+        silentDispatcher.afterSingletonsInstantiated();
+        WebSocketSession silentWs = mock(WebSocketSession.class);
+        when(silentWs.isOpen()).thenReturn(true);
+        assertThat(silentDispatcher.dispatch(RealtimeSession.ofWebSocket(key, silentWs), msg)).isFalse();
+        verify(silentWs, never()).sendMessage(any());
     }
 
     @Test
-    @DisplayName("上下文缺省提取策略: 从 Session Attributes 提取 TraceId 与从 Message 提取 TenantId")
+    @DisplayName("零信任租户上下文防篡改: 仅信任握手认证的 Session 租户，严禁采信客户端 JSON 伪造的 tenantId")
     void testFallbackTraceAndTenantFromSessionAndMessage() {
         GenericApplicationContext context = new GenericApplicationContext();
         SampleActionService service = new SampleActionService();
@@ -436,11 +453,11 @@ class RealtimeActionDispatcherTest {
 
         RealtimeMessage<?> msg = RealtimeMessage.of("req-ctx-003", "context:inspect", null);
         msg.setTraceId(null); // 无显式 traceId
-        msg.setTenantId("tenant-from-msg-888"); // 从消息中传递 tenantId
+        msg.setTenantId("tenant-from-msg-888"); // 客户端企图伪造 tenantId，必须被零信任拦截
 
         boolean handled = dispatcher.dispatch(session, msg);
         assertThat(handled).isTrue();
-        assertThat(service.capturedContext).isEqualTo("trace-attr-777|bob|tenant-from-msg-888");
+        assertThat(service.capturedContext).isEqualTo("trace-attr-777|bob|null");
 
         // 验证上下文已清理
         assertThat(MDC.get("traceId")).isNull();

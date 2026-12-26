@@ -55,7 +55,9 @@ import static org.assertj.core.api.Assertions.assertThat;
                 "ateng.boot.realtime.auth.login-type=admin",
                 "ateng.boot.realtime.auth.token-name=X-Admin-Token",
                 "ateng.boot.realtime.cors.allowed-origins[0]=https://*.example.com",
-                "ateng.boot.realtime.cors.allow-credentials=true"
+                "ateng.boot.realtime.cors.allow-credentials=true",
+                "ateng.boot.redis.enabled=false",
+                "ateng.boot.realtime.cluster-mode=standalone"
         }
 )
 @DirtiesContext(classMode = DirtiesContext.ClassMode.AFTER_CLASS)
@@ -112,6 +114,15 @@ class RealtimeMultiAccountAndCorsScenarioTest {
             for (RealtimeSession s : sessionManager.getAllSessions()) {
                 sessionManager.removeAndClose(s.getSessionKey(), RealtimeCloseStatus.NORMAL);
             }
+        }
+        try {
+            StpUtil.logout("100_admin01");
+            StpLogic adminLogic = SaManager.getStpLogic("admin", false);
+            if (adminLogic != null) {
+                adminLogic.logout("100_admin01");
+                adminLogic.logout("200_admin01");
+            }
+        } catch (Throwable ignored) {
         }
     }
 

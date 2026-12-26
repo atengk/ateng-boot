@@ -3,6 +3,8 @@ package io.github.atengk.boot.sample.realtime.controller;
 import cn.dev33.satoken.SaManager;
 import cn.dev33.satoken.stp.StpLogic;
 import cn.dev33.satoken.stp.StpUtil;
+import io.github.atengk.boot.core.code.CommonResultCode;
+import io.github.atengk.boot.core.exception.BusinessException;
 import io.github.atengk.boot.core.model.Result;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -24,16 +26,21 @@ import org.springframework.web.bind.annotation.RestController;
 public class RealtimeAuthController {
 
     /**
-     * 模拟用户登录并签发 Sa-Token 凭据（支持可选多租户复合 loginId 与多账号 loginType）
+     * 模拟用户登录并签发 Sa-Token 凭据（支持可选多租户复合 loginId、多账号 loginType 与设备类型 deviceType）
      */
     @PostMapping("/login")
     public Result<String> login(@RequestParam String userId,
                                 @RequestParam(required = false) Long tenantId,
-                                @RequestParam(required = false) String loginType) {
+                                @RequestParam(required = false) String loginType,
+                                @RequestParam(required = false) String deviceType) {
         String loginId = buildLoginId(userId, tenantId);
-        log.info("[Sample] 模拟用户登录签发 Token: loginId={}, loginType={}", loginId, loginType);
+        log.info("[Sample] 模拟用户登录签发 Token: loginId={}, loginType={}, deviceType={}", loginId, loginType, deviceType);
         StpLogic logic = resolveStpLogic(loginType);
-        logic.login(loginId);
+        if (deviceType != null && !deviceType.isBlank()) {
+            logic.login(loginId, deviceType.trim());
+        } else {
+            logic.login(loginId);
+        }
         return Result.success(logic.getTokenValue());
     }
 
@@ -87,6 +94,12 @@ public class RealtimeAuthController {
         if (loginType == null || loginType.isBlank() || StpUtil.TYPE.equals(loginType.trim())) {
             return StpUtil.getStpLogic();
         }
-        return SaManager.getStpLogic(loginType.trim(), false);
+        String normalized = loginType.trim();
+        StpLogic logic = SaManager.getStpLogic(normalized, false);
+        if (logic == null) {
+            throw new BusinessException(CommonResultCode.BAD_REQUEST,
+                    "未注册的 Sa-Token 账号体系: " + normalized);
+        }
+        return logic;
     }
 }

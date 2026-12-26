@@ -1,5 +1,6 @@
 package io.github.atengk.boot.sample.realtime;
 
+import cn.dev33.satoken.stp.StpUtil;
 import io.github.atengk.boot.core.model.Result;
 import io.github.atengk.boot.core.util.JsonUtil;
 import io.github.atengk.boot.realtime.enums.CoalesceMode;
@@ -10,6 +11,7 @@ import io.github.atengk.boot.sample.realtime.dto.IssueWsTicketRequest;
 import io.github.atengk.boot.sample.realtime.dto.PushGroupCoalescedRequest;
 import io.github.atengk.boot.sample.realtime.dto.PushGroupMessageRequest;
 import io.github.atengk.boot.sample.realtime.vo.TicketIssueVo;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -58,6 +60,15 @@ class RealtimeMultiEndpointAndCoalesceScenarioTest {
 
     @Autowired
     private RealtimeSessionManager sessionManager;
+
+    @AfterEach
+    void cleanupTestTokens() {
+        try {
+            StpUtil.logout("500_u-ticket-e2e");
+            StpUtil.logout("600_screen-owner");
+        } catch (Throwable ignored) {
+        }
+    }
 
     @Test
     @DisplayName("端到端: 登录换取一次性 rtkt_ 票据建连、重放阻断、子协议白名单协商与 Zero-Servlet 权限检查")

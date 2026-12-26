@@ -103,15 +103,20 @@ class RealtimeSaTokenSecurityTest {
     }
 
     @Test
-    @DisplayName("doDisable 封号事件联动: 账号被 Ban 立即全网切断持久长连接")
+    @DisplayName("doDisable 封号事件联动: 仅受管封禁域 (默认 login) 触发全网切断，细粒度业务封禁 (如 comment) 默认不误伤长连接")
     void testDoDisableKicksOutUser() throws Exception {
         WebSocketSession mockWs = mock(WebSocketSession.class);
         when(mockWs.isOpen()).thenReturn(true);
         SessionKey key = SessionKey.of("user-ban", "client-1");
         sessionManager.registerSession(RealtimeSession.ofWebSocket(key, mockWs));
 
-        // 模拟封禁账号 86400 秒
-        listener.doDisable("login", "user-ban", "all", 1, 86400L);
+        // 1. 业务域封禁 comment 默认不触发长连接强退
+        listener.doDisable("login", "user-ban", "comment", 1, 86400L);
+        assertThat(sessionManager.containsSession(key)).isTrue();
+        verify(mockWs, never()).close(any());
+
+        // 2. 登录主域 login 封禁立即触发本地关闭 + 全网广播
+        listener.doDisable("login", "user-ban", "login", 1, 86400L);
 
         assertThat(sessionManager.containsSession(key)).isFalse();
         verify(mockWs, times(1)).close(any(CloseStatus.class));

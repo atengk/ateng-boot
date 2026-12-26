@@ -14,7 +14,7 @@
     <packaging>jar</packaging>
 
     <name>${project.groupId}:${project.artifactId}</name>
-    <description>ateng-boot 工业级实时通信底座自验集成样例（双模全双工/流式通道、声明式上行路由、单机会话协同与离线自洽实测）</description>
+    <description>ateng-boot 工业级实时通信底座自验集成样例（双模全双工/流式通道、声明式上行路由、Sa-Token 安全协同、Actuator 健康指标与全双模集群联调）</description>
 
     <dependencies>
         <!-- Web 运行时增强 Starter -->
@@ -29,16 +29,22 @@
             <artifactId>ateng-boot-realtime</artifactId>
         </dependency>
 
-        <!-- Redis 基础设施与分布式协同 Starter (用于集群群组治理与有界离线存储实测) -->
+        <!-- Redis 基础设施与分布式协同 Starter (用于集群广播、群组治理、短票据与有界离线存储实测) -->
         <dependency>
             <groupId>io.github.atengk</groupId>
             <artifactId>ateng-boot-redis</artifactId>
         </dependency>
 
-        <!-- Sa-Token 权限与会话安全 Starter (用于三阶握手鉴权实测) -->
+        <!-- Sa-Token 安全鉴权底座 Starter (用于白名单自动豁免、三阶握手鉴权、单端强退与跨节点安全同步实测) -->
         <dependency>
-            <groupId>cn.dev33</groupId>
-            <artifactId>sa-token-spring-boot3-starter</artifactId>
+            <groupId>io.github.atengk</groupId>
+            <artifactId>ateng-boot-satoken</artifactId>
+        </dependency>
+
+        <!-- Spring Boot Actuator (用于实时通信独立健康探针与 10 项低基数 Micrometer 指标实测) -->
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-actuator</artifactId>
         </dependency>
     </dependencies>
 

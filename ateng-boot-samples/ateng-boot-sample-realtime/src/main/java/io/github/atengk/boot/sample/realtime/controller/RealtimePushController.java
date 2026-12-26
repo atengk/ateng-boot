@@ -11,6 +11,7 @@ import io.github.atengk.boot.sample.realtime.dto.PushBroadcastRequest;
 import io.github.atengk.boot.sample.realtime.dto.PushGroupCoalescedRequest;
 import io.github.atengk.boot.sample.realtime.dto.PushGroupMessageRequest;
 import io.github.atengk.boot.sample.realtime.dto.PushUserMessageRequest;
+import io.github.atengk.boot.sample.realtime.dto.PushUsersMessageRequest;
 import jakarta.validation.Valid;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -18,6 +19,7 @@ import org.springframework.util.CollectionUtils;
 import org.springframework.util.StringUtils;
 import org.springframework.web.bind.annotation.*;
 
+import java.nio.charset.StandardCharsets;
 import java.util.Collections;
 import java.util.List;
 
@@ -178,6 +180,40 @@ public class RealtimePushController {
                 mode
         );
         return Result.success();
+    }
+
+    /**
+     * 批量多用户去重推送（单次预序列化高效扇出，支持可选租户作用域）
+     */
+    @PostMapping("/users")
+    public Result<Integer> sendToUsers(@Valid @RequestBody PushUsersMessageRequest request) {
+        log.info("[Sample] 触发批量多用户推送: userCount={}, event={}", request.getUserIds().size(), request.getEvent());
+        RealtimeMessage<String> message = RealtimeMessage.of(request.getEvent(), request.getContent());
+        int count = realtimeTemplate.sendToUsers(request.getUserIds(), request.getTenantId(), message);
+        return Result.success(count);
+    }
+
+    /**
+     * 向指定逻辑端点（如 default / screen / sse）下的全部在线会话广播消息
+     */
+    @PostMapping("/endpoint")
+    public Result<Integer> sendToEndpoint(@RequestParam String endpointId,
+                                          @RequestParam(defaultValue = "endpoint:notice") String event,
+                                          @RequestParam String content) {
+        log.info("[Sample] 触发逻辑端点广播: endpointId={}, event={}", endpointId, event);
+        int count = realtimeTemplate.sendToEndpoint(endpointId, RealtimeMessage.of(event, content));
+        return Result.success(count);
+    }
+
+    /**
+     * 向指定用户的所有在线 WebSocket 会话下发二进制数据帧（不误关健康 SSE 会话，集群模式自动跨节点广播）
+     */
+    @PostMapping("/binary-user")
+    public Result<Integer> sendBinaryToUser(@RequestParam String userId,
+                                            @RequestParam String text) {
+        log.info("[Sample] 触发用户二进制帧推送: userId={}", userId);
+        int count = realtimeTemplate.sendBinaryToUser(userId, text.getBytes(StandardCharsets.UTF_8));
+        return Result.success(count);
     }
 
     private boolean sendViaDedicatedChannel(String userId, String clientId, String event, boolean isWebSocket, String content) {

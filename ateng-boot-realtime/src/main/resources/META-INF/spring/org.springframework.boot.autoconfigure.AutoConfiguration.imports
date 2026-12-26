@@ -1,1 +1,2 @@
+io.github.atengk.boot.realtime.autoconfigure.RealtimeMetricsConfiguration
 io.github.atengk.boot.realtime.autoconfigure.AtengRealtimeAutoConfiguration

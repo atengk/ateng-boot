@@ -56,6 +56,16 @@ public class RealtimeAuthPayload implements Serializable {
     private final String authType;
 
     /**
+     * 绑定的 Sa-Token 多账号体系类型（例如 login / admin / member，可空）
+     */
+    private final String loginType;
+
+    /**
+     * 不可逆 SHA-256 令牌指纹摘要（用于单端精确登出/顶替联动，绝不保存明文 Token，可空）
+     */
+    private final String tokenFingerprint;
+
+    /**
      * 是否为只读会话（开启后阻断非心跳的业务写上行动作与二进制帧）
      */
     private final boolean readOnly;

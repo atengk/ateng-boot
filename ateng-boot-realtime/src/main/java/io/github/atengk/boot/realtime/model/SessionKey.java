@@ -11,6 +11,8 @@ import java.util.Objects;
  * <p>
  * 由用户标识（userId）、设备类型（deviceType）与客户端会话标识（clientId）构成的确定性三维坐标，
  * 完美支持同一用户在多端（PC/Mobile）或同设备多浏览器标签页（Multi-Tab）的并发独立路由。
+ * 构造期严格校验 {@code deviceType} 与 {@code clientId} 禁止包含分隔符 {@code :}、控制字符或超长输入，
+ * 保障跨节点集群 {@link #format()} / {@link #parse(String)} 双向完全可逆。
  * </p>
  *
  * @author Ateng
@@ -32,6 +34,10 @@ public final class SessionKey implements Serializable, Comparable<SessionKey> {
      */
     public static final String ANONYMOUS_USER_PREFIX = "anonymous:";
 
+    private static final int MAX_USER_ID_LENGTH = 256;
+    private static final int MAX_DEVICE_TYPE_LENGTH = 64;
+    private static final int MAX_CLIENT_ID_LENGTH = 128;
+
     /**
      * 归属用户唯一标识（转为字符串统一存储）
      */
@@ -48,12 +54,57 @@ public final class SessionKey implements Serializable, Comparable<SessionKey> {
     private final String clientId;
 
     /**
-     * 私有构造函数，保证对象不可变性
+     * 私有构造函数，保证对象不可变性与格式可逆性
      */
     private SessionKey(String userId, String deviceType, String clientId) {
-        this.userId = Objects.requireNonNull(userId, "userId must not be null");
-        this.deviceType = (deviceType != null && !deviceType.isBlank()) ? deviceType.trim() : DEFAULT_DEVICE_TYPE;
-        this.clientId = Objects.requireNonNull(clientId, "clientId must not be null").trim();
+        Objects.requireNonNull(userId, "userId must not be null");
+        rejectControlChars("userId", userId);
+        String trimmedUserId = userId.trim();
+        validateSegment("userId", trimmedUserId, MAX_USER_ID_LENGTH, false);
+
+        if (deviceType != null) {
+            rejectControlChars("deviceType", deviceType);
+        }
+        String trimmedDevice = (deviceType != null && !deviceType.isBlank())
+                ? deviceType.trim()
+                : DEFAULT_DEVICE_TYPE;
+        validateSegment("deviceType", trimmedDevice, MAX_DEVICE_TYPE_LENGTH, true);
+
+        Objects.requireNonNull(clientId, "clientId must not be null");
+        rejectControlChars("clientId", clientId);
+        String trimmedClientId = clientId.trim();
+        validateSegment("clientId", trimmedClientId, MAX_CLIENT_ID_LENGTH, true);
+
+        this.userId = trimmedUserId;
+        this.deviceType = trimmedDevice;
+        this.clientId = trimmedClientId;
+    }
+
+    private static void rejectControlChars(String fieldName, String rawValue) {
+        for (int i = 0; i < rawValue.length(); i++) {
+            char c = rawValue.charAt(i);
+            if (c < 0x20 || c == 0x7F) {
+                throw new IllegalArgumentException(fieldName + " must not contain control characters");
+            }
+        }
+    }
+
+    private static void validateSegment(String fieldName, String value, int maxLength, boolean forbidColon) {
+        if (value.isEmpty()) {
+            throw new IllegalArgumentException(fieldName + " must not be blank");
+        }
+        if (value.length() > maxLength) {
+            throw new IllegalArgumentException(fieldName + " length exceeds maximum " + maxLength);
+        }
+        for (int i = 0; i < value.length(); i++) {
+            char c = value.charAt(i);
+            if (c < 0x20 || c == 0x7F) {
+                throw new IllegalArgumentException(fieldName + " must not contain control characters");
+            }
+            if (forbidColon && c == ':') {
+                throw new IllegalArgumentException(fieldName + " must not contain ':' delimiter");
+            }
+        }
     }
 
     /**
@@ -87,7 +138,9 @@ public final class SessionKey implements Serializable, Comparable<SessionKey> {
      * @return 匿名会话坐标实例
      */
     public static SessionKey anonymous(String clientId) {
-        return of(ANONYMOUS_USER_PREFIX + clientId, DEFAULT_DEVICE_TYPE, clientId);
+        Objects.requireNonNull(clientId, "clientId must not be null");
+        String trimmedClientId = clientId.trim();
+        return of(ANONYMOUS_USER_PREFIX + trimmedClientId, DEFAULT_DEVICE_TYPE, trimmedClientId);
     }
 
     /**
@@ -119,17 +172,18 @@ public final class SessionKey implements Serializable, Comparable<SessionKey> {
         if (formatted == null || formatted.isBlank()) {
             throw new IllegalArgumentException("formatted session key must not be null or blank");
         }
-        int lastColon = formatted.lastIndexOf(':');
-        if (lastColon <= 0) {
+        String trimmed = formatted.trim();
+        int lastColon = trimmed.lastIndexOf(':');
+        if (lastColon <= 0 || lastColon >= trimmed.length() - 1) {
             throw new IllegalArgumentException("Invalid session key format: " + formatted);
         }
-        int secondLastColon = formatted.lastIndexOf(':', lastColon - 1);
-        if (secondLastColon <= 0) {
+        int secondLastColon = trimmed.lastIndexOf(':', lastColon - 1);
+        if (secondLastColon <= 0 || secondLastColon >= lastColon - 1) {
             throw new IllegalArgumentException("Invalid session key format: " + formatted);
         }
-        String userId = formatted.substring(0, secondLastColon);
-        String deviceType = formatted.substring(secondLastColon + 1, lastColon);
-        String clientId = formatted.substring(lastColon + 1);
+        String userId = trimmed.substring(0, secondLastColon);
+        String deviceType = trimmed.substring(secondLastColon + 1, lastColon);
+        String clientId = trimmed.substring(lastColon + 1);
         return of(userId, deviceType, clientId);
     }
 

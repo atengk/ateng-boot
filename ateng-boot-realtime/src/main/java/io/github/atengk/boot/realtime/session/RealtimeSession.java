@@ -19,6 +19,7 @@ import org.springframework.web.socket.TextMessage;
 import org.springframework.web.socket.WebSocketSession;
 
 import java.io.IOException;
+import java.io.Serial;
 import java.io.Serializable;
 import java.util.Collection;
 import java.util.Collections;
@@ -28,13 +29,16 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.locks.ReentrantLock;
 
 /**
  * 实时通信受管统一会话实体
  * <p>
  * 抽象并封装底层物理连接（WebSocketSession 或 SseEmitter），
- * 统一承载 SessionKey 多端路由坐标、租户 ID、通道类型、扩展属性与最后活跃时间，
- * 提供对等统一的发送消息与关闭会话门面。
+ * 统一承载 {@link SessionKey} 多端路由坐标、租户 ID、原始归属租户 ID、账号体系 {@code loginType}、
+ * 不可逆 {@code tokenFingerprint}、建连时间（{@code createdTime}）、最近活跃时间（{@code lastActiveTime}）
+ * 与最近客户端上行活跃时间（{@code lastInboundActiveTime}）；
+ * SSE 通道内置每会话独立 {@link ReentrantLock} 串行写与完成保护，杜绝多线程并发写 {@code SseEmitter} 竞态与虚拟线程 Pinning。
  * </p>
  *
  * @author Ateng
@@ -44,20 +48,28 @@ import java.util.concurrent.atomic.AtomicBoolean;
 @Getter
 public class RealtimeSession implements Serializable {
 
+    @Serial
+    private static final long serialVersionUID = 2L;
+
     private final SessionKey sessionKey;
     private final ChannelType channelType;
     private final Long tenantId;
     private final Long originTenantId;
     private final String endpointId;
     private final String authType;
+    private final String loginType;
+    private final String tokenFingerprint;
     private final boolean readOnly;
     private final Set<String> scopes;
     private final Set<String> roles;
     private final Set<String> permissions;
     private final Map<String, Object> attributes;
     private final transient Object rawSession;
+    private final transient ReentrantLock sseWriteLock = new ReentrantLock();
     private final AtomicBoolean closed = new AtomicBoolean(false);
+    private final long createdTime;
     private volatile long lastActiveTime;
+    private volatile long lastInboundActiveTime;
     @Setter
     private transient volatile SessionRateLimiter rateLimiter;
 
@@ -91,11 +103,16 @@ public class RealtimeSession implements Serializable {
         this.endpointId = extractStringAttr(this.attributes.get(AtengWebSocketHandler.ENDPOINT_ID_ATTR),
                 channelType == ChannelType.SSE ? "sse" : "default");
         this.authType = extractStringAttr(this.attributes.get(AtengWebSocketHandler.AUTH_TYPE_ATTR), null);
+        this.loginType = extractStringAttr(this.attributes.get(AtengWebSocketHandler.LOGIN_TYPE_ATTR), null);
+        this.tokenFingerprint = extractStringAttr(this.attributes.get(AtengWebSocketHandler.TOKEN_FINGERPRINT_ATTR), null);
         this.readOnly = Boolean.TRUE.equals(this.attributes.get(AtengWebSocketHandler.READ_ONLY_ATTR));
         this.scopes = extractStringSetAttr(this.attributes.get(AtengWebSocketHandler.SCOPES_ATTR));
         this.roles = extractStringSetAttr(this.attributes.get(AtengWebSocketHandler.ROLES_ATTR));
         this.permissions = extractStringSetAttr(this.attributes.get(AtengWebSocketHandler.PERMISSIONS_ATTR));
-        this.lastActiveTime = System.currentTimeMillis();
+        long now = System.currentTimeMillis();
+        this.createdTime = now;
+        this.lastActiveTime = now;
+        this.lastInboundActiveTime = now;
     }
 
     private static Long extractLongAttr(Object raw) {
@@ -140,10 +157,6 @@ public class RealtimeSession implements Serializable {
 
     /**
      * 包装 WebSocket 物理连接为受管会话
-     *
-     * @param sessionKey 会话坐标
-     * @param session    底层 WebSocket 会话
-     * @return 受管统一会话
      */
     public static RealtimeSession ofWebSocket(SessionKey sessionKey, WebSocketSession session) {
         return ofWebSocket(sessionKey, session, null, null);
@@ -151,12 +164,6 @@ public class RealtimeSession implements Serializable {
 
     /**
      * 包装 WebSocket 物理连接为受管会话（完整属性）
-     *
-     * @param sessionKey 会话坐标
-     * @param session    底层 WebSocket 会话
-     * @param tenantId   多租户标识
-     * @param attributes 扩展属性
-     * @return 受管统一会话
      */
     public static RealtimeSession ofWebSocket(SessionKey sessionKey,
                                               WebSocketSession session,
@@ -167,10 +174,6 @@ public class RealtimeSession implements Serializable {
 
     /**
      * 包装 SSE 物理连接为受管会话
-     *
-     * @param sessionKey 会话坐标
-     * @param emitter    底层 SseEmitter
-     * @return 受管统一会话
      */
     public static RealtimeSession ofSse(SessionKey sessionKey, SseEmitter emitter) {
         return ofSse(sessionKey, emitter, null, null);
@@ -178,18 +181,19 @@ public class RealtimeSession implements Serializable {
 
     /**
      * 包装 SSE 物理连接为受管会话（完整属性）
-     *
-     * @param sessionKey 会话坐标
-     * @param emitter    底层 SseEmitter
-     * @param tenantId   多租户标识
-     * @param attributes 扩展属性
-     * @return 受管统一会话
      */
     public static RealtimeSession ofSse(SessionKey sessionKey,
                                         SseEmitter emitter,
                                         Long tenantId,
                                         Map<String, Object> attributes) {
         return new RealtimeSession(sessionKey, ChannelType.SSE, emitter, tenantId, attributes);
+    }
+
+    /**
+     * 获取只读扩展属性视图（禁止外部直接篡改内部容器；写入请使用 {@link #setAttribute} / {@link #removeAttribute}）
+     */
+    public Map<String, Object> getAttributes() {
+        return Collections.unmodifiableMap(attributes);
     }
 
     /**
@@ -214,10 +218,29 @@ public class RealtimeSession implements Serializable {
     }
 
     /**
-     * 刷新最后活跃时间戳
+     * 刷新会话综合活跃时间戳（用于 LRU 配额驱逐参考；不干扰幽灵死链检测的 {@code lastInboundActiveTime}）
      */
     public void updateActiveTime() {
         this.lastActiveTime = System.currentTimeMillis();
+    }
+
+    /**
+     * 刷新客户端上行活跃时间戳（仅在收到客户端真实文本/二进制/心跳 Ping/Pong 帧时调用，用于精准探测半开死链）
+     */
+    public void updateInboundActiveTime() {
+        long now = System.currentTimeMillis();
+        this.lastInboundActiveTime = now;
+        this.lastActiveTime = now;
+    }
+
+    /**
+     * 获取当前物理写装饰器尚待排空的缓冲字节数（无缓冲装饰器或 SSE 返回 0）
+     */
+    public int getPendingBufferSize() {
+        if (channelType == ChannelType.WEBSOCKET && rawSession instanceof AtengWebSocketSessionDecorator decorator) {
+            return decorator.getBufferSize();
+        }
+        return 0;
     }
 
     /**
@@ -254,10 +277,20 @@ public class RealtimeSession implements Serializable {
                 ws.sendMessage(frame);
             }
         } else if (channelType == ChannelType.SSE && rawSession instanceof SseEmitter emitter) {
-            boolean success = SseStreamHelper.sendEvent(emitter, message);
-            if (!success) {
-                markClosed();
-                throw new IOException("Failed to send message via SSE session: " + sessionKey);
+            sseWriteLock.lock();
+            try {
+                if (closed.get()) {
+                    throw new IOException("SSE session is closed: " + sessionKey);
+                }
+                boolean success = SseStreamHelper.sendEvent(emitter, message);
+                if (!success) {
+                    markClosed();
+                    throw new IOException("Failed to send message via SSE session: " + sessionKey);
+                }
+            } finally {
+                if (sseWriteLock.isHeldByCurrentThread()) {
+                    sseWriteLock.unlock();
+                }
             }
         }
     }
@@ -282,20 +315,54 @@ public class RealtimeSession implements Serializable {
                 ws.sendMessage(frame);
             }
         } else if (channelType == ChannelType.SSE && rawSession instanceof SseEmitter emitter) {
-            boolean success = SseStreamHelper.sendPreparedEvent(
-                    emitter, prepared.getId(), prepared.getEvent(), prepared.getSseDataPayload());
-            if (!success) {
+            sseWriteLock.lock();
+            try {
+                if (closed.get()) {
+                    throw new IOException("SSE session is closed: " + sessionKey);
+                }
+                boolean success = SseStreamHelper.sendPreparedEvent(
+                        emitter, prepared.getId(), prepared.getEvent(), prepared.getSseDataPayload());
+                if (!success) {
+                    markClosed();
+                    throw new IOException("Failed to send prepared message via SSE session: " + sessionKey);
+                }
+            } finally {
+                if (sseWriteLock.isHeldByCurrentThread()) {
+                    sseWriteLock.unlock();
+                }
+            }
+        }
+    }
+
+    /**
+     * 串行安全地向当前 SSE 会话下发协议注释帧（如保活探针或建连确认，防止与业务推送并发冲突）
+     *
+     * @param comment 注释内容
+     * @return 是否发送成功
+     */
+    public boolean sendSseComment(String comment) {
+        if (channelType != ChannelType.SSE || !(rawSession instanceof SseEmitter emitter) || !isOpen()) {
+            return false;
+        }
+        sseWriteLock.lock();
+        try {
+            if (closed.get()) {
+                return false;
+            }
+            boolean sent = SseStreamHelper.sendComment(emitter, comment);
+            if (!sent) {
                 markClosed();
-                throw new IOException("Failed to send prepared message via SSE session: " + sessionKey);
+            }
+            return sent;
+        } finally {
+            if (sseWriteLock.isHeldByCurrentThread()) {
+                sseWriteLock.unlock();
             }
         }
     }
 
     /**
      * 向当前物理会话下发原始文本/JSON 字符串（零反序列化与再序列化开销）
-     *
-     * @param rawJson 预序列化完成的文本或 JSON 字符串
-     * @throws IOException 当底层通道关闭或发送失败时抛出
      */
     public void sendRawText(String rawJson) throws IOException {
         sendPrepared(PreparedRealtimeMessage.ofRawJson(rawJson));
@@ -303,10 +370,6 @@ public class RealtimeSession implements Serializable {
 
     /**
      * 向当前物理会话下发原生二进制数据帧（仅 WebSocket 通道支持）
-     *
-     * @param payload 二进制字节数组载荷
-     * @throws IOException 当底层通道关闭或发送失败时抛出
-     * @throws UnsupportedOperationException 当通道类型不支持二进制帧时抛出（如半双工文本协议 SSE）
      */
     public void sendBinary(byte[] payload) throws IOException {
         Objects.requireNonNull(payload, "payload must not be null");
@@ -342,16 +405,27 @@ public class RealtimeSession implements Serializable {
                         ws.close(closeStatus);
                     }
                 } catch (Throwable t) {
+                    if (t instanceof VirtualMachineError err) {
+                        throw err;
+                    }
                     log.debug("[Realtime] 关闭 WebSocket 会话异常: sessionKey={}, error={}", sessionKey, t.getMessage());
                 }
             } else if (channelType == ChannelType.SSE && rawSession instanceof SseEmitter emitter) {
+                sseWriteLock.lock();
                 try {
                     emitter.complete();
                 } catch (Throwable t) {
+                    if (t instanceof VirtualMachineError err) {
+                        throw err;
+                    }
                     if (SseStreamHelper.isClientAbortException(t)) {
                         log.debug("[Realtime] SSE 客户端主动断开: sessionKey={}", sessionKey);
                     } else {
                         log.debug("[Realtime] 关闭 SSE 会话异常: sessionKey={}, error={}", sessionKey, t.getMessage());
+                    }
+                } finally {
+                    if (sseWriteLock.isHeldByCurrentThread()) {
+                        sseWriteLock.unlock();
                     }
                 }
             }
@@ -367,9 +441,6 @@ public class RealtimeSession implements Serializable {
 
     /**
      * 判断当前会话是否拥有指定授权范围
-     *
-     * @param scope 范围标识
-     * @return true 表示拥有
      */
     public boolean hasScope(String scope) {
         return scope != null && !scope.isBlank() && scopes.contains(scope.trim());
@@ -377,9 +448,6 @@ public class RealtimeSession implements Serializable {
 
     /**
      * 判断当前会话是否拥有任意一个指定授权范围
-     *
-     * @param requiredScopes 候选范围集合
-     * @return true 表示命中其一
      */
     public boolean hasAnyScope(String... requiredScopes) {
         if (requiredScopes == null || requiredScopes.length == 0 || scopes.isEmpty()) {
@@ -395,9 +463,6 @@ public class RealtimeSession implements Serializable {
 
     /**
      * 判断当前会话是否具备指定操作权限码（零 Servlet 上下文依赖）
-     *
-     * @param permission 权限码
-     * @return true 表示具备
      */
     public boolean hasPermission(String permission) {
         return permission != null && !permission.isBlank() && permissions.contains(permission.trim());
@@ -405,9 +470,6 @@ public class RealtimeSession implements Serializable {
 
     /**
      * 判断当前会话是否具备指定角色编码（零 Servlet 上下文依赖）
-     *
-     * @param role 角色编码
-     * @return true 表示具备
      */
     public boolean hasRole(String role) {
         return role != null && !role.isBlank() && roles.contains(role.trim());

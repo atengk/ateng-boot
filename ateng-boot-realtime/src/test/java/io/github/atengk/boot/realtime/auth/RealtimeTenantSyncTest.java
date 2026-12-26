@@ -65,10 +65,9 @@ class RealtimeTenantSyncTest {
         appCtx.registerBean(TenantHeaderSwitchValidator.class, () -> validator);
         appCtx.refresh();
 
-        try (MockedStatic<LoginHelper> loginHelper = org.mockito.Mockito.mockStatic(LoginHelper.class)) {
-            loginHelper.when(() -> LoginHelper.isSuperAdmin("login")).thenReturn(true);
-
-            StpLogic stpLogic = mockTokenSessionStpLogic("tok-super", "10001", 0L);
+        try {
+            // 仅基于令牌直属主体角色认定超管，绝不采信外部 Cookie/ThreadLocal LoginHelper.isSuperAdmin()
+            StpLogic stpLogic = mockTokenSessionStpLogic("tok-super", "10001", 0L, Collections.singleton("super_admin"));
             RealtimeProperties props = new RealtimeProperties();
             DefaultRealtimeTenantResolver tenantResolver = new DefaultRealtimeTenantResolver(props, appCtx);
             SaTokenRealtimeAuthProvider provider = new SaTokenRealtimeAuthProvider(
@@ -176,10 +175,8 @@ class RealtimeTenantSyncTest {
         appCtx.registerBean(SaTokenProperties.class, () -> saProps);
         appCtx.refresh();
 
-        try (MockedStatic<LoginHelper> loginHelper = org.mockito.Mockito.mockStatic(LoginHelper.class)) {
-            loginHelper.when(() -> LoginHelper.isSuperAdmin("login")).thenReturn(true);
-
-            StpLogic stpLogic = mockTokenSessionStpLogic("tok-sse", "10001", 0L);
+        try {
+            StpLogic stpLogic = mockTokenSessionStpLogic("tok-sse", "10001", 0L, Collections.singleton("super_admin"));
 
             // 1. 默认 allowQueryTenantSwitch = false
             RealtimeProperties defaultProps = new RealtimeProperties();

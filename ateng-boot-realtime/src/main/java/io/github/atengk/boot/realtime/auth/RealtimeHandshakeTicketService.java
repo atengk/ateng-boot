@@ -2,21 +2,22 @@ package io.github.atengk.boot.realtime.auth;
 
 import io.github.atengk.boot.core.code.CommonResultCode;
 import io.github.atengk.boot.core.exception.BusinessException;
+import io.github.atengk.boot.core.util.RandomUtil;
+import io.github.atengk.boot.realtime.enums.ChannelType;
+import io.github.atengk.boot.realtime.metrics.RealtimeMetricsRecorder;
 import io.github.atengk.boot.realtime.properties.RealtimeProperties;
 import lombok.extern.slf4j.Slf4j;
 
-import java.security.SecureRandom;
 import java.time.Duration;
-import java.util.Base64;
 import java.util.Objects;
 import java.util.Set;
 
 /**
- * 一次性 WebSocket 握手短票据签发与核销服务门面
+ * 一次性实时握手短票据签发、核销与对称撤销服务门面
  * <p>
- * 生成带 {@code rtkt_} 前缀的高熵（256-bit {@link SecureRandom}）短效一次性凭据，
+ * 复用底座 {@link RandomUtil#secureTokenBase64Url(int)} 生成带 {@code rtkt_} 前缀的 256-bit 高熵一次性凭据，
  * 依托 {@link RealtimeHandshakeTicketStore} 实现单机有界内存与集群 Redis Lua 原子消费，
- * 并在类路径存在 {@code ateng-boot-satoken} 时提供便捷的当前登录态打包签发方法。
+ * 支持显式单票撤销（{@link #revokeTicket(String)}）以及登出/封禁联动的用户/令牌级批量撤销水位。
  * </p>
  *
  * @author Ateng
@@ -27,14 +28,22 @@ public class RealtimeHandshakeTicketService {
 
     public static final String DEFAULT_TOKEN_PREFIX = "rtkt_";
     private static final int TOKEN_ENTROPY_BYTES = 32;
-    private static final SecureRandom SECURE_RANDOM = new SecureRandom();
+    private static final String DEFAULT_LOGIN_TYPE = "login";
 
     private final RealtimeHandshakeTicketStore ticketStore;
     private final RealtimeProperties properties;
+    private final RealtimeMetricsRecorder metricsRecorder;
 
     public RealtimeHandshakeTicketService(RealtimeHandshakeTicketStore ticketStore, RealtimeProperties properties) {
+        this(ticketStore, properties, RealtimeMetricsRecorder.NOOP);
+    }
+
+    public RealtimeHandshakeTicketService(RealtimeHandshakeTicketStore ticketStore,
+                                          RealtimeProperties properties,
+                                          RealtimeMetricsRecorder metricsRecorder) {
         this.ticketStore = Objects.requireNonNull(ticketStore, "ticketStore must not be null");
         this.properties = properties != null ? properties : new RealtimeProperties();
+        this.metricsRecorder = metricsRecorder != null ? metricsRecorder : RealtimeMetricsRecorder.NOOP;
     }
 
     /**
@@ -60,16 +69,22 @@ public class RealtimeHandshakeTicketService {
         }
         Duration effectiveTtl = normalizeTtl(ttl);
         String tokenPrefix = resolveTokenPrefix();
-        String token = tokenPrefix + generateHighEntropySuffix();
+        String token = tokenPrefix + RandomUtil.secureTokenBase64Url(TOKEN_ENTROPY_BYTES);
         if (ticket.getIssuedAt() <= 0) {
             ticket.setIssuedAt(System.currentTimeMillis());
         }
         if (ticket.getAuthType() == null || ticket.getAuthType().isBlank()) {
             ticket.setAuthType(RealtimeHandshakeTicket.DEFAULT_AUTH_TYPE);
         }
-        ticketStore.save(token, ticket, effectiveTtl);
-        log.debug("[Realtime] 签发一次性 WS 握手短票据: userId={}, tenantId={}, endpointId={}, ttl={}ms",
-                ticket.getUserId(), ticket.getTenantId(), ticket.getEndpointId(), effectiveTtl.toMillis());
+        try {
+            ticketStore.save(token, ticket, effectiveTtl);
+            metricsRecorder.recordTicketOperation("issue", "ok");
+        } catch (RuntimeException ex) {
+            metricsRecorder.recordTicketOperation("issue", "error");
+            throw ex;
+        }
+        log.debug("[Realtime] 签发一次性握手短票据: userId={}, tenantId={}, endpointId={}, channelType={}, ttl={}ms",
+                ticket.getUserId(), ticket.getTenantId(), ticket.getEndpointId(), ticket.getChannelType(), effectiveTtl.toMillis());
         return token;
     }
 
@@ -88,30 +103,114 @@ public class RealtimeHandshakeTicketService {
         if (!trimmed.startsWith(prefix) || trimmed.length() <= prefix.length()) {
             return null;
         }
-        return ticketStore.consume(trimmed);
+        try {
+            RealtimeHandshakeTicket consumed = ticketStore.consume(trimmed);
+            metricsRecorder.recordTicketOperation("consume", consumed != null ? "ok" : "invalid");
+            return consumed;
+        } catch (RuntimeException ex) {
+            metricsRecorder.recordTicketOperation("consume", "error");
+            throw ex;
+        }
+    }
+
+    /**
+     * 主动撤销并销毁尚未消费的指定短票据（与 {@link #issueTicket} 对称）
+     *
+     * @param token 待撤销短票据凭据
+     * @return {@code true} 表示票据存在且成功撤销
+     */
+    public boolean revokeTicket(String token) {
+        if (token == null || token.isBlank()) {
+            return false;
+        }
+        String trimmed = token.trim();
+        String prefix = resolveTokenPrefix();
+        if (!trimmed.startsWith(prefix) || trimmed.length() <= prefix.length()) {
+            return false;
+        }
+        boolean removed = ticketStore.delete(trimmed);
+        metricsRecorder.recordTicketOperation("revoke", removed ? "ok" : "invalid");
+        return removed;
+    }
+
+    /**
+     * 写入账号级短票据撤销水位，阻断该用户在当前时刻之前预签发的全部存量短票据
+     *
+     * @param loginType 账号体系类型
+     * @param userId    用户标识
+     */
+    public void revokeUserTickets(String loginType, String userId) {
+        if (userId == null || userId.isBlank()) {
+            return;
+        }
+        String key = buildUserRevocationKey(loginType, userId);
+        ticketStore.markRevoked(key, System.currentTimeMillis(), resolveMaxTtl());
+        metricsRecorder.recordTicketOperation("revoke", "ok");
+    }
+
+    /**
+     * 写入单令牌级短票据撤销水位，阻断由该源 Token 在当前时刻之前预签发的全部存量短票据
+     *
+     * @param loginType        账号体系类型
+     * @param tokenFingerprint 源令牌不可逆 SHA-256 指纹
+     */
+    public void revokeTokenTickets(String loginType, String tokenFingerprint) {
+        if (tokenFingerprint == null || tokenFingerprint.isBlank()) {
+            return;
+        }
+        String key = buildTokenRevocationKey(loginType, tokenFingerprint);
+        ticketStore.markRevoked(key, System.currentTimeMillis(), resolveMaxTtl());
+        metricsRecorder.recordTicketOperation("revoke", "ok");
+    }
+
+    /**
+     * 检查短票据是否已被用户级或源令牌级撤销水位作废
+     *
+     * @param ticket 已核销票据载荷
+     * @return {@code true} 表示该票据已因源账号登出/强退/封禁而作废
+     */
+    public boolean isTicketRevoked(RealtimeHandshakeTicket ticket) {
+        if (ticket == null) {
+            return true;
+        }
+        long issuedAt = ticket.getIssuedAt();
+        if (ticket.getUserId() != null && !ticket.getUserId().isBlank()) {
+            long userRevokedAt = ticketStore.getRevokedAfter(
+                    buildUserRevocationKey(ticket.getLoginType(), ticket.getUserId()));
+            if (userRevokedAt > 0L && issuedAt <= userRevokedAt) {
+                return true;
+            }
+        }
+        if (ticket.getSourceTokenFingerprint() != null && !ticket.getSourceTokenFingerprint().isBlank()) {
+            long tokenRevokedAt = ticketStore.getRevokedAfter(
+                    buildTokenRevocationKey(ticket.getLoginType(), ticket.getSourceTokenFingerprint()));
+            if (tokenRevokedAt > 0L && issuedAt <= tokenRevokedAt) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**
      * 基于当前 Sa-Token 登录会话及已切换工作租户签发一次性短票据（仅当存在 ateng-boot-satoken 时可用）
-     *
-     * @param endpointId 可选目标端点标识
-     * @param scopes     可选授权范围集合
-     * @param ttl        可选有效期（为空使用默认 30s）
-     * @return 一次性短票据令牌
      */
     public String issueFromCurrentSaToken(String endpointId, Set<String> scopes, Duration ttl) {
+        return issueFromCurrentSaToken(endpointId, null, scopes, ttl);
+    }
+
+    /**
+     * 基于当前 Sa-Token 登录会话签发一次性短票据（支持可选绑定通道类型 WEBSOCKET / SSE）
+     */
+    public String issueFromCurrentSaToken(String endpointId, ChannelType channelType, Set<String> scopes, Duration ttl) {
         RealtimeHandshakeTicket ticket = AtengSaTokenSupport.buildTicketFromCurrentSession(endpointId, scopes);
+        if (channelType != null) {
+            ticket.setChannelType(channelType);
+        }
         return issueTicket(ticket, ttl != null ? ttl : resolveDefaultTtl());
     }
 
     /**
      * 基于 {@code ateng-boot-satoken} 的 {@code TempTokenHelper} 一次性临时令牌原子兑换 WS 握手短票据
-     *
-     * @param tempToken  Sa-Token TempTokenHelper 签发的临时业务令牌
-     * @param endpointId 可选目标端点标识
-     * @param scopes     可选授权范围集合
-     * @param ttl        可选有效期（为空使用默认 30s）
-     * @return 一次性 {@code rtkt_} 握手短票据
      */
     public String issueFromTempToken(String tempToken, String endpointId, Set<String> scopes, Duration ttl) {
         RealtimeHandshakeTicket ticket = AtengSaTokenSupport.consumeTempTokenToTicket(tempToken, endpointId, scopes);
@@ -123,13 +222,6 @@ public class RealtimeHandshakeTicketService {
 
     /**
      * 基于 {@code ateng-boot-satoken} 的 {@code ChallengeTokenHelper} 挑战令牌原子校验并兑换 WS 握手短票据
-     *
-     * @param challengeTokenHelper {@code ChallengeTokenHelper} 实例
-     * @param challengeToken       挑战令牌字符串
-     * @param endpointId           可选目标端点标识
-     * @param scopes               可选授权范围集合
-     * @param ttl                  可选有效期（为空使用默认 30s）
-     * @return 一次性 {@code rtkt_} 握手短票据
      */
     public String issueFromChallengeToken(Object challengeTokenHelper,
                                           String challengeToken,
@@ -164,27 +256,35 @@ public class RealtimeHandshakeTicketService {
         return Duration.ofSeconds(30);
     }
 
+    private Duration resolveMaxTtl() {
+        if (properties.getAuth() != null && properties.getAuth().getTicket() != null) {
+            Duration configuredMax = properties.getAuth().getTicket().getMaxTtl();
+            if (configuredMax != null && !configuredMax.isZero() && !configuredMax.isNegative()) {
+                return configuredMax;
+            }
+        }
+        return Duration.ofMinutes(5);
+    }
+
     private Duration normalizeTtl(Duration ttl) {
         Duration target = ttl != null ? ttl : resolveDefaultTtl();
         if (target.isZero() || target.isNegative()) {
             throw new IllegalArgumentException("签发握手短票据失败：TTL 必须为正数");
         }
-        Duration maxTtl = Duration.ofMinutes(5);
-        if (properties.getAuth() != null && properties.getAuth().getTicket() != null) {
-            Duration configuredMax = properties.getAuth().getTicket().getMaxTtl();
-            if (configuredMax != null && !configuredMax.isZero() && !configuredMax.isNegative()) {
-                maxTtl = configuredMax;
-            }
-        }
+        Duration maxTtl = resolveMaxTtl();
         if (target.compareTo(maxTtl) > 0) {
             throw new IllegalArgumentException("签发握手短票据失败：TTL 超出允许上限 " + maxTtl);
         }
         return target;
     }
 
-    private String generateHighEntropySuffix() {
-        byte[] bytes = new byte[TOKEN_ENTROPY_BYTES];
-        SECURE_RANDOM.nextBytes(bytes);
-        return Base64.getUrlEncoder().withoutPadding().encodeToString(bytes);
+    private static String buildUserRevocationKey(String loginType, String userId) {
+        String normalizedType = (loginType != null && !loginType.isBlank()) ? loginType.trim() : DEFAULT_LOGIN_TYPE;
+        return "u:" + normalizedType + ":" + userId.trim();
+    }
+
+    private static String buildTokenRevocationKey(String loginType, String tokenFingerprint) {
+        String normalizedType = (loginType != null && !loginType.isBlank()) ? loginType.trim() : DEFAULT_LOGIN_TYPE;
+        return "t:" + normalizedType + ":" + tokenFingerprint.trim();
     }
 }

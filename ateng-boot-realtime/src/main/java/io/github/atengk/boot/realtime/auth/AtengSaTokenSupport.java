@@ -5,8 +5,8 @@ import cn.dev33.satoken.session.SaSession;
 import cn.dev33.satoken.stp.StpLogic;
 import cn.dev33.satoken.stp.StpUtil;
 import io.github.atengk.boot.core.code.CommonResultCode;
-import io.github.atengk.boot.core.context.TenantContextHolder;
 import io.github.atengk.boot.core.exception.BusinessException;
+import io.github.atengk.boot.core.context.TenantContextHolder;
 import io.github.atengk.boot.core.util.JsonUtil;
 import io.github.atengk.boot.satoken.constant.SaTokenConstant;
 import io.github.atengk.boot.satoken.model.ChallengeTokenSnapshot;
@@ -67,6 +67,20 @@ final class AtengSaTokenSupport {
             return null;
         }
         return Bridge.extractLoginUser(session);
+    }
+
+    static void restoreLoginUserInExtraAttributes(Map<String, Object> extraAttributes) {
+        if (!AVAILABLE || extraAttributes == null || extraAttributes.isEmpty()) {
+            return;
+        }
+        Bridge.restoreLoginUserInExtraAttributes(extraAttributes);
+    }
+
+    static boolean isAccountDisabled(String loginType, Object loginId, Collection<String> services) {
+        if (!AVAILABLE || loginId == null) {
+            return false;
+        }
+        return Bridge.isAccountDisabled(loginType, loginId, services);
     }
 
     static RealtimeUserIdentity tryResolveFromLoginUser(String rawLoginId, Object loginUser) {
@@ -149,12 +163,7 @@ final class AtengSaTokenSupport {
             if (rawUser == null) {
                 return null;
             }
-            LoginUser loginUser = null;
-            if (rawUser instanceof LoginUser u) {
-                loginUser = u;
-            } else if (rawUser instanceof String jsonStr && !jsonStr.isBlank()) {
-                loginUser = JsonUtil.parseObject(jsonStr, LoginUser.class);
-            }
+            LoginUser loginUser = convertToLoginUser(rawUser);
             if (loginUser == null) {
                 return null;
             }
@@ -169,18 +178,81 @@ final class AtengSaTokenSupport {
             );
         }
 
+        private static void restoreLoginUserInExtraAttributes(Map<String, Object> extraAttributes) {
+            Object raw = extraAttributes.get("loginUser");
+            if (raw == null || raw instanceof LoginUser) {
+                return;
+            }
+            LoginUser converted = convertToLoginUser(raw);
+            if (converted != null) {
+                extraAttributes.put("loginUser", converted);
+            }
+        }
+
+        private static LoginUser convertToLoginUser(Object rawUser) {
+            if (rawUser instanceof LoginUser u) {
+                return u;
+            }
+            try {
+                if (rawUser instanceof String jsonStr && !jsonStr.isBlank()) {
+                    return JsonUtil.parseObject(jsonStr, LoginUser.class);
+                }
+                if (rawUser instanceof Map<?, ?>) {
+                    return JsonUtil.parseObject(JsonUtil.toJsonString(rawUser), LoginUser.class);
+                }
+            } catch (Exception ex) {
+                log.debug("[Realtime] 还原 LoginUser 强类型对象失败: {}", ex.getMessage());
+            }
+            return null;
+        }
+
+        private static boolean isAccountDisabled(String loginType, Object loginId, Collection<String> services) {
+            try {
+                String effectiveType = (loginType == null || loginType.isBlank()) ? StpUtil.TYPE : loginType.trim();
+                StpLogic logic = StpUtil.TYPE.equals(effectiveType)
+                        ? StpUtil.getStpLogic()
+                        : findRegisteredStpLogic(effectiveType);
+                if (logic == null) {
+                    return false;
+                }
+                if (services == null || services.isEmpty()) {
+                    return logic.isDisable(loginId);
+                }
+                for (String service : services) {
+                    if (service == null || service.isBlank()) {
+                        continue;
+                    }
+                    String trimmed = service.trim();
+                    if ("login".equalsIgnoreCase(trimmed)) {
+                        if (logic.isDisable(loginId)) {
+                            return true;
+                        }
+                    } else if (logic.isDisable(loginId, trimmed)) {
+                        return true;
+                    }
+                }
+                return false;
+            } catch (Throwable t) {
+                if (t instanceof VirtualMachineError err) {
+                    throw err;
+                }
+                log.debug("[Realtime] 复核短票据来源账号封禁态降级忽略: loginType={}, reason={}", loginType, t.getMessage());
+                return false;
+            }
+        }
+
         private static RealtimeUserIdentity tryResolveFromLoginUser(String rawLoginId, Object loginUser) {
             if (!(loginUser instanceof LoginUser u)) {
                 return null;
             }
-            String resolvedUserId = (u.getUserId() != null && !u.getUserId().isBlank())
-                    ? u.getUserId().trim()
-                    : rawLoginId;
+            boolean explicitUserIdPresent = u.getUserId() != null && !u.getUserId().isBlank();
+            String resolvedUserId = explicitUserIdPresent ? u.getUserId().trim() : rawLoginId;
             if (resolvedUserId == null || resolvedUserId.isBlank()) {
                 return null;
             }
             Long tenantId = DefaultRealtimeUserIdResolver.parseLongOrNull(u.getTenantId());
-            if (tenantId == null) {
+            // 仅当 LoginUser 未显式给出 userId 时，才对原始复合 rawLoginId 执行启发式拆解，防止如 "2026_alice" 被误拆
+            if (tenantId == null && !explicitUserIdPresent) {
                 RealtimeUserIdentity split = DefaultRealtimeUserIdResolver.splitLongPrefix(resolvedUserId);
                 if (split != null) {
                     return split;
@@ -206,7 +278,10 @@ final class AtengSaTokenSupport {
                 }
                 LoginUserInfo info = extractLoginUser(accountSession);
                 return info != null ? tryResolveFromLoginUser(rawLoginId, info.rawLoginUser()) : null;
-            } catch (Throwable ignored) {
+            } catch (Throwable t) {
+                if (t instanceof VirtualMachineError err) {
+                    throw err;
+                }
                 return null;
             }
         }
@@ -214,7 +289,10 @@ final class AtengSaTokenSupport {
         private static StpLogic findRegisteredStpLogic(String loginType) {
             try {
                 return SaManager.getStpLogic(loginType, false);
-            } catch (Throwable ignored) {
+            } catch (Throwable t) {
+                if (t instanceof VirtualMachineError err) {
+                    throw err;
+                }
                 return SaManager.stpLogicMap != null ? SaManager.stpLogicMap.get(loginType) : null;
             }
         }
@@ -231,6 +309,12 @@ final class AtengSaTokenSupport {
             if (userId == null || userId.isBlank()) {
                 throw new BusinessException(CommonResultCode.UNAUTHORIZED, "无法提取当前登录用户标识");
             }
+            StpLogic stpLogic = LoginHelper.getStpLogic(loginType);
+            Object rawLoginIdObj = stpLogic != null ? stpLogic.getLoginIdDefaultNull() : null;
+            String sourceLoginId = rawLoginIdObj != null ? String.valueOf(rawLoginIdObj) : userId;
+            String rawToken = stpLogic != null ? stpLogic.getTokenValue() : null;
+            String sourceTokenFingerprint = RealtimeTokenFingerprintUtil.fingerprint(rawToken);
+
             LoginUser loginUser = LoginHelper.getLoginUser(loginType);
             Long originTenantId = DefaultRealtimeUserIdResolver.parseLongOrNull(LoginHelper.getTenantId(loginType));
             Long workingTenantId = TenantContextHolder.getTenantIdAsLong();
@@ -253,6 +337,8 @@ final class AtengSaTokenSupport {
                     .tenantId(workingTenantId)
                     .originTenantId(originTenantId)
                     .loginType(loginType)
+                    .sourceLoginId(sourceLoginId)
+                    .sourceTokenFingerprint(sourceTokenFingerprint)
                     .deviceType(deviceType != null && !deviceType.isBlank() ? deviceType : "default")
                     .authType(RealtimeHandshakeTicket.DEFAULT_AUTH_TYPE)
                     .scopes(scopes != null ? scopes : Collections.emptySet())
@@ -321,7 +407,8 @@ final class AtengSaTokenSupport {
         }
 
         /**
-         * 基于握手令牌直属主体判断超管权限（优先匹配 LoginUser 与 StpLogic 角色权限，消除 Web ThreadLocal 绑定盲区）
+         * 严格基于握手令牌直属主体判断超管权限（仅核验当前令牌关联的 LoginUser 与 StpLogic(loginId) 角色权限，
+         * 严禁回落至无参 LoginHelper.isSuperAdmin() 读取 HTTP 线程 Cookie，彻底根治普通 Query Token 借超管 Cookie 越权切租户）
          */
         private static boolean isSuperAdminForHandshake(String effectiveLoginType, Object rawLoginUser, Object loginId) {
             if (rawLoginUser instanceof LoginUser u && matchesSuperAdmin(u.getRoles(), u.getPermissions())) {
@@ -340,35 +427,41 @@ final class AtengSaTokenSupport {
                             return true;
                         }
                     } catch (Throwable ex) {
-                        // 忽略未实现或匿名/静态隔离测试下的角色查询降级
+                        if (ex instanceof VirtualMachineError err) {
+                            throw err;
+                        }
                         log.debug("[Realtime] StpLogic 握手角色权限探测降级: loginType={}, reason={}",
                                 effectiveLoginType, ex.getMessage());
                     }
                 }
             }
-            try {
-                return LoginHelper.isSuperAdmin(effectiveLoginType);
-            } catch (Throwable ex) {
-                log.debug("[Realtime] 非 Web 上下文下 LoginHelper.isSuperAdmin 回落为 false: loginType={}, reason={}",
-                        effectiveLoginType, ex.getMessage());
-                return false;
-            }
+            return false;
         }
 
         private static boolean matchesSuperAdmin(Collection<String> roles, Collection<String> permissions) {
             Set<String> superRoles = LoginHelper.getSuperAdminRoles();
             if (superRoles != null && !superRoles.isEmpty() && roles != null && !roles.isEmpty()) {
                 for (String superRole : superRoles) {
-                    if (roles.contains(superRole)) {
-                        return true;
+                    if (superRole == null || superRole.isBlank()) {
+                        continue;
+                    }
+                    for (String role : roles) {
+                        if (role != null && superRole.trim().equalsIgnoreCase(role.trim())) {
+                            return true;
+                        }
                     }
                 }
             }
             Set<String> superPerms = LoginHelper.getSuperAdminPermissions();
             if (superPerms != null && !superPerms.isEmpty() && permissions != null && !permissions.isEmpty()) {
                 for (String superPerm : superPerms) {
-                    if (permissions.contains(superPerm)) {
-                        return true;
+                    if (superPerm == null || superPerm.isBlank()) {
+                        continue;
+                    }
+                    for (String perm : permissions) {
+                        if (perm != null && superPerm.trim().equalsIgnoreCase(perm.trim())) {
+                            return true;
+                        }
                     }
                 }
             }
@@ -414,31 +507,47 @@ final class AtengSaTokenSupport {
                                                                             String endpointId,
                                                                             Set<String> scopes) {
             String trimmed = rawPayload.trim();
-            if (trimmed.startsWith("{")) {
-                LoginUser loginUser = JsonUtil.parseObject(trimmed, LoginUser.class);
-                if (loginUser != null && loginUser.getUserId() != null && !loginUser.getUserId().isBlank()) {
-                    Long tenantId = DefaultRealtimeUserIdResolver.parseLongOrNull(loginUser.getTenantId());
-                    Map<String, Object> extra = new HashMap<>();
-                    extra.put("loginUser", loginUser);
-                    if (loginUser.getUserName() != null) {
-                        extra.put("userName", loginUser.getUserName());
-                    }
-                    if (loginUser.getUserAccount() != null) {
-                        extra.put("userAccount", loginUser.getUserAccount());
-                    }
-                    return RealtimeHandshakeTicket.builder()
-                            .userId(loginUser.getUserId().trim())
-                            .tenantId(tenantId)
-                            .originTenantId(tenantId)
-                            .deviceType("default")
-                            .authType(authType)
-                            .scopes(scopes != null ? new LinkedHashSet<>(scopes) : Collections.emptySet())
-                            .roles(loginUser.getRoles() != null ? loginUser.getRoles() : Collections.emptySet())
-                            .permissions(loginUser.getPermissions() != null ? loginUser.getPermissions() : Collections.emptySet())
-                            .endpointId(endpointId != null && !endpointId.isBlank() ? endpointId.trim() : null)
-                            .extraAttributes(extra)
-                            .build();
+            if (trimmed.isEmpty()) {
+                return null;
+            }
+            if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
+                // Fail-Closed：载荷声明为 JSON 对象/数组时，必须解析出有效 LoginUser.userId，绝不将畸形 JSON 当作裸 userId
+                if (!trimmed.startsWith("{")) {
+                    log.warn("[Realtime-Security] 临时/挑战令牌 JSON 载荷非法（非对象结构），已 Fail-Closed 拒绝");
+                    return null;
                 }
+                LoginUser loginUser;
+                try {
+                    loginUser = JsonUtil.parseObject(trimmed, LoginUser.class);
+                } catch (Exception ex) {
+                    log.warn("[Realtime-Security] 临时/挑战令牌 JSON 载荷反序列化失败，已 Fail-Closed 拒绝: {}", ex.getMessage());
+                    return null;
+                }
+                if (loginUser == null || loginUser.getUserId() == null || loginUser.getUserId().isBlank()) {
+                    log.warn("[Realtime-Security] 临时/挑战令牌 JSON 载荷缺少有效 userId，已 Fail-Closed 拒绝");
+                    return null;
+                }
+                Long tenantId = DefaultRealtimeUserIdResolver.parseLongOrNull(loginUser.getTenantId());
+                Map<String, Object> extra = new HashMap<>();
+                extra.put("loginUser", loginUser);
+                if (loginUser.getUserName() != null) {
+                    extra.put("userName", loginUser.getUserName());
+                }
+                if (loginUser.getUserAccount() != null) {
+                    extra.put("userAccount", loginUser.getUserAccount());
+                }
+                return RealtimeHandshakeTicket.builder()
+                        .userId(loginUser.getUserId().trim())
+                        .tenantId(tenantId)
+                        .originTenantId(tenantId)
+                        .deviceType("default")
+                        .authType(authType)
+                        .scopes(scopes != null ? new LinkedHashSet<>(scopes) : Collections.emptySet())
+                        .roles(loginUser.getRoles() != null ? loginUser.getRoles() : Collections.emptySet())
+                        .permissions(loginUser.getPermissions() != null ? loginUser.getPermissions() : Collections.emptySet())
+                        .endpointId(endpointId != null && !endpointId.isBlank() ? endpointId.trim() : null)
+                        .extraAttributes(extra)
+                        .build();
             }
             return RealtimeHandshakeTicket.builder()
                     .userId(trimmed)

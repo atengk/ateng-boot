@@ -8,6 +8,7 @@ import io.github.atengk.boot.realtime.template.RealtimeTemplate;
 import io.github.atengk.boot.sample.realtime.dto.PushBroadcastRequest;
 import io.github.atengk.boot.sample.realtime.dto.PushGroupMessageRequest;
 import io.github.atengk.boot.sample.realtime.dto.PushUserMessageRequest;
+import io.github.atengk.boot.sample.realtime.dto.PushUsersMessageRequest;
 import io.github.atengk.boot.sample.realtime.dto.SendOfflineMessageRequest;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -392,5 +393,72 @@ class RealtimeControllersScenarioTest {
             sessionManager.removeAndClose(k1TabB, CloseStatus.NORMAL);
             sessionManager.removeAndClose(k2TabA, CloseStatus.NORMAL);
         }
+    }
+
+    @Test
+    @DisplayName("新增对称体验端点与 Actuator 健康/指标端点端到端契约实测")
+    void testNewSymmetricEndpointsAndActuator() throws Exception {
+        // 1. 批量多用户推送 (/push/users)
+        PushUsersMessageRequest usersReq = PushUsersMessageRequest.builder()
+                .userIds(List.of("u-batch-1", "u-batch-2", "u-batch-1"))
+                .event("notice:batch")
+                .content("Batch hello")
+                .build();
+        mockMvc.perform(post("/sample/realtime/push/users")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(usersReq)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code").value(200));
+
+        // 2. 逻辑端点广播、二进制推送与端点查询/驱逐
+        mockMvc.perform(post("/sample/realtime/push/endpoint")
+                        .param("endpointId", "screen")
+                        .param("event", "screen:refresh")
+                        .param("content", "reload"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code").value(200));
+
+        mockMvc.perform(post("/sample/realtime/push/binary-user")
+                        .param("userId", "u-batch-1")
+                        .param("text", "BIN_PAYLOAD"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code").value(200));
+
+        mockMvc.perform(get("/sample/realtime/session/endpoint-count")
+                        .param("endpointId", "screen"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code").value(200))
+                .andExpect(jsonPath("$.data").value(greaterThanOrEqualTo(0)));
+
+        mockMvc.perform(post("/sample/realtime/session/kickout-endpoint")
+                        .param("endpointId", "screen"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code").value(200));
+
+        // 3. 票据撤销端点 (/ticket/revoke)
+        mockMvc.perform(post("/sample/realtime/ticket/revoke")
+                        .param("ticket", "rtkt_nonexistent"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code").value(200))
+                .andExpect(jsonPath("$.data").value(false));
+
+        // 4. 未注册的 Sa-Token 账号体系返回 400 而非 500 NPE
+        mockMvc.perform(post("/sample/realtime/auth/login")
+                        .param("userId", "u-bad-lt")
+                        .param("loginType", "unregistered_type"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code").value(400))
+                .andExpect(jsonPath("$.success").value(false));
+
+        // 5. Actuator 健康探针与实时低基数指标端点实测
+        mockMvc.perform(get("/actuator/health"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("UP"))
+                .andExpect(jsonPath("$.components.realtime.status").value("UP"))
+                .andExpect(jsonPath("$.components.realtime.details.draining").value(false));
+
+        mockMvc.perform(get("/actuator/metrics/ateng.realtime.connections.active"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.name").value("ateng.realtime.connections.active"));
     }
 }

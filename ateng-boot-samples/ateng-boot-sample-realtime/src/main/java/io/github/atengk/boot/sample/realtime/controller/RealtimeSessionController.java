@@ -82,4 +82,22 @@ public class RealtimeSessionController {
         int count = realtimeTemplate.kickoutTenant(tenantId);
         return Result.success(count);
     }
+
+    /**
+     * 查询指定逻辑端点（如 default / screen / sse）当前节点在线连接数（O(1)）
+     */
+    @GetMapping("/endpoint-count")
+    public Result<Integer> getEndpointOnlineCount(@RequestParam String endpointId) {
+        return Result.success(realtimeTemplate.getOnlineCountByEndpoint(endpointId));
+    }
+
+    /**
+     * 按逻辑端点批量强制切断全域长连接（典型用于大屏只读端点维护清场）
+     */
+    @PostMapping("/kickout-endpoint")
+    public Result<Integer> kickoutEndpoint(@RequestParam String endpointId) {
+        log.info("[Sample] 主动踢出逻辑端点下线: endpointId={}", endpointId);
+        int count = realtimeTemplate.kickoutEndpoint(endpointId);
+        return Result.success(count);
+    }
 }

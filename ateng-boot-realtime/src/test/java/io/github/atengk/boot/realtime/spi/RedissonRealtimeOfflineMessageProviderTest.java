@@ -113,14 +113,19 @@ class RedissonRealtimeOfflineMessageProviderTest {
     }
 
     @Test
-    @DisplayName("拉取并清空: 一次性读取并物理删除 Redis 键")
+    @DisplayName("拉取并清空: 单键 Lua 原子执行 ZRANGE + DEL 消除读删竞态")
     void testPullAndClearOfflineMessages() {
         RealtimeMessage<String> m1 = RealtimeMessage.of("chat", "m1");
-        m1.setTimestamp(1000L);
+        m1.setTimestamp(1700000001000L);
         RealtimeMessage<String> m2 = RealtimeMessage.of("chat", "m2");
-        m2.setTimestamp(2000L);
+        m2.setTimestamp(1700000002000L);
 
-        when(mockScoredSet.readAll()).thenReturn(List.of(
+        when(mockScript.eval(
+                eq(RScript.Mode.READ_WRITE),
+                anyString(),
+                eq(RScript.ReturnType.MULTI),
+                eq(List.of("ateng:realtime:offline:user-200"))
+        )).thenReturn(List.of(
                 JsonUtil.toJsonString(m1),
                 JsonUtil.toJsonString(m2)
         ));
@@ -130,8 +135,16 @@ class RedissonRealtimeOfflineMessageProviderTest {
         assertThat(messages.get(0).getId()).isEqualTo(m1.getId());
         assertThat(messages.get(1).getId()).isEqualTo(m2.getId());
 
-        // 验证物理清空
-        verify(mockScoredSet).delete();
+        // 验证使用单键原子 Lua 而非非原子的 readAll + delete 组合
+        ArgumentCaptor<String> luaCaptor = ArgumentCaptor.forClass(String.class);
+        verify(mockScript).eval(
+                eq(RScript.Mode.READ_WRITE),
+                luaCaptor.capture(),
+                eq(RScript.ReturnType.MULTI),
+                eq(List.of("ateng:realtime:offline:user-200"))
+        );
+        assertThat(luaCaptor.getValue()).contains("ZRANGE", "DEL");
+        verify(mockScoredSet, never()).delete();
     }
 
     @Test
@@ -153,31 +166,35 @@ class RedissonRealtimeOfflineMessageProviderTest {
     }
 
     @Test
-    @DisplayName("字符串 Last-Event-ID 解析重放测试")
+    @DisplayName("字符串 Last-Event-ID 解析重放测试（13 位毫秒戳 / 精确 ID / 已被淘汰 18 位 Snowflake ID 兜底）")
     void testGetOfflineMessagesSinceString() {
         RealtimeMessage<String> m1 = RealtimeMessage.of("event", "m1");
-        m1.setTimestamp(1000L);
+        m1.setTimestamp(1700000001000L);
         RealtimeMessage<String> m2 = RealtimeMessage.of("event", "m2");
-        m2.setTimestamp(2000L);
+        m2.setTimestamp(1700000002000L);
 
         when(mockScoredSet.readAll()).thenReturn(List.of(
                 JsonUtil.toJsonString(m1),
                 JsonUtil.toJsonString(m2)
         ));
-        when(mockScoredSet.valueRange(eq(1000.0), eq(false), eq(Double.POSITIVE_INFINITY), eq(false)))
+        when(mockScoredSet.valueRange(eq(1700000001000.0), eq(false), eq(Double.POSITIVE_INFINITY), eq(false)))
                 .thenReturn(List.of(JsonUtil.toJsonString(m2)));
 
-        // 1. 传入纯数字时间戳字符串 "1000"
-        List<RealtimeMessage<?>> res1 = provider.getOfflineMessagesSince("user-400", "1000");
+        // 1. 传入 13 位标准毫秒时间戳字符串
+        List<RealtimeMessage<?>> res1 = provider.getOfflineMessagesSince("user-400", "1700000001000");
         assertThat(res1).hasSize(1);
         assertThat(res1.get(0).getId()).isEqualTo(m2.getId());
 
-        // 2. 传入前一条消息的 UUID
+        // 2. 传入前一条消息的 ID 精确游标截断
         List<RealtimeMessage<?>> res2 = provider.getOfflineMessagesSince("user-400", m1.getId());
         assertThat(res2).hasSize(1);
         assertThat(res2.get(0).getId()).isEqualTo(m2.getId());
 
-        // 3. 传入空字符串退化为全量只读
+        // 3. 传入已被 FIFO 淘汰的 18 位 Snowflake ID，不再误当超大时间戳全丢增量，回退全部未过期消息
+        List<RealtimeMessage<?>> resSnowflake = provider.getOfflineMessagesSince("user-400", "187654321098765432");
+        assertThat(resSnowflake).hasSize(2);
+
+        // 4. 传入空字符串退化为全量只读
         List<RealtimeMessage<?>> resEmpty = provider.getOfflineMessagesSince("user-400", "");
         assertThat(resEmpty).hasSize(2);
     }

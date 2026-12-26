@@ -141,12 +141,14 @@ class RealtimeClusterMetricsTest {
     }
 
     @Test
-    @DisplayName("死节点心跳惰性剔除: 忽略并清理超过 3 * metricsInterval（且不低于 15s）的失联节点、同步清理死节点用户在线残留并兼容旧版纯数字值")
+    @DisplayName("CQS 纯只读统计与心跳巡检死节点剔除: 严禁 getKeys 全库扫描，并回调清理分布式群组")
     @SuppressWarnings("unchecked")
     void testDeadNodeEvictionAndLegacyCompatibility() {
         properties.getCluster().setMetricsInterval(Duration.ofSeconds(5));
+        java.util.List<String> cleanedDeadNodes = new java.util.ArrayList<>();
         RedissonClusterMetricsReporter reporter = new RedissonClusterMetricsReporter(
-                redissonClient, properties, sessionManager, clusterBroadcaster);
+                redissonClient, properties, sessionManager, clusterBroadcaster,
+                RealtimeRedisKeyResolver.NOOP, null, cleanedDeadNodes::add);
 
         RSet<String> deadNodeUsersSet = mock(RSet.class);
         when(deadNodeUsersSet.readAll()).thenReturn(Set.of("ghost-u1", "ghost-u2"));
@@ -167,30 +169,24 @@ class RealtimeClusterMetricsTest {
         entries.put("invalid-node", "bad-data");
         when(mockNodeMap.readAllMap()).thenReturn(entries);
 
-        // 查询全集群在线总数时忽略 dead-node-crash(99)，惰性剔除死节点度量并同步清理其关联用户在线记录
+        // 1. CQS 纯只读验证：getClusterOnlineCount() 仅忽略过期死节点并兼容旧版纯数字值，绝不触发任何写删副作用
         int clusterTotal = reporter.getClusterOnlineCount();
         assertThat(clusterTotal).isEqualTo(30);
+        verify(mockNodeMap, never()).remove(any());
+        verify(ghostUser1Map, never()).remove(any());
+        verify(deadNodeUsersSet, never()).delete();
+
+        // 2. 定时上报 reportMetrics() 时由写路径统一执行死节点摘除、用户在线残留清理及群组回调清理，且严禁触发全库 SCAN
+        reporter.reportMetrics();
+        verify(mockNodeMap).put(eq("node-test-1"), argThat(val -> val != null && val.startsWith("0:")));
         verify(mockNodeMap).remove("dead-node-crash");
         verify(ghostUser1Map).remove("dead-node-crash");
         verify(ghostUser2Map).remove("dead-node-crash");
         verify(deadNodeUsersSet).delete();
         verify(mockNodeMap, never()).remove("alive-node-a");
         verify(mockNodeMap, never()).remove("legacy-node-b");
-
-        // 定时上报 reportMetrics() 时同样顺带清理过期死节点；若反向索引为空则回退 RKeys 扫描清理
-        reset(mockNodeMap);
-        when(mockNodeMap.readAllMap()).thenReturn(entries);
-        when(deadNodeUsersSet.readAll()).thenReturn(Set.of());
-        RKeys mockKeys = mock(RKeys.class);
-        when(redissonClient.getKeys()).thenReturn(mockKeys);
-        when(mockKeys.getKeysByPattern("ateng:realtime:cluster:nodes:users:*"))
-                .thenReturn(List.of("ateng:realtime:cluster:nodes:users:ghost-u1"));
-        reset(ghostUser1Map);
-
-        reporter.reportMetrics();
-        verify(mockNodeMap).put(eq("node-test-1"), argThat(val -> val != null && val.startsWith("0:")));
-        verify(mockNodeMap).remove("dead-node-crash");
-        verify(ghostUser1Map).remove("dead-node-crash");
+        assertThat(cleanedDeadNodes).containsExactly("dead-node-crash");
+        verify(redissonClient, never()).getKeys();
     }
 
     @Test

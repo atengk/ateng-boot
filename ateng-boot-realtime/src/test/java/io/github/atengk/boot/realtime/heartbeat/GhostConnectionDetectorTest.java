@@ -77,8 +77,10 @@ class GhostConnectionDetectorTest {
         RealtimeSession deadSession = RealtimeSession.ofWebSocket(deadWsKey, ws);
         sessionManager.registerSession(deadSession);
 
-        // 人工模拟该会话 10 秒前无动静（超越 200ms idleTimeout）
-        ReflectionTestUtils.setField(deadSession, "lastActiveTime", System.currentTimeMillis() - 10_000L);
+        // 人工模拟该会话客户端 10 秒前无任何上行活动（即使服务端刚刷新过下行 lastActiveTime，也不能掩盖半开 TCP 死链）
+        long now = System.currentTimeMillis();
+        ReflectionTestUtils.setField(deadSession, "lastInboundActiveTime", now - 10_000L);
+        ReflectionTestUtils.setField(deadSession, "lastActiveTime", now);
 
         GhostConnectionDetector detector = new GhostConnectionDetector(properties, sessionManager);
 

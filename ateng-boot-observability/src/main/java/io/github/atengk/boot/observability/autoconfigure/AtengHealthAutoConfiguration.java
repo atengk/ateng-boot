@@ -21,6 +21,7 @@ import io.github.atengk.boot.observability.health.StorageHealthIndicator;
 import io.github.atengk.boot.observability.properties.ObservabilityProperties;
 import io.github.atengk.boot.realtime.cluster.RealtimeClusterBroadcaster;
 import io.github.atengk.boot.realtime.session.RealtimeSessionManager;
+import io.github.atengk.boot.realtime.shutdown.RealtimeGracefulShutdownHandler;
 import io.github.atengk.boot.rocketmq.listener.RocketmqConsumerContainer;
 import io.github.atengk.boot.rocketmq.template.RocketmqTemplate;
 import io.github.atengk.boot.search.spi.SearchEngineClient;
@@ -70,7 +71,8 @@ import java.util.concurrent.TimeUnit;
         "org.springframework.boot.actuate.autoconfigure.amqp.RabbitHealthContributorAutoConfiguration",
         "org.springframework.boot.actuate.autoconfigure.mail.MailHealthContributorAutoConfiguration",
         "io.github.atengk.boot.search.autoconfigure.AtengSearchAutoConfiguration",
-        "io.github.atengk.boot.storage.autoconfigure.AtengStorageAutoConfiguration"
+        "io.github.atengk.boot.storage.autoconfigure.AtengStorageAutoConfiguration",
+        "io.github.atengk.boot.realtime.autoconfigure.AtengRealtimeAutoConfiguration"
 })
 @ConditionalOnClass(HealthIndicator.class)
 @ConditionalOnProperty(prefix = "ateng.boot.observability", name = "enabled", havingValue = "true", matchIfMissing = true)
@@ -148,9 +150,16 @@ public class AtengHealthAutoConfiguration {
         public RealtimeHealthIndicator realtimeHealthIndicator(
                 ObjectProvider<RealtimeSessionManager> sessionManagerProvider,
                 ObjectProvider<RealtimeClusterBroadcaster> broadcasterProvider,
+                ObjectProvider<RealtimeGracefulShutdownHandler> shutdownHandlerProvider,
                 ObservabilityProperties properties,
                 @Qualifier(HEALTH_PROBE_EXECUTOR_BEAN_NAME) ObjectProvider<Executor> executorProvider) {
-            return new RealtimeHealthIndicator(sessionManagerProvider, broadcasterProvider, properties, executorProvider.getIfAvailable());
+            return new RealtimeHealthIndicator(
+                    sessionManagerProvider,
+                    broadcasterProvider,
+                    shutdownHandlerProvider,
+                    properties,
+                    executorProvider.getIfAvailable()
+            );
         }
     }
 
