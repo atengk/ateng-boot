@@ -20,6 +20,10 @@ public enum StorageFileType {
     GIF("gif", "image/gif", Set.of("gif"), false),
     WEBP("webp", "image/webp", Set.of("webp"), false),
     BMP("bmp", "image/bmp", Set.of("bmp"), false),
+    ICO("ico", "image/x-icon", Set.of("ico"), false),
+    TIFF("tiff", "image/tiff", Set.of("tif", "tiff"), false),
+    HEIC("heic", "image/heic", Set.of("heic", "heif"), false),
+    AVIF("avif", "image/avif", Set.of("avif"), false),
 
     // === 文档与标记语言 ===
     PDF("pdf", "application/pdf", Set.of("pdf"), false),
@@ -31,17 +35,23 @@ public enum StorageFileType {
     ZIP("zip", "application/zip", Set.of("zip", "jar", "docx", "xlsx", "pptx"), false),
     GZIP("gzip", "application/gzip", Set.of("gz", "gzip"), false),
     SEVEN_Z("7z", "application/x-7z-compressed", Set.of("7z"), false),
+    RAR("rar", "application/vnd.rar", Set.of("rar"), false),
     TAR("tar", "application/x-tar", Set.of("tar"), false),
 
     // === 音视频多媒体 ===
-    MP4("mp4", "video/mp4", Set.of("mp4", "m4v"), false),
+    MP4("mp4", "video/mp4", Set.of("mp4", "m4v", "m4a"), false),
+    MOV("mov", "video/quicktime", Set.of("mov"), false),
+    MKV("mkv", "video/x-matroska", Set.of("mkv", "webm"), false),
     MP3("mp3", "audio/mpeg", Set.of("mp3"), false),
     WAV("wav", "audio/wav", Set.of("wav"), false),
+    FLAC("flac", "audio/flac", Set.of("flac"), false),
+    OGG("ogg", "audio/ogg", Set.of("ogg", "oga", "ogv"), false),
     AVI("avi", "video/x-msvideo", Set.of("avi"), false),
 
     // === 高危可执行与脚本二进制（防伪装重点拦截） ===
     PE_EXE("exe", "application/x-dosexec", Set.of("exe", "dll", "sys", "com", "scr"), true),
     ELF("elf", "application/x-elf", Set.of("elf", "bin", "so"), true),
+    MACH_O("macho", "application/x-mach-binary", Set.of("dylib", "bundle", "macho"), true),
     SHELL("sh", "text/x-shellscript", Set.of("sh", "bash", "zsh"), true),
     JAVA_CLASS("class", "application/java-vm", Set.of("class"), true);
 

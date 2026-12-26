@@ -58,4 +58,45 @@ public class StorageUploadRequest {
     @Builder.Default
     private boolean overwrite = true;
 
+    /**
+     * 对象级存储类别覆盖值（可选，如 STANDARD、STANDARD_IA、GLACIER；为空时遵循驱动默认配置）
+     */
+    private String storageClass;
+
+    /**
+     * 对象级服务端加密算法覆盖值（可选，如 AES256、aws:kms；为空时遵循驱动默认配置）
+     */
+    private String serverSideEncryption;
+
+    /**
+     * 对象级 KMS 密钥标识覆盖值（可选，配合 aws:kms 使用；为空时遵循驱动默认配置）
+     */
+    private String kmsKeyId;
+
+    /**
+     * 对象响应缓存控制头（可选，如 {@code public, max-age=31536000, immutable}）
+     */
+    private String cacheControl;
+
+    /**
+     * 对象默认内容处置头（可选，如 {@code attachment; filename="report.pdf"}）
+     */
+    private String contentDisposition;
+
+    /**
+     * 对象级业务标签键值对（可选，S3 优先随上传单次 RTT 原子写入）
+     */
+    private Map<String, String> tags;
+
+    /**
+     * 期望内容十六进制摘要值（可选；非空时边上传边零拷贝计算哈希，不匹配时清理并抛出 {@code STORAGE_HASH_MISMATCH}）
+     */
+    private String expectedHash;
+
+    /**
+     * 端到端完整性校验散列算法（仅在 {@link #expectedHash} 非空时生效，默认 {@link HashAlgorithm#SHA256}）
+     */
+    @Builder.Default
+    private HashAlgorithm hashAlgorithm = HashAlgorithm.SHA256;
+
 }

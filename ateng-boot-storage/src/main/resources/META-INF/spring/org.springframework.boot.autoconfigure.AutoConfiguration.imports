@@ -1,1 +1,2 @@
+io.github.atengk.boot.storage.autoconfigure.StorageMetricsConfiguration
 io.github.atengk.boot.storage.autoconfigure.AtengStorageAutoConfiguration

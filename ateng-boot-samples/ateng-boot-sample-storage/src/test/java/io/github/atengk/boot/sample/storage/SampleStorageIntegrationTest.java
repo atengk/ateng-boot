@@ -3,10 +3,12 @@ package io.github.atengk.boot.sample.storage;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.github.atengk.boot.sample.storage.config.SampleStorageTestS3Config;
+import io.github.atengk.boot.sample.storage.interceptor.SampleStorageAuditInterceptor;
 import io.github.atengk.boot.sample.storage.listener.SampleStorageEventListener;
 import io.github.atengk.boot.storage.context.StorageContextHolder;
 import io.github.atengk.boot.storage.resource.StorageResource;
 import io.github.atengk.boot.storage.template.StorageTemplate;
+import io.github.atengk.boot.storage.util.StorageHashUtil;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
@@ -78,6 +80,9 @@ class SampleStorageIntegrationTest {
     @Autowired
     private SampleStorageEventListener sampleStorageEventListener;
 
+    @Autowired
+    private SampleStorageAuditInterceptor sampleStorageAuditInterceptor;
+
     private static final Path DEFAULT_DIR = Path.of("target/sample-storage/default");
     private static final Path BACKUP_DIR = Path.of("target/sample-storage/backup");
 
@@ -89,8 +94,9 @@ class SampleStorageIntegrationTest {
         Files.createDirectories(DEFAULT_DIR);
         Files.createDirectories(BACKUP_DIR);
 
-        // 重置领域事件计数器
+        // 重置领域事件计数器与拦截器审计计数器
         sampleStorageEventListener.reset();
+        sampleStorageAuditInterceptor.reset();
     }
 
     @AfterEach
@@ -1100,5 +1106,169 @@ class SampleStorageIntegrationTest {
                         .contentType(MediaType.TEXT_PLAIN))
                 .andExpect(status().isOk());
         assertThat(storageTemplate.downloadBytes(targetPath)).isEqualTo(exactPayload);
+    }
+
+    @Test
+    @DisplayName("端到端测试 29：海量游标真分页 listCursor、流式直出 downloadToResponse 与 forEachObject")
+    void testCursorPaginationDownloadToResponseAndForEach() throws Exception {
+        for (int i = 1; i <= 5; i++) {
+            storageTemplate.uploadString("archive/cursor/doc-" + i + ".txt", "Cursor Content " + i);
+        }
+
+        // 1. 游标分页逐页遍历（maxKeys=2 共 3 页）
+        java.util.List<String> allPaths = new java.util.ArrayList<>();
+        String token = null;
+        int pages = 0;
+        do {
+            var req = get("/sample/storage/object/list-cursor")
+                    .param("prefix", "archive/cursor/")
+                    .param("maxKeys", "2")
+                    .param("recursive", "true");
+            if (token != null) {
+                req.param("continuationToken", token);
+            }
+            MvcResult res = mockMvc.perform(req)
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.code").value(200))
+                    .andReturn();
+            JsonNode data = objectMapper.readTree(res.getResponse().getContentAsString()).path("data");
+            for (JsonNode obj : data.path("objects")) {
+                allPaths.add(obj.path("path").asText());
+            }
+            token = data.path("nextContinuationToken").isMissingNode() || data.path("nextContinuationToken").isNull()
+                    ? null
+                    : data.path("nextContinuationToken").asText();
+            pages++;
+        } while (token != null);
+
+        assertThat(pages).isEqualTo(3);
+        assertThat(allPaths).containsExactly(
+                "archive/cursor/doc-1.txt", "archive/cursor/doc-2.txt",
+                "archive/cursor/doc-3.txt", "archive/cursor/doc-4.txt", "archive/cursor/doc-5.txt");
+
+        // 2. downloadToResponse 零样板流式下载带 nosniff 与 attachment 头
+        mockMvc.perform(get("/sample/storage/transfer/download-response")
+                        .param("path", "archive/cursor/doc-1.txt")
+                        .param("filename", "年度归档1.txt"))
+                .andExpect(status().isOk())
+                .andExpect(header().string("X-Content-Type-Options", "nosniff"))
+                .andExpect(header().string(HttpHeaders.CONTENT_DISPOSITION, org.hamcrest.Matchers.containsString("attachment")))
+                .andExpect(content().string("Cursor Content 1"));
+
+        // 3. forEachObject 全量遍历验证
+        java.util.List<String> traversed = new java.util.ArrayList<>();
+        storageTemplate.forEachObject("archive/cursor/", true, o -> traversed.add(o.getPath()));
+        assertThat(traversed).hasSize(5);
+    }
+
+    @Test
+    @DisplayName("端到端测试 30：高级上传 SHA-256 完整性校验 (40021)、Local .meta/ 标签持久化与主动恶意 SVG 拦截 (40011)")
+    void testAdvancedUploadHashIntegrityLocalMetaTagsAndActiveSvgGuard() throws Exception {
+        byte[] content = "Verified Contract Payload 2026".getBytes(StandardCharsets.UTF_8);
+        String goodSha256 = StorageHashUtil.sha256Hex(new ByteArrayInputStream(content));
+        String targetPath = "contracts/verified/signed-2026.txt";
+
+        // 1. 预置合法旧文件，提交错误 expectedHash -> 40021 且旧文件完好无损
+        storageTemplate.uploadString(targetPath, "ORIGINAL_CONTRACT");
+        MockMultipartFile file = new MockMultipartFile("file", "signed-2026.txt", "text/plain", content);
+        mockMvc.perform(multipart("/sample/storage/object/upload-advanced")
+                        .file(file)
+                        .param("path", targetPath)
+                        .param("expectedHash", "0000000000000000000000000000000000000000000000000000000000000000")
+                        .param("hashAlgorithm", "SHA256"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code").value(40021));
+        assertThat(storageTemplate.downloadString(targetPath)).isEqualTo("ORIGINAL_CONTRACT");
+
+        // 2. 正确 expectedHash + 原生单 RTT 标签 + Cache-Control -> 200 且 .meta/ 持久化标签可反查
+        mockMvc.perform(multipart("/sample/storage/object/upload-advanced")
+                        .file(file)
+                        .param("path", targetPath)
+                        .param("expectedHash", goodSha256)
+                        .param("hashAlgorithm", "SHA256")
+                        .param("cacheControl", "max-age=3600")
+                        .param("tagKey", "dept")
+                        .param("tagValue", "legal"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code").value(200))
+                .andExpect(jsonPath("$.data.path").value(targetPath));
+        assertThat(storageTemplate.downloadString(targetPath)).isEqualTo("Verified Contract Payload 2026");
+        assertThat(storageTemplate.getObjectTags(targetPath)).containsEntry("dept", "legal");
+        assertThat(sampleStorageAuditInterceptor.getAfterUploadCount()).isGreaterThanOrEqualTo(1);
+
+        // 3. 含 <script> 的主动恶意 SVG 上传触发 40011 拦截
+        byte[] evilSvg = "<svg xmlns=\"http://www.w3.org/2000/svg\"><script>alert(1)</script></svg>".getBytes(StandardCharsets.UTF_8);
+        MockMultipartFile svgFile = new MockMultipartFile("file", "logo.svg", "image/svg+xml", evilSvg);
+        mockMvc.perform(multipart("/sample/storage/governance/upload-guarded")
+                        .file(svgFile)
+                        .param("path", "guard/logo.svg"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code").value(40011));
+        assertThat(storageTemplate.exists("guard/logo.svg")).isFalse();
+    }
+
+    @Test
+    @DisplayName("端到端测试 31：分片断点已传清单查询 (/chunk/parts) 与前置 TTL 生命周期清理守护 (StorageLifecycleCleaner)")
+    void testChunkPartsQueryAndLifecycleCleanerGovernance() throws Exception {
+        // 1. 初始化分片会话并上传分片 1、2 后调用 GET /sample/storage/chunk/parts 查询已传清单
+        MvcResult initRes = mockMvc.perform(post("/sample/storage/chunk/initiate")
+                        .param("path", "chunks/resume-firmware.bin"))
+                .andExpect(status().isOk())
+                .andReturn();
+        String uploadId = objectMapper.readTree(initRes.getResponse().getContentAsString()).path("data").asText();
+
+        mockMvc.perform(multipart("/sample/storage/chunk/upload")
+                        .file(new MockMultipartFile("file", "p1", "application/octet-stream", "PART-ONE".getBytes(StandardCharsets.UTF_8)))
+                        .param("uploadId", uploadId)
+                        .param("chunkIndex", "1"))
+                .andExpect(status().isOk());
+        mockMvc.perform(multipart("/sample/storage/chunk/upload")
+                        .file(new MockMultipartFile("file", "p2", "application/octet-stream", "PART-TWO".getBytes(StandardCharsets.UTF_8)))
+                        .param("uploadId", uploadId)
+                        .param("chunkIndex", "2"))
+                .andExpect(status().isOk());
+
+        mockMvc.perform(get("/sample/storage/chunk/parts")
+                        .param("uploadId", uploadId))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code").value(200))
+                .andExpect(jsonPath("$.data.length()").value(2))
+                .andExpect(jsonPath("$.data[0].chunkIndex").value(1))
+                .andExpect(jsonPath("$.data[1].chunkIndex").value(2));
+
+        mockMvc.perform(post("/sample/storage/chunk/complete")
+                        .param("uploadId", uploadId)
+                        .param("path", "chunks/resume-firmware.bin")
+                        .param("totalChunks", "2"))
+                .andExpect(status().isOk());
+        assertThat(storageTemplate.downloadString("chunks/resume-firmware.bin")).isEqualTo("PART-ONEPART-TWO");
+
+        // 2. 写入 temp/exports/ 过期文件（48h 前）与新鲜文件，调用 StorageLifecycleCleaner 手动触发端清理
+        storageTemplate.uploadString("temp/exports/old-export.txt", "stale");
+        storageTemplate.uploadString("temp/exports/fresh-export.txt", "fresh");
+        Files.setLastModifiedTime(
+                DEFAULT_DIR.resolve("temp/exports/old-export.txt"),
+                java.nio.file.attribute.FileTime.from(java.time.Instant.now().minus(java.time.Duration.ofHours(48))));
+
+        mockMvc.perform(post("/sample/storage/governance/lifecycle/clean-expired"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code").value(200))
+                .andExpect(jsonPath("$.data.skipped").value(false))
+                .andExpect(jsonPath("$.data.totalDeleted").value(1));
+        assertThat(storageTemplate.exists("temp/exports/old-export.txt")).isFalse();
+        assertThat(storageTemplate.exists("temp/exports/fresh-export.txt")).isTrue();
+
+        // 3. 编程式单前缀清理端点 POST /sample/storage/governance/lifecycle/clean-prefix
+        storageTemplate.uploadString("temp/adhoc/stale.txt", "adhoc-old");
+        Files.setLastModifiedTime(
+                DEFAULT_DIR.resolve("temp/adhoc/stale.txt"),
+                java.nio.file.attribute.FileTime.from(java.time.Instant.now().minus(java.time.Duration.ofHours(2))));
+        mockMvc.perform(post("/sample/storage/governance/lifecycle/clean-prefix")
+                        .param("prefix", "temp/adhoc/")
+                        .param("maxAgeSeconds", "3600"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code").value(200))
+                .andExpect(jsonPath("$.data.deletedCount").value(1));
+        assertThat(storageTemplate.exists("temp/adhoc/stale.txt")).isFalse();
     }
 }

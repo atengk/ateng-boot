@@ -6,6 +6,7 @@ import io.github.atengk.boot.storage.model.HashAlgorithm;
 import org.springframework.core.io.Resource;
 
 import java.io.File;
+import java.io.FilterInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.ByteBuffer;
@@ -540,6 +541,132 @@ public final class StorageHashUtil {
      */
     private static String formatCrc32Hex(long crcVal) {
         return String.format(Locale.ROOT, "%08x", crcVal);
+    }
+
+    // ==========================================
+    // 零拷贝边读边算流式散列包装器 (HashingInputStream)
+    // ==========================================
+
+    /**
+     * 包装输入流以在正常流式上传/下载过程中同步计算散列摘要（零额外堆缓冲，恒定内存）
+     *
+     * @param in        原始输入流（非空）
+     * @param algorithm 散列算法（为空时默认使用 {@link HashAlgorithm#SHA256}）
+     * @return 流式散列包装输入流
+     */
+    public static HashingInputStream wrap(InputStream in, HashAlgorithm algorithm) {
+        if (in == null) {
+            throw new StorageException(StorageResultCode.OPERATION_FAILED, "输入流不能为空");
+        }
+        HashAlgorithm effectiveAlgorithm = algorithm != null ? algorithm : HashAlgorithm.SHA256;
+        return new HashingInputStream(in, effectiveAlgorithm);
+    }
+
+    /**
+     * 零拷贝边读边算散列包装输入流
+     * <p>
+     * 随下游消费字节实时更新散列累加器，流读取完成后调用 {@link #getHashHex()} 即可幂等获取最终标准小写十六进制摘要。
+     * 注意：不支持 {@code mark/reset} 防止重复累计同一段字节。
+     * </p>
+     */
+    public static final class HashingInputStream extends FilterInputStream {
+
+        private final HashAlgorithm algorithm;
+        private final CrcSink crcSink;
+        private final DigestSink digestSink;
+        private long bytesRead;
+        private String cachedHashHex;
+
+        private HashingInputStream(InputStream in, HashAlgorithm algorithm) {
+            super(in);
+            this.algorithm = algorithm;
+            if (algorithm == HashAlgorithm.CRC32) {
+                this.crcSink = new CrcSink();
+                this.digestSink = null;
+            } else {
+                this.crcSink = null;
+                try {
+                    this.digestSink = new DigestSink(MessageDigest.getInstance(algorithm.getStandardName()));
+                } catch (NoSuchAlgorithmException e) {
+                    throw new StorageException(StorageResultCode.OPERATION_FAILED,
+                            "初始化散列算法失败: " + algorithm.getStandardName(), e);
+                }
+            }
+        }
+
+        @Override
+        public int read() throws IOException {
+            int b = in.read();
+            if (b != -1) {
+                byte[] single = {(byte) b};
+                updateHash(single, 0, 1);
+                bytesRead++;
+            }
+            return b;
+        }
+
+        @Override
+        public int read(byte[] b, int off, int len) throws IOException {
+            int read = in.read(b, off, len);
+            if (read > 0) {
+                updateHash(b, off, read);
+                bytesRead += read;
+            }
+            return read;
+        }
+
+        @Override
+        public boolean markSupported() {
+            return false;
+        }
+
+        @Override
+        public void mark(int readlimit) {
+            // 故意禁用 mark，防止重置流导致重复累加哈希
+        }
+
+        @Override
+        public void reset() throws IOException {
+            throw new IOException("HashingInputStream does not support mark/reset");
+        }
+
+        private void updateHash(byte[] buffer, int offset, int len) {
+            if (crcSink != null) {
+                crcSink.update(buffer, offset, len);
+            } else if (digestSink != null) {
+                digestSink.update(buffer, offset, len);
+            }
+        }
+
+        /**
+         * 幂等获取当前已读取数据的标准小写十六进制散列值
+         *
+         * @return 标准小写十六进制散列字符串
+         */
+        public String getHashHex() {
+            if (cachedHashHex == null) {
+                if (crcSink != null) {
+                    cachedHashHex = formatCrc32Hex(crcSink.getValue());
+                } else {
+                    cachedHashHex = HexFormat.of().formatHex(digestSink.digest());
+                }
+            }
+            return cachedHashHex;
+        }
+
+        /**
+         * 获取累计流经本包装器的实际字节总数
+         */
+        public long getBytesRead() {
+            return bytesRead;
+        }
+
+        /**
+         * 获取当前包装器使用的散列算法
+         */
+        public HashAlgorithm getAlgorithm() {
+            return algorithm;
+        }
     }
 
     /**

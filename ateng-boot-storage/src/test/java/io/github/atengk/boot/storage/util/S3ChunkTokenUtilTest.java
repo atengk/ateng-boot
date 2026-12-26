@@ -54,20 +54,57 @@ class S3ChunkTokenUtilTest {
     }
 
     @Test
-    @DisplayName("篡改 Token 内容时解码立即被拦截")
+    @DisplayName("篡改 V2 Token 内容时解码立即被拦截")
     void testDecodeTamperedToken() {
         String token = S3ChunkTokenUtil.encode(PATH, RAW_UPLOAD_ID, SECRET_KEY);
         byte[] bytes = Base64.getUrlDecoder().decode(token);
         String payload = new String(bytes, StandardCharsets.UTF_8);
+        assertTrue(payload.startsWith("v2:"), "默认应签发 V2 格式 Token");
 
-        // 篡改路径为恶意路径
-        String tamperedPayload = payload.replace(PATH, "malicious/hack.mp4");
-        String tamperedToken = Base64.getUrlEncoder().withoutPadding().encodeToString(tamperedPayload.getBytes(StandardCharsets.UTF_8));
+        // 篡改 V2 路径段为恶意路径
+        String encodedOriginalPath = Base64.getUrlEncoder().withoutPadding()
+                .encodeToString(PATH.getBytes(StandardCharsets.UTF_8));
+        String encodedMaliciousPath = Base64.getUrlEncoder().withoutPadding()
+                .encodeToString("malicious/hack.mp4".getBytes(StandardCharsets.UTF_8));
+        String tamperedPayload = payload.replace(encodedOriginalPath, encodedMaliciousPath);
+        String tamperedToken = Base64.getUrlEncoder().withoutPadding()
+                .encodeToString(tamperedPayload.getBytes(StandardCharsets.UTF_8));
 
         StorageException ex = assertThrows(StorageException.class, () ->
                 S3ChunkTokenUtil.decode(tamperedToken, SECRET_KEY));
         assertEquals(StorageResultCode.PRESIGNED_URL_INVALID, ex.getResultCode());
         assertTrue(ex.getMessage().contains("签名无效或已被篡改"));
+    }
+
+    @Test
+    @DisplayName("V2 Token 免疫路径与 uploadId 中包含双冒号或点号分隔符碰撞")
+    void testV2SpecialDelimitersRoundTrip() {
+        String trickyPath = "tenant::a/dir.v1/file::2026.tar.gz";
+        String trickyUploadId = "raw::upload.id::999";
+
+        String token = S3ChunkTokenUtil.encode(trickyPath, trickyUploadId, SECRET_KEY);
+        S3ChunkTokenUtil.S3ChunkToken decoded = S3ChunkTokenUtil.decode(token, SECRET_KEY);
+        assertEquals(trickyPath, decoded.path());
+        assertEquals(trickyUploadId, decoded.rawUploadId());
+    }
+
+    @Test
+    @DisplayName("向下兼容历史 V1 三段式 Token 并拦截 V1 篡改")
+    void testDecodeLegacyV1CompatibilityAndTamper() {
+        String dataToSign = PATH + "::" + RAW_UPLOAD_ID;
+        String hmac = StorageSecurityUtil.hmacSha256(dataToSign, SECRET_KEY);
+        String v1Token = Base64.getUrlEncoder().withoutPadding()
+                .encodeToString((dataToSign + "::" + hmac).getBytes(StandardCharsets.UTF_8));
+
+        S3ChunkTokenUtil.S3ChunkToken decoded = S3ChunkTokenUtil.decode(v1Token, SECRET_KEY);
+        assertEquals(PATH, decoded.path());
+        assertEquals(RAW_UPLOAD_ID, decoded.rawUploadId());
+
+        String tamperedV1 = Base64.getUrlEncoder().withoutPadding()
+                .encodeToString(("malicious/hack.mp4::" + RAW_UPLOAD_ID + "::" + hmac).getBytes(StandardCharsets.UTF_8));
+        StorageException ex = assertThrows(StorageException.class, () ->
+                S3ChunkTokenUtil.decode(tamperedV1, SECRET_KEY));
+        assertEquals(StorageResultCode.PRESIGNED_URL_INVALID, ex.getResultCode());
     }
 
     @Test

@@ -3,9 +3,12 @@ package io.github.atengk.boot.sample.storage;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.github.atengk.boot.sample.storage.config.SampleStorageTestS3Config;
 import io.github.atengk.boot.sample.storage.service.S3StorageScenarioService;
+import io.github.atengk.boot.storage.exception.StorageException;
+import io.github.atengk.boot.storage.exception.StorageResultCode;
 import io.github.atengk.boot.storage.model.PresignedUrl;
 import io.github.atengk.boot.storage.model.StorageObject;
 import io.github.atengk.boot.storage.template.StorageTemplate;
+import io.github.atengk.boot.storage.util.StorageHashUtil;
 import lombok.extern.slf4j.Slf4j;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -17,6 +20,7 @@ import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.context.annotation.Import;
 import org.springframework.core.env.Environment;
 import org.springframework.http.MediaType;
+import org.springframework.mock.web.MockMultipartFile;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.MvcResult;
 
@@ -34,8 +38,10 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.delete;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.multipart;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
@@ -382,6 +388,182 @@ class SampleS3DualModeIntegrationTest {
             StorageObject uploaded = scenarioService.getObjectDetails(path);
             assertThat(uploaded.getSize()).isEqualTo((long) exactPayload.length);
         }
+    }
+
+    @Test
+    @DisplayName("场景 10：S3 幂等防覆盖 uploadIfAbsent (40024) 与同路径 move/copy 防自删保护")
+    void testS3UploadIfAbsentAndSamePathMoveProtection() {
+        String path = "test-s3/idempotent-guard-" + System.currentTimeMillis() + ".txt";
+        createdPaths.add(path);
+
+        byte[] first = "FIRST-IMMUTABLE-CONTRACT".getBytes(StandardCharsets.UTF_8);
+        StorageObject created = storageTemplate.use("s3")
+                .uploadIfAbsent(new ByteArrayInputStream(first), path, "text/plain", first.length);
+        assertThat(created.getPath()).isEqualTo(path);
+
+        // 二次防覆盖写入必须被拦截为 40024
+        byte[] second = "SECOND-OVERWRITE-ATTEMPT".getBytes(StandardCharsets.UTF_8);
+        assertThatThrownBy(() -> storageTemplate.use("s3")
+                .uploadIfAbsent(new ByteArrayInputStream(second), path, "text/plain", second.length))
+                .isInstanceOf(StorageException.class)
+                .extracting(e -> ((StorageException) e).getResultCode())
+                .isEqualTo(StorageResultCode.STORAGE_OBJECT_ALREADY_EXISTS);
+
+        // 同路径 copy(p,p) 与 move(p,p) 安全短路，绝不误删原对象
+        assertThat(storageTemplate.use("s3").copy(path, path)).isTrue();
+        assertThat(storageTemplate.use("s3").move(path, path)).isTrue();
+        assertThat(storageTemplate.use("s3").exists(path)).isTrue();
+        assertThat(storageTemplate.use("s3").downloadString(path)).isEqualTo("FIRST-IMMUTABLE-CONTRACT");
+    }
+
+    @Test
+    @DisplayName("场景 11：S3 对象级高级上传（SHA-256 完整性校验 40021 与单 RTT 原生标签写入）")
+    void testS3AdvancedUploadHashAndNativeTags() throws Exception {
+        String path = "test-s3/advanced-hash-" + System.currentTimeMillis() + ".txt";
+        createdPaths.add(path);
+
+        byte[] payload = "S3-Integrity-And-Native-Tags-2026".getBytes(StandardCharsets.UTF_8);
+        String goodSha256 = StorageHashUtil.sha256Hex(new ByteArrayInputStream(payload));
+        MockMultipartFile file = new MockMultipartFile("file", "advanced.txt", "text/plain", payload);
+
+        // 1. 哈希不匹配 -> 40021 且自动清理远端脏对象
+        mockMvc.perform(multipart("/sample/storage/object/upload-advanced")
+                        .file(file)
+                        .param("path", path)
+                        .param("expectedHash", "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff")
+                        .param("hashAlgorithm", "SHA256")
+                        .param("source", "s3"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code").value(40021));
+        assertThat(storageTemplate.use("s3").exists(path)).isFalse();
+
+        // 2. 正确哈希 + 单 RTT 原生标签写入 -> 200 且标签可直接反查
+        mockMvc.perform(multipart("/sample/storage/object/upload-advanced")
+                        .file(file)
+                        .param("path", path)
+                        .param("expectedHash", goodSha256)
+                        .param("hashAlgorithm", "SHA256")
+                        .param("cacheControl", "max-age=600")
+                        .param("tagKey", "costCenter")
+                        .param("tagValue", "platform")
+                        .param("source", "s3"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code").value(200))
+                .andExpect(jsonPath("$.data.path").value(path));
+        assertThat(storageTemplate.use("s3").downloadString(path)).isEqualTo("S3-Integrity-And-Native-Tags-2026");
+        assertThat(storageTemplate.use("s3").getObjectTags(path)).containsEntry("costCenter", "platform");
+    }
+
+    @Test
+    @DisplayName("场景 12：S3 原生游标真分页 listCursor、forEachObject 与前缀生命周期清理")
+    void testS3CursorPaginationForEachAndPrefixCleanup() throws Exception {
+        String prefix = "test-s3/cursor-" + System.currentTimeMillis() + "/";
+        String p1 = prefix + "a.txt";
+        String p2 = prefix + "b.txt";
+        String p3 = prefix + "c.txt";
+        createdPaths.add(p1);
+        createdPaths.add(p2);
+        createdPaths.add(p3);
+
+        storageTemplate.use("s3").uploadString(p1, "A");
+        storageTemplate.use("s3").uploadString(p2, "B");
+        storageTemplate.use("s3").uploadString(p3, "C");
+
+        java.util.List<String> keys = new java.util.ArrayList<>();
+        String token = null;
+        int rounds = 0;
+        do {
+            var req = get("/sample/storage/object/list-cursor")
+                    .param("prefix", prefix)
+                    .param("maxKeys", "2")
+                    .param("recursive", "true")
+                    .param("source", "s3");
+            if (token != null) {
+                req.param("continuationToken", token);
+            }
+            MvcResult res = mockMvc.perform(req)
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.code").value(200))
+                    .andReturn();
+            var data = objectMapper.readTree(res.getResponse().getContentAsString()).path("data");
+            data.path("objects").forEach(node -> keys.add(node.path("path").asText()));
+            token = data.path("nextContinuationToken").isMissingNode() || data.path("nextContinuationToken").isNull()
+                    ? null
+                    : data.path("nextContinuationToken").asText();
+            rounds++;
+        } while (token != null);
+
+        assertThat(rounds).isEqualTo(2);
+        assertThat(keys).containsExactly(p1, p2, p3);
+
+        java.util.List<String> visited = new java.util.ArrayList<>();
+        storageTemplate.use("s3").forEachObject(prefix, true, obj -> visited.add(obj.getPath()));
+        assertThat(visited).containsExactly(p1, p2, p3);
+
+        // cleanExpiredObjects 针对新写入对象使用 24h TTL 应扫描 3 条、过期 0 条
+        mockMvc.perform(post("/sample/storage/governance/lifecycle/clean-prefix")
+                        .param("prefix", prefix)
+                        .param("maxAgeSeconds", "86400")
+                        .param("source", "s3"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code").value(200))
+                .andExpect(jsonPath("$.data.scannedCount").value(3))
+                .andExpect(jsonPath("$.data.deletedCount").value(0));
+
+        // 批量前缀清理收回全部测试对象
+        assertThat(storageTemplate.use("s3").deletePrefix(prefix)).isTrue();
+        assertThat(storageTemplate.use("s3").exists(p1)).isFalse();
+    }
+
+    @Test
+    @DisplayName("场景 13：S3 服务端分片上传、listUploadedChunks (/chunk/parts) 与 abortChunkedUpload 幂等清理")
+    void testS3MultipartChunkedUploadListPartsAndAbortIdempotency() throws Exception {
+        String path = "test-s3/multipart-" + System.currentTimeMillis() + ".txt";
+        createdPaths.add(path);
+
+        // 1. 初始化 S3 Multipart 会话（生成 V2 无状态防篡改 Token）
+        MvcResult initRes = mockMvc.perform(post("/sample/storage/chunk/initiate")
+                        .param("path", path)
+                        .param("source", "s3"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code").value(200))
+                .andReturn();
+        String uploadId = objectMapper.readTree(initRes.getResponse().getContentAsString()).path("data").asText();
+
+        // 2. 上传单分片（末片允许 < 5MB，符合 S3 协议规范）并调用 /chunk/parts 查回已传分片
+        byte[] chunkPayload = "S3-Multipart-Single-Part-Payload-2026".getBytes(StandardCharsets.UTF_8);
+        mockMvc.perform(multipart("/sample/storage/chunk/upload")
+                        .file(new MockMultipartFile("file", "part1.bin", "application/octet-stream", chunkPayload))
+                        .param("uploadId", uploadId)
+                        .param("chunkIndex", "1")
+                        .param("source", "s3"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code").value(200));
+
+        mockMvc.perform(get("/sample/storage/chunk/parts")
+                        .param("uploadId", uploadId)
+                        .param("source", "s3"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code").value(200))
+                .andExpect(jsonPath("$.data.length()").value(1))
+                .andExpect(jsonPath("$.data[0].chunkIndex").value(1))
+                .andExpect(jsonPath("$.data[0].size").value(chunkPayload.length));
+
+        // 3. 合并落盘并验证内容
+        mockMvc.perform(post("/sample/storage/chunk/complete")
+                        .param("uploadId", uploadId)
+                        .param("path", path)
+                        .param("totalChunks", "1")
+                        .param("source", "s3"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code").value(200));
+        assertThat(storageTemplate.use("s3").downloadString(path)).isEqualTo("S3-Multipart-Single-Part-Payload-2026");
+
+        // 4. 独立会话测试 abortChunkedUpload 连续两次调用天然幂等（404/NoSuchUpload 静默成功）
+        String abortPath = "test-s3/abort-" + System.currentTimeMillis() + ".bin";
+        String abortId = storageTemplate.use("s3").initiateChunkedUpload(abortPath);
+        storageTemplate.use("s3").abortChunkedUpload(abortId);
+        storageTemplate.use("s3").abortChunkedUpload(abortId);
     }
 
     private HttpResponse<String> sendSignedPut(

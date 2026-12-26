@@ -7,6 +7,8 @@ import io.github.atengk.boot.storage.model.PrefixCleanupResult;
 import io.github.atengk.boot.storage.model.PresignedDownloadRequest;
 import io.github.atengk.boot.storage.model.PresignedUploadRequest;
 import io.github.atengk.boot.storage.model.PresignedUrl;
+import io.github.atengk.boot.storage.model.StorageChunkPart;
+import io.github.atengk.boot.storage.model.StorageCursorPage;
 import io.github.atengk.boot.storage.model.StorageObject;
 import io.github.atengk.boot.storage.model.StorageUploadRequest;
 import io.github.atengk.boot.storage.resource.StorageResource;
@@ -18,9 +20,11 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
 import java.time.Duration;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Consumer;
 
 /**
  * 存储操作高阶门面契约接口
@@ -271,6 +275,49 @@ public interface StorageOperations {
      * @return 字节切片输入流（调用方负责关闭）
      */
     InputStream download(String path, long startOffset, long length);
+
+    /**
+     * 流式下载存储对象并直接写出至目标输出流（自动关闭源输入流，不关闭调用方传入的 {@code out}）
+     *
+     * @param path 目标相对路径
+     * @param out  目标输出流（非空）
+     * @return 实际写入的总字节数
+     */
+    default long downloadTo(String path, OutputStream out) {
+        throw new UnsupportedOperationException("Current storage operations does not support streaming downloadTo(OutputStream)");
+    }
+
+    /**
+     * 流式下载存储对象并原子落盘至本地目标文件（先写同目录临时文件，完整落盘后原子替换，异常自动清理临时文件）
+     *
+     * @param path       目标相对路径
+     * @param targetFile 本地目标落盘文件路径（非空）
+     * @return 实际落盘的总字节数
+     */
+    default long downloadTo(String path, Path targetFile) {
+        throw new UnsupportedOperationException("Current storage operations does not support atomic downloadTo(Path)");
+    }
+
+    /**
+     * 流式下载存储对象并通过 HTTP 响应写出（前置验存不污染错误响应，自动下发 {@code nosniff} 与 RFC 6266 下载头）
+     *
+     * @param path             目标相对路径
+     * @param response         HTTP 响应对象（非空）
+     * @param downloadFilename 客户端友好下载文件名（为空时回退对象文件名）
+     */
+    default void downloadToResponse(String path, HttpServletResponse response, String downloadFilename) {
+        throw new UnsupportedOperationException("Current storage operations does not support downloadToResponse");
+    }
+
+    /**
+     * 流式下载存储对象并通过 HTTP 响应写出（默认使用对象原始文件名）
+     *
+     * @param path     目标相对路径
+     * @param response HTTP 响应对象（非空）
+     */
+    default void downloadToResponse(String path, HttpServletResponse response) {
+        downloadToResponse(path, response, null);
+    }
 
     /**
      * 获取 Spring 原生资源载荷
@@ -537,6 +584,42 @@ public interface StorageOperations {
     PageResult<StorageObject> listPage(String prefix, PageQuery pageQuery, boolean recursive);
 
     /**
+     * 基于游标令牌按页流式检索存储对象（默认非递归，平铺返回当前层级）
+     *
+     * @param prefix            路径前缀（为 null 或空白表示根目录）
+     * @param continuationToken 上一页游标令牌（首页传 null）
+     * @param maxKeys           单页最大对象数量（1 ~ 1000）
+     * @return 游标分页结果
+     */
+    default StorageCursorPage listCursor(String prefix, String continuationToken, int maxKeys) {
+        return listCursor(prefix, continuationToken, maxKeys, false);
+    }
+
+    /**
+     * 基于游标令牌按页流式检索存储对象（海量对象防 OOM 真分页）
+     *
+     * @param prefix            路径前缀（为 null 或空白表示根目录）
+     * @param continuationToken 上一页游标令牌（首页传 null）
+     * @param maxKeys           单页最大对象数量（1 ~ 1000）
+     * @param recursive         是否递归遍历子目录
+     * @return 游标分页结果
+     */
+    default StorageCursorPage listCursor(String prefix, String continuationToken, int maxKeys, boolean recursive) {
+        throw new UnsupportedOperationException("Current storage operations does not support cursor listing");
+    }
+
+    /**
+     * 基于游标分页流式遍历指定前缀下的全部存储对象（零全量堆堆积）
+     *
+     * @param prefix    路径前缀（为 null 或空白表示根目录）
+     * @param recursive 是否递归遍历子目录
+     * @param consumer  单对象消费回调（非空）
+     */
+    default void forEachObject(String prefix, boolean recursive, Consumer<StorageObject> consumer) {
+        throw new UnsupportedOperationException("Current storage operations does not support forEachObject");
+    }
+
+    /**
      * 获取公开存储桶或具有公开读取权限对象的永久直接访问链接 (Public URL)
      *
      * @param path 目标相对路径
@@ -666,6 +749,29 @@ public interface StorageOperations {
      * @return 全局唯一分片上传会话标识 uploadId
      */
     String initiateChunkedUpload(String path);
+
+    /**
+     * 初始化大文件分片上传会话（携带 MIME 内容类型、用户自定义元数据与公共读权限控制）
+     *
+     * @param path         目标存储对象路径
+     * @param contentType  MIME 内容类型（为空时自动推导）
+     * @param userMetadata 用户自定义元数据键值对
+     * @param publicRead   是否赋予公共读取权限
+     * @return 全局唯一分片上传会话标识 uploadId
+     */
+    default String initiateChunkedUpload(String path, String contentType, Map<String, String> userMetadata, boolean publicRead) {
+        return initiateChunkedUpload(path);
+    }
+
+    /**
+     * 查询指定分片上传会话已成功上传的分片清单（按 {@code chunkIndex} 升序排列，用于断点续传）
+     *
+     * @param uploadId 分片上传会话标识
+     * @return 已上传分片列表
+     */
+    default List<StorageChunkPart> listUploadedChunks(String uploadId) {
+        throw new UnsupportedOperationException("Current storage operations does not support listing uploaded chunks");
+    }
 
     /**
      * 上传单个分片数据（1-based 序号）

@@ -53,15 +53,14 @@ public class FileStorageDemoService {
     }
 
     /**
-     * 业务编排：将文件跨源备份（从默认源读取并写入备份源）
+     * 业务编排：将文件跨源流式备份（通过 copyTo 零整包堆缓存透传至 backup 备份源）
      *
      * @param sourcePath 源路径
      * @param backupPath 备份路径
      * @return 备份后的存储元数据
      */
     public StorageObject backupToSecondarySource(String sourcePath, String backupPath) {
-        byte[] data = storageTemplate.downloadBytes(sourcePath);
-        return storageTemplate.use("backup").uploadBytes(backupPath, data);
+        return storageTemplate.copyTo(sourcePath, "backup", backupPath);
     }
 
     /**

@@ -57,6 +57,13 @@
             <optional>true</optional>
         </dependency>
 
+        <!-- Micrometer 核心可观测指标支持 (可选依赖，按需启用) -->
+        <dependency>
+            <groupId>io.micrometer</groupId>
+            <artifactId>micrometer-core</artifactId>
+            <optional>true</optional>
+        </dependency>
+
         <!-- Sa-Token 安全鉴权底座 (可选依赖，用于预签名下载/上传端点按需接入免登录白名单) -->
         <dependency>
             <groupId>io.github.atengk</groupId>

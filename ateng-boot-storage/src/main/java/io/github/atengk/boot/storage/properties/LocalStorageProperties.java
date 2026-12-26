@@ -1,6 +1,7 @@
 package io.github.atengk.boot.storage.properties;
 
 import lombok.Data;
+import org.springframework.util.unit.DataSize;
 
 /**
  * 本地磁盘存储配置属性
@@ -60,4 +61,21 @@ public class LocalStorageProperties {
      * 是否自动将本地存储预签名直传写入端点加入 Sa-Token 免登录白名单（默认 false；开启后仅由 HMAC 签名与 StorageGuard 校验，不校验 Sa-Token 登录态）
      */
     private boolean whitelistPresignedUpload = false;
+
+    /**
+     * 是否开启本地扩展元数据（contentType / userMetadata / tags / ETag 缓存）sidecar 文件持久化（默认 true）
+     * 持久化目录位于 {@code <basePath>/.meta/<sha256>.json}，采用原子临时文件替换写入，重启后元数据不丢失
+     */
+    private boolean metadataPersistenceEnabled = true;
+
+    /**
+     * 本地扩展元数据内存有界 LRU 缓存最大容量（默认 10000，杜绝无界 Map 引发堆内存泄漏）
+     */
+    private int metadataCacheMaxSize = 10_000;
+
+    /**
+     * 列表检索（{@code list} / {@code listCursor}）时自动计算物理文件 MD5 作为 ETag 的单文件体积阈值（默认 4MB）
+     * 超过该阈值且 sidecar 缓存的 {@code (size, mtime)} 未命中时跳过全盘 MD5 计算（ETag 返回空字符串），避免大文件目录列举打满磁盘 IO
+     */
+    private DataSize listEtagMaxFileSize = DataSize.ofMegabytes(4);
 }

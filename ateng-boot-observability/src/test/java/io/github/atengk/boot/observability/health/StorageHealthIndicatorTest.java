@@ -92,6 +92,36 @@ class StorageHealthIndicatorTest {
     }
 
     @Test
+    @DisplayName("驱动探测失败包含 URL 内嵌账密、Authorization 与 SigV4 参数时全面脱敏")
+    void testSingleDriverDownWithUrlAndSigV4Sanitization() throws Exception {
+        StorageDriver mockDriver = mock(StorageDriver.class);
+        doThrow(new RuntimeException(
+                "Endpoint error https://minio:MySecret99@s3.internal:9000/bucket?"
+                        + "X-Amz-Signature=deadbeef777&X-Amz-Security-Token=sts999 "
+                        + "Authorization: AWS4-HMAC-SHA256 Credential=AKIA9999/20261226, SignedHeaders=host, Signature=cafebabe665544"))
+                .when(mockDriver).ping();
+
+        StaticListableBeanFactory beanFactory = new StaticListableBeanFactory();
+        beanFactory.addBean("defaultDriver", mockDriver);
+
+        StorageHealthIndicator indicator = new StorageHealthIndicator(
+                beanFactory.getBeanProvider(StorageDriverFactory.class),
+                beanFactory.getBeanProvider(StorageDriver.class)
+        );
+
+        Health health = indicator.health();
+        assertThat(health.getStatus()).isEqualTo(Status.DOWN);
+        String errorMsg = (String) health.getDetails().get("error");
+        assertThat(errorMsg)
+                .doesNotContain("MySecret99")
+                .doesNotContain("deadbeef777")
+                .doesNotContain("sts999")
+                .doesNotContain("AKIA9999")
+                .doesNotContain("cafebabe665544")
+                .contains("****:****@");
+    }
+
+    @Test
     @DisplayName("多驱动工厂模式：所有驱动健康时返回 UP，任一驱动故障时整体返回 DOWN")
     void testMultipleDriversInFactory() throws Exception {
         StorageDriver driver1 = mock(StorageDriver.class);
