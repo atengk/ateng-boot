@@ -4,27 +4,44 @@ import cn.dev33.satoken.SaManager;
 import cn.dev33.satoken.context.SaHolder;
 import cn.dev33.satoken.context.model.SaRequest;
 import cn.dev33.satoken.stp.StpUtil;
-import io.github.atengk.boot.core.exception.BusinessException;
 import io.github.atengk.boot.core.code.CommonResultCode;
+import io.github.atengk.boot.core.concurrent.ConcurrentLruCache;
+import io.github.atengk.boot.core.exception.BusinessException;
+import io.github.atengk.boot.core.util.CidrMatcher;
+import io.github.atengk.boot.core.util.ConvertUtil;
 import io.github.atengk.boot.core.util.ValidatorUtil;
+import io.github.atengk.boot.satoken.metrics.SaTokenMetricsRecorder;
 import io.github.atengk.boot.satoken.properties.SaTokenProperties;
 import io.github.atengk.boot.satoken.util.LoginHelper;
+import io.github.atengk.boot.web.util.IpUtil;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.data.redis.core.script.DefaultRedisScript;
+import org.springframework.util.ClassUtils;
 
-import java.net.InetAddress;
 import java.time.Duration;
+import java.util.ArrayList;
+import java.util.Collection;
+import java.util.Collections;
 import java.util.List;
-import java.util.Map;
-import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.locks.ReentrantLock;
 
 /**
  * 登录防暴力破解与防撞库双轨策略治理门面服务
- * 支持“账号连续输错惩罚 + 客户端 IP 自动嗅探与频率熔断”双轨防御；
- * 提供失败原子累计、成功对称清零、剩余机会实时查询与 Fail-Fast 快速失败前置防卫；
- * 自适应支持 Redis 分布式集群模式与带过期时间戳的线程安全本地内存容器降级模式。
+ * <p>
+ * 支持“账号连续输错惩罚 + 客户端 IP 零信任提取与频率熔断”双轨防御：
+ * <ul>
+ *     <li><b>防伪造客户端 IP 嗅探</b>：存在 {@code ateng-boot-web} 时复用 {@code IpUtil} 全局授信代理基线，
+ *     无 Web 依赖时启用内置 Fail-Closed 授信代理校验，直连请求严禁信任伪造的 {@code X-Forwarded-For} / {@code X-Real-IP}；</li>
+ *     <li><b>Redis 单键原子 Lua 计数</b>：通过单键 Lua 脚本在单次 RTT 内完成 {@code INCR + PEXPIRE + 阈值删除}，
+ *     杜绝进程崩溃遗留永不过期计数键及并发 TOCTOU，100% 兼容 Redis Cluster；</li>
+ *     <li><b>单机有界单调 LRU 降级</b>：复用 {@code ateng-boot-core} 的 {@link ConcurrentLruCache}（{@link System#nanoTime()} 单调时钟 + O(1) LRU 淘汰），
+ *     彻底杜绝 NTP 跳变漂移与 10000 容量打满后 Fail-Open 绕过漏洞。</li>
+ * </ul>
+ * </p>
  *
  * @author Ateng
  * @since 2026-10-20
@@ -48,16 +65,10 @@ public class LoginFailureLockService {
     public static final String KEY_IP_LOCK_PREFIX = "ateng:satoken:login-lock-ip:";
 
     /**
-     * 常用反向代理客户端 IP 候选请求头
+     * 默认仅信任的标准代理转发头（剔除易伪造的非标准遗留头）
      */
-    private static final String[] IP_HEADER_CANDIDATES = {
-            "X-Forwarded-For",
-            "X-Real-IP",
-            "Proxy-Client-IP",
-            "WL-Proxy-Client-IP",
-            "HTTP_CLIENT_IP",
-            "HTTP_X_FORWARDED_FOR"
-    };
+    private static final String HEADER_X_FORWARDED_FOR = "X-Forwarded-For";
+    private static final String HEADER_X_REAL_IP = "X-Real-IP";
 
     /**
      * 本地 IPv4 环回地址
@@ -80,29 +91,52 @@ public class LoginFailureLockService {
     public static final String UNKNOWN = "unknown";
 
     /**
-     * 单机内存降级容器最大容量阈值（防御恶意遍历攻击导致的内存无限膨胀）
+     * 单机内存降级容器最大容量上限
      */
     private static final int MAX_LOCAL_FAIL_ENTRIES = 10_000;
 
+    private static final int LOCAL_LOCK_STRIPES = 64;
+
+    private static final boolean WEB_IP_UTIL_PRESENT =
+            ClassUtils.isPresent("io.github.atengk.boot.web.util.IpUtil", LoginFailureLockService.class.getClassLoader());
+
+    private static final boolean SERVLET_REQUEST_PRESENT =
+            ClassUtils.isPresent("jakarta.servlet.http.HttpServletRequest", LoginFailureLockService.class.getClassLoader());
+
+    private static final boolean REDIS_SCRIPT_SUPPORTED =
+            ClassUtils.isPresent("org.springframework.data.redis.core.script.DefaultRedisScript", LoginFailureLockService.class.getClassLoader());
+
     private final ObjectProvider<StringRedisTemplate> redisTemplateProvider;
     private final SaTokenProperties properties;
+    private final SaTokenMetricsRecorder metricsRecorder;
 
-    // 单机内存降级容器（当 Redis 基础设施不可用时自适应生效，实例级安全内聚）
-    private final Map<String, FailItem> localFailMap = new ConcurrentHashMap<>();
-    private final Map<String, FailItem> localIpFailMap = new ConcurrentHashMap<>();
-    private final Map<String, Long> localIpLockMap = new ConcurrentHashMap<>();
+    // 单机内存降级容器（基于 Core ConcurrentLruCache：单调 nanoTime + O(1) LRU 自动淘汰，严禁 Fail-Open）
+    private final ConcurrentLruCache<String, AtomicInteger> localFailCache = new ConcurrentLruCache<>(MAX_LOCAL_FAIL_ENTRIES);
+    private final ConcurrentLruCache<String, AtomicInteger> localIpFailCache = new ConcurrentLruCache<>(MAX_LOCAL_FAIL_ENTRIES);
+    private final ConcurrentLruCache<String, Long> localIpLockCache = new ConcurrentLruCache<>(MAX_LOCAL_FAIL_ENTRIES);
+    private final ReentrantLock[] localStripeLocks = new ReentrantLock[LOCAL_LOCK_STRIPES];
 
     public LoginFailureLockService(ObjectProvider<StringRedisTemplate> redisTemplateProvider, SaTokenProperties properties) {
+        this(redisTemplateProvider, properties, SaTokenMetricsRecorder.NOOP);
+    }
+
+    public LoginFailureLockService(ObjectProvider<StringRedisTemplate> redisTemplateProvider,
+                                   SaTokenProperties properties,
+                                   SaTokenMetricsRecorder metricsRecorder) {
         this.redisTemplateProvider = redisTemplateProvider;
         this.properties = properties;
+        this.metricsRecorder = metricsRecorder != null ? metricsRecorder : SaTokenMetricsRecorder.NOOP;
+        for (int i = 0; i < LOCAL_LOCK_STRIPES; i++) {
+            this.localStripeLocks[i] = new ReentrantLock();
+        }
     }
 
     // ==========================================
-    // 1. 客户端 IP 自动嗅探与识别处理
+    // 1. 客户端 IP 零信任自动嗅探与识别处理
     // ==========================================
 
     /**
-     * 从当前 Sa-Token HTTP 请求上下文中透明自动嗅探客户端真实 IP
+     * 从当前 Sa-Token HTTP 请求上下文中透明自动嗅探客户端真实 IP（严格执行授信代理防伪造校验）
      *
      * @return 客户端真实 IP；若上下文无效或提取失败则返回空字符串
      */
@@ -121,48 +155,30 @@ public class LoginFailureLockService {
             log.debug("未能从 SaTokenContext 嗅探客户端 IP: {}", ex.getMessage());
         }
 
-        // 弹性防御：当 SaTokenContext 不可用（如局部测试或未过 Filter）时，自适应回退至 Spring Web RequestContextHolder
-        try {
-            org.springframework.web.context.request.RequestAttributes attrs =
-                    org.springframework.web.context.request.RequestContextHolder.getRequestAttributes();
-            if (attrs instanceof org.springframework.web.context.request.ServletRequestAttributes servletAttrs) {
-                jakarta.servlet.http.HttpServletRequest servletRequest = servletAttrs.getRequest();
-                if (servletRequest != null) {
-                    for (String header : IP_HEADER_CANDIDATES) {
-                        String value = servletRequest.getHeader(header);
-                        if (value == null || value.isBlank()) {
-                            continue;
+        // 弹性防御：当 SaTokenContext 不可用时，回退至 Spring Web RequestContextHolder
+        if (SERVLET_REQUEST_PRESENT) {
+            try {
+                org.springframework.web.context.request.RequestAttributes attrs =
+                        org.springframework.web.context.request.RequestContextHolder.getRequestAttributes();
+                if (attrs instanceof org.springframework.web.context.request.ServletRequestAttributes servletAttrs) {
+                    jakarta.servlet.http.HttpServletRequest servletRequest = servletAttrs.getRequest();
+                    if (servletRequest != null) {
+                        String ip = extractClientIpFromServletRequest(servletRequest);
+                        if (isValidIp(ip)) {
+                            return ip;
                         }
-                        if (value.contains(",")) {
-                            String[] parts = value.split(",");
-                            for (String part : parts) {
-                                String candidate = part.trim();
-                                if (isValidIp(candidate)) {
-                                    return normalizeIp(candidate);
-                                }
-                            }
-                        } else {
-                            String candidate = value.trim();
-                            if (isValidIp(candidate)) {
-                                return normalizeIp(candidate);
-                            }
-                        }
-                    }
-                    String remoteAddr = servletRequest.getRemoteAddr();
-                    if (isValidIp(remoteAddr)) {
-                        return normalizeIp(remoteAddr);
                     }
                 }
+            } catch (Exception ex) {
+                log.debug("未能从 RequestContextHolder 嗅探客户端 IP: {}", ex.getMessage());
             }
-        } catch (Exception ex) {
-            log.debug("未能从 RequestContextHolder 嗅探客户端 IP: {}", ex.getMessage());
         }
 
         return "";
     }
 
     /**
-     * 从指定 SaRequest 中提取客户端真实 IP 地址（解析反向代理头与底层 Servlet 连接地址）
+     * 从指定 SaRequest 中提取客户端真实 IP 地址（Fail-Closed 授信代理校验，杜绝 X-Forwarded-For 伪造绕过）
      *
      * @param request SaRequest 对象
      * @return 客户端真实 IP 地址；若无效则返回空字符串
@@ -171,39 +187,154 @@ public class LoginFailureLockService {
         if (request == null) {
             return "";
         }
-        for (String header : IP_HEADER_CANDIDATES) {
-            String value = request.getHeader(header);
-            if (value == null || value.isBlank()) {
+        if (SERVLET_REQUEST_PRESENT) {
+            try {
+                Object source = request.getSource();
+                if (source instanceof jakarta.servlet.http.HttpServletRequest servletRequest) {
+                    return extractClientIpFromServletRequest(servletRequest);
+                }
+            } catch (Exception ex) {
+                log.debug("从 SaRequest 提取底层 HttpServletRequest 失败: {}", ex.getMessage());
+            }
+        }
+        // 非 Servlet 容器定制 SaRequest：仅当显式配置 "*" 信任外部网关透传时才解析转发头，默认 Fail-Closed
+        List<String> trustedProxies = getTrustedProxies();
+        if (containsWildcardProxy(trustedProxies)) {
+            return extractFromForwardHeaders(request.getHeader(HEADER_X_FORWARDED_FOR),
+                    request.getHeader(HEADER_X_REAL_IP), trustedProxies, "");
+        }
+        return "";
+    }
+
+    private String extractClientIpFromServletRequest(jakarta.servlet.http.HttpServletRequest servletRequest) {
+        if (servletRequest == null) {
+            return "";
+        }
+        List<String> trustedProxies = getTrustedProxies();
+        if (WEB_IP_UTIL_PRESENT) {
+            try {
+                String resolved = WebIpResolver.resolve(servletRequest, trustedProxies);
+                return isValidIp(resolved) ? normalizeIp(resolved) : "";
+            } catch (Exception ex) {
+                log.debug("通过 ateng-boot-web IpUtil 提取客户端 IP 异常，回退内置授信代理校验: {}", ex.getMessage());
+            }
+        }
+        String remoteAddr = normalizeIp(servletRequest.getRemoteAddr());
+        if (!isValidIp(remoteAddr)) {
+            return "";
+        }
+        if (trustedProxies.isEmpty() || !isTrustedProxy(remoteAddr, trustedProxies)) {
+            return remoteAddr;
+        }
+        String xff = joinHeaderValues(servletRequest, HEADER_X_FORWARDED_FOR);
+        String realIp = servletRequest.getHeader(HEADER_X_REAL_IP);
+        return extractFromForwardHeaders(xff, realIp, trustedProxies, remoteAddr);
+    }
+
+    private String extractFromForwardHeaders(String xffHeader,
+                                             String realIpHeader,
+                                             List<String> trustedProxies,
+                                             String fallbackIp) {
+        if (xffHeader != null && !xffHeader.isBlank()) {
+            String[] parts = xffHeader.split(",");
+            // 从右向左逆向剥离授信代理跳点，锁定最右侧非授信的真实客户端 IP
+            String rightmostValid = null;
+            for (int i = parts.length - 1; i >= 0; i--) {
+                String candidate = normalizeIp(CidrMatcher.stripPort(parts[i]));
+                if (!isValidIp(candidate)) {
+                    continue;
+                }
+                if (rightmostValid == null) {
+                    rightmostValid = candidate;
+                }
+                if (!isTrustedProxy(candidate, trustedProxies)) {
+                    return candidate;
+                }
+            }
+            if (rightmostValid != null) {
+                return rightmostValid;
+            }
+        }
+        if (realIpHeader != null && !realIpHeader.isBlank()) {
+            String candidate = normalizeIp(CidrMatcher.stripPort(realIpHeader));
+            if (isValidIp(candidate)) {
+                return candidate;
+            }
+        }
+        return fallbackIp;
+    }
+
+    private static String joinHeaderValues(jakarta.servlet.http.HttpServletRequest request, String headerName) {
+        java.util.Enumeration<String> headers = request.getHeaders(headerName);
+        if (headers == null) {
+            return request.getHeader(headerName);
+        }
+        StringBuilder sb = new StringBuilder();
+        while (headers.hasMoreElements()) {
+            String v = headers.nextElement();
+            if (v != null && !v.isBlank()) {
+                if (sb.length() > 0) {
+                    sb.append(',');
+                }
+                sb.append(v.trim());
+            }
+        }
+        return sb.length() > 0 ? sb.toString() : null;
+    }
+
+    private boolean isTrustedProxy(String ip, List<String> trustedProxies) {
+        if (ip == null || ip.isBlank() || trustedProxies == null || trustedProxies.isEmpty()) {
+            return false;
+        }
+        for (String rule : trustedProxies) {
+            if (rule == null || rule.isBlank()) {
                 continue;
             }
-            if (value.contains(",")) {
-                String[] parts = value.split(",");
-                for (String part : parts) {
-                    String candidate = part.trim();
-                    if (isValidIp(candidate)) {
-                        return normalizeIp(candidate);
-                    }
-                }
-            } else {
-                String candidate = value.trim();
-                if (isValidIp(candidate)) {
-                    return normalizeIp(candidate);
-                }
+            String trimmed = rule.trim();
+            if ("*".equals(trimmed) || CidrMatcher.matches(ip, trimmed) || normalizeIp(trimmed).equalsIgnoreCase(ip)) {
+                return true;
             }
         }
+        return false;
+    }
 
-        try {
-            Object source = request.getSource();
-            if (source instanceof jakarta.servlet.http.HttpServletRequest servletRequest) {
-                String remoteAddr = servletRequest.getRemoteAddr();
-                if (isValidIp(remoteAddr)) {
-                    return normalizeIp(remoteAddr);
-                }
-            }
-        } catch (Exception ignored) {
+    private static boolean containsWildcardProxy(List<String> trustedProxies) {
+        if (trustedProxies == null) {
+            return false;
         }
+        for (String rule : trustedProxies) {
+            if ("*".equals(rule != null ? rule.trim() : null)) {
+                return true;
+            }
+        }
+        return false;
+    }
 
-        return "";
+    private List<String> getTrustedProxies() {
+        if (properties == null || properties.getLoginDefense() == null
+                || properties.getLoginDefense().getTrustedProxies() == null) {
+            return Collections.emptyList();
+        }
+        List<String> raw = properties.getLoginDefense().getTrustedProxies();
+        if (raw.isEmpty()) {
+            return Collections.emptyList();
+        }
+        List<String> cleaned = new ArrayList<>(raw.size());
+        for (String item : raw) {
+            if (item != null && !item.isBlank()) {
+                cleaned.add(item.trim());
+            }
+        }
+        return cleaned;
+    }
+
+    private static final class WebIpResolver {
+        private static String resolve(jakarta.servlet.http.HttpServletRequest request, Collection<String> trustedProxies) {
+            if (trustedProxies == null || trustedProxies.isEmpty()) {
+                return IpUtil.getClientIp(request, Collections.emptyList());
+            }
+            return IpUtil.getClientIpWithDefaultFallback(request, trustedProxies);
+        }
     }
 
     /**
@@ -258,7 +389,7 @@ public class LoginFailureLockService {
     }
 
     /**
-     * 判定客户端 IP 是否命中白名单（白名单 IP 豁免 IP 维度连续输错熔断）
+     * 判定客户端 IP 是否命中白名单（白名单 IP 豁免 IP 维度连续输错熔断，底层委托 Core {@link CidrMatcher} 零 DNS 校验）
      *
      * @param clientIp 待判定的客户端 IP
      * @return true 表示命中白名单豁免，false 表示未命中
@@ -279,71 +410,14 @@ public class LoginFailureLockService {
             if (rule == null || rule.isBlank()) {
                 continue;
             }
-            if (matchIpRule(normalizedTarget, rule.trim())) {
+            String trimmedRule = rule.trim();
+            if (normalizedTarget.equalsIgnoreCase(trimmedRule)
+                    || normalizeIp(trimmedRule).equalsIgnoreCase(normalizedTarget)
+                    || CidrMatcher.matches(normalizedTarget, trimmedRule)) {
                 return true;
             }
         }
         return false;
-    }
-
-    private boolean matchIpRule(String targetIp, String rule) {
-        if (targetIp.equalsIgnoreCase(rule)) {
-            return true;
-        }
-        if (normalizeIp(rule).equalsIgnoreCase(targetIp)) {
-            return true;
-        }
-        if (rule.contains("/")) {
-            return matchCidr(targetIp, rule);
-        }
-        return false;
-    }
-
-    private boolean matchCidr(String targetIp, String cidr) {
-        int slashIndex = cidr.indexOf('/');
-        if (slashIndex <= 0) {
-            return false;
-        }
-        String baseIp = cidr.substring(0, slashIndex).trim();
-        String prefixStr = cidr.substring(slashIndex + 1).trim();
-        int prefixLength;
-        try {
-            prefixLength = Integer.parseInt(prefixStr);
-        } catch (NumberFormatException e) {
-            return false;
-        }
-        if (!ValidatorUtil.isIp(targetIp) || !ValidatorUtil.isIp(baseIp)) {
-            return false;
-        }
-        try {
-            InetAddress targetAddr = InetAddress.getByName(targetIp);
-            InetAddress baseAddr = InetAddress.getByName(baseIp);
-            byte[] targetBytes = targetAddr.getAddress();
-            byte[] baseBytes = baseAddr.getAddress();
-            if (targetBytes.length != baseBytes.length) {
-                return false;
-            }
-            int maxPrefix = targetBytes.length * 8;
-            if (prefixLength < 0 || prefixLength > maxPrefix) {
-                return false;
-            }
-            int fullBytes = prefixLength / 8;
-            int remainingBits = prefixLength % 8;
-            for (int i = 0; i < fullBytes; i++) {
-                if (targetBytes[i] != baseBytes[i]) {
-                    return false;
-                }
-            }
-            if (remainingBits > 0) {
-                int mask = (0xFF << (8 - remainingBits)) & 0xFF;
-                if ((targetBytes[fullBytes] & mask) != (baseBytes[fullBytes] & mask)) {
-                    return false;
-                }
-            }
-            return true;
-        } catch (Exception e) {
-            return false;
-        }
     }
 
     // ==========================================
@@ -352,10 +426,6 @@ public class LoginFailureLockService {
 
     /**
      * 构造带多租户与多账号体系作用域的防碰撞定界账号键（长度前缀定界编码）
-     * <p>
-     * 对 {@code tenantId}、{@code loginType} 与 {@code account} 均附加十进制长度前缀与定界符，
-     * 彻底杜绝参数内含 {@code :}、{@code |} 或空租户引起的缓存键/封禁主体碰撞。
-     * </p>
      *
      * @param tenantId  租户标识（可为 null 或空串）
      * @param loginType 账号体系标识（为空时默认回退 {@code "login"}）
@@ -463,25 +533,16 @@ public class LoginFailureLockService {
         if (redisTemplate != null) {
             String key = KEY_PREFIX + target.cacheKey();
             try {
-                Long count = redisTemplate.opsForValue().increment(key);
-                if (count != null && count == 1) {
-                    redisTemplate.expire(key, windowDuration);
-                } else if (count != null && count > 1) {
-                    Long ttl = redisTemplate.getExpire(key);
-                    if (ttl != null && ttl == -1L) {
-                        redisTemplate.expire(key, windowDuration);
-                    }
-                }
-
-                if (count != null && count >= maxRetry) {
+                RedisFailIncrementOutcome outcome = incrementRedisCounterAtomically(
+                        redisTemplate, key, windowDuration, maxRetry);
+                if (outcome.thresholdReached()) {
                     disableAccount(target, lockDuration);
-                    redisTemplate.delete(key);
+                    metricsRecorder.recordLoginDefense("account", "locked");
                     log.warn("【防暴力破解】账号连续密码错误达到上限，已触发账号锁定: target={}, count={}, lockDuration={}",
-                            target.cacheKey(), count, lockDuration);
+                            target.cacheKey(), outcome.count(), lockDuration);
                     return 0;
                 }
-                int current = count != null ? count.intValue() : 0;
-                return Math.max(0, maxRetry - current);
+                return Math.max(0, maxRetry - outcome.count());
             } catch (Exception ex) {
                 log.warn("Redis 记录登录失败次数异常，降级回退至本地内存模式: target={}, error={}", target.cacheKey(), ex.toString());
             }
@@ -491,37 +552,29 @@ public class LoginFailureLockService {
     }
 
     /**
-     * 本地单机内存模式账号原子递增与封禁判定
+     * 本地单机内存模式账号原子递增与封禁判定（有界 LRU + 单调时钟，零 Fail-Open 绕过）
      */
     private int recordFailureLocal(AccountTarget target, int maxRetry, Duration lockDuration, Duration windowDuration) {
         String cacheKey = target.cacheKey();
-        if (localFailMap.size() >= MAX_LOCAL_FAIL_ENTRIES) {
-            cleanupExpiredLocalEntries();
-            if (localFailMap.size() >= MAX_LOCAL_FAIL_ENTRIES && !localFailMap.containsKey(cacheKey)) {
-                log.warn("【防暴力破解/内存保护】单机内存失败计数容器已达到上限阈值 {}，拒绝录入新账号: target={}",
-                        MAX_LOCAL_FAIL_ENTRIES, cacheKey);
-                return maxRetry;
+        ReentrantLock stripeLock = localStripeLock(cacheKey);
+        stripeLock.lock();
+        try {
+            AtomicInteger counter = localFailCache.computeIfAbsent(cacheKey, windowDuration, k -> new AtomicInteger(0));
+            int current = counter.incrementAndGet();
+            if (current >= maxRetry) {
+                disableAccount(target, lockDuration);
+                localFailCache.remove(cacheKey);
+                metricsRecorder.recordLoginDefense("account", "locked");
+                log.warn("【防暴力破解/内存模式】账号连续密码错误达到上限，已触发账号锁定: target={}, count={}, lockDuration={}",
+                        cacheKey, current, lockDuration);
+                return 0;
+            }
+            return Math.max(0, maxRetry - current);
+        } finally {
+            if (stripeLock.isHeldByCurrentThread()) {
+                stripeLock.unlock();
             }
         }
-
-        long expireAt = System.currentTimeMillis() + windowDuration.toMillis();
-        FailItem item = localFailMap.compute(cacheKey, (k, old) -> {
-            if (old == null || old.isExpired()) {
-                return new FailItem(1, expireAt);
-            }
-            old.getCount().incrementAndGet();
-            return old;
-        });
-
-        int current = item.getCount().get();
-        if (current >= maxRetry) {
-            disableAccount(target, lockDuration);
-            localFailMap.remove(cacheKey);
-            log.warn("【防暴力破解/内存模式】账号连续密码错误达到上限，已触发账号锁定: target={}, count={}, lockDuration={}",
-                    cacheKey, current, lockDuration);
-            return 0;
-        }
-        return Math.max(0, maxRetry - current);
     }
 
     /**
@@ -548,25 +601,16 @@ public class LoginFailureLockService {
             String failKey = KEY_IP_PREFIX + ip;
             String lockKey = KEY_IP_LOCK_PREFIX + ip;
             try {
-                Long count = redisTemplate.opsForValue().increment(failKey);
-                if (count != null && count == 1) {
-                    redisTemplate.expire(failKey, ipWindowDuration);
-                } else if (count != null && count > 1) {
-                    Long ttl = redisTemplate.getExpire(failKey);
-                    if (ttl != null && ttl == -1L) {
-                        redisTemplate.expire(failKey, ipWindowDuration);
-                    }
-                }
-
-                if (count != null && count >= ipMaxRetry) {
+                RedisFailIncrementOutcome outcome = incrementRedisCounterAtomically(
+                        redisTemplate, failKey, ipWindowDuration, ipMaxRetry);
+                if (outcome.thresholdReached()) {
                     redisTemplate.opsForValue().set(lockKey, "LOCKED", ipLockDuration);
-                    redisTemplate.delete(failKey);
+                    metricsRecorder.recordLoginDefense("ip", "locked");
                     log.warn("【防暴力破解】客户端 IP 连续登录失败次数达到上限，已触发 IP 临时熔断: ip={}, count={}, lockDuration={}",
-                            ip, count, ipLockDuration);
+                            ip, outcome.count(), ipLockDuration);
                     return 0;
                 }
-                int current = count != null ? count.intValue() : 0;
-                return Math.max(0, ipMaxRetry - current);
+                return Math.max(0, ipMaxRetry - outcome.count());
             } catch (Exception ex) {
                 log.warn("Redis 记录客户端 IP 登录失败次数异常，降级回退至本地内存模式: ip={}, error={}", ip, ex.toString());
             }
@@ -576,54 +620,67 @@ public class LoginFailureLockService {
     }
 
     /**
-     * 本地单机内存模式客户端 IP 原子递增与熔断锁定
+     * 本地单机内存模式客户端 IP 原子递增与熔断锁定（有界 LRU + 单调时钟，零 Fail-Open 绕过）
      */
     private int recordIpFailureLocal(String ip, int ipMaxRetry, Duration ipLockDuration, Duration ipWindowDuration) {
-        if (localIpFailMap.size() >= MAX_LOCAL_FAIL_ENTRIES || localIpLockMap.size() >= MAX_LOCAL_FAIL_ENTRIES) {
-            cleanupExpiredLocalIpEntries();
-            if (localIpFailMap.size() >= MAX_LOCAL_FAIL_ENTRIES && !localIpFailMap.containsKey(ip)) {
-                log.warn("【防暴力破解/内存保护】单机内存客户端 IP 失败计数容器已达到上限阈值 {}，拒绝录入新 IP: ip={}",
-                        MAX_LOCAL_FAIL_ENTRIES, ip);
-                return ipMaxRetry;
+        ReentrantLock stripeLock = localStripeLock("ip:" + ip);
+        stripeLock.lock();
+        try {
+            if (isIpLockedLocal(ip)) {
+                return 0;
+            }
+            AtomicInteger counter = localIpFailCache.computeIfAbsent(ip, ipWindowDuration, k -> new AtomicInteger(0));
+            int current = counter.incrementAndGet();
+            if (current >= ipMaxRetry) {
+                long expireAtNanos = System.nanoTime() + safeDurationNanos(ipLockDuration);
+                localIpLockCache.put(ip, expireAtNanos, ipLockDuration);
+                localIpFailCache.remove(ip);
+                metricsRecorder.recordLoginDefense("ip", "locked");
+                log.warn("【防暴力破解/内存模式】客户端 IP 连续登录失败次数达到上限，已触发 IP 临时熔断: ip={}, count={}, lockDuration={}",
+                        ip, current, ipLockDuration);
+                return 0;
+            }
+            return Math.max(0, ipMaxRetry - current);
+        } finally {
+            if (stripeLock.isHeldByCurrentThread()) {
+                stripeLock.unlock();
             }
         }
+    }
 
-        if (isIpLockedLocal(ip)) {
-            return 0;
-        }
-
-        long expireAt = System.currentTimeMillis() + ipWindowDuration.toMillis();
-        FailItem item = localIpFailMap.compute(ip, (k, old) -> {
-            if (old == null || old.isExpired()) {
-                return new FailItem(1, expireAt);
+    private RedisFailIncrementOutcome incrementRedisCounterAtomically(StringRedisTemplate redisTemplate,
+                                                                      String key,
+                                                                      Duration windowDuration,
+                                                                      int maxRetry) {
+        long windowMillis = Math.max(1L, windowDuration.toMillis());
+        if (REDIS_SCRIPT_SUPPORTED) {
+            List<?> luaResult = RedisLuaHolder.executeIncrementAndCheck(redisTemplate, key, windowMillis, maxRetry);
+            if (luaResult != null && luaResult.size() >= 2) {
+                int count = ConvertUtil.toInt(luaResult.get(0), 0);
+                boolean reached = ConvertUtil.toInt(luaResult.get(1), 0) == 1;
+                return new RedisFailIncrementOutcome(count, reached);
             }
-            old.getCount().incrementAndGet();
-            return old;
-        });
-
-        int current = item.getCount().get();
-        if (current >= ipMaxRetry) {
-            localIpLockMap.put(ip, System.currentTimeMillis() + ipLockDuration.toMillis());
-            localIpFailMap.remove(ip);
-            log.warn("【防暴力破解/内存模式】客户端 IP 连续登录失败次数达到上限，已触发 IP 临时熔断: ip={}, count={}, lockDuration={}",
-                    ip, current, ipLockDuration);
-            return 0;
         }
-        return Math.max(0, ipMaxRetry - current);
-    }
-
-    private void cleanupExpiredLocalEntries() {
-        localFailMap.entrySet().removeIf(entry -> entry.getValue() == null || entry.getValue().isExpired());
-    }
-
-    private void cleanupExpiredLocalIpEntries() {
-        long now = System.currentTimeMillis();
-        localIpFailMap.entrySet().removeIf(entry -> entry.getValue() == null || entry.getValue().isExpired());
-        localIpLockMap.entrySet().removeIf(entry -> entry.getValue() == null || now > entry.getValue());
+        // 兼容未桩化 Lua 脚本的受限环境或纯 Mock 模板回退
+        Long count = redisTemplate.opsForValue().increment(key);
+        if (count != null && count == 1L) {
+            redisTemplate.expire(key, windowDuration);
+        } else if (count != null && count > 1L) {
+            Long ttl = redisTemplate.getExpire(key);
+            if (ttl != null && ttl == -1L) {
+                redisTemplate.expire(key, windowDuration);
+            }
+        }
+        int current = count != null ? count.intValue() : 0;
+        if (current >= maxRetry) {
+            redisTemplate.delete(key);
+            return new RedisFailIncrementOutcome(current, true);
+        }
+        return new RedisFailIncrementOutcome(current, false);
     }
 
     // ==========================================
-    // 3. 登录成功对称清零与手动解封
+    // 3. 登录成功对称清零与手动解封（完整对称语义）
     // ==========================================
 
     /**
@@ -659,8 +716,41 @@ public class LoginFailureLockService {
                 log.warn("Redis 清除登录失败计数异常: target={}, error={}", cacheKey, ex.toString());
             }
         }
-        localFailMap.remove(cacheKey);
+        localFailCache.remove(cacheKey);
         log.debug("已清空账号登录失败计数器: target={}", cacheKey);
+    }
+
+    /**
+     * 手动解除目标账号的防爆破锁定状态并同步清空失败计数器（与自动锁定形成对称闭环）
+     *
+     * @param account 登录账号/用户名/标识
+     */
+    public void unlockAccount(String account) {
+        unlockAccountInternal(legacyTarget(account));
+    }
+
+    /**
+     * 手动解除指定租户与账号体系下目标账号的防爆破锁定状态并同步清空失败计数器
+     *
+     * @param tenantId  租户标识
+     * @param loginType 账号体系标识（为空时默认 {@code "login"}）
+     * @param account   登录账号/用户名/标识
+     */
+    public void unlockAccount(String tenantId, String loginType, String account) {
+        unlockAccountInternal(scopedTarget(tenantId, loginType, account));
+    }
+
+    private void unlockAccountInternal(AccountTarget target) {
+        if (target == null) {
+            return;
+        }
+        if (target.scoped()) {
+            LoginHelper.untieDisableByLoginType(target.loginType(), target.disableSubject());
+        } else {
+            LoginHelper.untieDisable(target.disableSubject());
+        }
+        clearFailureInternal(target);
+        log.info("【防暴力破解】已手动解封目标账号并清空失败计数: target={}", target.cacheKey());
     }
 
     /**
@@ -683,8 +773,8 @@ public class LoginFailureLockService {
                 log.warn("Redis 清除客户端 IP 失败计数与锁定状态异常: ip={}, error={}", ip, ex.toString());
             }
         }
-        localIpFailMap.remove(ip);
-        localIpLockMap.remove(ip);
+        localIpFailCache.remove(ip);
+        localIpLockCache.remove(ip);
         log.debug("已清空客户端 IP 登录失败计数器与锁定状态: ip={}", ip);
     }
 
@@ -696,6 +786,30 @@ public class LoginFailureLockService {
      */
     public void unlockIp(String clientIp) {
         clearIpFailure(clientIp);
+    }
+
+    /**
+     * 同时手动解封账号与客户端 IP，并清空双轨失败计数器
+     *
+     * @param account  登录账号
+     * @param clientIp 客户端 IP
+     */
+    public void unlockAll(String account, String clientIp) {
+        unlockAccount(account);
+        unlockIp(clientIp);
+    }
+
+    /**
+     * 同时手动解封指定租户与账号体系下的目标账号及客户端 IP，并清空双轨失败计数器
+     *
+     * @param tenantId  租户标识
+     * @param loginType 账号体系标识（为空时默认 {@code "login"}）
+     * @param account   登录账号
+     * @param clientIp  客户端 IP
+     */
+    public void unlockAll(String tenantId, String loginType, String account, String clientIp) {
+        unlockAccount(tenantId, loginType, account);
+        unlockIp(clientIp);
     }
 
     /**
@@ -803,14 +917,8 @@ public class LoginFailureLockService {
             }
         }
 
-        FailItem item = localFailMap.get(cacheKey);
-        if (item != null) {
-            if (!item.isExpired()) {
-                return item.getCount().get();
-            }
-            localFailMap.remove(cacheKey);
-        }
-        return 0;
+        AtomicInteger counter = localFailCache.get(cacheKey);
+        return counter != null ? counter.get() : 0;
     }
 
     /**
@@ -841,14 +949,8 @@ public class LoginFailureLockService {
             }
         }
 
-        FailItem item = localIpFailMap.get(ip);
-        if (item != null) {
-            if (!item.isExpired()) {
-                return item.getCount().get();
-            }
-            localIpFailMap.remove(ip);
-        }
-        return 0;
+        AtomicInteger counter = localIpFailCache.get(ip);
+        return counter != null ? counter.get() : 0;
     }
 
     /**
@@ -956,12 +1058,12 @@ public class LoginFailureLockService {
     }
 
     private boolean isIpLockedLocal(String ip) {
-        Long expireAt = localIpLockMap.get(ip);
-        if (expireAt != null) {
-            if (System.currentTimeMillis() < expireAt) {
+        Long expireAtNanos = localIpLockCache.get(ip);
+        if (expireAtNanos != null) {
+            if (expireAtNanos - System.nanoTime() > 0L) {
                 return true;
             }
-            localIpLockMap.remove(ip);
+            localIpLockCache.remove(ip);
         }
         return false;
     }
@@ -990,13 +1092,13 @@ public class LoginFailureLockService {
             }
         }
 
-        Long expireAt = localIpLockMap.get(ip);
-        if (expireAt != null) {
-            long remainMs = expireAt - System.currentTimeMillis();
-            if (remainMs > 0) {
-                return remainMs / 1000;
+        Long expireAtNanos = localIpLockCache.get(ip);
+        if (expireAtNanos != null) {
+            long remainNanos = expireAtNanos - System.nanoTime();
+            if (remainNanos > 0L) {
+                return TimeUnit.NANOSECONDS.toSeconds(remainNanos);
             }
-            localIpLockMap.remove(ip);
+            localIpLockCache.remove(ip);
         }
         return 0L;
     }
@@ -1107,7 +1209,12 @@ public class LoginFailureLockService {
 
         // 防卫账号封禁
         if (target != null) {
-            checkAccountDisabled(target);
+            try {
+                checkAccountDisabled(target);
+            } catch (RuntimeException ex) {
+                metricsRecorder.recordLoginDefense("account", "blocked");
+                throw ex;
+            }
         }
     }
 
@@ -1126,6 +1233,7 @@ public class LoginFailureLockService {
     public void checkIpLocked(String clientIp) {
         String ip = resolveClientIp(clientIp);
         if (ip != null && !ip.isBlank() && isIpLocked(ip)) {
+            metricsRecorder.recordLoginDefense("ip", "blocked");
             throw new BusinessException(CommonResultCode.FORBIDDEN, "客户端 IP 连续登录失败次数超限，已被临时锁定");
         }
     }
@@ -1138,18 +1246,30 @@ public class LoginFailureLockService {
      * 清理当前实例本地内存容器中的所有记录（专用于单元测试上下文零污染与调试排障）
      */
     public void clearLocalMemory() {
-        localFailMap.clear();
-        localIpFailMap.clear();
-        localIpLockMap.clear();
+        localFailCache.clear();
+        localIpFailCache.clear();
+        localIpLockCache.clear();
     }
 
     /**
-     * 获取当前本地内存容器记录数
+     * 获取当前本地内存容器有效记录数
      *
      * @return 内存记录数
      */
     public int getLocalMemorySize() {
-        return localFailMap.size() + localIpFailMap.size() + localIpLockMap.size();
+        return localFailCache.size() + localIpFailCache.size() + localIpLockCache.size();
+    }
+
+    private ReentrantLock localStripeLock(String key) {
+        return localStripeLocks[Math.floorMod(key.hashCode(), LOCAL_LOCK_STRIPES)];
+    }
+
+    private static long safeDurationNanos(Duration duration) {
+        try {
+            return duration.toNanos();
+        } catch (ArithmeticException ex) {
+            return Long.MAX_VALUE / 4L;
+        }
     }
 
     private StringRedisTemplate getRedisTemplate() {
@@ -1199,7 +1319,7 @@ public class LoginFailureLockService {
     }
 
     /**
-     * 单机内存模式失败计数项封装
+     * 历史单机内存失败计数项封装（保留公有类型签名以保证二进制向后兼容）
      */
     public static class FailItem {
         private final AtomicInteger count;
@@ -1269,5 +1389,49 @@ public class LoginFailureLockService {
     }
 
     private record AccountTarget(String cacheKey, String disableSubject, String loginType, boolean scoped) {
+    }
+
+    private record RedisFailIncrementOutcome(int count, boolean thresholdReached) {
+    }
+
+    /**
+     * 延迟隔离加载 Redis 原子失败计数 Lua 脚本，避免未引入 Redis 的应用触发类加载异常
+     */
+    private static final class RedisLuaHolder {
+
+        @SuppressWarnings("rawtypes")
+        private static final DefaultRedisScript<List> INCREMENT_AND_CHECK_SCRIPT = createIncrementScript();
+
+        @SuppressWarnings("rawtypes")
+        private static DefaultRedisScript<List> createIncrementScript() {
+            DefaultRedisScript<List> script = new DefaultRedisScript<>();
+            script.setScriptText("""
+                    local cnt = redis.call('INCR', KEYS[1])
+                    local pttl = redis.call('PTTL', KEYS[1])
+                    if cnt == 1 or pttl < 0 then
+                        redis.call('PEXPIRE', KEYS[1], tonumber(ARGV[1]))
+                    end
+                    local maxRetry = tonumber(ARGV[2])
+                    if cnt >= maxRetry then
+                        redis.call('DEL', KEYS[1])
+                        return {cnt, 1}
+                    end
+                    return {cnt, 0}
+                    """);
+            script.setResultType(List.class);
+            return script;
+        }
+
+        private static List<?> executeIncrementAndCheck(StringRedisTemplate redisTemplate,
+                                                        String key,
+                                                        long windowMillis,
+                                                        int maxRetry) {
+            return redisTemplate.execute(
+                    INCREMENT_AND_CHECK_SCRIPT,
+                    Collections.singletonList(key),
+                    String.valueOf(windowMillis),
+                    String.valueOf(maxRetry)
+            );
+        }
     }
 }

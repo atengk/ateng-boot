@@ -28,9 +28,9 @@ import java.util.concurrent.ConcurrentHashMap;
  * <p>
  * 基于零编译期强依赖的注解反射内省机制，在 SpringDoc AST 构建期自动对齐安全与流量治理契约：
  * <ul>
- *     <li><b>{@code @SaIgnore} 免锁头</b>：自动清空公开接口的 {@code Operation.security}（方法显式声明 Sa-Token 鉴权注解覆盖时保留）；</li>
+ *     <li><b>{@code @SaIgnore} / {@code @Anonymous} 免锁头</b>：自动清空公开接口的 {@code Operation.security}（支持 {@code @Anonymous(false)} 反向收敛，且方法显式声明 Sa-Token 鉴权注解时按 Fail-Closed 语义覆盖）；</li>
  *     <li><b>{@code @ApiSign} 验签请求头</b>：开启入站验签时防重补齐 {@code X-App-Id}、{@code X-Timestamp}、{@code X-Nonce} 与 {@code X-Signature}；</li>
- *     <li><b>治理契约说明块</b>：受 {@code ateng.boot.openapi.operation-governance-notes} 控制，为 8 类安全与流量注解幂等生成 Markdown 治理契约说明。</li>
+ *     <li><b>治理契约说明块</b>：受 {@code ateng.boot.openapi.operation-governance-notes} 控制，为安全鉴权（含 {@code @Anonymous} / {@code @CheckDataOwner} / {@code @CheckSameToken}）与流量治理注解幂等生成 Markdown 治理契约说明。</li>
  * </ul>
  * </p>
  *
@@ -47,6 +47,12 @@ public class OperationGovernanceCustomizer implements GlobalOperationCustomizer 
     private static final String SA_CHECK_LOGIN = "cn.dev33.satoken.annotation.SaCheckLogin";
     private static final String SA_CHECK_ROLE = "cn.dev33.satoken.annotation.SaCheckRole";
     private static final String SA_CHECK_PERMISSION = "cn.dev33.satoken.annotation.SaCheckPermission";
+    private static final String SA_CHECK_SAFE = "cn.dev33.satoken.annotation.SaCheckSafe";
+    private static final String SA_CHECK_DISABLE = "cn.dev33.satoken.annotation.SaCheckDisable";
+    private static final String SA_CHECK_OR = "cn.dev33.satoken.annotation.SaCheckOr";
+    private static final String ATENG_ANONYMOUS = "io.github.atengk.boot.satoken.annotation.Anonymous";
+    private static final String ATENG_CHECK_DATA_OWNER = "io.github.atengk.boot.satoken.annotation.CheckDataOwner";
+    private static final String ATENG_CHECK_SAME_TOKEN = "io.github.atengk.boot.satoken.annotation.CheckSameToken";
 
     private static final String WEB_IDEMPOTENT = "io.github.atengk.boot.web.idempotent.annotation.Idempotent";
     private static final String WEB_RATE_LIMITER = "io.github.atengk.boot.web.ratelimit.annotation.RateLimiter";
@@ -86,13 +92,15 @@ public class OperationGovernanceCustomizer implements GlobalOperationCustomizer 
 
         List<String> notes = new ArrayList<>();
 
-        // 1. 解析 Sa-Token 注解与 @SaIgnore 锁头豁免语义
-        if (isSaIgnored(handlerMethod)) {
+        // 1. 解析 Sa-Token / @Anonymous 免鉴权锁头豁免语义与扩展安全治理注解
+        String anonymousMarker = resolveAnonymousMarker(handlerMethod);
+        if (anonymousMarker != null) {
             operation.setSecurity(Collections.emptyList());
-            notes.add("- **访问安全**: 免鉴权公开访问 (`@SaIgnore`)");
+            notes.add("- **访问安全**: 免鉴权公开访问 (`" + anonymousMarker + "`)");
         } else {
             collectSaTokenNotes(handlerMethod, notes);
         }
+        collectAtengSecurityNotes(handlerMethod, notes);
 
         // 2. 解析 Web 运行时治理注解（并按需补全 @ApiSign 验签头）
         collectWebGovernanceNotes(operation, handlerMethod, notes);
@@ -105,16 +113,78 @@ public class OperationGovernanceCustomizer implements GlobalOperationCustomizer 
         return operation;
     }
 
-    private boolean isSaIgnored(HandlerMethod handlerMethod) {
-        boolean hasSaIgnore = findAnnotationOnElement(handlerMethod.getMethod(), SA_IGNORE) != null
-                || findAnnotationOnElement(handlerMethod.getBeanType(), SA_IGNORE) != null;
-        if (!hasSaIgnore) {
-            return false;
+    private String resolveAnonymousMarker(HandlerMethod handlerMethod) {
+        // 1. 方法级显式标注 @Anonymous 拥有最高优先级（支持 @Anonymous(false) 反向收敛关闭类级匿名）
+        Annotation methodAnon = findAnnotationOnElement(handlerMethod.getMethod(), ATENG_ANONYMOUS);
+        if (methodAnon != null) {
+            Map<String, Object> attrs = AnnotationUtils.getAnnotationAttributes(methodAnon);
+            return Boolean.TRUE.equals(attrs.get("value")) ? "@Anonymous" : null;
         }
-        // 方法显式声明 Sa-Token 鉴权注解时按 Fail-Closed 语义覆盖免鉴权豁免
-        return findAnnotationOnElement(handlerMethod.getMethod(), SA_CHECK_LOGIN) == null
-                && findAnnotationOnElement(handlerMethod.getMethod(), SA_CHECK_ROLE) == null
-                && findAnnotationOnElement(handlerMethod.getMethod(), SA_CHECK_PERMISSION) == null;
+        // 2. 方法级显式标注 @SaIgnore 直接公开（除非同方法又标注了 @SaCheck* 按 Fail-Closed 覆盖）
+        if (findAnnotationOnElement(handlerMethod.getMethod(), SA_IGNORE) != null) {
+            return hasExplicitMethodSaCheck(handlerMethod) ? null : "@SaIgnore";
+        }
+        // 3. 方法显式声明 Sa-Token 鉴权注解时，按 Fail-Closed 语义覆盖类级免鉴权豁免
+        if (hasExplicitMethodSaCheck(handlerMethod)) {
+            return null;
+        }
+        // 4. 类级 @Anonymous / @SaIgnore 回退
+        Annotation classAnon = findAnnotationOnElement(handlerMethod.getBeanType(), ATENG_ANONYMOUS);
+        if (classAnon != null) {
+            Map<String, Object> attrs = AnnotationUtils.getAnnotationAttributes(classAnon);
+            if (Boolean.TRUE.equals(attrs.get("value"))) {
+                return "@Anonymous";
+            }
+        }
+        if (findAnnotationOnElement(handlerMethod.getBeanType(), SA_IGNORE) != null) {
+            return "@SaIgnore";
+        }
+        return null;
+    }
+
+    private boolean hasExplicitMethodSaCheck(HandlerMethod handlerMethod) {
+        return findAnnotationOnElement(handlerMethod.getMethod(), SA_CHECK_LOGIN) != null
+                || findAnnotationOnElement(handlerMethod.getMethod(), SA_CHECK_ROLE) != null
+                || findAnnotationOnElement(handlerMethod.getMethod(), SA_CHECK_PERMISSION) != null
+                || findAnnotationOnElement(handlerMethod.getMethod(), SA_CHECK_SAFE) != null
+                || findAnnotationOnElement(handlerMethod.getMethod(), SA_CHECK_DISABLE) != null
+                || findAnnotationOnElement(handlerMethod.getMethod(), SA_CHECK_OR) != null;
+    }
+
+    private void collectAtengSecurityNotes(HandlerMethod handlerMethod, List<String> notes) {
+        Map<String, Object> dataOwnerAttrs = readAnnotationAttributes(handlerMethod, ATENG_CHECK_DATA_OWNER);
+        if (dataOwnerAttrs != null) {
+            String expr = strAttr(dataOwnerAttrs, "expr");
+            String type = strAttr(dataOwnerAttrs, "type");
+            Object providerObj = dataOwnerAttrs.get("provider");
+            String providerName = (providerObj instanceof Class<?> cls
+                    && !"DefaultDataOwnerProvider".equals(cls.getSimpleName()))
+                    ? cls.getSimpleName() : null;
+            Boolean allowAdmin = dataOwnerAttrs.get("allowAdmin") instanceof Boolean b ? b : null;
+
+            StringBuilder line = new StringBuilder("- **数据归属防越权**: ");
+            if (StringUtils.hasText(expr)) {
+                line.append("表达式=`").append(expr).append("`");
+            } else {
+                line.append("校验当前操作人资源归属");
+            }
+            if (StringUtils.hasText(providerName)) {
+                line.append(", 反查提供者=`").append(providerName).append("`");
+            }
+            if (StringUtils.hasText(type)) {
+                line.append(", 体系=`").append(type).append("`");
+            }
+            if (Boolean.FALSE.equals(allowAdmin)) {
+                line.append(", 超管豁免=`false`");
+            }
+            line.append(" (`@CheckDataOwner`)");
+            notes.add(line.toString());
+        }
+
+        Map<String, Object> sameTokenAttrs = readAnnotationAttributes(handlerMethod, ATENG_CHECK_SAME_TOKEN);
+        if (sameTokenAttrs != null) {
+            notes.add("- **内部零信任**: 校验微服务内部 Same-Token (`@CheckSameToken`)");
+        }
     }
 
     private void collectSaTokenNotes(HandlerMethod handlerMethod, List<String> notes) {
@@ -141,6 +211,27 @@ public class OperationGovernanceCustomizer implements GlobalOperationCustomizer 
             }
             line.append(")");
             notes.add(line.toString());
+        }
+
+        Map<String, Object> safeAttrs = readAnnotationAttributes(handlerMethod, SA_CHECK_SAFE);
+        if (safeAttrs != null) {
+            String service = strAttr(safeAttrs, "value");
+            notes.add(StringUtils.hasText(service)
+                    ? "- **二级安全认证**: 业务=`" + service + "` (`@SaCheckSafe`)"
+                    : "- **二级安全认证**: 需要通过二级安全认证 (`@SaCheckSafe`)");
+        }
+
+        Map<String, Object> disableAttrs = readAnnotationAttributes(handlerMethod, SA_CHECK_DISABLE);
+        if (disableAttrs != null) {
+            String services = arrayAttr(disableAttrs, "value");
+            Object level = disableAttrs.get("level");
+            notes.add("- **封禁状态校验**: 服务=`" + (StringUtils.hasText(services) ? services : "login")
+                    + "`, 级别>=`" + (level != null ? level : 1) + "` (`@SaCheckDisable`)");
+        }
+
+        Map<String, Object> orAttrs = readAnnotationAttributes(handlerMethod, SA_CHECK_OR);
+        if (orAttrs != null) {
+            notes.add("- **复合鉴权**: 满足 `@SaCheckOr` 中任意一项鉴权条件即可通过");
         }
     }
 

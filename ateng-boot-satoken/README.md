@@ -1,6 +1,6 @@
 # ateng-boot-satoken 安全鉴权与分布式会话治理套件
 
-> 基于 Sa-Token `1.46.0` 构建的 Spring Boot 3 工业级安全基础设施与分布式会话治理 Starter，提供强类型 `LoginUser` / `LoginHelper`、短效业务令牌 `TempTokenHelper`、双轨拦截与四维上下文全链路穿透、多账号（`loginType`）物理与缓存隔离、多账号感知的 `@CheckDataOwner` 水平越权防御、客户端 IP 自动嗅探双轨防爆破、微服务 Same-Token 零信任全闭环、`ReentrantLock` 虚拟线程安全及集群 Redis Pub/Sub 即时广播同步。
+> 基于 Sa-Token `1.46.0` 构建的 Spring Boot 3 工业级安全基础设施与分布式会话治理 Starter，提供强类型 `LoginUser` / `LoginHelper`（含阶梯封禁、终端与可信设备治理、租户应急强退）、短效业务令牌 `TempTokenHelper` 与挑战令牌 `ChallengeTokenHelper`、HTTP Method 感知双轨白名单与 Spring 组合元注解增强、四维上下文与 `AsyncContext` 跨线程全链路穿透、多账号（`loginType`）物理与缓存隔离、`SpelUtil` 只读沙箱 `@CheckDataOwner` 水平越权防御、Fail-Closed 授信代理双轨防爆破、微服务 Same-Token 出站防泄密与双密钥轮换、安全防火墙与 Cookie 基线加固、`ReentrantLock` 虚拟线程安全、低基数 Micrometer 指标可观测性及集群 Redis Pub/Sub 即时广播同步。
 
 ---
 
@@ -8,34 +8,34 @@
 
 | 特性分类 | 特性名称 | 核心门面 / 注解 / SPI | 关键配置项 (`ateng.boot.satoken.*`) | 关键 API 签名 / 核心行为 | 锚定验证源头 (`*Test` / `Sample`) |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **会话登录** | 强类型登录与端隔离 | `LoginHelper` | `enabled`<br>`token.timeout`<br>`token.active-timeout`<br>`token.is-concurrent`<br>`token.is-share`<br>`token.max-login-count`<br>`token.token-style` | `login(LoginUser)` / `login(loginType, LoginUser)` / `login(LoginUser, deviceType)` / `login(loginType, LoginUser, deviceType)` / `login(LoginUser, SaLoginParameter)` / `login(loginType, LoginUser, SaLoginParameter)`（自动嗅探固化 `loginIp`） | `LoginHelperTest` / `AuthSessionController` |
-| **会话注销** | 会话与设备注销 | `LoginHelper` | - | `logout([loginType])` / `logoutByTokenValue([loginType,] tokenValue)` / `logoutByDevice([loginType,] deviceType)` / `logoutByLoginId(loginId[, deviceType])` / `logoutByLoginType(loginType, loginId[, deviceType])` | `LoginHelperTest` / `AuthSessionController` |
-| **状态与续签** | 状态校验与有效期续期 | `LoginHelper` | `token.timeout`<br>`token.active-timeout` | `isLogin([loginType])` / `checkLogin([loginType])` / `getTokenValue([loginType])` / `getTokenValueByLoginId(loginId[, deviceType])` / `getTokenValueByLoginType(loginType, loginId[, deviceType])` / `getTokenTimeout([loginType])` / `getSessionTimeout([loginType])` / `getLoginDeviceType([loginType])` / `renewTimeout([loginType,] Duration)` / `renewTimeoutByToken([loginType,] tokenValue, Duration)` | `LoginHelperTest` / `SaTokenPropertiesTest` / `AuthSessionController` / `SampleSaTokenTokenPropertiesIntegrationTest` |
-| **短效凭据** | 强类型临时业务令牌（含单次原子消费） | `TempTokenHelper`<br>`LoginHelper` | - | `createTempToken(Object, Duration)` / `parseTempToken(String)` / `parseTempToken(String, Class<T>)` / `consumeTempToken(String)` / `consumeTempToken(String, Class<T>)`（Redis Lua `GET+DEL` 或分段 `ReentrantLock` 原子阅后即焚，零 `@class` 纯 JSON） / `getTempTokenTimeout(String)` / `deleteTempToken(String)` | `TempTokenHelperTest` / `AuthSessionController` |
-| **挑战令牌** | 带试错上限自毁的通用挑战令牌 | `ChallengeTokenHelper`<br>`ChallengeTokenSnapshot<T>`<br>`ChallengeFailureResult`<br>`ChallengeFailureStatus` | `ateng.boot.redis.enabled` | `create(payload, maxAttempts, ttl[, metadata])` / `consume([token, Class<T>])` / `consumeIfValid(token, Class<T>)` / `consumeSnapshotIfValid(token, Class<T>)` / `recordFailureAndConsumeIfExhausted(token)`（Redis Lua 单键原子递增与满次数自毁，非 Redis 64 分段 `ReentrantLock` 有界内存回退） / `inspect(token, Class<T>)` / `getMetadata(token)` / `getRemainingTimeout(token)` / `delete(token)` | `ChallengeTokenHelperTest` / `AuthSessionController` / `SampleSaTokenIntegrationTest` |
-| **设备治理** | 踢人下线与同端顶替 | `LoginHelper` | `token.is-concurrent`<br>`token.is-share`<br>`token.max-login-count` | `kickout(loginId[, deviceType])` / `kickoutByLoginType(loginType, loginId[, deviceType])` / `kickoutByToken([loginType,] tokenValue)` / `kickoutDevice([loginType,] loginId, deviceType)` / `kickoutByDevice([loginType,] loginId, deviceType)` / `replaced(loginId[, deviceType])` / `replacedByLoginType(loginType, loginId[, deviceType])` | `LoginHelperOnlineUserTest` / `OnlineSessionController` |
-| **账号封禁** | 阶梯封禁与受限校验 | `LoginHelper`<br>`@SaCheckDisable` | - | `disable(loginId, [service,] Duration)` / `disableByLoginType(loginType, loginId, [service,] Duration)` / `untieDisable(loginId[, service])` / `untieDisableByLoginType(...)` / `isDisable(...)` / `isDisableByLoginType(...)` / `checkDisable(...)` / `checkDisableByLoginType(...)` / `getDisableTime(...)` / `getDisableTimeByLoginType(...)` | `LoginHelperTest` / `OnlineSessionController` |
-| **二级认证** | 敏感操作二次安全窗 | `LoginHelper`<br>`@SaCheckSafe` | - | `openSafe([service,] Duration)` / `openSafeByLoginType(...)` / `isSafe([service])` / `isSafeByLoginType(...)` / `checkSafe([service])` / `checkSafeByLoginType(...)` / `closeSafe([service])` / `closeSafeByLoginType(...)` | `LoginHelperTest` / `AccessControlController` |
-| **载荷与身份** | 强类型主体与租户剥离 | `LoginHelper`<br>`LoginUser`<br>`ParsedLoginId` | `primary-login-type` | `setLoginUser([loginType,] LoginUser)` / `getLoginUser([loginType])` / `getLoginUser([loginType,] Class<T>)` / `getSessionLoginUser(loginId, loginType)` / `resolveTargetLoginUser(loginIdOrUserId, loginType, tenantId)` / `getUserId([loginType])` / `getUserIdAsLong([loginType])` / `getRealUserIdAsLong([loginType])` / `getUserAccount([loginType])` / `getUserName([loginType])` / `getTenantId([loginType])` / `getDeptId([loginType])` / `buildCompositeLoginId(tenantId, userId)` / `parseCompositeLoginId(loginId[, loginType])` | `LoginHelperTest` / `AuthSessionController` |
-| **多账号体系** | 独立体系物理隔离 | `LoginHelper` | `primary-login-type` | `getStpLogic(String loginType)` / `registerStpLogic(String, StpLogic)` / `getPrimaryLoginType()` / `setPrimaryLoginType(String)` / `getActiveLoginType([preferredType])`，独立 `satoken-{loginType}` 请求头 | `LoginHelperMultiAccountTest` / `MultiAccountController` |
-| **RBAC 鉴权** | Controller & Service 鉴权与超管收敛 | `@SaCheckRole`<br>`@SaCheckPermission`<br>`LoginHelper` | `super-admin-roles`<br>`super-admin-permissions` | `getRoles([loginType])` / `getPermissions([loginType])` / `hasRole([loginType,] role)` / `hasPermission([loginType,] perm)` / `isSuperAdmin([loginType])` / `setSuperAdminRoles` / `setSuperAdminPermissions` / `resetSuperAdminConfig`（支持空列表禁用通配符超管） | `LoginHelperTest` / `AccessControlController` / `SampleSaTokenRouteAndTenantGovernanceIntegrationTest` |
+| **会话登录与基线** | 强类型登录、端隔离与安全基线 | `LoginHelper`<br>`TokenProperties`<br>`CookieProperties` | `enabled`<br>`token.token-name` / `token-prefix`<br>`token.timeout` / `active-timeout` / `dynamic-active-timeout` / `auto-renew`<br>`token.is-concurrent` / `is-share` / `max-login-count` / `token-style`<br>`token.replaced-range` / `replaced-login-exit-mode` / `overflow-logout-mode` / `logout-range`<br>`token.is-read-body`(默认 `false`) / `is-read-header` / `is-read-cookie` / `is-write-header` / `is-lasting-cookie` / `allow-login-id-colon` / `is-print` / `same-token-timeout`<br>`token.cookie.{domain,path,secure,http-only,same-site,extra-attrs}` | `login(LoginUser)` / `login(loginType, LoginUser)` / `login(LoginUser, deviceType)` / `login(loginType, LoginUser, deviceType)` / `login(LoginUser, SaLoginParameter)` / `login(loginType, LoginUser, SaLoginParameter)`（自动嗅探固化 `loginIp`、`SaLoginEvent` 期间可读完整 `LoginUser`、默认禁 Query 读参 `is-read-body=false`、Cookie 默认 `HttpOnly=true` 与 `SameSite=Lax`） | `LoginHelperTest` / `SaTokenHardeningLifecycleAndDataTest` / `AuthSessionController` / `SampleSaTokenTokenPropertiesIntegrationTest` |
+| **会话注销** | 会话、参数化与设备注销 | `LoginHelper` | `token.logout-range` | `logout([loginType])` / `logout(loginId, SaLogoutParameter)` / `logoutByLoginType(loginType, loginId, SaLogoutParameter)` / `logoutByTokenValue([loginType,] tokenValue)` / `logoutByDevice([loginType,] deviceType)` / `logoutByLoginId(loginId[, deviceType])` / `logoutByLoginType(loginType, loginId[, deviceType])` | `LoginHelperTest` / `SaTokenHardeningLifecycleAndDataTest` / `AuthSessionController` |
+| **状态与活跃续签** | 状态校验、活跃心跳与有效期续期 | `LoginHelper` | `token.timeout`<br>`token.active-timeout`<br>`token.dynamic-active-timeout`<br>`token.auto-renew` | `isLogin([loginType])` / `checkLogin([loginType])` / `isOnline([loginType,] loginId)` / `getTokenInfo([loginType])` / `getTokenValue([loginType])` / `getTokenValueByLoginId(loginId[, deviceType])` / `getTokenValueByLoginType(loginType, loginId[, deviceType])` / `getTokenTimeout([loginType])` / `getSessionTimeout([loginType])` / `getLoginDeviceType([loginType])` / `renewTimeout([loginType,] Duration)` / `renewTimeoutByToken([loginType,] tokenValue, Duration)` / `updateLastActiveToNow([loginType])` / `checkActiveTimeout([loginType])` / `isFreeze([loginType])` / `getTokenActiveTimeout([loginType])` / `getTokenLastActiveTime([loginType])` | `LoginHelperTest` / `SaTokenHardeningLifecycleAndDataTest` / `AuthSessionController` / `SampleSaTokenIntegrationTest` |
+| **短效凭据** | 强类型临时业务令牌（含原子消费与泛型/索引） | `TempTokenHelper`<br>`LoginHelper` | - | `createTempToken(Object, Duration[, boolean isRecordIndex])` / `getTempTokenList(Object)` / `parseTempToken(String[, Class<T> \| TypeReference<T>])` / `consumeTempToken(String[, Class<T> \| TypeReference<T>])`（Redis Lua `GET+DEL` 或分段 `ReentrantLock` 原子阅后即焚，零 `@class` 纯 JSON） / `getTempTokenTimeout(String)` / `deleteTempToken(String)` | `TempTokenHelperTest` / `AuthSessionController` |
+| **挑战令牌** | 带试错上限自毁与原子续期的挑战令牌 | `ChallengeTokenHelper`<br>`ChallengeTokenSnapshot<T>`<br>`ChallengeFailureResult`<br>`ChallengeFailureStatus` | `challenge-token.key-prefix`<br>`challenge-token.max-local-entries`<br>`ateng.boot.redis.enabled` | `create(payload, maxAttempts, ttl[, metadata])`（Core `RandomUtil.secureTokenBase64Url` 高熵凭据） / `consume([token, Class<T> \| TypeReference<T>])` / `consumeIfValid(token, Class<T> \| TypeReference<T>)` / `consumeSnapshotIfValid(token, Class<T> \| TypeReference<T>)` / `recordFailureAndConsumeIfExhausted(token)`（Redis Lua 单键原子递增与满次数自毁，非 Redis 单调时钟 + 64 分段 `ReentrantLock` 有界内存回退） / `extendTtl(token, Duration)`（原子延寿） / `inspect(token, Class<T> \| TypeReference<T>)` / `getMetadata(token)` / `getRemainingTimeout(token)` / `delete(token)` | `ChallengeTokenHelperTest` / `AuthSessionController` / `SampleSaTokenIntegrationTest` |
+| **设备与终端治理** | 踢人下线、终端明细、可信设备与租户强退 | `LoginHelper` | `token.is-concurrent`<br>`token.is-share`<br>`token.max-login-count` | `kickout(loginId[, deviceType])` / `kickoutByLoginType(loginType, loginId[, deviceType])` / `kickoutByToken([loginType,] tokenValue)` / `kickoutDevice([loginType,] loginId, deviceType)` / `kickoutByDevice([loginType,] loginId, deviceType)` / `kickoutByDeviceId([loginType,] loginId, deviceId)` / `kickoutByTenant([loginType,] tenantId)` / `replaced(loginId[, deviceType])` / `replacedByLoginType(loginType, loginId[, deviceType])` / `replacedByTokenValue([loginType,] tokenValue)` / `getTerminalList([loginType,] loginId[, deviceType])` / `getTerminalInfo([loginType])` / `getTerminalInfoByToken([loginType,] tokenValue)` / `getLoginDeviceId([loginType])` / `isTrustDeviceId([loginType,] loginId, deviceId)` | `LoginHelperOnlineUserTest` / `SaTokenHardeningLifecycleAndDataTest` / `OnlineSessionController` / `SampleSaTokenIntegrationTest` |
+| **账号封禁** | 多级阶梯封禁、永久封禁与 DB 回源 | `LoginHelper`<br>`@SaCheckDisable`<br>`UserRolePermissionLoader` | - | `disable(loginId, [service,] Duration)` / `disablePermanently([loginType,] loginId[, service])` / `disableLevel([loginType,] loginId, [service,] level, Duration)` / `disableByLoginType(...)` / `untieDisable([loginType,] loginId[, service])` / `isDisable(...)` / `isDisableLevel(...)` / `checkDisable(...)` / `checkDisableLevel(...)` / `getDisableTime(...)` / `getDisableLevel(...)`（均强校验时长正数防非法封禁）+ `UserRolePermissionLoader.isDisabled(...)` 桥接 1.46.0 封禁 DB 回源 | `LoginHelperTest` / `SaTokenHardeningLifecycleAndDataTest` / `OnlineSessionController` / `SampleSaTokenIntegrationTest` |
+| **二级认证** | 敏感操作二次安全窗与剩余时长 | `LoginHelper`<br>`@SaCheckSafe` | - | `openSafe([service,] Duration)` / `openSafeByLoginType(...)` / `isSafe([service])` / `isSafeByLoginType(...)` / `checkSafe([service])` / `checkSafeByLoginType(...)` / `getSafeTime([loginType,] [service])` / `closeSafe([service])` / `closeSafeByLoginType(...)` | `LoginHelperTest` / `SaTokenHardeningLifecycleAndDataTest` / `AccessControlController` |
+| **载荷与身份** | 强类型主体与租户剥离 | `LoginHelper`<br>`LoginUser`<br>`ParsedLoginId` | `primary-login-type` | `setLoginUser([loginType,] LoginUser)` / `getLoginUser([loginType])` / `getLoginUser([loginType,] Class<T>)` / `getSessionLoginUser(loginId, loginType)` / `resolveTargetLoginUser(loginIdOrUserId, loginType, tenantId)` / `getUserId([loginType])` / `getUserIdAsLong([loginType])` / `getRealUserIdAsLong([loginType])` / `getUserAccount([loginType])` / `getUserName([loginType])` / `getTenantId([loginType])` / `getDeptId([loginType])` / `buildCompositeLoginId(tenantId, userId)` / `parseCompositeLoginId(loginId[, loginType])`（全量基于 Session 精确消歧含 `_` 复合主键） | `LoginHelperTest` / `AuthSessionController` |
+| **多账号体系** | 独立体系物理隔离 | `LoginHelper` | `primary-login-type` | `getStpLogic(String loginType)` / `registerStpLogic(String, StpLogic)` / `getPrimaryLoginType()` / `setPrimaryLoginType(String)` / `resetPrimaryLoginType()` / `getActiveLoginType([preferredType])`，独立 `satoken-{loginType}` 请求头 | `LoginHelperMultiAccountTest` / `MultiAccountController` |
+| **RBAC 与元注解 AOP** | 唯一真源鉴权、组合元注解与切面定序 | `@SaCheckRole`<br>`@SaCheckPermission`<br>`LoginHelper`<br>`SaAroundAnnotationAdvisorHardeningPostProcessor` | `super-admin-roles`<br>`super-admin-permissions` | `getRoles([loginType])` / `getPermissions([loginType])` / `hasRole([loginType,] role)` / `hasPermission([loginType,] perm)` / `isSuperAdmin([loginType])`（统一以 `StpLogic`/`StpInterface` 为唯一真源杜绝撤权绕过，支持通配符与大小写不敏感超管）；`PriorityOrdered` BPP 固定 AOP 序（`@CheckSameToken (+120) < SaAroundAnnotation (+160) < @CheckDataOwner (+180)`）、支持 Spring 组合元注解（`@AliasFor`）并经 `AopUtils.getMostSpecificMethod` 修复 JDK 动态代理 | `LoginHelperTest` / `SaTokenHardeningSecurityTest` / `AccessControlController` / `SampleSaTokenIntegrationTest` |
 | **数据权限桥接** | 超管上下文弱依赖同步与清理 | `DataPermissionBridge`<br>`MyBatisPlusDataPermissionBridge` | - | `setSuperAdmin(boolean)` / `clear()`，类路径存在 `DataPermissionContextHolder` 时自动在 `preHandle` 重置并注入超管状态，`afterCompletion` 与异常分支确定性清理；零强依赖持久层 | `AtengSaTokenInterceptorTest` / `SaTokenPropertiesTest` / `TenantAndRouteGovernanceController` |
-| **越权防御** | 多账号水平越权防御 | `@CheckDataOwner`<br>`DataOwnerProvider<T>`<br>`LoginHelper` | `data-owner.enabled` | `@CheckDataOwner(expr, type, provider, allowAdmin, message)`（未指定 `type` 时按 `SaTokenRouteContextHolder` -> `getActiveLoginType()` 对齐）/ `DataOwnerProvider.getOwnerId(id, loginType)` / `checkSelf*` / `isSelf*` / `isBelongsToTenant*` / `checkBelongsToTenant*` | `SaCheckDataOwnerAspectTest` / `AccessControlController` / `MultiAccountController` / `TenantAndRouteGovernanceController` |
-| **公开与白名单** | 多源免鉴权自动汇聚 | `@Anonymous`<br>`SaTokenWhitelistProvider`<br>`AnonymousUrlProcessor` | `white-list`<br>`interceptor.excludes` | 类/方法 `@Anonymous(boolean value = true)`（支持 `@Anonymous(true)` / `@Anonymous(false)`，扫描转译 `{id}`->`*`、`{*path}`->`**`）+ `SaTokenWhitelistProvider.getWhitelist()` + YAML 白名单统一经由拦截器短路放行并纳入清理闭环 | `AnonymousUrlProcessorTest` / `SaTokenTenantHeaderTest` / `PublicPortalController` |
+| **越权防御** | 只读 SpEL 沙箱多账号水平越权防御 | `@CheckDataOwner`<br>`DataOwnerProvider<T>`<br>`LoginHelper` | `data-owner.enabled` | `@CheckDataOwner(expr, type, provider, allowAdmin, message)`（`@Order(+180)`，迁移至 Core `SpelUtil.evaluateMethod` 只读沙箱 + 有界 LRU 杜绝 SpEL 注入与 OOM；未指定 `type` 时按 `SaTokenRouteContextHolder` -> `getActiveLoginType()` 对齐）/ `DataOwnerProvider.getOwnerId(id, loginType)` / `checkSelf*` / `isSelf*` / `isBelongsToTenant*` / `checkBelongsToTenant*` | `SaCheckDataOwnerAspectTest` / `SaTokenHardeningSecurityTest` / `AccessControlController` / `MultiAccountController` / `TenantAndRouteGovernanceController` |
+| **公开与白名单** | HTTP Method 感知双轨免鉴权与统一路径防卫 | `@Anonymous`<br>`@SaIgnore`<br>`AnonymousRule`<br>`SaTokenPathNormalizer`<br>`SaTokenWhitelistProvider`<br>`AnonymousUrlProcessor` | `white-list`<br>`interceptor.excludes` | 类/方法 `@Anonymous(boolean value = true)` 与原生 `@SaIgnore` 在拦截器与 AOP 双向打通（支持 `@Anonymous(false)` 反向收敛，显式方法 `@SaCheck*` 优先于类级 `@Anonymous`）；保留 HTTP Method 约束形成 `AnonymousRule`（同路径 `GET @Anonymous` 绝不放行 `DELETE`）；嵌套花括号深度状态机转译复杂正则路径；`SaTokenPathNormalizer` 精确剥离 `contextPath` 并拦截 `..`/`;`/`\`/`//`/`%2e`/`%2f`/`%5c`/`%00` 遍历变体 | `AnonymousUrlProcessorTest` / `SaTokenHardeningSecurityTest` / `AuthSessionController` / `PublicPortalController` / `SampleSaTokenIntegrationTest` |
 | **动态/静态路径权限** | 动态 SPI 与 YAML 路径规则管道 | `DynamicPathPermissionProvider`<br>`PathPermissionRule` | `interceptor.enabled`<br>`interceptor.check-login`<br>`interceptor.path-permissions`<br>`interceptor.shared-login-type-paths` | `PathPermissionRule.of(...)`（支持 `httpMethod`、`loginType`、`SaMode.AND / SaMode.OR`），优先匹配动态 SPI，未命中回退 YAML `path-permissions`；`shared-login-type-paths` 支持共享路径活跃体系探测放行 | `PathPermissionRuleTest` / `SaTokenPathPermissionsAndSharedRouteTest` / `PublicPortalController` / `TenantAndRouteGovernanceController` |
-| **路由拦截与注解路由** | 双轨守卫、注解自动路由与租户头治理 | `AtengSaTokenInterceptor`<br>`SaTokenWebMvcConfigurer`<br>`SaTokenRouteContextHolder`<br>`SaTokenAnnotationAutoRouteRegistrar`<br>`TenantHeaderSwitchValidator` | `interceptor.auto-route-annotation-type`<br>`interceptor.login-type-routes`<br>`interceptor.includes`<br>`interceptor.excludes`<br>`tenant.header-name`<br>`tenant.allow-anonymous-header`<br>`tenant.allow-anonymous-header-paths`<br>`tenant.allow-super-admin-switch`<br>`tenant.platform-tenant-ids` | `preHandle`（含白名单）写入 `SaTokenRouteContextHolder`；替换 5 大 Sa-Token 注解处理器（天然覆盖 `@SaCheckOr`）并经 `LoginHelper.getStpLogic` 懒加载路由；`isAllowAnonymousHeaderPath(String)` 支持路径级匿名租户头 AntPath 增量放行与路径遍历防卫；普通已登录与跨端 Token 严格忽略 `X-Tenant-Id`，匿名/平台超管经格式校验与 `TenantHeaderSwitchValidator` SPI 门禁后注入，全链路上下文在 `afterCompletion` 与异常路径统一清理 | `AtengSaTokenInterceptorTest` / `SaTokenAnnotationAutoRouteTest` / `SaTokenTenantHeaderTest` / `TenantAndRouteGovernanceController` / `SampleSaTokenRouteAndTenantGovernanceIntegrationTest` / `SampleSaTokenAnonymousTenantPathIntegrationTest` |
-| **两级缓存** | 多账号与租户隔离权限缓存 | `CachedStpInterface`<br>`PermissionCacheService` | `permission-cache.enabled`<br>`permission-cache.timeout`<br>`permission-cache.empty-ttl`<br>`permission-cache.tenant-scoped` | 优先复用 `TwoLevelCacheManager`（64 条带锁），回退轻量 Redis+5s LRU 或有界内存 LRU；先经 `parseCompositeLoginId` 剥离纯净 `userId` 与归属 `tenantId`，DB 回源期间使用 `TenantContextHolder.runWithTenant(ownerTenantId, ...)` 压栈锁租户防切租户串库；对称支持 `user-roles` / `role-perms` / `user-perms` 多租户键隔离及 `(loginType, tenantId, id)` 全套刷新/淘汰重载 | `CachedStpInterfaceTest` / `TenantScopedRolePermissionCacheTest` / `PermissionCacheServiceTest` / `PermissionCacheController` / `SampleSaTokenTenantIsolationIntegrationTest` |
-| **权限 SPI** | 角色权限业务加载扩展 | `UserRolePermissionLoader`<br>`DefaultUserRolePermissionLoader` | - | `loadRolesByUserId(userId[, loginType[, tenantId]])` / `loadPermissionsByRole(roleCode[, loginType[, tenantId]])` / `loadDirectPermissionsByUserId(userId[, loginType[, tenantId]])`（默认实现兼容复合 `{tenantId}_{userId}` 会话回退） | `CachedStpInterfaceTest` / `DefaultUserRolePermissionLoaderTest` / `TenantScopedRolePermissionCacheTest` / `PermissionCacheController` |
-| **集群同步** | Pub/Sub 即时广播作废 | `SaTokenClusterBroadcaster`<br>`SaTokenClusterSyncListener`<br>`SaTokenClusterMessage` | `cluster-sync.enabled`<br>`cluster-sync.channel` | `broadcast(eventType, [loginType, [tenantId,]] targetKey[, extra])` / `getInstanceId()` / `processRemoteMessage(msg)`（支持角色/用户刷新与生命周期事件透传 `tenantId` 异地精准驱逐，携带 `instanceId` 自消费防卫丢弃） | `SaTokenClusterSyncTest` / `TenantScopedRolePermissionCacheTest` / `InternalClusterController` |
-| **防暴力破解** | 账号(含多租户) + IP 双轨熔断 | `LoginFailureLockService` | `login-defense.enabled`<br>`login-defense.max-retry-count`<br>`login-defense.lock-time`<br>`login-defense.window-time`<br>`login-defense.ip-max-retry-count`<br>`login-defense.ip-lock-time`<br>`login-defense.ip-window-time`<br>`login-defense.ip-white-list` | `checkLocked([tenantId, loginType,] account[, clientIp])` / `isLocked([tenantId, loginType,] account[, clientIp])` / `recordFailure([tenantId, loginType,] account[, clientIp])` / `clearFailure([tenantId, loginType,] account)` / `clearAllFailure([tenantId, loginType,] account, clientIp)` / `getFailureCount([tenantId, loginType,] account)` / `getRemainRetryCount([tenantId, loginType,] account)` / `getDisableTime([tenantId, loginType,] account)` / `getLockTime([tenantId, loginType,] account)` / `buildScopedAccountKey` + IP 限流与嗅探家族方法 | `LoginFailureLockServiceTest` / `LoginFailureLockServiceScopedTest` / `LoginDefenseController` |
-| **在线会话** | 增量游标、确定性倒序置顶与跨租户防越权治理 | `LoginHelper`<br>`OnlineUser`<br>`OnlineUserQuery` | `online-session.max-scan-limit`<br>`online-session.default-sort-by-login-time-desc` | `getOnlineUserCount([loginType])` / `searchOnlineUsers(...)` / `searchOnlineUserPage([loginType,] keyword, page, size)` / `searchOnlineUserPage(page, size, OnlineUserQuery)` / `searchOnlineUserPage(loginType, OnlineUserQuery, page, size)` / `getOnlineSessionMaxScanLimit` / `setOnlineSessionMaxScanLimit` / `isOnlineSessionDefaultSortByLoginTimeDesc` / `setOnlineSessionDefaultSortByLoginTimeDesc` / `resetOnlineSessionConfig` / `getOnlineUserByToken([loginType,] token)` / `getTokenTenantId([loginType,] token)` / `isTokenBelongsToTenant([loginType,] token, tenantId)` / `kickoutByTokenForTenant` / `logoutByTokenValueForTenant`（支持 `OnlineUserQuery.sortByLoginTimeDesc`、`prioritizeTokenValue` 置顶、CIDR IP 匹配与可配置扫描上限默认 `2000`） | `LoginHelperOnlineUserTest` / `SaTokenPropertiesTest` / `OnlineSessionController` / `SampleSaTokenTenantIsolationIntegrationTest` |
-| **身份模拟** | 双维模拟与原始人追踪 | `LoginHelper`<br>`SaTokenCurrentUserProvider` | - | `switchTo([loginType,] String / Long targetUserId)` / `endSwitch([loginType])` / `runAs(String / Long targetUserId, Supplier<T> / Runnable)` / `isRunAs([loginType])` / `getRealUserId([loginType])` / `getOriginalUserId([loginType])` | `LoginHelperTest` / `ImpersonateAuditController` |
-| **上下文 SPI** | Core / 持久层审计贯通 | `SaTokenCurrentUserProvider`<br>`SaTokenCurrentTenantProvider` | - | 实现 Core `CurrentUserProvider` 与 `CurrentTenantProvider` SPI，自动贯通 MyBatis-Plus 审计字段填充与行级租户隔离 | `SampleSaTokenIntegrationTest` / `AuthSessionController` |
-| **内部零信任** | Same-Token 防伪全闭环 | `@CheckSameToken`<br>`SameTokenGlobalFilter`<br>`SameTokenCheckSupport`<br>`SameTokenClientHttpRequestInterceptor` | `same-token.enabled`<br>`same-token.header-name`<br>`same-token.token-value`<br>`same-token.auto-inject-client`<br>`same-token.global-check`<br>`same-token.excludes` | 无参标记注解 `@CheckSameToken`（切面校验）；开启 `same-token.global-check=true` 时注册高优先级 Servlet 全局过滤器统一校验入站请求（自动放行 `excludes` 并防御 `..` 路径穿越，兼容 `SA-SAME-TOKEN`/`Same-Token`/`SAME_TOKEN`，拒访返回 HTTP 200 + `Result(403)`）；自动注入 `RestClientCustomizer` / `RestTemplateCustomizer` | `SaCheckSameTokenAspectTest` / `SameTokenGlobalFilterTest` / `SameTokenClientHttpRequestInterceptorTest` / `InternalClusterController` / `SampleSaTokenGlobalSameTokenIntegrationTest` |
-| **安全事件** | Spring 原生事件总线桥接 | `SaTokenEventPublisher` | - | 桥接发布 8 类事件：`SaLoginEvent`、`SaLogoutEvent`、`SaKickoutEvent`、`SaReplacedEvent`、`SaDisableEvent`、`SaUntieDisableEvent`、`SaOpenSafeEvent`、`SaCloseSafeEvent` | `SaTokenEventPublisherTest` / `ImpersonateAuditController` |
-| **分布式 DAO** | 纯 JSON 会话持久层 | `SaTokenRedisDao` | `ateng.boot.redis.enabled` | `get` / `set` / `update` / `delete` / `getTimeout` / `updateTimeout` / `searchData`（`ScanOptions.count(1000)`，纯 JSON 无 `@class`、`SET KEEPTTL`；并继承 `SaTokenDao` 提供的 `getObject` / `setObject` / `updateObject` / `deleteObject` / `getObjectTimeout` / `updateObjectTimeout`） | `SaTokenRedisDaoTest` / `SampleSaTokenIntegrationTest` |
-| **OpenAPI** | Knife4j 全局鉴权弹窗 | `SaTokenOpenApiCustomizer` | `openapi.enabled`<br>`openapi.token-name` | 独立模式下幂等防重挂载 APIKey `SecurityScheme` 与全局 `SecurityRequirement`；与 `ateng-boot-openapi` 共存时通过 `@ConditionalOnMissingClass` 自动退让消除双锁头 | `SaTokenOpenApiCustomizerTest` |
-| **异常与防火墙** | 显式契约转译与协议路径豁免 | `SaTokenExceptionHandler`<br>`SaTokenExcludedExceptionResolver`<br>`SaTokenExceptionExclusionMatcher`<br>`SaFirewallStrategy` | `exception-handler.exclude-paths` | 默认全量异常转译为 HTTP 200 + 401/403/400 `Result<Void>`；命中 `exclude-paths`（含 `..` 路径穿越防卫与 `contextPath` 剥离）或 `SaTokenExceptionExclusionMatcher` SPI 时向上透传 `SaTokenException`，由 `SaTokenExcludedExceptionResolver` 跳过全局兜底切面、优先交由协议专属 `@RestControllerAdvice` 或下游 `HandlerExceptionResolver` 输出原生 HTTP 400/401 响应；防火墙拦截返回 `Result.fail(400, ...)` | `SaTokenExceptionHandlerTest` / `SaTokenPropertiesTest` / `SampleSaTokenIntegrationTest` |
+| **路由拦截与注解路由** | 双轨守卫、注解自动路由与租户头治理 | `AtengSaTokenInterceptor`<br>`SaTokenWebMvcConfigurer`<br>`SaTokenRouteContextHolder`<br>`SaTokenAnnotationAutoRouteRegistrar`<br>`TenantHeaderSwitchValidator` | `interceptor.auto-route-annotation-type`<br>`interceptor.login-type-routes`<br>`interceptor.includes`<br>`interceptor.excludes`<br>`tenant.header-name`<br>`tenant.allow-anonymous-header`<br>`tenant.allow-anonymous-header-paths`<br>`tenant.allow-super-admin-switch`<br>`tenant.platform-tenant-ids` | `preHandle` 入口先清历史脏上下文并写入 `SaTokenRouteContextHolder`；替换 5 大 Sa-Token 注解处理器（天然覆盖 `@SaCheckOr`）并经 `AnnotatedElementUtils` 支持组合元注解与 `LoginHelper.getStpLogic` 懒加载路由；`isAllowAnonymousHeaderPath(String)` 支持路径级匿名租户头 AntPath 增量放行与遍历防卫；普通已登录与跨端 Token 严格忽略 `X-Tenant-Id`，全链路上下文在 `afterCompletion` 与异常路径统一清理 | `AtengSaTokenInterceptorTest` / `SaTokenAnnotationAutoRouteTest` / `SaTokenTenantHeaderTest` / `TenantAndRouteGovernanceController` / `SampleSaTokenRouteAndTenantGovernanceIntegrationTest` / `SampleSaTokenAnonymousTenantPathIntegrationTest` |
+| **两级缓存** | Single-Flight 防击穿与多租户隔离权限缓存 | `CachedStpInterface`<br>`PermissionCacheService` | `permission-cache.enabled`<br>`permission-cache.timeout`<br>`permission-cache.empty-ttl`<br>`permission-cache.tenant-scoped` | 优先复用 `TwoLevelCacheManager`（自动消除双重广播与双重 Jitter），回退 `RedisPermissionCacheAdapter`（L1 按 L2 `PTTL` 裁剪 + Cluster 全主节点 `SCAN`/`UNLINK`）或 Core `ConcurrentLruCache` 有界内存回退；按 Key Single-Flight 合并并发回源；`empty-ttl <= 0` 不写永久 `__EMPTY__` 键；DB 回源期压栈 `TenantContextHolder.runWithTenant(ownerTenantId, ...)` 锁租户；对称支持 `(loginType, tenantId, id)` 全套刷新/淘汰重载 | `CachedStpInterfaceTest` / `SaTokenHardeningLifecycleAndDataTest` / `TenantScopedRolePermissionCacheTest` / `PermissionCacheServiceTest` / `PermissionCacheController` / `SampleSaTokenTenantIsolationIntegrationTest` |
+| **权限 SPI** | 角色权限与封禁状态业务加载扩展 | `UserRolePermissionLoader`<br>`DefaultUserRolePermissionLoader` | - | `loadRolesByUserId(userId[, loginType[, tenantId]])` / `loadPermissionsByRole(roleCode[, loginType[, tenantId]])` / `loadDirectPermissionsByUserId(userId[, loginType[, tenantId]])` / `isDisabled(userId, service, loginType, tenantId)`（默认实现兼容复合 `{tenantId}_{userId}` 会话回退） | `CachedStpInterfaceTest` / `DefaultUserRolePermissionLoaderTest` / `SaTokenHardeningLifecycleAndDataTest` / `PermissionCacheController` |
+| **集群同步** | 前置租户捕获、频道前缀与受管守护线程池 | `SaTokenClusterBroadcaster`<br>`SaTokenClusterSyncListener`<br>`SaTokenClusterMessage` | `cluster-sync.enabled`<br>`cluster-sync.channel`<br>`cluster-sync.apply-key-prefix` | `broadcast(eventType, [loginType, [tenantId,]] targetKey[, extra])` / `resolveEffectiveChannel(...)`（支持叠加 `ateng.boot.redis.key-prefix`） / `getInstanceId()` / `processRemoteMessage(msg)`；通过 `SaBefore*Event` 预捕获会话 `tenantId` 并在发起节点本机同步清理 + 异地精准驱逐；独占受管守护线程池 `ateng-satoken-pubsub-*` 彻底消除多 `TaskExecutor` 歧义与线程泄漏 | `SaTokenClusterSyncTest` / `SaTokenHardeningLifecycleAndDataTest` / `TenantScopedRolePermissionCacheTest` / `InternalClusterController` |
+| **防暴力破解** | Fail-Closed 授信代理 + 原子 Lua + 对称解锁 | `LoginFailureLockService` | `login-defense.enabled`<br>`login-defense.max-retry-count`<br>`login-defense.lock-time`<br>`login-defense.window-time`<br>`login-defense.ip-max-retry-count`<br>`login-defense.ip-lock-time`<br>`login-defense.ip-window-time`<br>`login-defense.ip-white-list`<br>`login-defense.trusted-proxies` | `checkLocked` / `isLocked` / `recordFailure` / `clearFailure` / `clearAllFailure` / `unlockAccount` / `unlockIp` / `unlockAll` / `getFailureCount` / `getRemainRetryCount` / `getDisableTime` / `getLockTime` / `buildScopedAccountKey` + IP 限流与嗅探家族；弱桥接 Web `IpUtil` 授信代理防 XFF 伪造，复用 Core `CidrMatcher` + Core `ConcurrentLruCache`（单调时钟防满表 Fail-Open DoS），Redis 侧单 RTT 原子 Lua 计数与窗口锁定 | `LoginFailureLockServiceTest` / `LoginFailureLockServiceScopedTest` / `SaTokenHardeningLifecycleAndDataTest` / `LoginDefenseController` |
+| **在线会话** | 增量游标、去 N+1、确定性倒序置顶与防越权 | `LoginHelper`<br>`OnlineUser`<br>`OnlineUserQuery` | `online-session.max-scan-limit`<br>`online-session.default-sort-by-login-time-desc` | `getOnlineUserCount([loginType])` / `searchOnlineUsers(...)` / `searchOnlineUserPage(...)` / `getOnlineUserByToken([loginType,] token)` / `getTokenTenantId([loginType,] token)` / `isTokenBelongsToTenant([loginType,] token, tenantId)` / `kickoutByTokenForTenant` / `logoutByTokenValueForTenant`（基于 `NotLoginException.ABNORMAL_LIST` 过滤、单次会话复用消除 N+1 RTT、支持 CIDR IP 匹配、倒序置顶与 `max-scan-limit` 默认 `2000`） | `LoginHelperOnlineUserTest` / `SaTokenPropertiesTest` / `OnlineSessionController` / `SampleSaTokenTenantIsolationIntegrationTest` |
+| **身份模拟与异步穿透** | 双维模拟显式栈同步与 `AsyncContext` 穿透 | `LoginHelper`<br>`SaTokenCurrentUserProvider`<br>`SaTokenCurrentTenantProvider`<br>`SaTokenAsyncContextSnapshotProvider` | - | `switchTo([loginType,] String / Long targetUserId)` / `endSwitch([loginType])` / `runAs(String / Long targetUserId, Supplier<T> / Runnable)`（同步刷新 `UserContextHolder` 显式栈消除 Web 拦截器遮蔽） / `isRunAs([loginType])` / `getRealUserId([loginType])` / `getOriginalUserId([loginType])`；`SaTokenAsyncContextSnapshotProvider` 跨线程透传 `SaTokenRouteContextHolder` 与 `RUN_AS_CONTEXT`；Provider 优先感知路由上下文 | `LoginHelperTest` / `SaTokenHardeningLifecycleAndDataTest` / `ImpersonateAuditController` |
+| **内部零信任** | Same-Token 防外网泄密、双密钥轮换与全局门禁 | `@CheckSameToken`<br>`SameTokenGlobalFilter`<br>`SameTokenCheckSupport`<br>`SameTokenClientHttpRequestInterceptor`<br>`SameTokenClientInjectMode` | `same-token.enabled`<br>`same-token.header-name`<br>`same-token.token-value`<br>`same-token.previous-token-value`<br>`same-token.auto-inject-client`<br>`same-token.client-inject-mode`<br>`same-token.client-allowed-hosts`<br>`same-token.global-check`<br>`same-token.excludes` | `@CheckSameToken`（`@Order(+120)`）；`SameTokenGlobalFilter`（`ORDER=+25`，位于 Cors/Actuator 之后、`ContentCachingFilter` 之前）；`SameTokenCheckSupport` 支持 `previous-token-value` 双密钥平滑轮换、Core `CryptoUtil.constantTimeEquals` 恒定时间比对与 `ReentrantLock` 并发安全刷新；出站拦截器默认 `ALLOWLIST_OR_LOCAL` 仅放行白名单/环回/私网 IP/无点号内网服务名，严禁向公网第三方与 `169.254.169.254` 云元数据泄密 | `SaCheckSameTokenAspectTest` / `SameTokenGlobalFilterTest` / `SameTokenClientHttpRequestInterceptorTest` / `SaTokenHardeningSecurityTest` / `InternalClusterController` / `SampleSaTokenGlobalSameTokenIntegrationTest` |
+| **安全事件与生命周期** | 12 类 Spring 事件、异常隔离与对称注销守护 | `SaTokenEventPublisher`<br>`SaTokenStaticFacadesLifecycle` | - | 精准 `@ConditionalOnMissingBean(SaTokenEventPublisher.class)` 与业务自定义 `SaTokenListener` 零冲突共存；桥接 12 类事件（`SaLoginEvent` / `SaLogoutEvent` / `SaKickoutEvent` / `SaReplacedEvent` / `SaDisableEvent` / `SaUntieDisableEvent` / `SaOpenSafeEvent` / `SaCloseSafeEvent` / `SaRenewTimeoutEvent` / `SaBeforeLogoutEvent` / `SaBeforeKickoutEvent` / `SaBeforeReplacedEvent`）+ 监听器异常隔离 + Token 掩码日志；`SaTokenStaticFacadesLifecycle` 在容器销毁与多上下文切换时精确摘除/去重静态监听器并复位全部进程级静态注册表 | `SaTokenEventPublisherTest` / `SaTokenHardeningLifecycleAndDataTest` / `ImpersonateAuditController` |
+| **分布式 DAO** | Cluster 分片安全纯 JSON 会话持久层 | `SaTokenRedisDao` | `ateng.boot.redis.enabled` | `get` / `set` / `update`（缺失键零额外 RTT + Redis `<6.0` `PTTL`+`PSETEX` 毫秒自动降级） / `delete` / `getTimeout` / `updateTimeout` / `searchData`（`escapeRedisGlob` 转义 + Redis Cluster 全主节点 `SCAN` + `maxScanKeys=50_000` 防 OOM 上限，纯 JSON 零 `@class`） | `SaTokenRedisDaoTest` / `SaTokenHardeningLifecycleAndDataTest` / `SampleSaTokenIntegrationTest` |
+| **OpenAPI 协同** | Knife4j 自动锁头（含 Bearer）与治理内省 | `SaTokenOpenApiCustomizer`<br>`OperationGovernanceCustomizer`（`ateng-boot-openapi`） | `openapi.enabled`<br>`openapi.token-name` | 独立模式下识别 `Authorization + Bearer` 生成标准 HTTP Bearer Scheme，其余生成 Header APIKey；与 `ateng-boot-openapi` 共存时自动退让，`ateng-boot-openapi` 侧同步识别 `@Anonymous`/`@Anonymous(false)`/`@CheckDataOwner`/`@CheckSameToken` 与 `@SaCheckSafe`/`@SaCheckDisable`/`@SaCheckOr` | `SaTokenOpenApiCustomizerTest` / `SaTokenHardeningLifecycleAndDataTest` / `OperationGovernanceCustomizerTest` |
+| **异常、防火墙与校验** | 1.46.0 全量细分异常、脱敏、防火墙加固与启动校验 | `SaTokenExceptionHandler`<br>`SaTokenExcludedExceptionResolver`<br>`SaTokenExceptionExclusionMatcher`<br>`SaFirewallStrategy`<br>`SaTokenProperties` (`Validator`) | `exception-handler.exclude-paths`<br>`exception-handler.mask-auth-detail`<br>`exception-handler.use-http-status`<br>`firewall.{enabled,allow-trace-and-connect,include-detail,allowed-hosts,white-paths,black-paths,banned-percentage}` | 覆盖 `NotLoginException`（含 `TOKEN_FREEZE` 细分）/ `DisableServiceException`（精确剩余秒数与永久封禁）/ `NotHttpBasicAuthException` & `NotHttpDigestAuthException`（输出 `WWW-Authenticate`）/ `TotpAuthException` / `ApiDisabledException` / `FirewallCheckException` / `SaSignException`；日志零明文凭据；支持 `mask-auth-detail` 与 `use-http-status`（默认继承 Web）并对齐 `TraceFilter` 与 `ERROR_RESPONSE_ATTRIBUTE`；防火墙默认禁 `TRACE`/`CONNECT` 与响应脱敏；`SaTokenProperties` 实现 Spring `Validator` 启动期 Fail-Fast | `SaTokenExceptionHandlerTest` / `SaTokenHardeningLifecycleAndDataTest` / `SaTokenPropertiesTest` / `SampleSaTokenIntegrationTest` |
+| **可观测性指标** | 零强依赖低基数 Micrometer 安全指标 | `SaTokenMetricsRecorder`<br>`SaTokenMetrics`<br>`SaTokenMetricsConfiguration` | `metrics.enabled`（默认 `true`） | 上报 6 类低基数 Counter（`ateng.satoken.auth.events.total` / `auth.rejections.total` / `permission.cache.total` / `login.defense.total` / `cluster.sync.total` / `challenge.token.total`），严格限定低基数标签，严禁 `userId`/`token`/`tenantId`/`ip` 防止基数爆炸 | `SaTokenHardeningLifecycleAndDataTest` |
 
 ---
 
@@ -61,7 +61,7 @@
 
 #### 模式二：独立直接引入（显式指定版本号）
 
-若工程未导入 `ateng-boot-bom`，需显式指定当前基线版本号 `<version>1.2.1</version>`：
+若工程未导入 `ateng-boot-bom`，需显式指定当前基线版本号 `<version>1.2.2</version>`：
 
 ```xml
 <dependency>
@@ -71,7 +71,7 @@
 </dependency>
 ```
 
-> 按需可选增强组件：`ateng-boot-web`（驱动 `@Anonymous` 扫描与安全日志协同）、`ateng-boot-redis` / `spring-boot-starter-data-redis`（驱动 `SaTokenRedisDao`、`TwoLevelCacheManager` 64-条带权限缓存与 Redis Pub/Sub 集群同步）、`ateng-boot-mybatis-plus`（驱动审计字段与多租户透明填充）、`springdoc-openapi-starter-webmvc-ui`（驱动 Knife4j 自动鉴权弹窗）。
+> 按需可选增强组件：`ateng-boot-web`（驱动 `@Anonymous` 扫描、`IpUtil` 授信代理与安全日志协同）、`ateng-boot-redis` / `spring-boot-starter-data-redis`（驱动 `SaTokenRedisDao`、`TwoLevelCacheManager` 64-条带权限缓存与 Redis Pub/Sub 集群同步）、`ateng-boot-mybatis-plus`（驱动审计字段与多租户透明填充）、`springdoc-openapi-starter-webmvc-ui`（驱动 Knife4j 自动鉴权弹窗）、`micrometer-core`（驱动 `ateng.satoken.*` 低基数安全指标自动采集）。
 
 ### 1.2 最小可用配置 (`application.yml`)
 
@@ -228,9 +228,17 @@ ateng:
         is-share: true            # 同端多次登录是否共用同一 Token (默认: true)
         max-login-count: 12       # is-concurrent=true 且 is-share=false 时的最大并发展开数 (默认: 12)
         token-style: uuid         # Token 生成算法风格: uuid/simple-uuid/random-32/random-64/tik (默认: uuid)
+        is-read-body: false       # 安全默认加固：关闭 URL Query/表单读 Token，防止凭据泄露进 Access Log (默认: false)
+        cookie:
+          http-only: true         # 禁止前端 JS 读取 Cookie，防御 XSS 窃取凭据 (默认: true)
+          same-site: Lax          # 跨站 Cookie 防护级别: Strict/Lax/None (默认: Lax)
+          secure: false           # 生产 HTTPS 建议设为 true (默认: false)
+      challenge-token:
+        key-prefix: "ateng:satoken:challenge:" # 挑战令牌 Redis 键前缀
+        max-local-entries: 10000               # 无 Redis 降级时本地最大容量上限
 ```
 
-> 说明：`AtengSaTokenAutoConfiguration` 通过 `BeanPostProcessor` + `SmartInitializingSingleton` 在官方 `SaBeanRegister` 绑定 `sa-token.*` 之后、`SaBeanInject` 注入 `SaManager` 之前完成双向桥接（避免被默认 `SaTokenConfig` 覆盖），字段级优先级遵循 **显式 `ateng.boot.satoken.token.*` > 显式 `sa-token.*`（保留并回写 `TokenProperties`） > `TokenProperties` 生产默认值**，并将 `active-timeout <= 0` 统一规范化为 Sa-Token 原生关闭值 `-1`；同时登录时自动嗅探客户端 IP 写入 `terminalExtra("loginIp")`，为在线会话监控提供真实终端溯源。
+> 说明：`AtengSaTokenAutoConfiguration` 通过 `AopSafeSaTokenConfigBeanPostProcessor` + `SmartInitializingSingleton` 在官方 `SaBeanRegister` 绑定 `sa-token.*` 之后、`SaBeanInject` 注入 `SaManager` 之前完成全量双向桥接（覆盖 `TokenProperties` 与 `CookieProperties` 全部核心项），字段级优先级遵循 **显式 `ateng.boot.satoken.token.*` > 显式 `sa-token.*`（保留并回写 `TokenProperties`） > `TokenProperties` 生产安全基线**，并将 `active-timeout <= 0` 统一规范化为 Sa-Token 原生关闭值 `-1`；同时登录时自动嗅探客户端 IP 写入 `terminalExtra("loginIp")`，并在 `SaLoginEvent` 发布窗口内挂载瞬态主体保证监听器可实时读取 `LoginHelper.getLoginUser()`。
 
 ### 3.2 1:1 实战代码（源自 `AuthSessionController.java`）
 
@@ -407,6 +415,27 @@ public class AuthSessionController {
     }
 
     /**
+     * 主动刷新当前会话最后活跃时间（Sa-Token 1.46.0 活跃超时心跳续签）
+     */
+    @PostMapping("/heartbeat")
+    public Result<Long> heartbeat() {
+        LoginHelper.checkLogin();
+        LoginHelper.updateLastActiveToNow();
+        return Result.success(LoginHelper.getTokenActiveTimeout());
+    }
+
+    /**
+     * 原子延长有效挑战令牌剩余 TTL（适用于多步扫码确认/MFA 二次挑战延长等待窗口）
+     */
+    @PostMapping("/challenge-token/extend")
+    @Anonymous
+    public Result<Boolean> extendChallengeToken(
+            @NotBlank(message = "挑战令牌不能为空") @RequestParam("token") String token,
+            @Positive(message = "续期秒数必须大于 0") @RequestParam(value = "timeoutSeconds", defaultValue = "600") long timeoutSeconds) {
+        return Result.success(challengeTokenHelper.extendTtl(token, Duration.ofSeconds(timeoutSeconds)));
+    }
+
+    /**
      * 指定设备端注销 / 当前会话注销
      */
     @PostMapping("/logout-device")
@@ -460,7 +489,7 @@ public class AuthSessionController {
 }
 ```
 
-> 补充门面：`LoginHelper` 同时提供按指定 Token 续期方法 `renewTimeoutByToken(tokenValue, Duration)` 及 `renewTimeoutByToken(loginType, tokenValue, Duration)`，以及 `TempTokenHelper` 全量静态委托入口（含原子消费 `consumeTempToken`）；`ChallengeTokenHelper` 通过 `@ConditionalOnMissingBean` 自动装配，在 Redis 环境下依托单键 Hash + Lua 原子保障并发消费仅一次成功与试错满 `maxAttempts` 立即自毁，无 Redis 时自动降级为 64 分段 `ReentrantLock` + 有界本地内存防 OOM 容器。
+> 补充门面：`LoginHelper` 同时提供按指定 Token 续期方法 `renewTimeoutByToken(tokenValue, Duration)`、`updateLastActiveToNow` / `checkActiveTimeout` / `isFreeze` / `getTokenActiveTimeout` / `getTokenLastActiveTime` / `getTokenInfo` / `isOnline` / `logout(loginId, SaLogoutParameter)`，以及 `TempTokenHelper` 全量静态委托入口（含 `TypeReference<T>` 泛型重载、原子消费 `consumeTempToken` 与 1.46.0 反向索引 `createTempToken(value, timeout, isRecordIndex)` / `getTempTokenList`）；`ChallengeTokenHelper` 依托 Core `RandomUtil.secureTokenBase64Url` 生成高熵凭据，提供 `TypeReference<T>` 重载与原子续期 `extendTtl`，在 Redis 环境下依托单键 Hash + Lua 原子保障并发消费仅一次成功与试错满 `maxAttempts` 立即自毁，无 Redis 时自动降级为单调时钟（`System.nanoTime()`）+ 64 分段 `ReentrantLock` 有界本地防 OOM 容器。
 
 ---
 
@@ -744,6 +773,21 @@ public class AccessControlController {
     private final SaTokenSampleService sampleService;
 
     /**
+     * Spring 组合元注解示例：封装财务总监角色校验契约，由增强型 Sa-Token AOP Advisor 原生解析生效
+     */
+    @Target({ElementType.METHOD, ElementType.TYPE})
+    @Retention(RetentionPolicy.RUNTIME)
+    @SaCheckRole("finance_director")
+    public @interface FinanceAdminOnly {
+    }
+
+    @GetMapping("/meta-finance-only")
+    @FinanceAdminOnly
+    public Result<String> checkMetaFinanceOnly() {
+        return Result.success("组合元注解财务总监鉴权通过");
+    }
+
+    /**
      * 1. RBAC 注解鉴权（OR 逻辑 / Service 穿透）
      */
     @GetMapping("/role-audit")
@@ -853,7 +897,10 @@ public class SampleOrderDataOwnerProvider implements DataOwnerProvider<Long> {
 }
 ```
 
-> 多账号感知解析顺序：`SaCheckDataOwnerAspect` 优先读取 `@CheckDataOwner(type = "...")`；当 `type` 为空时，优先读取当前请求路由命中上下文 `SaTokenRouteContextHolder.get()`，再回退 `LoginHelper.getActiveLoginType()`，并将 `loginType` 透传给 `DataOwnerProvider.getOwnerId(resource, loginType)` 与 `LoginHelper.isSelf(loginType, ownerId)`；当 `allowAdmin = true` 且 `LoginHelper.isSuperAdmin(loginType)` 为 `true` 时豁免放行。
+> **权限真源、AOP 确定性定序与 SpEL 只读沙箱**：
+> 1. `LoginHelper.getRoles` / `getPermissions` / `hasRole` / `hasPermission` / `isSuperAdmin` 统一以 `StpLogic` / `StpInterface`（受两级缓存保护）作为唯一权威真源，撤权并刷新缓存立即生效，支持通配符权限匹配与大小写不敏感超管角色判定；
+> 2. 全部安全切面确定性早于流量与日志切面执行：`@CheckSameToken (+120) < SaAroundAnnotation (+160) < @CheckDataOwner (+180) < @RateLimiter (+200) < @Idempotent (+300) < @DistributedLock (+400) < @OperateLog (+500)`；`SaAroundAnnotationAdvisorHardeningPostProcessor`（`PriorityOrdered`）支持 Spring 组合元注解（`@AliasFor`）并经 `AopUtils.getMostSpecificMethod` 修复 JDK 动态代理；
+> 3. `SaCheckDataOwnerAspect` 复用 Core `SpelUtil.evaluateMethod` 只读沙箱与有界 LRU 表达式缓存（彻底阻断 `T(java.lang.Runtime)` 等 SpEL 注入与表达式 OOM），优先读取 `@CheckDataOwner(type = "...")`，缺省按 `SaTokenRouteContextHolder.get()` -> `LoginHelper.getActiveLoginType()` 对齐并透传 `loginType`。
 
 ---
 
@@ -878,6 +925,7 @@ ateng:
       cluster-sync:
         enabled: true               # 是否开启基于 Redis Pub/Sub 的集群同步广播 (默认: true)
         channel: "ateng:satoken:cluster-sync" # Redis Pub/Sub 广播频道名称 (默认: ateng:satoken:cluster-sync)
+        apply-key-prefix: false     # 是否叠加 ateng.boot.redis.key-prefix 前缀隔离多环境共享 Redis (默认: false)
 ```
 
 ### 6.2 1:1 实战代码（源自 `PermissionCacheController.java` 与 `InternalClusterController.java`）
@@ -994,15 +1042,19 @@ public class PermissionCacheController {
 }
 ```
 
-1. **三级自适应缓存适配器（`ReentrantLock` 懒加载）**：
-   - 存在 `ateng-boot-redis` 的 `TwoLevelCacheManager` 且 Redis 开启时：自动委托给 `TwoLevelPermissionCacheAdapter`（空间 `"satoken:permissions"`，复用 64-条带并发锁与 L1/L2 级联缓存）；
-   - 仅存在 `StringRedisTemplate` 且 Redis 开启时：降级为 `RedisPermissionCacheAdapter`（Redis L2 + 本地最长 5 秒的线程安全 LRU 微缓存）；
-   - 无 Redis 或 `ateng.boot.redis.enabled: false` 时：平滑降级为 `InMemoryPermissionCacheAdapter`（有界 10000 条本地 LRU）。
+1. **三级自适应缓存适配器、Single-Flight 防击穿与零双重放大**：
+   - 存在 `ateng-boot-redis` 的 `TwoLevelCacheManager` 且 Redis 开启时：自动委托给 `TwoLevelPermissionCacheAdapter`（空间 `"satoken:permissions"`，自动跳过外层重复 Jitter 与重复 Pub/Sub 广播）；
+   - 仅存在 `StringRedisTemplate` 且 Redis 开启时：降级为 `RedisPermissionCacheAdapter`（Redis L2 + 按 L2 剩余 `PTTL` 裁剪的本地 5s LRU 微缓存，支持 Cluster 全主节点分片 `SCAN` + 非阻塞 `UNLINK`）；
+   - 无 Redis 或 `ateng.boot.redis.enabled: false` 时：平滑降级为基于 Core `ConcurrentLruCache` 的 `InMemoryPermissionCacheAdapter`（有界 10000 条本地 LRU）；
+   - `CachedStpInterface` 新增按 Key 的 Single-Flight 合并，高并发冷启动仅放行单次 DB 回源；`empty-ttl <= 0` 时不向缓存写入永久 `__EMPTY__` 哨兵键；同时实现 Sa-Token 1.46.0 `isDisabled(loginId, service, loginType)` 回调支持 DB 封禁回源（返回带有限 `disableTime` 的 `SaDisableWrapperInfo`）。
 2. **复合主键剥离、切租户锁归属与多租户对称键隔离**：
    - 默认无租户体系保持 `ateng:satoken:cache:user-roles:{userId}`、`role-perms:{roleCode}`、`user-perms:{userId}`；非默认体系自动升级为 `ateng:satoken:cache:{loginType}:{segment}:{id}`。
    - **复合 LoginId 消歧与回源锁租户**：`CachedStpInterface` 经由 `LoginHelper.parseCompositeLoginId(loginId, loginType)` 优先依据 `SaSession` 中 `LoginUser.tenantId` 精确剥离 `{tenantId}_` 前缀（兼容租户 ID 与用户 ID 均含 `_`），将纯净 `userId` 与 `ownerTenantId` 传给 `UserRolePermissionLoader` 并在 DB 回源期通过 `TenantContextHolder.runWithTenant(ownerTenantId, ...)` 压栈锁租户，`finally` 严格恢复外层工作租户上下文。
    - **用户与角色全维对称隔离**：当用户携带归属租户或开启 `permission-cache.tenant-scoped=true` 时，缓存键对称隔离为 `ateng:satoken:cache:[{loginType}:]{user-roles|role-perms|user-perms}:{tenantId}:{id}`，且 `PermissionCacheService` 与 `SaTokenClusterBroadcaster`/`SaTokenClusterSyncListener` 全链路支持 `(loginType, tenantId, id)` 精确刷新与异地淘汰。
-3. **集群 Pub/Sub 自消费防卫**：每个节点持有一个无锁 `fastSimpleUUID()` 生成的 `instanceId`；`SaTokenClusterSyncListener` 收到 `SaTokenClusterMessage` 后先校验 `senderInstanceId.equals(broadcaster.getInstanceId())`，命中本机则直接静默丢弃，避免回环风暴。
+3. **前置租户捕获、受管守护线程池与集群自消费防卫**：
+   - `SaTokenClusterSyncListener` 监听 `SaBeforeLogoutEvent` / `SaBeforeKickoutEvent` / `SaBeforeReplacedEvent` 在会话删除前捕获归属 `tenantId`，注销/踢人/封禁时同步驱逐发起节点本机缓存并精准广播租户键；
+   - Redis Pub/Sub 订阅容器独享有界守护线程池 `ateng-satoken-pubsub-*`（容器销毁同步 `shutdown()`），彻底消除多 `TaskExecutor` 启动歧义与线程泄漏；`cluster-sync.apply-key-prefix=true` 可叠加 `ateng.boot.redis.key-prefix` 实现多环境频道隔离；
+   - 每个节点持有一个无锁 `fastSimpleUUID()` 生成的 `instanceId`；`SaTokenClusterSyncListener` 命中本机广播时直接静默丢弃，避免回环风暴。
 
 ---
 
@@ -1028,6 +1080,9 @@ ateng:
         ip-white-list:            # IP 豁免白名单（支持精确 IPv4/IPv6 与 CIDR 网段如 10.0.0.0/8）
           - "127.0.0.1"
           - "0:0:0:0:0:0:0:1"
+          - "::1"
+        trusted-proxies:          # 授信反向代理 IP/CIDR（Fail-Closed 防 X-Forwarded-For 伪造；引入 ateng-boot-web 时优先与 IpUtil 协同）
+          - "127.0.0.1"
           - "::1"
 ```
 
@@ -1124,17 +1179,36 @@ public class LoginDefenseController {
     }
 
     @PostMapping("/unlock-account")
-    public Result<String> unlockAccount(@RequestParam("account") String account) {
-        lockService.clearFailure(account);
-        LoginHelper.untieDisable(account);
+    public Result<String> unlockAccount(
+            @RequestParam("account") String account,
+            @RequestParam(value = "tenantId", required = false) String tenantId,
+            @RequestParam(value = "loginType", required = false) String loginType) {
+        if (hasText(tenantId) || hasText(loginType)) {
+            lockService.unlockAccount(tenantId, loginType, account);
+        } else {
+            lockService.unlockAccount(account);
+        }
         return Result.success("账号已解锁: " + account);
     }
 
     @PostMapping("/unlock-ip")
     public Result<String> unlockIp(@RequestParam("clientIp") String clientIp) {
         lockService.unlockIp(clientIp);
-        lockService.clearIpFailure(clientIp);
         return Result.success("客户端 IP 已解除熔断: " + clientIp);
+    }
+
+    @PostMapping("/unlock-all")
+    public Result<String> unlockAll(
+            @RequestParam("account") String account,
+            @RequestParam("clientIp") String clientIp,
+            @RequestParam(value = "tenantId", required = false) String tenantId,
+            @RequestParam(value = "loginType", required = false) String loginType) {
+        if (hasText(tenantId) || hasText(loginType)) {
+            lockService.unlockAll(tenantId, loginType, account, clientIp);
+        } else {
+            lockService.unlockAll(account, clientIp);
+        }
+        return Result.success("账号与客户端 IP 双轨锁定已解除");
     }
 }
 ```
@@ -1173,7 +1247,7 @@ public class LoginDefenseController {
 }
 ```
 
-> **多租户与多账号防爆破隔离及离线降级机制**：`LoginFailureLockService` 全量提供 `(tenantId, loginType, account, ...)` 对称重载（覆盖 `checkLocked` / `recordFailure` / `clearFailure` / `clearAllFailure` / `isLocked` / `getFailureCount` / `getRemainRetryCount` / `getDisableTime` / `getLockTime`），通过十进制长度前缀定界编码 `scoped:{len}:{tenantId}|{len}:{loginType}|{len}:{account}` 防止参数含 `:`、`\|` 或空租户导致的缓存与封禁主体碰撞（旧单 `account` 重载保持 100% 向后兼容）。`sniffClientIp()` 依次读取反向代理头并规范化 `::1` 为 `127.0.0.1`；无 Redis 时回退至带 TTL 时间戳与 `10_000` 上限的有界 `ConcurrentHashMap`。
+> **多租户防爆破隔离、Fail-Closed 授信代理与原子降级机制**：`LoginFailureLockService` 全量提供 `(tenantId, loginType, account, ...)` 对称重载（含对称紧急解封门面 `unlockAccount` / `unlockIp` / `unlockAll`），通过十进制长度前缀定界编码 `scoped:{len}:{tenantId}|{len}:{loginType}|{len}:{account}` 防止参数碰撞。`sniffClientIp()` 弱桥接复用 `ateng-boot-web` `IpUtil` 授信代理模型（无 Web 依赖时使用内置 `trusted-proxies` 从右向左解析，非授信直连一律忽略 `X-Forwarded-For` 防伪造）；CIDR 校验复用 Core `CidrMatcher` 零 DNS 阻塞；Redis 失败累计采用单 RTT 原子 Lua 脚本；无 Redis 时全面迁移至 Core `ConcurrentLruCache`（单调时钟 + O(1) 有界 LRU，彻底根治满表 Fail-Open DoS）。
 
 ---
 
@@ -1304,6 +1378,40 @@ public class OnlineSessionController {
     public Result<String> checkRestrictedAction() {
         return Result.success("受限操作调用成功");
     }
+
+    @PostMapping("/disable-level")
+    public Result<Integer> disableLevel(
+            @NotBlank @RequestParam("userId") String userId,
+            @RequestParam(value = "service", defaultValue = "comment") String service,
+            @Min(1) @RequestParam(value = "level", defaultValue = "2") int level,
+            @RequestParam(value = "durationSeconds", defaultValue = "300") long durationSeconds) {
+        LoginHelper.disableLevel(userId, service, level, Duration.ofSeconds(durationSeconds));
+        return Result.success(LoginHelper.getDisableLevel(userId, service));
+    }
+
+    @PostMapping("/kickout-tenant")
+    public Result<Integer> kickoutByTenant(
+            @NotBlank @RequestParam("tenantId") String tenantId,
+            @RequestParam(value = "loginType", required = false) String loginType) {
+        int kicked = (loginType != null && !loginType.isBlank())
+                ? LoginHelper.kickoutByTenant(loginType, tenantId)
+                : LoginHelper.kickoutByTenant(tenantId);
+        return Result.success(kicked);
+    }
+
+    @GetMapping("/terminals")
+    public Result<Map<String, Object>> getTerminals(
+            @NotBlank @RequestParam("userId") String userId,
+            @RequestParam(value = "deviceId", required = false) String deviceId) {
+        List<SaTerminalInfo> terminals = LoginHelper.getTerminalList(userId);
+        Map<String, Object> result = new LinkedHashMap<>();
+        result.put("online", LoginHelper.isOnline(userId));
+        result.put("terminalCount", terminals.size());
+        if (deviceId != null && !deviceId.isBlank()) {
+            result.put("trustedDevice", LoginHelper.isTrustDeviceId(userId, deviceId));
+        }
+        return Result.success(result);
+    }
 }
 ```
 
@@ -1350,7 +1458,7 @@ public class OnlineSessionController {
 
 1. **确定性默认倒序与次级平局键**：分页结果默认按 `loginTime` 降序排列，保证最近登录会话优先出现在第 1 页；同毫秒会话以 `tokenValue` 自然升序确定性打破平局；若会话缺失创建时间，`loginTime` 保持 `null`（不伪造当前时间）并稳定置后。
 2. **置顶防越权与窗口外兜底**：传入 `prioritizeTokenValue` 时会在分页切片前将其置顶至第 1 页首位（翻页不重复且 `total` 准确），同时严格校验有效性与全部过滤条件（如 `tenantId` 隔离），跨租户或不符合条件时静默忽略；当目标 Token 恰好落于 `max-scan-limit` 窗口之外时，框架自动执行一次 `O(1)` 直查校验并纳入置顶，裁剪尾部维持上限约束。
-3. **超大基数快速回退开关**：所有排序与过滤分支均受 `min(query.maxScanLimit, online-session.max-scan-limit)`（默认 `2000`）防 DoS 采样上限保护；若在线会话基数极大，可全局配置 `default-sort-by-login-time-desc: false` 或单次传入 `sortByLoginTimeDesc=false` 回退至无过滤“仅组装当前页”快速路径。
+4. **单次会话复用消除 N+1 与 Sa-Token 1.46.0 终端/租户治理**：`searchOnlineUserPage` 内部按 `loginId` 复用单次 `SaSession` 读取结果并统一使用 `NotLoginException.ABNORMAL_LIST` 校验有效令牌，大幅压降多端在线用户的 Redis RTT；同时提供 `disableLevel*` / `disablePermanently*`、`getTerminalList*` / `getTerminalInfo*` / `isTrustDeviceId*` / `kickoutByDeviceId*`、`isOnline*` 与 SaaS 应急批量清理 `kickoutByTenant([loginType,] tenantId)`。
 
 ---
 
@@ -1625,7 +1733,7 @@ public class TenantAndRouteGovernanceController {
 
 1. **注解自动路由优先级与懒加载**：开启 `auto-route-annotation-type=true`（默认）时，`SaTokenAnnotationAutoRouteRegistrar` 替换 `@SaCheckPermission`、`@SaCheckRole`、`@SaCheckLogin`、`@SaCheckSafe`、`@SaCheckDisable` 处理器（天然覆盖 `@SaCheckOr`），当注解未写 `type()` 时按 `当前请求路由命中 loginType > primary-login-type > "login"` 解析并通过 `LoginHelper.getStpLogic(resolvedType)` 懒加载。
 2. **YAML 静态规则与共享路径防误杀**：`ateng-boot-web` 保持对 `ateng-boot-satoken` 零反向依赖；业务方可通过 YAML `path-permissions` 直接治理框架内置端点（如 `/api/system/enums/**`），并通过 `shared-login-type-paths` 允许 `admin` / `member` 任一活跃登录体系放行共享路径，同时显式命中 `login-type-routes` 的端点严格锁定各自体系、绝不串号。
-3. **`@Anonymous` 协议/公开端点与多账号路由正交共存**：未命中 `login-type-routes` 的 `@Anonymous` 公开/协议端点（如 `/oauth2/**`）在 `preHandle` 阶段重置 `SaTokenRouteContextHolder` 为 `null` 并短路跳过 `checkLogin`，绝不会因线程遗留上下文引发未授权路由误切换；命中特定路由前缀的匿名端点则严格锁定对应 `loginType`（不跨端串号注入其他体系会话），全链路上下文均在 `afterCompletion` 与异常路径统一清理（锚定 `AtengSaTokenInterceptorTest`）。
+3. **`@Anonymous` / `@SaIgnore` Method 感知白名单与统一路径防卫**：`AnonymousUrlProcessor` 保留 `@GetMapping`/`@PostMapping` 等 HTTP Method 约束生成 `AnonymousRule`（同路径 `GET @Anonymous` 绝不连带放行 `DELETE`/`PUT`），并双向打通 `@Anonymous`（含 `@Anonymous(false)` 反向收敛）与原生 `@SaIgnore`；使用嵌套花括号深度状态机转译 `{id:[0-9]{1,10}}` 复杂路径并去重启动扫描；`AtengSaTokenInterceptor` 经 `SaTokenPathNormalizer` 统一执行精确 `contextPath` 边界剥离与 `..`/`;`/`\`/`//`/`%2e`/`%2f`/`%5c`/`%00` 遍历拦截，并在 `preHandle` 入口先清历史脏上下文；未命中 `login-type-routes` 的公开端点重置 `SaTokenRouteContextHolder` 为 `null`，全链路上下文在 `afterCompletion` 与异常路径统一清理。
 
 ---
 
@@ -1643,9 +1751,13 @@ ateng:
       same-token:
         enabled: true             # 是否启用内部 Same-Token 校验 (默认: true)
         header-name: SA-SAME-TOKEN # 请求头名称 (默认: SA-SAME-TOKEN)
-        token-value: "${SAME_TOKEN_SECRET:}" # 可选固定密钥（留空时采用 Sa-Token 动态轮转凭据；开启后使用 MessageDigest.isEqual 常数时间比对）
+        token-value: "${SAME_TOKEN_SECRET:}" # 可选固定主密钥（留空采用动态轮转凭据；Core CryptoUtil.constantTimeEquals 恒定时间比对）
+        previous-token-value: "${SAME_TOKEN_PREV_SECRET:}" # 可选静态双密钥轮换上一代副密钥（平滑切换期与主密钥同时放行）
         auto-inject-client: true  # 自动为 RestClient.Builder 与 RestTemplate 注入 SameTokenClientHttpRequestInterceptor (默认: true)
-        global-check: false       # 是否开启全局 HTTP 请求级入站零信任校验（默认 false；开启后无需在 Controller 逐一添加 @CheckSameToken）
+        client-inject-mode: ALLOWLIST_OR_LOCAL # 出站安全边界模式：ALLOWLIST_OR_LOCAL(默认防外泄) / ALLOWLIST_ONLY / ALL
+        client-allowed-hosts:     # 允许自动注入 Same-Token 的目标主机白名单（支持精确域名、*.internal.local 与 CIDR）
+          - "*.internal.local"
+        global-check: false       # 是否开启全局 HTTP 入站零信任过滤器（SameTokenGlobalFilter.ORDER=+25，早于 ContentCachingFilter）
         excludes:                 # 开启 global-check=true 时默认跳过拦截的 AntPath 白名单
           - "/actuator/**"
           - "/error"
@@ -1708,7 +1820,7 @@ public class InternalClusterController {
 }
 ```
 
-> 微服务生态协同边界（参见 [ADR-0059](../docs/adr/0059-satoken-hierarchical-cache-multi-account-and-zero-trust-closed-loop-architecture.md)）：跨服务 OpenFeign RPC 由 `ateng-cloud-feign` 自动透传四维上下文与 Same-Token，Dubbo RPC 由 `ateng-cloud-dubbo` 透传验签，WebFlux 响应式网关准入由 `ateng-cloud-gateway` 承接；`ateng-boot-satoken` 专注单体与微服务服务端零信任防线及 Spring 原生 HTTP 客户端出站透传。
+> **出站防泄密边界、平滑轮换与生态协同**：`SameTokenClientHttpRequestInterceptor` 默认采用 `ALLOWLIST_OR_LOCAL` 模式，仅向 `client-allowed-hosts` 白名单、本地环回、RFC1918/ULA 私网 IP、`.svc.cluster.local` 或无点号微服务注册名（如 `order-service`）注入 `SA-SAME-TOKEN`，自动拒绝公网第三方 API 与云元数据地址 `169.254.169.254`；入站 `SameTokenCheckSupport` 支持主/副双密钥平滑轮换与 `ReentrantLock` 并发安全动态刷新并脱敏异常凭据；`SameTokenGlobalFilter` 优先级为 `Ordered.HIGHEST_PRECEDENCE + 25`（位于 Cors/Actuator `+20` 之后、`ContentCachingFilter +30` 之前）。跨服务 OpenFeign / Dubbo / WebFlux 网关协同参见 [ADR-0059](../docs/adr/0059-satoken-hierarchical-cache-multi-account-and-zero-trust-closed-loop-architecture.md) 与 [ADR-0126](../docs/adr/0126-satoken-security-concurrency-lifecycle-and-observability-hardening-architecture.md)。
 
 ---
 
@@ -1723,7 +1835,7 @@ public class InternalClusterController {
 ateng:
   boot:
     satoken:
-      enabled: true               # 自动装配 SaTokenEventPublisher 桥接 8 类 Spring ApplicationEvent
+      enabled: true               # 自动装配 SaTokenEventPublisher（12 类 Spring ApplicationEvent，与自定义 SaTokenListener 零冲突共存）与 SaTokenAsyncContextSnapshotProvider
 ```
 
 ### 11.2 1:1 实战代码（源自 `ImpersonateAuditController.java` 与 `SampleSecurityEventListener.java`）
@@ -1898,20 +2010,10 @@ public class SampleSecurityEventListener {
 
 ### 11.3 预期输出示例
 
-```json
-// GET /sample/satoken/impersonate/status（客服 "admin-kefu" 切换至 "10086" 后）
-{
-  "code": 200,
-  "msg": "操作成功",
-  "data": {
-    "isRunAs": true,
-    "currentUserId": "10086",
-    "realUserId": "admin-kefu",
-    "originalUserId": "admin-kefu"
-  },
-  "success": true
-}
-```
+> **Web 显式栈同步、跨线程穿透与 12 类安全事件生命周期**：
+> - `LoginHelper.runAs` 自动嵌套 `UserContextHolder.runWithUser`、`switchTo`/`endSwitch` 同步刷新当前请求显式用户上下文，彻底消除 Web 拦截器预先写入真实操作人导致的遮蔽问题；
+> - `SaTokenAsyncContextSnapshotProvider` 自动注册至 Core `AsyncContext`，异步线程池任务透明继承 `SaTokenRouteContextHolder` 与 `RUN_AS_CONTEXT` 双维身份；
+> - `SaTokenEventPublisher` 在原 8 类事件基础上补齐 `SaRenewTimeoutEvent`（修正 `loginType`/`tokenValue` 参数顺序）、`SaBeforeLogoutEvent`、`SaBeforeKickoutEvent`、`SaBeforeReplacedEvent` 共 **12 类 Spring 事件**，并对 Token 日志执行头尾掩码、对单个监听器异常执行隔离防中断主流程；容器关闭或上下文切换时由 `SaTokenStaticFacadesLifecycle` 精确摘除并去重静态监听器。
 
 ---
 
@@ -1951,7 +2053,7 @@ public static class OpenApiConfiguration {
 }
 ```
 
-### 12.3 预期 OpenAPI SecurityScheme 片段
+> **独立模式与 `ateng-boot-openapi` 协同升级**：独立使用 SpringDoc 时，当配置 `token.token-name: Authorization` 且 `token.token-prefix: Bearer` 时自动生成标准 HTTP Bearer Scheme；引入 `ateng-boot-openapi` 时由后者独占锁头且 `OperationGovernanceCustomizer` 同步支持 `@Anonymous`（含 `@Anonymous(false)` 反向收敛）、`@CheckDataOwner`、`@CheckSameToken` 与 `@SaCheckSafe` / `@SaCheckDisable` / `@SaCheckOr` 治理契约渲染。
 
 ```json
 {
@@ -1978,7 +2080,9 @@ public static class OpenApiConfiguration {
 
 | 扩展点 SPI / Bean | 默认实现 | 典型业务接管场景 |
 | :--- | :--- | :--- |
-| `UserRolePermissionLoader` | `DefaultUserRolePermissionLoader` | 从数据库 RBAC 表实时加载角色、权限码与用户直属权限；重写两参 `(id, loginType)` 与三参 `(userId/roleCode, loginType, tenantId)` 重载实现多账号与多租户隔离查询；DB 回源期间当前线程 `TenantContextHolder` 自动锁定主体归属租户 |
+| `UserRolePermissionLoader` | `DefaultUserRolePermissionLoader` | 从数据库 RBAC 表实时加载角色、权限码、用户直属权限与 1.46.0 封禁状态回源（`isDisabled`）；重写两参 `(id, loginType)` 与三参 `(userId/roleCode, loginType, tenantId)` 重载实现多账号与多租户隔离查询；DB 回源期间当前线程 `TenantContextHolder` 自动锁定主体归属租户 |
+| `SaTokenMetricsRecorder` | `SaTokenMetrics`（存在 `MeterRegistry` 时） / `NOOP` | 自定义低基数安全可观测性指标上报（覆盖认证事件、鉴权拒绝、权限缓存、防爆破、集群同步、挑战令牌 6 大维度） |
+| `SaTokenExceptionExclusionMatcher` | 无（按 `@Order` 链式执行） | 动态判定标准协议路径豁免（如 OAuth2 / OIDC 透传交由协议专属异常处理器返回原生 HTTP 400/401） |
 | `TenantHeaderSwitchValidator` | 默认格式通过即放行（`@ConditionalOnMissingBean`） | 开启 `tenant.allow-anonymous-header`、命中 `tenant.allow-anonymous-header-paths` 或开启 `tenant.allow-super-admin-switch` 时校验目标 `X-Tenant-Id` 是否存在且启用，返回 `false` 直接 Fail-Fast 403 阻断 |
 | `DataPermissionBridge` | `MyBatisPlusDataPermissionBridge`（弱依赖） | 桥接或替换持久层数据权限超管上下文同步逻辑（`setSuperAdmin` / `clear`），无持久层依赖时保持静默安全 |
 | `DataOwnerProvider<T>` | `DefaultDataOwnerProvider` | 根据业务主键（如订单 ID、文件 ID）反查真实归属人 `userId`，支持接收 `loginType` 区分多端用户主键空间 |
@@ -2035,26 +2139,28 @@ public class DatabaseUserRolePermissionLoader implements UserRolePermissionLoade
 
 ---
 
-## 14. 生产并发边界、虚拟线程安全与异常转译
+## 14. 生产并发边界、虚拟线程安全、防火墙、指标与异常转译
 
-1. **JDK 21+ 虚拟线程零 Pinning 保证**：`LoginHelper`、`PermissionCacheService`、`AtengSaTokenInterceptor` 与 `AnonymousUrlProcessor` 中全部懒加载与互斥临界区均已切换为 `ReentrantLock`，并遵循 `isHeldByCurrentThread()` 守卫下的 `finally` 释放范式，严防载体线程挂起；
-2. **Redis 游标增量扫描与分页硬封顶**：`SaTokenRedisDao.searchData` 全量使用 `ScanOptions.count(1000)` 游标分批迭代替代 `KEYS *`；`LoginHelper` 在线会话关键字检索设置上限 `MAX_KEYWORD_SCAN_LIMIT = 500`、单页最大容量 `100`；
-3. **内存降级有界防御防 OOM**：无 Redis 时，`InMemoryPermissionCacheAdapter` 严格维持 `10,000` 条 LRU 上限，`LoginFailureLockService` 每个本地计数/封禁容器均限容 `10,000` 并惰性淘汰过期条目；
-4. **防穿透与防雪崩双保险**：`CachedStpInterface` 对空权限/空角色写入 `__EMPTY__` 短效哨兵（`empty-ttl: 60s`），对非空缓存自动附加 `+10% ~ +20%` 动态随机 Jitter；
-5. **Sa-Token 防火墙统管响应**：启动期自动接管 `SaFirewallStrategy.instance.checkFailHandle`，命中非法字符或路径穿越探针时在 HTTP 200 下返回统一 JSON `Result.fail(400, "非法请求拦截: ...")`；
+1. **JDK 21+ 虚拟线程零 Pinning 与确定性生命周期清理**：`LoginHelper`、`PermissionCacheService`、`AtengSaTokenInterceptor`、`SameTokenCheckSupport`、`ChallengeTokenHelper` 与 `AnonymousUrlProcessor` 中全部懒加载与互斥临界区均统一使用 `ReentrantLock` 并在 `isHeldByCurrentThread()` 守卫下于 `finally` 释放；`SaTokenStaticFacadesLifecycle` 实现 `DisposableBean`，容器销毁时精确摘除 `SaTokenEventCenter` 静态监听器、`AsyncContext` 提供者并复位全部静态门面，杜绝多上下文重复触发与内存泄漏；
+2. **Redis Cluster 全主节点安全游标扫描与低版本兼容**：`SaTokenRedisDao.searchData` 与 `RedisPermissionCacheAdapter.clearAll` 支持 Redis Cluster 全主节点分片 `SCAN`（`ScanOptions.count(1000)` + `escapeRedisGlob` + 硬上限 `50_000` 防 OOM + 分批非阻塞 `UNLINK`）；`SaTokenRedisDao.update` 缺失键零额外 RTT，并自动检测 Redis `< 6.0` 不支持 `KEEPTTL` 语法异常降级为毫秒级 `PTTL` + `PSETEX`；在线会话检索上限由 `online-session.max-scan-limit`（默认 `2000`）与单页最大 `100` 强约束；
+3. **内存降级有界防御防 OOM 与启动期 Fail-Fast**：无 Redis 时，`InMemoryPermissionCacheAdapter` 与 `LoginFailureLockService` 全面复用 Core `ConcurrentLruCache`（单调时钟 + O(1) 有界 `10,000` 防满表 Fail-Open DoS），`ChallengeTokenHelper` 本地有界容量受 `challenge-token.max-local-entries`（默认 `10,000`）约束；`SaTokenProperties` 实现 Spring 原生 `Validator`，在启动绑定期零依赖 Fail-Fast 拦截负超时、非法枚举、CRLF 头注入与非法阈值；
+4. **防穿透、防击穿与防雪崩三保险**：`CachedStpInterface` 具备按 Key Single-Flight 合并防击穿、`empty-ttl` 哨兵防穿透（设 `0s` 即关闭，绝不写永久键）、`+10% ~ +20%` 动态随机 Jitter 防雪崩（`TwoLevelCacheManager` 激活时自动跳过外层重复 Jitter）；
+5. **Sa-Token 防火墙加固与低基数 Micrometer 指标**：`FirewallProperties` 默认关闭高危 HTTP 方法 `TRACE`/`CONNECT`（`allow-trace-and-connect: false`）并默认脱敏拦截响应（`include-detail: false`，原始明细仅记 WARN 日志），按需支持 `allowed-hosts`、`white-paths`、`black-paths` 与 `banned-percentage`；引入 `micrometer-core` 且存在 `MeterRegistry` 时自动装配 `SaTokenMetrics`（`metrics.enabled=true`），上报 `ateng.satoken.{auth.events,auth.rejections,permission.cache,login.defense,cluster.sync,challenge.token}.total` 6 类严格低基数指标（严禁高基数标签）；
 6. **全局异常映射一览 (`SaTokenExceptionHandler` 与 `BusinessException` 协同转译)**：
 
-| 触发异常 / 拦截场景 | 处理处理器 | HTTP 状态码 | `Result.code` | 提示语契约示例 |
+| 触发异常 / 拦截场景 | 处理处理器 | HTTP 状态码（默认 / `use-http-status=true`） | `Result.code` | 提示语契约示例（日志零明文凭据） |
 | :--- | :--- | :--- | :--- | :--- |
-| `NotLoginException`（未提供/无效/过期/被顶替/被踢/冻结/无前缀） | `SaTokenExceptionHandler` | `200` | `401` | `"未提供访问凭据 (Token)"` / `"当前账号已在其他设备登录，您已被顶下线"` / `"当前账号已被踢下线"` 等 |
-| `NotRoleException` / `NotPermissionException` | `SaTokenExceptionHandler` | `200` | `403` | `"无权访问：缺少所需角色 [admin]"` / `"无权访问：缺少所需权限码 [order:delete]"` |
-| `NotSafeException` | `SaTokenExceptionHandler` | `200` | `403` | `"无权访问：当前操作需要二级安全认证"` |
-| `DisableServiceException` | `SaTokenExceptionHandler` | `200` | `403` | `"当前账号已被封禁至 " + e.getDisableTime()` |
-| `SameTokenInvalidException` | `SaTokenExceptionHandler` | `200` | `403` | `"微服务内部鉴权凭据无效或已失效"` |
-| 其它 `SaTokenException` / 防火墙拦截 | `SaTokenExceptionHandler` / `SaFirewallStrategy` | `200` | `400` | 具体安全或防火墙拦截提示（防火墙返回 `Result.fail(400, ...)`） |
-| `@CheckDataOwner` / `LoginHelper.checkSelf*` / `LoginFailureLockService.checkIpLocked` / 租户请求头格式或切换校验失败 / 临时令牌反序列化失败 | `ateng-boot-web` `GlobalExceptionHandler`（捕获 `BusinessException`） | `200` | `403` / `400` | `"无权访问该资源"` / `"客户端 IP 连续登录失败次数超限，已被临时锁定"` / `"非法租户标识格式"` / `"无权切换或访问目标租户"` / 具体临时令牌校验失败提示 |
+| `NotLoginException`（未提供/无效/过期/被顶替/被踢/`TOKEN_FREEZE` 冻结/无前缀） | `SaTokenExceptionHandler` | `200` / `401` | `401` | `"未提供访问凭据 (Token)"` / `"当前会话因长时间未操作已被冻结，请重新登录"` / `"当前账号已被踢下线"` 等 |
+| `NotRoleException` / `NotPermissionException` | `SaTokenExceptionHandler` | `200` / `403` | `403` | 默认 `"无权访问：缺少所需角色 [admin]"`；开启 `mask-auth-detail=true` 后脱敏为 `"无权访问：当前账号缺少所需角色"` |
+| `NotSafeException` | `SaTokenExceptionHandler` | `200` / `403` | `403` | `"无权访问：当前操作需要二级安全认证"` |
+| `DisableServiceException` | `SaTokenExceptionHandler` | `200` / `403` | `403` | 限时封禁：`"当前账号已被封禁，剩余解封时间: 120 秒"`；永久封禁（`-1`）：`"当前账号已被永久封禁"` |
+| `NotHttpBasicAuthException` / `NotHttpDigestAuthException` | `SaTokenExceptionHandler` | `200` / `401` | `401` | 自动补齐标准 `WWW-Authenticate: Basic/Digest` 挑战响应头 |
+| `TotpAuthException` | `SaTokenExceptionHandler` | `200` / `401` | `401` | `"动态口令 (TOTP) 校验失败"` |
+| `ApiDisabledException` / `SameTokenInvalidException` | `SaTokenExceptionHandler` | `200` / `403` | `403` | `"当前接口已被禁用"` / `"微服务内部鉴权凭据无效或已失效"` |
+| `FirewallCheckException` / `SaSignException` / 其它 `SaTokenException` | `SaTokenExceptionHandler` / `SaFirewallStrategy` | `200` / `400` | `400` | 防火墙默认返回脱敏 `"非法请求已被安全防火墙拦截"`，签名/其他安全异常返回 `400` |
+| `@CheckDataOwner` / `LoginHelper.checkSelf*` / `LoginFailureLockService.checkIpLocked` / 租户请求头校验失败 / 临时令牌反序列化失败 | `ateng-boot-web` `GlobalExceptionHandler`（捕获 `BusinessException`） | `200` / 对齐 Web | `403` / `400` | `"无权访问该资源"` / `"客户端 IP 连续登录失败次数超限，已被临时锁定"` / `"非法租户标识格式"` / `"无权切换或访问目标租户"` |
 
-> **标准协议路径豁免（OAuth2 / OIDC HTTP 400 / 401 原生响应）**：默认空配置下上述全部规则保持 100% 向后兼容；当通过 `ateng.boot.satoken.exception-handler.exclude-paths`（如 `/oauth2/**`、`/protocol/**`）或注册 `SaTokenExceptionExclusionMatcher` SPI 声明豁免后，命中请求抛出的 `SaTokenException` 及其子类将向上透传，并由 `SaTokenExcludedExceptionResolver` 自动跳过无作用域的全局兜底切面、优先交由协议专属 `@RestControllerAdvice` 或下游自定义 `HandlerExceptionResolver` 输出标准 HTTP `400`/`401` 协议 JSON（自动剥离 `contextPath` 并拦截 `..` 路径穿越片段）。
+> **Web 异常协议对齐与标准协议路径豁免**：`SaTokenExceptionHandler` 自动标记 `GlobalExceptionHandler.ERROR_RESPONSE_ATTRIBUTE`、对齐 `TraceFilter.resolveHeaderName` / `resolveTraceId` 动态链路头，并在 `exception-handler.use-http-status` 为空时继承 `ateng.boot.web.exception.use-http-status`；命中 `exception-handler.exclude-paths`（如 `/oauth2/**`）或 `SaTokenExceptionExclusionMatcher` SPI 时向上透传，由 `SaTokenExcludedExceptionResolver` 交由协议专属 `@RestControllerAdvice` 输出标准 HTTP `400`/`401` 协议 JSON。
 
 ---
 
@@ -2067,12 +2173,34 @@ public class DatabaseUserRolePermissionLoader implements UserRolePermissionLoade
 | `super-admin-roles` | `List<String>` | `["admin", "super_admin"]` | 超管判定角色集合（不区分大小写，供 `LoginHelper.isSuperAdmin()` 与租户切换鉴权复用） |
 | `super-admin-permissions` | `List<String>` | `["*", "*:*:*"]` | 超管通配符权限集合 |
 | `white-list` | `List<String>` | `["/doc.html", "/webjars/**", "/swagger-resources/**", "/v3/api-docs/**", "/favicon.ico", "/actuator/**"]` | 全局静态路由白名单（与 `interceptor.excludes` 合并去重） |
-| `token.timeout` | `Duration` | `24h` | Token 绝对有效期（双向桥接至 Sa-Token） |
-| `token.active-timeout` | `Duration` | `30m` | 活跃空闲超时时长（<= 0 关闭） |
+| `token.token-name` | `String` | `null`（回退 `satoken`） | Token 名称（同时作为 Cookie 名、请求头名与存储键前缀） |
+| `token.token-prefix` | `String` | `null` | Token 固定提交前缀（如 `Bearer`） |
+| `token.timeout` | `Duration` | `24h` | Token 绝对有效期（`-1s` 代表永久有效，双向桥接至 Sa-Token） |
+| `token.active-timeout` | `Duration` | `30m` | 活跃空闲超时时长（`<= 0` 关闭） |
+| `token.dynamic-active-timeout` | `boolean` | `false` | 是否允许单次登录经 `SaLoginParameter` 覆写独立活跃超时 |
+| `token.auto-renew` | `boolean` | `true` | 每次鉴权是否自动刷新最后活跃时间 |
 | `token.is-concurrent` | `boolean` | `true` | 是否允许同账号并发多端登录 |
-| `token.is-share` | `boolean` | `true` | 同端多次登录是否共用 Token |
-| `token.max-login-count` | `int` | `12` | 最大并发会话数上限 |
+| `token.is-share` | `boolean` | `true` | 同端多次登录是否共用 Token（生产推荐按需设为 `false`） |
+| `token.replaced-range` | `String` | `null` | 单端互斥顶下线范围：`CURR_DEVICE_TYPE` / `ALL_DEVICE_TYPE` |
+| `token.replaced-login-exit-mode` | `String` | `null` | 单端互斥退出策略：`OLD_DEVICE` / `NEW_DEVICE` |
+| `token.max-login-count` | `int` | `12` | 最大并发会话数上限（`-1` 不限） |
+| `token.overflow-logout-mode` | `String` | `null` | 超出 `max-login-count` 时的下线方式：`LOGOUT` / `KICKOUT` / `REPLACED` |
+| `token.logout-range` | `String` | `null` | 无参 `logout()` 注销范围：`TOKEN` / `ACCOUNT` |
 | `token.token-style` | `String` | `"uuid"` | Token 生成算法风格 |
+| `token.is-read-body` | `boolean` | `false` | 是否从 URL Query/请求体读取 Token（安全默认加固为 `false` 防 Access Log 泄露） |
+| `token.is-read-header` | `boolean` | `true` | 是否从 HTTP Header 读取 Token |
+| `token.is-read-cookie` | `boolean` | `true` | 是否从 Cookie 读写 Token |
+| `token.is-write-header` | `boolean` | `false` | 登录成功后是否自动将 Token 写入响应头 |
+| `token.is-lasting-cookie` | `boolean` | `true` | Cookie 是否为持久 Cookie（`false` 为关闭浏览器即失效的会话 Cookie） |
+| `token.allow-login-id-colon` | `boolean` | `false` | 是否允许 `loginId` 包含冒号 |
+| `token.is-print` | `Boolean` | `null` | 是否打印 Sa-Token 启动 ASCII Banner |
+| `token.same-token-timeout` | `Duration` | `null` | Same-Token 动态轮转有效期（为空沿用默认 `24h`） |
+| `token.cookie.domain` | `String` | `null` | Cookie 作用域（多子域共享时配置） |
+| `token.cookie.path` | `String` | `null` | Cookie 路径（为空沿用 `/`） |
+| `token.cookie.secure` | `boolean` | `false` | 是否仅在 HTTPS 传输 Cookie（生产 HTTPS 强烈建议设为 `true`） |
+| `token.cookie.http-only` | `boolean` | `true` | 是否禁止前端 JS 读取 Cookie（安全默认 `true` 防 XSS） |
+| `token.cookie.same-site` | `String` | `"Lax"` | 跨站 Cookie 限制级别：`Strict` / `Lax` / `None` |
+| `token.cookie.extra-attrs` | `` `Map<String, String>` `` | `{}` | 额外扩展 Cookie 属性（如 `Partitioned`、`Priority`） |
 | `interceptor.enabled` | `boolean` | `true` | 是否挂载双轨拦截器与 `@Anonymous` 处理器 |
 | `interceptor.check-login` | `boolean` | `false` | 严格全局登录拦截开关（开启后按 `自定义 auth > 规则 loginType > login-type-routes > 共享路径活跃体系探测 > primary-login-type` 校验） |
 | `interceptor.auto-route-annotation-type` | `boolean` | `true` | 是否开启 Sa-Token 鉴权注解多账号自动路由（替换默认注解处理器，未显式声明 `type` 时按 `路由命中 loginType > primary-login-type > "login"` 路由） |
@@ -2083,16 +2211,20 @@ public class DatabaseUserRolePermissionLoader implements UserRolePermissionLoade
 | `interceptor.excludes` | `List<String>` | `["/doc.html", "/webjars/**", "/swagger-resources/**", "/v3/api-docs/**", "/favicon.ico", "/actuator/**", "/error", "/*.html", "/*.css", "/*.js"]` | 拦截器排除路径列表（注意：YAML 中显式覆盖该 `List` 时将替换默认集合，建议完整保留或通过 `@Anonymous`/`SaTokenWhitelistProvider` 增量追加） |
 | `same-token.enabled` | `boolean` | `true` | 微服务内部 Same-Token 校验开关 |
 | `same-token.header-name` | `String` | `"SA-SAME-TOKEN"` | Same-Token 请求头名称 |
-| `same-token.token-value` | `String` | `null` | 可选固定密钥（留空使用动态轮转凭据） |
+| `same-token.token-value` | `String` | `null` | 可选固定主密钥（留空使用动态轮转凭据） |
+| `same-token.previous-token-value` | `String` | `null` | 可选静态双密钥轮换上一代副密钥（平滑切换期与主密钥同时被入站恒定时间放行） |
 | `same-token.auto-inject-client` | `boolean` | `true` | 是否为受管 HTTP 客户端自动注入拦截器 |
-| `same-token.global-check` | `boolean` | `false` | 是否开启全局 HTTP 入站过滤器 `SameTokenGlobalFilter` 统一校验 |
-| `same-token.excludes` | `List<String>` | `["/actuator/**", "/error", "/favicon.ico"]` | 开启全局 HTTP 校验时的 AntPath 白名单排除列表（内置 `..` 路径穿越防卫） |
+| `same-token.client-inject-mode` | `SameTokenClientInjectMode` | `ALLOWLIST_OR_LOCAL` | 出站自动注入边界模式：`ALLOWLIST_OR_LOCAL`（默认防公网外泄）/ `ALLOWLIST_ONLY` / `ALL` |
+| `same-token.client-allowed-hosts` | `` `List<String>` `` | `[]` | 允许出站自动注入 Same-Token 的主机白名单（支持精确域名、通配子域 `*.internal.local` 与 CIDR） |
+| `same-token.global-check` | `boolean` | `false` | 是否开启全局 HTTP 入站过滤器 `SameTokenGlobalFilter`（`ORDER=+25`） |
+| `same-token.excludes` | `` `List<String>` `` | `["/actuator/**", "/error", "/favicon.ico"]` | 开启全局 HTTP 校验时的 AntPath 白名单排除列表（内置全量路径穿越防卫） |
 | `permission-cache.enabled` | `boolean` | `true` | 是否开启权限与角色缓存 |
 | `permission-cache.tenant-scoped` | `boolean` | `false` | 是否开启角色权限缓存多租户维度隔离（开启后生成 `ateng:satoken:cache:[<loginType>:]role-perms:<tenantId>:<roleCode>`） |
 | `permission-cache.timeout` | `Duration` | `5m` (`300s`) | 权限缓存基础有效期 |
-| `permission-cache.empty-ttl` | `Duration` | `60s` | 空集合 `__EMPTY__` 防穿透哨兵有效期 |
+| `permission-cache.empty-ttl` | `Duration` | `60s` | 空集合 `__EMPTY__` 防穿透哨兵有效期（设为 `0s` 禁用空哨兵，杜绝永久键） |
 | `cluster-sync.enabled` | `boolean` | `true` | 是否开启 Redis Pub/Sub 集群同步广播 |
 | `cluster-sync.channel` | `String` | `"ateng:satoken:cluster-sync"` | Redis Pub/Sub 广播频道名称 |
+| `cluster-sync.apply-key-prefix` | `boolean` | `false` | 是否为广播频道叠加 `ateng.boot.redis.key-prefix` 实现多环境共享 Redis 隔离 |
 | `login-defense.enabled` | `boolean` | `false` | 是否开启双轨防暴力破解策略 |
 | `login-defense.max-retry-count` | `int` | `5` | 账号最大连续失败次数 |
 | `login-defense.lock-time` | `Duration` | `15m` | 账号锁定持续时长 |
@@ -2100,18 +2232,31 @@ public class DatabaseUserRolePermissionLoader implements UserRolePermissionLoade
 | `login-defense.ip-max-retry-count` | `int` | `30` | 客户端 IP 最大连续失败次数 |
 | `login-defense.ip-lock-time` | `Duration` | `30m` | 客户端 IP 熔断锁定持续时长 |
 | `login-defense.ip-window-time` | `Duration` | `15m` | 客户端 IP 失败计数统计时间窗口 |
-| `login-defense.ip-white-list` | `List<String>` | `["127.0.0.1", "0:0:0:0:0:0:0:1", "::1"]` | IP 防爆破豁免白名单（支持 CIDR） |
-| `data-owner.enabled` | `boolean` | `true` | `@CheckDataOwner` 水平越权防御切面开关 |
+| `login-defense.ip-white-list` | `` `List<String>` `` | `["127.0.0.1", "0:0:0:0:0:0:0:1", "::1"]` | IP 防爆破豁免白名单（支持 CIDR） |
+| `login-defense.trusted-proxies` | `` `List<String>` `` | `["127.0.0.1", "::1"]` | 授信反向代理 IP/CIDR 列表（Fail-Closed 防 XFF 伪造；引入 `ateng-boot-web` 时优先协同 `IpUtil`） |
+| `data-owner.enabled` | `boolean` | `true` | `@CheckDataOwner` 水平越权防御切面开关（`@Order(+180)` + Core `SpelUtil` 只读沙箱） |
 | `tenant.header-name` | `String` | `"X-Tenant-Id"` | 匿名租户提示或受控跨租户切换请求头名称 |
 | `tenant.allow-anonymous-header` | `boolean` | `false` | 匿名请求未登录时是否全局允许按 `tenant.header-name` 绑定租户上下文 |
-| `tenant.allow-anonymous-header-paths` | `List<String>` | `[]` | 路径级匿名租户头 AntPath 白名单（与 `allow-anonymous-header` 为增量 OR 关系；命中且无路径遍历段、无活跃会话时经格式与 SPI 校验后绑定租户，与免登录白名单严格正交） |
+| `tenant.allow-anonymous-header-paths` | `` `List<String>` `` | `[]` | 路径级匿名租户头 AntPath 白名单（与 `allow-anonymous-header` 为增量 OR 关系） |
 | `tenant.allow-super-admin-switch` | `boolean` | `false` | 是否允许平台超管经由 `TenantHeaderSwitchValidator` 在请求头显式切换租户 |
-| `tenant.platform-tenant-ids` | `List<String>` | `[]` | 有权执行跨租户切换的平台级租户白名单（留空时仅要求超管身份） |
-| `online-session.max-scan-limit` | `int` | `2000` | 条件/排序分页检索在线会话单次最大安全扫描采样上限（替代旧硬编码 `500`） |
-| `online-session.default-sort-by-login-time-desc` | `boolean` | `true` | 在线会话分页查询是否默认按登录时间（`loginTime`）倒序排列（设 `false` 回退快速分页路径） |
-| `openapi.enabled` | `boolean` | `true` | OpenAPI / Knife4j 鉴权注入开关（引入 `ateng-boot-openapi` 时自动退让由 `ateng.boot.openapi.satoken.enabled` 接管） |
-| `openapi.token-name` | `String` | `null` | Swagger Header 名称（默认回退 Sa-Token 配置；共存且未设 `openapi.satoken.login-type` 时作为过渡兼容回退） |
-| `exception-handler.exclude-paths` | `` `List<String>` `` | `[]` | 异常拦截豁免 AntPath 路径模式列表（命中路径或 `SaTokenExceptionExclusionMatcher` SPI 时透传 `SaTokenException` 交由协议处理器输出标准 HTTP 400/401 响应） |
+| `tenant.platform-tenant-ids` | `` `List<String>` `` | `[]` | 有权执行跨租户切换的平台级租户白名单（留空时仅要求超管身份） |
+| `online-session.max-scan-limit` | `int` | `2000` | 条件/排序分页检索在线会话单次最大安全扫描采样上限 |
+| `online-session.default-sort-by-login-time-desc` | `boolean` | `true` | 在线会话分页查询是否默认按登录时间（`loginTime`）倒序排列 |
+| `openapi.enabled` | `boolean` | `true` | OpenAPI / Knife4j 鉴权注入开关（引入 `ateng-boot-openapi` 时自动退让由后者接管） |
+| `openapi.token-name` | `String` | `null` | Swagger Header 名称（默认回退 `token.token-name` / Sa-Token 配置） |
+| `exception-handler.exclude-paths` | `` `List<String>` `` | `[]` | 异常拦截豁免 AntPath 路径模式列表（命中路径或 SPI 时透传 `SaTokenException`） |
+| `exception-handler.mask-auth-detail` | `boolean` | `false` | 是否脱敏隐藏角色/权限拒绝响应中的内部编码（生产高敏建议 `true`） |
+| `exception-handler.use-http-status` | `Boolean` | `null` | 是否输出物理 HTTP 4xx 状态码（为空继承 `ateng.boot.web.exception.use-http-status`，兜底 `false`） |
+| `firewall.enabled` | `boolean` | `true` | 是否启用 Sa-Token 安全防火墙接管与规则桥接 |
+| `firewall.allow-trace-and-connect` | `boolean` | `false` | 是否允许 `TRACE`/`CONNECT` 危险 HTTP 方法（默认禁用防 XST） |
+| `firewall.include-detail` | `boolean` | `false` | 防火墙拦截 JSON 响应是否附带异常明细（默认 `false` 脱敏防反射回显） |
+| `firewall.allowed-hosts` | `` `List<String>` `` | `[]` | 允许的请求 Host 白名单（非空自动开启 Host Header 注入校验） |
+| `firewall.white-paths` | `` `List<String>` `` | `[]` | 防火墙放行白名单路径列表 |
+| `firewall.black-paths` | `` `List<String>` `` | `[]` | 防火墙拦截黑名单路径列表 |
+| `firewall.banned-percentage` | `boolean` | `false` | 是否禁止路径中出现百分号 `%` |
+| `challenge-token.key-prefix` | `String` | `"ateng:satoken:challenge:"` | 挑战令牌 Redis 存储键前缀 |
+| `challenge-token.max-local-entries` | `int` | `10000` | 无 Redis 降级时本地挑战令牌最大容量上限 |
+| `metrics.enabled` | `boolean` | `true` | 存在 `MeterRegistry` 时是否自动开启低基数 `ateng.satoken.*` 安全指标采集 |
 
 <details>
 <summary>点击展开完整生产参考 application.yml 配置模板</summary>
@@ -2145,10 +2290,23 @@ ateng:
       token:
         timeout: 24h
         active-timeout: 30m
+        dynamic-active-timeout: false
+        auto-renew: true
         is-concurrent: true
         is-share: true
         max-login-count: 12
         token-style: uuid
+        is-read-body: false
+        is-read-header: true
+        is-read-cookie: true
+        is-write-header: false
+        is-lasting-cookie: true
+        allow-login-id-colon: false
+        cookie:
+          secure: false
+          http-only: true
+          same-site: Lax
+          extra-attrs: {}
       interceptor:
         enabled: true
         check-login: false
@@ -2175,7 +2333,10 @@ ateng:
         enabled: true
         header-name: SA-SAME-TOKEN
         token-value: "${SAME_TOKEN_SECRET:}"
+        previous-token-value: "${SAME_TOKEN_PREV_SECRET:}"
         auto-inject-client: true
+        client-inject-mode: ALLOWLIST_OR_LOCAL
+        client-allowed-hosts: []
         global-check: false
         excludes:
           - "/actuator/**"
@@ -2189,6 +2350,7 @@ ateng:
       cluster-sync:
         enabled: true
         channel: "ateng:satoken:cluster-sync"
+        apply-key-prefix: false
       login-defense:
         enabled: true
         max-retry-count: 5
@@ -2200,6 +2362,9 @@ ateng:
         ip-white-list:
           - "127.0.0.1"
           - "0:0:0:0:0:0:0:1"
+          - "::1"
+        trusted-proxies:
+          - "127.0.0.1"
           - "::1"
       data-owner:
         enabled: true
@@ -2217,6 +2382,21 @@ ateng:
         token-name: satoken       # 独立使用 SpringDoc 时的默认锁头 Header 名称
       exception-handler:
         exclude-paths: []         # 可选协议路径豁免 AntPath 列表（如 /oauth2/**、/protocol/**）
+        mask-auth-detail: false   # 是否隐藏内部角色/权限编码
+        use-http-status: null     # 为空继承 ateng.boot.web.exception.use-http-status
+      firewall:
+        enabled: true
+        allow-trace-and-connect: false
+        include-detail: false
+        allowed-hosts: []
+        white-paths: []
+        black-paths: []
+        banned-percentage: false
+      challenge-token:
+        key-prefix: "ateng:satoken:challenge:"
+        max-local-entries: 10000
+      metrics:
+        enabled: true
 ```
 
 </details>
@@ -2229,6 +2409,7 @@ ateng:
 - [Sample 体验工程与多领域端点一键体验卡](../ateng-boot-samples/ateng-boot-sample-satoken/README.md)
 - [ADR-0024: 企业级 Sa-Token 安全鉴权与分布式会话治理架构](../docs/adr/0024-enterprise-satoken-authentication-and-security-architecture.md)
 - [ADR-0059: 企业级 Sa-Token 级联两级缓存、多账号体系与微服务零信任全闭环架构决策](../docs/adr/0059-satoken-hierarchical-cache-multi-account-and-zero-trust-closed-loop-architecture.md)
+- [ADR-0126: Sa-Token 安全鉴权、并发存储、生命周期与可观测性全面加固架构](../docs/adr/0126-satoken-security-concurrency-lifecycle-and-observability-hardening-architecture.md)
 - [ADR-0002: 显式统一响应契约](../docs/adr/0002-explicit-result-contract-no-response-body-advice.md)
 - [ADR-0012: 生命周期分离的数据安全模型与内存真明文原则](../docs/adr/0012-lifecycle-separated-data-security.md)
 - [ADR-0022: 双核驱动 Redis 基础设施与分布式协同架构](../docs/adr/0022-dual-core-redis-and-distributed-coordination-architecture.md)

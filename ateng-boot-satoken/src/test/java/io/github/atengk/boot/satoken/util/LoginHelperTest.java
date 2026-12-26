@@ -143,11 +143,21 @@ class LoginHelperTest {
                 .build();
         try (MockedStatic<StpUtil> stpUtilMock = mockStatic(StpUtil.class)) {
             stpUtilMock.when(StpUtil::isLogin).thenReturn(true);
+            stpUtilMock.when(StpUtil::getRoleList).thenReturn(java.util.List.of("admin"));
+            stpUtilMock.when(StpUtil::getPermissionList).thenReturn(java.util.List.of());
+
+            assertThat(LoginHelper.isSuperAdmin()).isTrue();
+
+            // 大小写无关匹配超管角色
+            stpUtilMock.when(StpUtil::getRoleList).thenReturn(java.util.List.of("SUPER_ADMIN"));
+            assertThat(LoginHelper.isSuperAdmin()).isTrue();
+
+            // 权威数据源已撤销角色时，即便 Session 内旧 LoginUser 快照残留 admin 也绝不越权放行
             cn.dev33.satoken.session.SaSession mockSession = mock(cn.dev33.satoken.session.SaSession.class);
             stpUtilMock.when(() -> StpUtil.getSession(false)).thenReturn(mockSession);
             when(mockSession.get(SaTokenConstant.LOGIN_USER_KEY)).thenReturn(adminUser);
-
-            assertThat(LoginHelper.isSuperAdmin()).isTrue();
+            stpUtilMock.when(StpUtil::getRoleList).thenReturn(java.util.List.of("user"));
+            assertThat(LoginHelper.isSuperAdmin()).isFalse();
         }
     }
 
@@ -164,10 +174,18 @@ class LoginHelperTest {
 
         try (MockedStatic<StpUtil> stpUtilMock = mockStatic(StpUtil.class)) {
             LoginHelper.openSafe(Duration.ofMinutes(5));
-            stpUtilMock.verify(() -> StpUtil.openSafe(300));
+            stpUtilMock.verify(() -> StpUtil.openSafe(300L));
 
             LoginHelper.openSafe("payment", Duration.ofSeconds(120));
-            stpUtilMock.verify(() -> StpUtil.openSafe("payment", 120));
+            stpUtilMock.verify(() -> StpUtil.openSafe("payment", 120L));
+
+            // 零/负数/亚秒 Duration 拒绝
+            assertThatThrownBy(() -> LoginHelper.openSafe(Duration.ZERO))
+                    .isInstanceOf(IllegalArgumentException.class);
+            assertThatThrownBy(() -> LoginHelper.openSafe(Duration.ofSeconds(-5)))
+                    .isInstanceOf(IllegalArgumentException.class);
+            assertThatThrownBy(() -> LoginHelper.openSafe(Duration.ofMillis(500)))
+                    .isInstanceOf(IllegalArgumentException.class);
         }
     }
 
@@ -278,12 +296,14 @@ class LoginHelperTest {
             assertThat(LoginHelper.isSelf((String) null)).isFalse();
             assertThat(LoginHelper.isSelf((Long) null)).isFalse();
 
-            // 4. 管理员特权：豁免放行
+            // 4. 管理员特权：豁免放行（经由 StpUtil.getRoleList 权威数据源）
             LoginUser adminUser = LoginUser.builder()
                     .userId("1001")
                     .roles(Set.of("admin"))
                     .build();
             when(mockSession.get(SaTokenConstant.LOGIN_USER_KEY)).thenReturn(io.github.atengk.boot.core.util.JsonUtil.toJsonString(adminUser));
+            stpUtilMock.when(StpUtil::getRoleList).thenReturn(java.util.List.of("admin"));
+            stpUtilMock.when(StpUtil::getPermissionList).thenReturn(java.util.List.of());
 
             LoginHelper.checkSelf("2002");
             LoginHelper.checkSelf(2002L);
@@ -514,18 +534,10 @@ class LoginHelperTest {
     @DisplayName("18. superAdminRoles / superAdminPermissions 可配置收敛与通配符禁用")
     void testConfigurableSuperAdminRolesAndPermissions() {
         try (MockedStatic<StpUtil> stpUtilMock = mockStatic(StpUtil.class)) {
-            cn.dev33.satoken.session.SaSession mockSession = mock(cn.dev33.satoken.session.SaSession.class);
             stpUtilMock.when(StpUtil::isLogin).thenReturn(true);
-            stpUtilMock.when(() -> StpUtil.getSession(false)).thenReturn(mockSession);
             stpUtilMock.when(StpUtil::getLoginIdDefaultNull).thenReturn("u-100");
-
-            LoginUser tenantAdminUser = LoginUser.builder()
-                    .userId("u-100")
-                    .roles(Set.of("admin"))
-                    .permissions(Set.of("*", "*:*:*"))
-                    .build();
-            when(mockSession.get(SaTokenConstant.LOGIN_USER_KEY))
-                    .thenReturn(io.github.atengk.boot.core.util.JsonUtil.toJsonString(tenantAdminUser));
+            stpUtilMock.when(StpUtil::getRoleList).thenReturn(java.util.List.of("admin"));
+            stpUtilMock.when(StpUtil::getPermissionList).thenReturn(java.util.List.of("*", "*:*:*"));
 
             // 1. 默认配置兼容："admin" 与 "*" 均判定为超管
             assertThat(LoginHelper.isSuperAdmin()).isTrue();
@@ -539,13 +551,8 @@ class LoginHelperTest {
             assertThat(LoginHelper.isSuperAdmin()).isFalse();
 
             // 4. 携带 "super_admin" 角色返回 true
-            LoginUser platformAdminUser = LoginUser.builder()
-                    .userId("u-1")
-                    .roles(Set.of("super_admin"))
-                    .permissions(Set.of())
-                    .build();
-            when(mockSession.get(SaTokenConstant.LOGIN_USER_KEY))
-                    .thenReturn(io.github.atengk.boot.core.util.JsonUtil.toJsonString(platformAdminUser));
+            stpUtilMock.when(StpUtil::getRoleList).thenReturn(java.util.List.of("super_admin"));
+            stpUtilMock.when(StpUtil::getPermissionList).thenReturn(java.util.List.of());
             assertThat(LoginHelper.isSuperAdmin()).isTrue();
         } finally {
             LoginHelper.resetSuperAdminConfig();

@@ -85,11 +85,6 @@ class PermissionCacheServiceTest {
         when(twoLevelCacheManagerProvider.getIfAvailable()).thenReturn(twoLevelCacheManager);
         when(twoLevelCacheManager.getTwoLevelCache(PermissionCacheService.CACHE_SPACE_NAME)).thenReturn(twoLevelCache);
         when(twoLevelCache.getNativeCache()).thenReturn(l1MemoryCache);
-        doAnswer(invocation -> {
-            java.util.function.Consumer<SaTokenClusterBroadcaster> consumer = invocation.getArgument(0);
-            consumer.accept(clusterBroadcaster);
-            return null;
-        }).when(broadcasterProvider).ifAvailable(any());
 
         PermissionCacheService service = new PermissionCacheService(
                 twoLevelCacheManagerProvider,
@@ -113,24 +108,24 @@ class PermissionCacheServiceTest {
         service.delete("test-key");
         verify(twoLevelCache).evict("test-key");
 
-        // 4. 用户维度即时热刷新
+        // 4. 用户维度即时热刷新（TwoLevelCache.evict 已自带跨节点 Pub/Sub 失效广播，不再经 clusterBroadcaster 二次重复广播）
         service.refreshUserPermissions("user-999");
         verify(twoLevelCache).evict(PermissionCacheService.USER_ROLES_PREFIX + "user-999");
         verify(twoLevelCache).evict(PermissionCacheService.USER_PERMS_PREFIX + "user-999");
         verify(twoLevelCache).evictLocal(PermissionCacheService.USER_ROLES_PREFIX + "user-999");
         verify(twoLevelCache).evictLocal(PermissionCacheService.USER_PERMS_PREFIX + "user-999");
-        verify(clusterBroadcaster).broadcast(SaTokenClusterEventType.USER_PERMISSION_REFRESH, "user-999");
+        verifyNoInteractions(broadcasterProvider);
 
         // 5. 角色维度即时热刷新
         service.refreshRolePermissions("super_admin");
         verify(twoLevelCache).evict(PermissionCacheService.ROLE_PERMS_PREFIX + "super_admin");
         verify(twoLevelCache).evictLocal(PermissionCacheService.ROLE_PERMS_PREFIX + "super_admin");
-        verify(clusterBroadcaster).broadcast(SaTokenClusterEventType.ROLE_PERMISSION_REFRESH, "super_admin");
+        verifyNoInteractions(broadcasterProvider);
 
         // 6. 全域清空
         service.clearAll();
         verify(twoLevelCache).clear();
-        verify(clusterBroadcaster).broadcast(SaTokenClusterEventType.ALL_CACHE_CLEAR, null);
+        verifyNoInteractions(broadcasterProvider);
 
         // 7. 异地广播触发的本地淘汰（不触发二次广播）
         service.clearLocalUserCache("user-888");

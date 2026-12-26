@@ -150,15 +150,9 @@ public class LoginDefenseController {
             @RequestParam(value = "tenantId", required = false) String tenantId,
             @RequestParam(value = "loginType", required = false) String loginType) {
         if (hasText(tenantId) || hasText(loginType)) {
-            lockService.clearFailure(tenantId, loginType, account);
-            String scopedSubject = lockService.buildScopedAccountKey(tenantId, loginType, account);
-            String targetType = hasText(loginType) ? loginType.trim() : "login";
-            if (scopedSubject != null) {
-                LoginHelper.untieDisableByLoginType(targetType, scopedSubject);
-            }
+            lockService.unlockAccount(tenantId, loginType, account);
         } else {
-            lockService.clearFailure(account);
-            LoginHelper.untieDisable(account);
+            lockService.unlockAccount(account);
         }
         return Result.success("账号已解锁: " + account);
     }
@@ -172,8 +166,30 @@ public class LoginDefenseController {
     @PostMapping("/unlock-ip")
     public Result<String> unlockIp(@RequestParam("clientIp") String clientIp) {
         lockService.unlockIp(clientIp);
-        lockService.clearIpFailure(clientIp);
         return Result.success("客户端 IP 已解除熔断: " + clientIp);
+    }
+
+    /**
+     * 管理员一次性对称解除账号与客户端 IP 的双轨锁定并清空失败计数器
+     *
+     * @param account   目标账号
+     * @param clientIp  目标客户端 IP
+     * @param tenantId  租户标识（可选）
+     * @param loginType 账号体系标识（可选）
+     * @return 业务结果
+     */
+    @PostMapping("/unlock-all")
+    public Result<String> unlockAll(
+            @RequestParam("account") String account,
+            @RequestParam("clientIp") String clientIp,
+            @RequestParam(value = "tenantId", required = false) String tenantId,
+            @RequestParam(value = "loginType", required = false) String loginType) {
+        if (hasText(tenantId) || hasText(loginType)) {
+            lockService.unlockAll(tenantId, loginType, account, clientIp);
+        } else {
+            lockService.unlockAll(account, clientIp);
+        }
+        return Result.success("账号与客户端 IP 双轨锁定已解除");
     }
 
     private static boolean hasText(String text) {

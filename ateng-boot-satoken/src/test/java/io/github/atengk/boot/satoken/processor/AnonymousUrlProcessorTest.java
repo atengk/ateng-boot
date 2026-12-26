@@ -83,11 +83,16 @@ class AnonymousUrlProcessorTest {
         HandlerMethod hm4 = new HandlerMethod(new PlainController(), nonAnonMethod);
         RequestMappingInfo rmi4 = RequestMappingInfo.paths("/api/plain/normal").build();
 
+        Method explicitCheckMethod = SampleHierarchyController.class.getMethod("explicitLoginAction");
+        HandlerMethod hm5 = new HandlerMethod(new SampleHierarchyController(), explicitCheckMethod);
+        RequestMappingInfo rmi5 = RequestMappingInfo.paths("/api/sample/explicit-login").build();
+
         when(mapping.getHandlerMethods()).thenReturn(Map.of(
                 rmi1, hm1,
                 rmi2, hm2,
                 rmi3, hm3,
-                rmi4, hm4
+                rmi4, hm4,
+                rmi5, hm5
         ));
 
         AnonymousUrlProcessor processor = new AnonymousUrlProcessor(applicationContext, new SaTokenProperties(), new AtengSaTokenInterceptor(), null);
@@ -102,6 +107,8 @@ class AnonymousUrlProcessorTest {
         assertThat(urls).doesNotContain("/api/sample/secured");
         // 4. /api/plain/normal 无注解，不可出现在白名单中
         assertThat(urls).doesNotContain("/api/plain/normal");
+        // 5. 类级 @Anonymous + 方法级 @SaCheckLogin -> 按 Fail-Closed 语义不可出现在白名单中
+        assertThat(urls).doesNotContain("/api/sample/explicit-login");
     }
 
     @Test
@@ -152,6 +159,12 @@ class AnonymousUrlProcessorTest {
         @Anonymous(false)
         public String securedAction() {
             return "secured";
+        }
+
+        @GetMapping("/explicit-login")
+        @cn.dev33.satoken.annotation.SaCheckLogin
+        public String explicitLoginAction() {
+            return "explicit-login";
         }
     }
 

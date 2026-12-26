@@ -126,22 +126,30 @@ class SampleSaTokenIntegrationTest {
 
     private void cleanTestRedisKeys() {
         try {
-            String[] testUserPatterns = {"*1001*", "*1002*", "*1003*", "*9999*", "*2001*", "*2002*", "*3001*", "*4001*", "*5001*", "*8888*", "*88001*", "*66001*", "*66002*", "*90001*", "*test-local-user*", "*admin-root*", "*merchant-shop1*"};
-            for (String pattern : testUserPatterns) {
-                Set<String> keys = redisTemplate.keys("satoken:" + pattern);
-                if (keys != null && !keys.isEmpty()) {
-                    redisTemplate.delete(keys);
+            deleteKeysByScanPattern("satoken:*");
+            deleteKeysByScanPattern("ateng:satoken:*");
+        } catch (Exception ignored) {
+        }
+    }
+
+    private void deleteKeysByScanPattern(String pattern) {
+        org.springframework.data.redis.core.ScanOptions options =
+                org.springframework.data.redis.core.ScanOptions.scanOptions().match(pattern).count(500).build();
+        java.util.List<String> batch = new java.util.ArrayList<>(500);
+        try (org.springframework.data.redis.core.Cursor<String> cursor = redisTemplate.scan(options)) {
+            if (cursor == null) {
+                return;
+            }
+            while (cursor.hasNext()) {
+                batch.add(cursor.next());
+                if (batch.size() >= 500) {
+                    redisTemplate.unlink(batch);
+                    batch.clear();
                 }
             }
-            Set<String> defenseKeys = redisTemplate.keys("satoken:defense:*");
-            if (defenseKeys != null && !defenseKeys.isEmpty()) {
-                redisTemplate.delete(defenseKeys);
-            }
-            Set<String> atengSatokenKeys = redisTemplate.keys("ateng:satoken:*");
-            if (atengSatokenKeys != null && !atengSatokenKeys.isEmpty()) {
-                redisTemplate.delete(atengSatokenKeys);
-            }
-        } catch (Exception ignored) {
+        }
+        if (!batch.isEmpty()) {
+            redisTemplate.unlink(batch);
         }
     }
 
@@ -2725,6 +2733,155 @@ class SampleSaTokenIntegrationTest {
                 }
             }
             LoginHelper.kickoutByToken(sessionToken);
+        }
+    }
+
+    @Test
+    @DisplayName("端到端加固验证：Method 感知 @Anonymous、组合元注解 @FinanceAdminOnly、1.46.0 心跳/阶梯封禁/按租户强退与挑战续期")
+    void shouldVerifyHardeningCapabilitiesEndToEnd() throws Exception {
+        // 1. Method 感知 @Anonymous：同路径 GET 匿名放行，DELETE 未登录强制拦截 (401)
+        mockMvc.perform(get("/sample/satoken/auth/public/article/99"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code").value(200));
+        mockMvc.perform(delete("/sample/satoken/auth/public/article/99"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code").value(401));
+
+        // 2. 登录普通用户与财务总监用户（分属两个租户）
+        LoginRequestDTO normalReq = LoginRequestDTO.builder()
+                .userId("hardening-u1")
+                .tenantId("tenant_kick_target")
+                .username("normal_ops")
+                .roles(Set.of("operator"))
+                .build();
+        String normalToken = objectMapper.readTree(
+                mockMvc.perform(post("/sample/satoken/auth/login")
+                                .contentType(MediaType.APPLICATION_JSON)
+                                .content(objectMapper.writeValueAsString(normalReq)))
+                        .andExpect(status().isOk())
+                        .andReturn().getResponse().getContentAsString())
+                .path("data").asText();
+
+        LoginRequestDTO financeReq = LoginRequestDTO.builder()
+                .userId("hardening-u2")
+                .tenantId("tenant_keep_safe")
+                .username("cfo_user")
+                .roles(Set.of("finance_director"))
+                .build();
+        String financeToken = objectMapper.readTree(
+                mockMvc.perform(post("/sample/satoken/auth/login")
+                                .contentType(MediaType.APPLICATION_JSON)
+                                .content(objectMapper.writeValueAsString(financeReq)))
+                        .andExpect(status().isOk())
+                        .andReturn().getResponse().getContentAsString())
+                .path("data").asText();
+
+        String challengeToken = null;
+        try {
+            // 3. 已登录用户允许 DELETE 同路径文章
+            mockMvc.perform(delete("/sample/satoken/auth/public/article/99")
+                            .header("satoken", normalToken))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.code").value(200));
+
+            // 4. Spring 组合元注解 @FinanceAdminOnly：普通用户 403，财务总监 200
+            mockMvc.perform(get("/sample/satoken/access/meta-finance-only")
+                            .header("satoken", normalToken))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.code").value(403));
+            mockMvc.perform(get("/sample/satoken/access/meta-finance-only")
+                            .header("satoken", financeToken))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.code").value(200));
+
+            // 5. 活跃超时心跳刷新 & 终端在线查询
+            mockMvc.perform(post("/sample/satoken/auth/heartbeat")
+                            .header("satoken", financeToken))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.code").value(200));
+
+            mockMvc.perform(get("/sample/satoken/online/terminals")
+                            .header("satoken", financeToken)
+                            .param("userId", "tenant_keep_safe_hardening-u2"))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.code").value(200))
+                    .andExpect(jsonPath("$.data.online").value(true))
+                    .andExpect(jsonPath("$.data.terminalCount").value(1));
+
+            // 6. 阶梯封禁 disableLevel + 解封对称闭环
+            mockMvc.perform(post("/sample/satoken/online/disable-level")
+                            .header("satoken", financeToken)
+                            .param("userId", "hardening-u1")
+                            .param("service", "comment")
+                            .param("level", "2")
+                            .param("durationSeconds", "120"))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.code").value(200))
+                    .andExpect(jsonPath("$.data").value(2));
+            mockMvc.perform(get("/sample/satoken/online/disable-level")
+                            .header("satoken", financeToken)
+                            .param("userId", "hardening-u1")
+                            .param("service", "comment"))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.data").value(2));
+            LoginHelper.untieDisable("hardening-u1", "comment");
+
+            // 7. 挑战令牌原子续期 extendTtl
+            ChallengeTokenIssueDTO issueDto = ChallengeTokenIssueDTO.builder()
+                    .bizScene("MFA_EXTEND")
+                    .targetId("u2")
+                    .expectedCode("998877")
+                    .maxAttempts(3)
+                    .timeoutSeconds(60L)
+                    .build();
+            challengeToken = objectMapper.readTree(
+                    mockMvc.perform(post("/sample/satoken/auth/challenge-token/issue")
+                                    .header("satoken", financeToken)
+                                    .contentType(MediaType.APPLICATION_JSON)
+                                    .content(objectMapper.writeValueAsString(issueDto)))
+                            .andExpect(status().isOk())
+                            .andReturn().getResponse().getContentAsString())
+                    .path("data").path("token").asText();
+            mockMvc.perform(post("/sample/satoken/auth/challenge-token/extend")
+                            .param("token", challengeToken)
+                            .param("timeoutSeconds", "600"))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.code").value(200))
+                    .andExpect(jsonPath("$.data").value(true));
+
+            // 8. SaaS 按租户批量强退 kickoutByTenant：仅踢出 tenant_kick_target，不影响 tenant_keep_safe
+            mockMvc.perform(post("/sample/satoken/online/kickout-tenant")
+                            .header("satoken", financeToken)
+                            .param("tenantId", "tenant_kick_target"))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.code").value(200))
+                    .andExpect(jsonPath("$.data").value(1));
+            mockMvc.perform(get("/sample/satoken/auth/me")
+                            .header("satoken", normalToken))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.code").value(401));
+            mockMvc.perform(get("/sample/satoken/auth/me")
+                            .header("satoken", financeToken))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.code").value(200));
+
+            // 9. 防爆破双轨一键对称解锁 unlockAll
+            if (loginDefenseService != null) {
+                loginDefenseService.recordFailure("hardening-acct", "198.51.100.88");
+                mockMvc.perform(post("/sample/satoken/defense/unlock-all")
+                                .param("account", "hardening-acct")
+                                .param("clientIp", "198.51.100.88"))
+                        .andExpect(status().isOk())
+                        .andExpect(jsonPath("$.code").value(200));
+                assertThat(loginDefenseService.getFailureCount("hardening-acct")).isZero();
+            }
+        } finally {
+            if (challengeToken != null && challengeTokenHelper != null) {
+                challengeTokenHelper.delete(challengeToken);
+            }
+            LoginHelper.untieDisable("hardening-u1", "comment");
+            LoginHelper.kickoutByToken(normalToken);
+            LoginHelper.kickoutByToken(financeToken);
         }
     }
 }

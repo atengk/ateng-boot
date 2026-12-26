@@ -5,8 +5,16 @@
 ## Language
 
 **AtengSaTokenInterceptor**:
-企业级双轨路由拦截器，深度承接 Sa-Token 路由匹配与白名单过滤（静态 YAML 白名单统一经由 `isWhitelisted` 短路放行，确保全量路径纳入拦截生命周期闭环），支持 `check-login=true` 严格模式下的多账号体系按路径路由（`interceptor.login-type-routes` 最精确 AntPath 优先）、多账号共享路径活跃体系探测（`interceptor.shared-login-type-paths`）与 `primary-login-type` 兜底校验（按 `自定义 auth > 规则 loginType > YAML 路由映射 > 共享路径探测/primary-login-type` 优先级解析），支持 YAML 静态路径权限规则（`interceptor.path-permissions`）优先回退 `DynamicPathPermissionProvider`；负责全链路请求级安全上下文生命周期管理：在 `preHandle`（含白名单分支）写入命中路由 `loginType`（`SaTokenRouteContextHolder`）、同步 `UserContextHolder`、执行安全可控的 `X-Tenant-Id` 请求头解析（普通用户严格防越权锁定会话租户，平台超管受控切换与匿名请求头解析——支持全局 `tenant.allow-anonymous-header` 或集中式路径级 AntPath 白名单 `tenant.allow-anonymous-header-paths` 增量放行，后者叠加路径遍历段 Fail-Closed 防卫并与免登录白名单正交——均经格式校验与 `TenantHeaderSwitchValidator` SPI 门禁），并弱依赖同步 `DataPermissionBridge` 超管标记，在 `afterCompletion` 与异常退出路径确定性清空全部线程上下文，杜绝容器线程池复用串染。
+企业级双轨路由拦截器，经 `SaTokenPathNormalizer` 统一执行路径规范化、精确 `contextPath` 边界剥离与遍历段 Fail-Closed 防卫；深度承接 HTTP Method 感知 `@Anonymous` / `@SaIgnore` 注解白名单与静态 YAML / `SaTokenWhitelistProvider` 全方法路径白名单（统一经由 `isWhitelisted` 短路放行，确保全量路径纳入拦截生命周期闭环），支持 `check-login=true` 严格模式下的多账号体系按路径路由（`interceptor.login-type-routes` 最精确 AntPath 优先）、多账号共享路径活跃体系探测（`interceptor.shared-login-type-paths`）与 `primary-login-type` 兜底校验，支持 YAML 静态路径权限规则（`interceptor.path-permissions`）优先回退 `DynamicPathPermissionProvider`；负责全链路请求级安全上下文生命周期管理：在 `preHandle` 入口先清空历史脏 `UserContextHolder`/`TenantContextHolder`，再写入命中路由 `loginType`（`SaTokenRouteContextHolder`）、同步 `UserContextHolder`、执行安全可控的 `X-Tenant-Id` 请求头解析（普通用户严格锁定会话租户，平台超管受控切换与匿名请求头解析均经格式校验与 `TenantHeaderSwitchValidator` SPI 门禁），并弱依赖同步 `DataPermissionBridge` 超管标记，在 `afterCompletion` 与异常退出路径确定性清空全部线程上下文，杜绝容器线程池复用串染。
 _Avoid_: SaRouteInterceptor, SecurityFilter, AuthInterceptor
+
+**SaTokenPathNormalizer**:
+统一 Servlet 路径归一化、精确 `contextPath` 边界剥离（防 `/app` 误截 `/application`）与全量目录遍历/编码绕过（`..`、`;`、`\`、`%2e`/`%2f`/`%5c`/`%25`）Fail-Closed 拦截工具，被 `AtengSaTokenInterceptor`、`SameTokenGlobalFilter` 与 `SaTokenExceptionHandler` 三处共享复用。
+_Avoid_: PathCleanUtil, UriNormalizer, RouteSanitizer
+
+**SaTokenAsyncContextSnapshotProvider**:
+实现 Core `AsyncContextSnapshotProvider` SPI 的异步上下文透传提供者，在受管线程池执行 `@Async` / `AsyncContext.runAsync(...)` 期间自动捕获、应用并 `finally` 还原 `SaTokenRouteContextHolder` 与 `LoginHelper` 瞬态 `RunAs` 上下文（不透传易失效的 Servlet `HttpServletRequest`）。
+_Avoid_: SaAsyncDecorator, AuthThreadPropagator
 
 **SaTokenRouteContextHolder**:
 当前 Web 请求命中的多账号路由体系（`loginType`）线程上下文持有者，由 `AtengSaTokenInterceptor` 在 `preHandle`（含白名单分支）写入并在 `afterCompletion` 与异常路径确定性清理，驱动无 `type` 注解及 `@CheckDataOwner` 在同一请求链路下自动对齐对应账号体系。
@@ -25,7 +33,7 @@ _Avoid_: TenantSwitchFilter, TenantValidator
 _Avoid_: DataScopeSync, MyBatisPlusBridge
 
 **LoginHelper**:
-基于 Sa-Token 强类型扩展的高级登录与上下文门面工具类，提供开箱即用的登录会话构建（自动嗅探并固化终端 `loginIp`）、多账号体系解耦（多 `loginType` 重载路由与 `registerStpLogic` 显式注册）、多终端会话隔离、强类型会话载荷读写（`LoginUser`）、Token 与会话有效期续签（`renewTimeout` / `renewTimeoutByToken`）、二级安全认证治理（`openSafe`/`checkSafe`/`closeSafe`）、可配置超管角色/权限判定（`isSuperAdmin` 支持 `super-admin-roles`/`super-admin-permissions`）、数据所有权校验断言（`checkSelf`/`checkBelongsToTenant`）、身份模拟（`switchTo`/`runAs`）、条件分页在线会话治理（`searchOnlineUserPage` + `OnlineUserQuery` 默认按 `loginTime` 倒序与可选 `prioritizeTokenValue` 置顶、`getOnlineUserByToken`、`isTokenBelongsToTenant`、`kickoutByTokenForTenant`/`logoutByTokenValueForTenant`）与上下文清理。内置对多租户复合主键模式（`{tenantId}_{userId}`）的双向对称解析与剥离（公开 `ParsedLoginId` / `parseCompositeLoginId`，结合会话 `LoginUser.tenantId` 精确前缀消除 `_` 歧义），确保 `getUserId()` 始终返回纯净的业务主键。彻底杜绝将未类型化的裸 Map 或易失性散落数据写入底层 Session。
+基于 Sa-Token `1.46.0` 强类型扩展的高级登录与上下文门面工具类，提供开箱即用的登录会话构建（自动嗅探并固化终端 `loginIp`，保障 `SaLoginEvent` 监听器同步可读 `LoginUser`）、多账号体系解耦（多 `loginType` 重载路由与 `registerStpLogic` 显式注册）、多终端与可信设备治理（`getTerminalList`/`getTerminalInfo`/`getLoginDeviceId`/`isTrustDeviceId`/`kickoutByDeviceId`/`logout(SaLogoutParameter)`/`replacedByTokenValue`/`isOnline`/`getTokenInfo`）、强类型会话载荷读写（`LoginUser`）、权威 `StpLogic`/`StpInterface` 角色与权限通配符鉴权（消除撤权绕过，`super-admin-roles` 忽略大小写）、活跃超时与续签（`renewTimeout`/`updateLastActiveToNow`/`checkActiveTimeout`/`isFreeze`/`getTokenActiveTimeout`/`getTokenLastActiveTime`）、二级安全认证（`openSafe`/`checkSafe`/`closeSafe`/`getSafeTime`）、阶梯封禁与永久封禁（`disableLevel`/`isDisableLevel`/`checkDisableLevel`/`getDisableLevel`/`disablePermanently`）、数据所有权校验（`checkSelf`/`checkBelongsToTenant`）、与 `UserContextHolder` 显式栈联动的双维身份模拟（`switchTo`/`runAs`）、SaaS 租户一键强退（`kickoutByTenant`）及消除 N+1 的条件分页在线会话治理（`searchOnlineUserPage` + `OnlineUserQuery`）。内置对多租户复合主键（`{tenantId}_{userId}`）的双向对称解析与剥离（`ParsedLoginId` / `parseCompositeLoginId`），确保 `getUserId()` 始终返回纯净业务主键。
 _Avoid_: AuthHelper, SessionManager, SecurityUtils, TokenHelper
 
 **ParsedLoginId**:
@@ -57,8 +65,20 @@ _Avoid_: ChallengeErrorCode, AttemptStatusEnum
 _Avoid_: UserSession, PrincipalVO, AuthUser, SessionUser
 
 **SaTokenRedisDao**:
-基于 Spring `StringRedisTemplate` 的生产级分布式会话与持久层实现，采用纯净 JSON 序列化存储，彻底消除传统序列化方式携带的脆弱 `@class` 类元数据，杜绝反序列化漏洞与跨模块耦合；键模式扫描检索（`searchData`）全面基于增量游标 `SCAN` 驱动，杜绝 `KEYS *` 阻塞 Redis 单线程。
+基于 Spring `StringRedisTemplate` 的生产级分布式会话与持久层实现，支持 Redis Cluster 全主节点分片有界 `SCAN` 防 OOM 与 glob 特殊字符转义，`update` 优先 `SET XX KEEPTTL` 且仅在低版本不支持异常时自动降级毫秒级回退；应用会话载荷 `LoginUser` 由 `LoginHelper` 经 `JsonUtil` 以纯 JSON 字符串封包存储，`SaSession` 容器本身遵循 Sa-Token `1.46.0` 官方 Jackson 契约以保证跨模块（含 `ateng-boot-admin`）兼容。
 _Avoid_: RedisDao, SaRedisTemplate, RedisSessionStore
+
+**SaTokenStaticFacadesLifecycle**:
+`AtengSaTokenAutoConfiguration` 托管的 `DisposableBean` 生命周期守卫，在 Spring 容器关闭/重载时对称移除 `SaTokenEventCenter` 中本容器注册的 `SaTokenEventPublisher`（根治静态监听器内存泄漏与多倍事件触发），并复位 `UserContextHolder`/`TenantContextHolder`/`LoginHelper`/`SaTokenAnnotationAutoRouteRegistrar`/`SaAnnotationStrategy`/`SaFirewallStrategy`/`SaTokenMetricsRecorder` 静态状态。
+_Avoid_: SaShutdownHook, SaStaticCleaner
+
+**SaTokenMetricsRecorder / SaTokenMetrics**:
+零强依赖可选低基数 Micrometer 指标 SPI 与实现（由 `SaTokenMetricsConfiguration` 在存在 `MeterRegistry` 时条件装配，默认 `NOOP`），上报 `ateng.satoken.*` 认证事件、鉴权拒绝、权限缓存、防爆破拦截、集群同步与挑战令牌 6 类指标，严格禁用 `userId`/`token`/`tenantId`/`ip` 高基数标签。
+_Avoid_: AuthMetricsCollector, SecurityPrometheusExporter
+
+**SameTokenClientInjectMode**:
+出站 HTTP 客户端 `SameTokenClientHttpRequestInterceptor` 注入边界策略枚举（`ALLOWLIST_OR_LOCAL` 默认安全模式放行白名单/环回/私网 IP/无点号内网服务名、`ALLOWLIST_ONLY` 严格白名单模式、`ALL` 全量兼容逃生模式），彻底阻断向公网第三方接口泄露内网零信任密钥。
+_Avoid_: SameTokenScope, ClientTokenPolicy
 
 **CachedStpInterface**:
 高性能两级角色与权限数据源切片适配器，先经由 `LoginHelper.parseCompositeLoginId` 拆解出纯净 `userId` 与归属 `tenantId` 传入 `UserRolePermissionLoader`，并在 DB 回源期间通过 `TenantContextHolder.runWithTenant(ownerTenantId, ...)` 压栈保护主体归属租户（`finally` 精准恢复切租户视角下的工作租户上下文）；构建 `[loginType : (可选 tenantId :) userId -> 角色编码/直属权限集]` 与 `[loginType : (可选 tenantId :) 角色编码 -> 权限码集]` 对称两级隔离缓存切片；内置 `__EMPTY__` 短 TTL 哨兵防穿透机制与 10%~20% 动态 Jitter 随机抖动防雪崩机制，杜绝跨账号/跨租户权限串染。

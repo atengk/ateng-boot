@@ -30,7 +30,8 @@
 | 功能场景 | Controller 类 | 请求方式与路径 | 快速体验 cURL 命令 |
 | :--- | :--- | :--- | :--- |
 | **方法级免鉴权探针** | `AuthSessionController` | `GET /sample/satoken/auth/public/ping` | `curl "http://localhost:8080/sample/satoken/auth/public/ping"` |
-| **方法级免鉴权文章(通配)** | `AuthSessionController` | `GET /sample/satoken/auth/public/article/{articleId}` | `curl "http://localhost:8080/sample/satoken/auth/public/article/10086"` |
+| **方法级免鉴权文章(GET 放行)** | `AuthSessionController` | `GET /sample/satoken/auth/public/article/{articleId}` | `curl "http://localhost:8080/sample/satoken/auth/public/article/10086"` |
+| **同路径写删鉴权(DELETE 拦截)** | `AuthSessionController` | `DELETE /sample/satoken/auth/public/article/{articleId}` | `curl -X DELETE "http://localhost:8080/sample/satoken/auth/public/article/10086" -H "satoken: <TOKEN>"` |
 | **多端登录签发凭据** | `AuthSessionController` | `POST /sample/satoken/auth/login` | `curl -X POST "http://localhost:8080/sample/satoken/auth/login" -H "Content-Type: application/json" -d '{"userId":"10086","username":"admin","tenantId":"tenant_sz","device":"PC","roles":["audit_manager"],"permissions":["order:query"]}'` |
 | **查询当前登录主体** | `AuthSessionController` | `GET /sample/satoken/auth/me` | `curl "http://localhost:8080/sample/satoken/auth/me" -H "satoken: <TOKEN>"` |
 | **透明剥离读取用户ID** | `AuthSessionController` | `GET /sample/satoken/auth/user-id` | `curl "http://localhost:8080/sample/satoken/auth/user-id" -H "satoken: <TOKEN>"` |
@@ -38,6 +39,7 @@
 | **校验登录态** | `AuthSessionController` | `GET /sample/satoken/auth/check-login` | `curl "http://localhost:8080/sample/satoken/auth/check-login" -H "satoken: <TOKEN>"` |
 | **查询令牌生效超时策略快照** | `AuthSessionController` | `GET /sample/satoken/auth/token-policy` | `curl "http://localhost:8080/sample/satoken/auth/token-policy" -H "satoken: <TOKEN>"` |
 | **主动续期会话 Token** | `AuthSessionController` | `POST /sample/satoken/auth/renew-timeout` | `curl -X POST "http://localhost:8080/sample/satoken/auth/renew-timeout?timeoutSeconds=3600&loginType=login" -H "satoken: <TOKEN>"` |
+| **活跃超时心跳续签** | `AuthSessionController` | `POST /sample/satoken/auth/heartbeat` | `curl -X POST "http://localhost:8080/sample/satoken/auth/heartbeat" -H "satoken: <TOKEN>"` |
 | **签发短效临时业务令牌** | `AuthSessionController` | `POST /sample/satoken/auth/temp-token/issue` | `curl -X POST "http://localhost:8080/sample/satoken/auth/temp-token/issue" -H "satoken: <TOKEN>" -H "Content-Type: application/json" -d '{"bizScene":"FILE_DOWNLOAD","resourceId":"doc-2026","resourceName":"季度审计报告.pdf","timeoutSeconds":300}'` |
 | **匿名核验临时业务令牌** | `AuthSessionController` | `GET /sample/satoken/auth/temp-token/verify` | `curl "http://localhost:8080/sample/satoken/auth/temp-token/verify?token=<TEMP_TOKEN>"` |
 | **销毁临时业务令牌(阅后即焚)** | `AuthSessionController` | `DELETE /sample/satoken/auth/temp-token/revoke` | `curl -X DELETE "http://localhost:8080/sample/satoken/auth/temp-token/revoke?token=<TEMP_TOKEN>" -H "satoken: <TOKEN>"` |
@@ -45,10 +47,12 @@
 | **签发带试错上限的挑战令牌** | `AuthSessionController` | `POST /sample/satoken/auth/challenge-token/issue` | `curl -X POST "http://localhost:8080/sample/satoken/auth/challenge-token/issue" -H "satoken: <TOKEN>" -H "Content-Type: application/json" -d '{"bizScene":"SENSITIVE_OP_CONFIRM","targetId":"OP-001","expectedCode":"886699","maxAttempts":3,"timeoutSeconds":300,"metadata":{"stage":"CHALLENGE"}}'` |
 | **只读探查挑战令牌状态与元数据** | `AuthSessionController` | `GET /sample/satoken/auth/challenge-token/inspect` | `curl "http://localhost:8080/sample/satoken/auth/challenge-token/inspect?token=<CHALLENGE_TOKEN>"` |
 | **核验并原子消费挑战令牌** | `AuthSessionController` | `POST /sample/satoken/auth/challenge-token/verify` | `curl -X POST "http://localhost:8080/sample/satoken/auth/challenge-token/verify" -H "Content-Type: application/json" -d '{"token":"<CHALLENGE_TOKEN>","submittedCode":"886699"}'` |
+| **原子延长挑战令牌 TTL** | `AuthSessionController` | `POST /sample/satoken/auth/challenge-token/extend` | `curl -X POST "http://localhost:8080/sample/satoken/auth/challenge-token/extend?token=<CHALLENGE_TOKEN>&timeoutSeconds=600"` |
 | **创建租户订单(审计回填)** | `AuthSessionController` | `POST /sample/satoken/auth/orders` | `curl -X POST "http://localhost:8080/sample/satoken/auth/orders" -H "satoken: <TOKEN>" -H "Content-Type: application/json" -d '{"orderNo":"ORD-20261108-01","amount":199.90}'` |
 | **查询订单(零实体泄露)** | `AuthSessionController` | `GET /sample/satoken/auth/orders/{orderId}` | `curl "http://localhost:8080/sample/satoken/auth/orders/1" -H "satoken: <TOKEN>"` |
 | **指定设备端注销下线** | `AuthSessionController` | `POST /sample/satoken/auth/logout-device` | `curl -X POST "http://localhost:8080/sample/satoken/auth/logout-device?device=PC" -H "satoken: <TOKEN>"` |
 | **当前会话安全注销** | `AuthSessionController` | `POST /sample/satoken/auth/logout` | `curl -X POST "http://localhost:8080/sample/satoken/auth/logout" -H "satoken: <TOKEN>"` |
+| **组合元注解角色鉴权(@FinanceAdminOnly)** | `AccessControlController` | `GET /sample/satoken/access/meta-finance-only` | `curl "http://localhost:8080/sample/satoken/access/meta-finance-only" -H "satoken: <TOKEN>"` |
 | **多角色 OR 声明式鉴权** | `AccessControlController` | `GET /sample/satoken/access/role-audit` | `curl "http://localhost:8080/sample/satoken/access/role-audit" -H "satoken: <TOKEN>"` |
 | **单角色严格校验** | `AccessControlController` | `GET /sample/satoken/access/role-finance-only` | `curl "http://localhost:8080/sample/satoken/access/role-finance-only" -H "satoken: <TOKEN>"` |
 | **细粒度权限码注解鉴权** | `AccessControlController` | `GET /sample/satoken/access/perm-order-query` | `curl "http://localhost:8080/sample/satoken/access/perm-order-query" -H "satoken: <TOKEN>"` |
@@ -73,6 +77,7 @@
 | **查询IP防爆破熔断状态** | `LoginDefenseController` | `GET /sample/satoken/defense/ip-status` | `curl "http://localhost:8080/sample/satoken/defense/ip-status?clientIp=198.51.100.66"` |
 | **管理员紧急解锁账号** | `LoginDefenseController` | `POST /sample/satoken/defense/unlock-account` | `curl -X POST "http://localhost:8080/sample/satoken/defense/unlock-account?account=audit_operator_01&tenantId=tenant-a&loginType=admin"` |
 | **管理员解除客户端IP熔断** | `LoginDefenseController` | `POST /sample/satoken/defense/unlock-ip` | `curl -X POST "http://localhost:8080/sample/satoken/defense/unlock-ip?clientIp=198.51.100.66"` |
+| **管理员对称解除账号与IP双轨锁定** | `LoginDefenseController` | `POST /sample/satoken/defense/unlock-all` | `curl -X POST "http://localhost:8080/sample/satoken/defense/unlock-all?account=audit_operator_01&clientIp=198.51.100.66&tenantId=tenant-a&loginType=admin"` |
 | **在线会话总数统计(含loginType)** | `OnlineSessionController` | `GET /sample/satoken/online/count` | `curl "http://localhost:8080/sample/satoken/online/count?loginType=login"` |
 | **条件游标分页检索在线会话(租户/CIDR/倒序置顶)** | `OnlineSessionController` | `GET /sample/satoken/online/page` | `curl "http://localhost:8080/sample/satoken/online/page?loginType=admin&tenantId=tenant-a&loginIp=10.10.5.0/24&prioritizeTokenValue=<TOKEN>&sortByLoginTimeDesc=true&page=1&size=10"` |
 | **按Token查询在线会话及归属租户** | `OnlineSessionController` | `GET /sample/satoken/online/token-info` | `curl "http://localhost:8080/sample/satoken/online/token-info?tokenValue=<TOKEN>&loginType=admin"` |
@@ -86,6 +91,10 @@
 | **解除账号阶梯封禁** | `OnlineSessionController` | `POST /sample/satoken/online/untie-disable` | `curl -X POST "http://localhost:8080/sample/satoken/online/untie-disable?userId=10086"` |
 | **查询账号封禁状态** | `OnlineSessionController` | `GET /sample/satoken/online/disable-status` | `curl "http://localhost:8080/sample/satoken/online/disable-status?userId=10086"` |
 | **受限业务接口校验(@SaCheckDisable)** | `OnlineSessionController` | `GET /sample/satoken/online/restricted-action` | `curl "http://localhost:8080/sample/satoken/online/restricted-action" -H "satoken: <TOKEN>"` |
+| **多级阶梯封禁指定业务服务** | `OnlineSessionController` | `POST /sample/satoken/online/disable-level` | `curl -X POST "http://localhost:8080/sample/satoken/online/disable-level?userId=10086&service=comment&level=2&durationSeconds=300"` |
+| **查询账号业务服务封禁等级** | `OnlineSessionController` | `GET /sample/satoken/online/disable-level` | `curl "http://localhost:8080/sample/satoken/online/disable-level?userId=10086&service=comment"` |
+| **SaaS应急按租户批量踢下线** | `OnlineSessionController` | `POST /sample/satoken/online/kickout-tenant` | `curl -X POST "http://localhost:8080/sample/satoken/online/kickout-tenant?tenantId=tenant-a"` |
+| **查询账号在线终端明细与可信设备** | `OnlineSessionController` | `GET /sample/satoken/online/terminals` | `curl "http://localhost:8080/sample/satoken/online/terminals?userId=tenant-a_10086&deviceId=dev-001"` |
 | **管理端独立登录** | `MultiAccountController` | `POST /sample/satoken/multi-account/admin/login` | `curl -X POST "http://localhost:8080/sample/satoken/multi-account/admin/login" -H "Content-Type: application/json" -d '{"userId":"admin-001","username":"admin","tenantId":"tenant_admin"}'` |
 | **管理端控制台概览(路由守卫)** | `MultiAccountController` | `GET /sample/satoken/multi-account/admin/overview` | `curl "http://localhost:8080/sample/satoken/multi-account/admin/overview" -H "satoken-admin: <ADMIN_TOKEN>"` |
 | **获取管理端当前资料** | `MultiAccountController` | `GET /sample/satoken/multi-account/admin/me` | `curl "http://localhost:8080/sample/satoken/multi-account/admin/me" -H "satoken-admin: <ADMIN_TOKEN>"` |

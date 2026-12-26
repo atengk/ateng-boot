@@ -23,6 +23,10 @@ import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 
+import java.lang.annotation.ElementType;
+import java.lang.annotation.Retention;
+import java.lang.annotation.RetentionPolicy;
+import java.lang.annotation.Target;
 import java.time.Duration;
 
 /**
@@ -40,6 +44,26 @@ import java.time.Duration;
 public class AccessControlController {
 
     private final SaTokenSampleService sampleService;
+
+    /**
+     * Spring 组合元注解示例：封装财务总监角色校验契约，由增强型 Sa-Token AOP Advisor 原生解析生效
+     */
+    @Target({ElementType.METHOD, ElementType.TYPE})
+    @Retention(RetentionPolicy.RUNTIME)
+    @SaCheckRole("finance_director")
+    public @interface FinanceAdminOnly {
+    }
+
+    /**
+     * 组合元注解鉴权端点（验证 @FinanceAdminOnly 元标注 @SaCheckRole 端到端生效）
+     *
+     * @return 业务结果
+     */
+    @GetMapping("/meta-finance-only")
+    @FinanceAdminOnly
+    public Result<String> checkMetaFinanceOnly() {
+        return Result.success("组合元注解财务总监鉴权通过");
+    }
 
     /**
      * 多角色 OR 逻辑校验（需具备 audit_manager 或 finance_director 角色）

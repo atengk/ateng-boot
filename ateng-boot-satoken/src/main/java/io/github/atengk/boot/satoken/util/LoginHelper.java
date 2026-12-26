@@ -1,15 +1,22 @@
 package io.github.atengk.boot.satoken.util;
 
 import cn.dev33.satoken.SaManager;
+import cn.dev33.satoken.config.SaCookieConfig;
 import cn.dev33.satoken.context.SaHolder;
 import cn.dev33.satoken.context.model.SaRequest;
+import cn.dev33.satoken.exception.NotLoginException;
 import cn.dev33.satoken.session.SaSession;
 import cn.dev33.satoken.session.SaTerminalInfo;
+import cn.dev33.satoken.stp.SaTokenInfo;
 import cn.dev33.satoken.stp.StpLogic;
 import cn.dev33.satoken.stp.StpUtil;
 import cn.dev33.satoken.stp.parameter.SaLoginParameter;
+import cn.dev33.satoken.stp.parameter.SaLogoutParameter;
+import cn.dev33.satoken.strategy.SaStrategy;
+import com.fasterxml.jackson.core.type.TypeReference;
 import io.github.atengk.boot.core.code.CommonResultCode;
 import io.github.atengk.boot.core.context.TenantContextHolder;
+import io.github.atengk.boot.core.context.UserContextHolder;
 import io.github.atengk.boot.core.exception.BusinessException;
 import io.github.atengk.boot.core.model.PageResult;
 import io.github.atengk.boot.core.util.CidrMatcher;
@@ -30,10 +37,13 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.locks.ReentrantLock;
@@ -58,6 +68,14 @@ public final class LoginHelper {
     }
 
     private static final ThreadLocal<RunAsContext> RUN_AS_CONTEXT = new ThreadLocal<>();
+
+    /**
+     * 登录执行期间的瞬态 LoginUser 绑定（解决 Sa-Token doLogin 事件触发早于 setLoginUser 写盘的时序缺口，零额外 Redis RTT）
+     */
+    private static final ThreadLocal<PendingLoginUser> PENDING_LOGIN_USER = new ThreadLocal<>();
+
+    private record PendingLoginUser(String loginType, LoginUser loginUser) {
+    }
 
     /**
      * StpLogic 动态懒加载互斥锁（使用 ReentrantLock 防 JDK 21+ 虚拟线程 Pinning）
@@ -122,6 +140,44 @@ public final class LoginHelper {
         if (type != null && !type.isBlank()) {
             primaryLoginType = type.trim();
         }
+    }
+
+    /**
+     * 重置全局主账号体系类型标识为默认 {@code "login"}
+     */
+    public static void resetPrimaryLoginType() {
+        primaryLoginType = StpUtil.TYPE;
+    }
+
+    /**
+     * 捕获当前线程的瞬态 RunAs 身份模拟快照（专供异步上下文快照扩展透传）
+     *
+     * @return 快照对象；未处于线程级 RunAs 状态时返回 null
+     */
+    public static Object captureRunAsSnapshot() {
+        return RUN_AS_CONTEXT.get();
+    }
+
+    /**
+     * 在异步工作线程中应用父线程捕获的瞬态 RunAs 身份模拟快照
+     *
+     * @param snapshot 快照对象；为 null 时清空当前线程状态
+     */
+    public static void applyRunAsSnapshot(Object snapshot) {
+        if (snapshot instanceof RunAsContext ctx) {
+            RUN_AS_CONTEXT.set(ctx);
+        } else {
+            RUN_AS_CONTEXT.remove();
+        }
+    }
+
+    /**
+     * 在 finally 块中还原工作线程执行前的瞬态 RunAs 身份模拟现场
+     *
+     * @param previous 工作线程原有的快照对象
+     */
+    public static void restoreRunAsSnapshot(Object previous) {
+        applyRunAsSnapshot(previous);
     }
 
     /**
@@ -363,11 +419,16 @@ public final class LoginHelper {
         // 1. 智能合成租户安全复合登录主键（防不同租户同数字主键碰撞踩踏）
         String compositeLoginId = buildCompositeLoginId(loginUser.getTenantId(), loginUser.getUserId());
 
-        // 2. 调用底层核心 StpUtil 完成登录与令牌签发
-        StpUtil.login(compositeLoginId, actualParam);
-
-        // 3. 封包为纯净 JSON 字符串存储至当前 Token-Session，杜绝 @class 污染
-        setLoginUser(loginUser);
+        // 2. 在底层 StpUtil.login 触发 SaLoginEvent 前瞬态挂载 LoginUser，确保同步事件监听器可直接读取完整载荷
+        PendingLoginUser previousPending = PENDING_LOGIN_USER.get();
+        PENDING_LOGIN_USER.set(new PendingLoginUser(StpUtil.TYPE, loginUser));
+        try {
+            StpUtil.login(compositeLoginId, actualParam);
+            // 3. 封包为纯净 JSON 字符串存储至当前 Account-Session，杜绝 @class 污染
+            setLoginUser(loginUser);
+        } finally {
+            restorePendingLoginUser(previousPending);
+        }
     }
 
     /**
@@ -385,16 +446,30 @@ public final class LoginHelper {
         if (loginUser == null || loginUser.getUserId() == null || loginUser.getUserId().isBlank()) {
             throw new IllegalArgumentException("登录失败：登录主体或用户唯一标识 (userId) 不能为空");
         }
+        String normalizedType = loginType.trim();
         SaLoginParameter actualParam = withClientLoginIpIfAbsent(loginParameter, loginUser);
 
         // 1. 智能合成租户安全复合登录主键（防不同租户同数字主键碰撞踩踏）
         String compositeLoginId = buildCompositeLoginId(loginUser.getTenantId(), loginUser.getUserId());
 
-        // 2. 调用底层核心 StpLogic 完成登录与令牌签发
-        getStpLogic(loginType).login(compositeLoginId, actualParam);
+        // 2. 瞬态挂载 LoginUser 后调用底层 StpLogic 完成登录与令牌签发
+        PendingLoginUser previousPending = PENDING_LOGIN_USER.get();
+        PENDING_LOGIN_USER.set(new PendingLoginUser(normalizedType, loginUser));
+        try {
+            getStpLogic(normalizedType).login(compositeLoginId, actualParam);
+            // 3. 封包为纯净 JSON 字符串存储至当前 Account-Session，杜绝 @class 污染
+            setLoginUser(normalizedType, loginUser);
+        } finally {
+            restorePendingLoginUser(previousPending);
+        }
+    }
 
-        // 3. 封包为纯净 JSON 字符串存储至当前 Token-Session，杜绝 @class 污染
-        setLoginUser(loginType, loginUser);
+    private static void restorePendingLoginUser(PendingLoginUser previous) {
+        if (previous != null) {
+            PENDING_LOGIN_USER.set(previous);
+        } else {
+            PENDING_LOGIN_USER.remove();
+        }
     }
 
     private static SaLoginParameter withClientLoginIpIfAbsent(SaLoginParameter loginParameter, LoginUser loginUser) {
@@ -455,7 +530,19 @@ public final class LoginHelper {
             copy.setTerminalExtraData(new LinkedHashMap<>(source.getTerminalExtraData()));
         }
         copy.setRightNowCreateTokenSession(source.getRightNowCreateTokenSession());
-        copy.setCookie(source.getCookie());
+        if (source.getCookie() != null) {
+            SaCookieConfig srcCookie = source.getCookie();
+            SaCookieConfig cookieCopy = new SaCookieConfig();
+            cookieCopy.setDomain(srcCookie.getDomain());
+            cookieCopy.setPath(srcCookie.getPath());
+            cookieCopy.setSecure(srcCookie.getSecure());
+            cookieCopy.setHttpOnly(srcCookie.getHttpOnly());
+            cookieCopy.setSameSite(srcCookie.getSameSite());
+            if (srcCookie.getExtraAttrs() != null) {
+                cookieCopy.setExtraAttrs(new LinkedHashMap<>(srcCookie.getExtraAttrs()));
+            }
+            copy.setCookie(cookieCopy);
+        }
         copy.setReplacedLoginExitMode(source.getReplacedLoginExitMode());
         return copy;
     }
@@ -1118,7 +1205,8 @@ public final class LoginHelper {
         if (!isLogin()) {
             return null;
         }
-        return extractLoginUserFromSession(StpUtil.getSession(false), clazz, StpUtil.TYPE);
+        T fromSession = extractLoginUserFromSession(StpUtil.getSession(false), clazz, StpUtil.TYPE);
+        return fromSession != null ? fromSession : resolvePendingLoginUser(StpUtil.TYPE, clazz);
     }
 
     /**
@@ -1136,7 +1224,28 @@ public final class LoginHelper {
         if (!isLogin(loginType)) {
             return null;
         }
-        return extractLoginUserFromSession(getStpLogic(loginType).getSession(false), clazz, loginType);
+        String normalizedType = loginType.trim();
+        T fromSession = extractLoginUserFromSession(getStpLogic(normalizedType).getSession(false), clazz, normalizedType);
+        return fromSession != null ? fromSession : resolvePendingLoginUser(normalizedType, clazz);
+    }
+
+    private static <T> T resolvePendingLoginUser(String loginType, Class<T> clazz) {
+        if (clazz == null) {
+            return null;
+        }
+        PendingLoginUser pending = PENDING_LOGIN_USER.get();
+        if (pending == null || pending.loginUser() == null || !Objects.equals(loginType, pending.loginType())) {
+            return null;
+        }
+        if (clazz.isInstance(pending.loginUser())) {
+            return clazz.cast(pending.loginUser());
+        }
+        try {
+            return JsonUtil.parseObject(JsonUtil.toJsonString(pending.loginUser()), clazz);
+        } catch (Exception ex) {
+            log.debug("瞬态 PendingLoginUser 转换为 {} 失败: {}", clazz.getName(), ex.getMessage());
+            return null;
+        }
     }
 
     /**
@@ -1400,11 +1509,7 @@ public final class LoginHelper {
         }
         Object loginIdObj = StpUtil.getLoginIdDefaultNull();
         if (loginIdObj != null) {
-            String loginId = String.valueOf(loginIdObj);
-            if (loginId.contains(SaTokenConstant.TENANT_DELIMITER)) {
-                return loginId.substring(loginId.indexOf(SaTokenConstant.TENANT_DELIMITER) + 1);
-            }
-            return loginId;
+            return parseCompositeLoginIdWithSession(String.valueOf(loginIdObj).trim(), loginUser).userId();
         }
         return null;
     }
@@ -1428,11 +1533,7 @@ public final class LoginHelper {
         }
         Object loginIdObj = getStpLogic(loginType).getLoginIdDefaultNull();
         if (loginIdObj != null) {
-            String loginId = String.valueOf(loginIdObj);
-            if (loginId.contains(SaTokenConstant.TENANT_DELIMITER)) {
-                return loginId.substring(loginId.indexOf(SaTokenConstant.TENANT_DELIMITER) + 1);
-            }
-            return loginId;
+            return parseCompositeLoginIdWithSession(String.valueOf(loginIdObj).trim(), loginUser).userId();
         }
         return null;
     }
@@ -1667,18 +1768,22 @@ public final class LoginHelper {
      */
     public static String getTenantId() {
         LoginUser user = getLoginUser();
-        if (user != null && user.getTenantId() != null) {
-            return user.getTenantId();
+        if (user != null) {
+            if (user.getTenantId() != null && !user.getTenantId().isBlank()) {
+                return user.getTenantId();
+            }
+            // 会话内已绑定单租户 LoginUser（tenantId 为空），使用会话消歧逻辑避免将含下划线 userId（如 user_1001）误切为租户
+            Object loginIdObj = StpUtil.getLoginIdDefaultNull();
+            return loginIdObj != null
+                    ? parseCompositeLoginIdWithSession(String.valueOf(loginIdObj).trim(), user).tenantId()
+                    : null;
         }
         if (!isLogin()) {
             return null;
         }
         Object loginIdObj = StpUtil.getLoginIdDefaultNull();
         if (loginIdObj != null) {
-            String loginId = String.valueOf(loginIdObj);
-            if (loginId.contains(SaTokenConstant.TENANT_DELIMITER)) {
-                return loginId.substring(0, loginId.indexOf(SaTokenConstant.TENANT_DELIMITER));
-            }
+            return parseCompositeLoginIdWithSession(String.valueOf(loginIdObj).trim(), null).tenantId();
         }
         return null;
     }
@@ -1694,18 +1799,21 @@ public final class LoginHelper {
             return getTenantId();
         }
         LoginUser user = getLoginUser(loginType);
-        if (user != null && user.getTenantId() != null) {
-            return user.getTenantId();
+        if (user != null) {
+            if (user.getTenantId() != null && !user.getTenantId().isBlank()) {
+                return user.getTenantId();
+            }
+            Object loginIdObj = getStpLogic(loginType).getLoginIdDefaultNull();
+            return loginIdObj != null
+                    ? parseCompositeLoginIdWithSession(String.valueOf(loginIdObj).trim(), user).tenantId()
+                    : null;
         }
         if (!isLogin(loginType)) {
             return null;
         }
         Object loginIdObj = getStpLogic(loginType).getLoginIdDefaultNull();
         if (loginIdObj != null) {
-            String loginId = String.valueOf(loginIdObj);
-            if (loginId.contains(SaTokenConstant.TENANT_DELIMITER)) {
-                return loginId.substring(0, loginId.indexOf(SaTokenConstant.TENANT_DELIMITER));
-            }
+            return parseCompositeLoginIdWithSession(String.valueOf(loginIdObj).trim(), null).tenantId();
         }
         return null;
     }
@@ -1733,26 +1841,26 @@ public final class LoginHelper {
     // ==================== 角色与权限查询 (Roles & Permissions) ====================
 
     /**
-     * 获取当前登录用户拥有的角色标识集合（空安全防御）
+     * 获取当前登录用户拥有的角色标识集合（统一经由 StpInterface 权威数据源，空安全防御）
+     * <p>
+     * 严禁绕过 {@code StpInterface} 直接回退 {@code LoginUser} 登录快照，确保管理员在后台实时撤销角色并刷新缓存后，
+     * 编程式 {@code getRoles() / hasRole() / isSuperAdmin()} 与注解 {@code @SaCheckRole} 保持 100% 权威口径一致。
+     * </p>
      *
-     * @return 角色集合，未登录或无角色时返回空集合
+     * @return 不可变角色集合，未登录或无角色时返回空集合
      */
     public static Set<String> getRoles() {
         if (!isLogin()) {
             return Collections.emptySet();
         }
-        LoginUser loginUser = getLoginUser();
-        if (loginUser != null && loginUser.getRoles() != null) {
-            return loginUser.getRoles();
-        }
-        return StpUtil.getRoleList() != null ? Set.copyOf(StpUtil.getRoleList()) : Collections.emptySet();
+        return toImmutableNonBlankSet(StpUtil.getRoleList());
     }
 
     /**
-     * 获取指定账号体系下当前登录用户拥有的角色标识集合（空安全防御）
+     * 获取指定账号体系下当前登录用户拥有的角色标识集合（统一经由 StpInterface 权威数据源，空安全防御）
      *
      * @param loginType 账号体系标识
-     * @return 角色集合，未登录或无角色时返回空集合
+     * @return 不可变角色集合，未登录或无角色时返回空集合
      */
     public static Set<String> getRoles(String loginType) {
         if (loginType == null || loginType.isBlank() || StpUtil.TYPE.equals(loginType)) {
@@ -1761,34 +1869,26 @@ public final class LoginHelper {
         if (!isLogin(loginType)) {
             return Collections.emptySet();
         }
-        LoginUser user = getLoginUser(loginType);
-        if (user != null && user.getRoles() != null) {
-            return user.getRoles();
-        }
-        return getStpLogic(loginType).getRoleList() != null ? Set.copyOf(getStpLogic(loginType).getRoleList()) : Collections.emptySet();
+        return toImmutableNonBlankSet(getStpLogic(loginType).getRoleList());
     }
 
     /**
-     * 获取当前登录用户拥有的权限码集合（空安全防御）
+     * 获取当前登录用户拥有的权限码集合（统一经由 StpInterface 权威数据源，空安全防御）
      *
-     * @return 权限码集合，未登录或无权限时返回空集合
+     * @return 不可变权限码集合，未登录或无权限时返回空集合
      */
     public static Set<String> getPermissions() {
         if (!isLogin()) {
             return Collections.emptySet();
         }
-        LoginUser loginUser = getLoginUser();
-        if (loginUser != null && loginUser.getPermissions() != null) {
-            return loginUser.getPermissions();
-        }
-        return StpUtil.getPermissionList() != null ? Set.copyOf(StpUtil.getPermissionList()) : Collections.emptySet();
+        return toImmutableNonBlankSet(StpUtil.getPermissionList());
     }
 
     /**
-     * 获取指定账号体系下当前登录用户拥有的权限码集合（空安全防御）
+     * 获取指定账号体系下当前登录用户拥有的权限码集合（统一经由 StpInterface 权威数据源，空安全防御）
      *
      * @param loginType 账号体系标识
-     * @return 权限码集合，未登录或无权限时返回空集合
+     * @return 不可变权限码集合，未登录或无权限时返回空集合
      */
     public static Set<String> getPermissions(String loginType) {
         if (loginType == null || loginType.isBlank() || StpUtil.TYPE.equals(loginType)) {
@@ -1797,15 +1897,24 @@ public final class LoginHelper {
         if (!isLogin(loginType)) {
             return Collections.emptySet();
         }
-        LoginUser user = getLoginUser(loginType);
-        if (user != null && user.getPermissions() != null) {
-            return user.getPermissions();
+        return toImmutableNonBlankSet(getStpLogic(loginType).getPermissionList());
+    }
+
+    private static Set<String> toImmutableNonBlankSet(List<String> source) {
+        if (source == null || source.isEmpty()) {
+            return Collections.emptySet();
         }
-        return getStpLogic(loginType).getPermissionList() != null ? Set.copyOf(getStpLogic(loginType).getPermissionList()) : Collections.emptySet();
+        Set<String> result = new LinkedHashSet<>(source.size());
+        for (String item : source) {
+            if (item != null && !item.isBlank()) {
+                result.add(item.trim());
+            }
+        }
+        return result.isEmpty() ? Collections.emptySet() : Collections.unmodifiableSet(result);
     }
 
     /**
-     * 判断当前登录用户是否具备指定角色
+     * 判断当前登录用户是否具备指定角色（支持 Sa-Token 原生通配符匹配）
      *
      * @param role 待校验角色码
      * @return true 表示具备
@@ -1814,11 +1923,12 @@ public final class LoginHelper {
         if (role == null || role.isBlank()) {
             return false;
         }
-        return getRoles().contains(role.trim());
+        Set<String> roles = getRoles();
+        return !roles.isEmpty() && SaStrategy.instance.hasElement.apply(new ArrayList<>(roles), role.trim());
     }
 
     /**
-     * 判断指定账号体系下当前登录用户是否具备指定角色
+     * 判断指定账号体系下当前登录用户是否具备指定角色（支持 Sa-Token 原生通配符匹配）
      *
      * @param loginType 账号体系标识
      * @param role      待校验角色码
@@ -1831,11 +1941,12 @@ public final class LoginHelper {
         if (role == null || role.isBlank()) {
             return false;
         }
-        return getRoles(loginType).contains(role.trim());
+        Set<String> roles = getRoles(loginType);
+        return !roles.isEmpty() && SaStrategy.instance.hasElement.apply(new ArrayList<>(roles), role.trim());
     }
 
     /**
-     * 判断当前登录用户是否具备指定权限码
+     * 判断当前登录用户是否具备指定权限码（支持 Sa-Token 原生通配符匹配，如 {@code user:*}）
      *
      * @param permission 待校验权限码
      * @return true 表示具备
@@ -1844,11 +1955,12 @@ public final class LoginHelper {
         if (permission == null || permission.isBlank()) {
             return false;
         }
-        return getPermissions().contains(permission.trim());
+        Set<String> permissions = getPermissions();
+        return !permissions.isEmpty() && SaStrategy.instance.hasElement.apply(new ArrayList<>(permissions), permission.trim());
     }
 
     /**
-     * 判断指定账号体系下当前登录用户是否具备指定权限码
+     * 判断指定账号体系下当前登录用户是否具备指定权限码（支持 Sa-Token 原生通配符匹配，如 {@code user:*}）
      *
      * @param loginType  账号体系标识
      * @param permission 待校验权限码
@@ -1861,12 +1973,13 @@ public final class LoginHelper {
         if (permission == null || permission.isBlank()) {
             return false;
         }
-        return getPermissions(loginType).contains(permission.trim());
+        Set<String> permissions = getPermissions(loginType);
+        return !permissions.isEmpty() && SaStrategy.instance.hasElement.apply(new ArrayList<>(permissions), permission.trim());
     }
 
     /**
      * 判断当前登录用户是否具备超级管理员特权
-     * 判定标准：命中已配置的 {@link #getSuperAdminRoles()} 角色，或命中已配置的 {@link #getSuperAdminPermissions()} 通配符权限
+     * 判定标准：忽略大小写命中已配置的 {@link #getSuperAdminRoles()} 角色，或命中已配置的 {@link #getSuperAdminPermissions()} 通配符权限
      *
      * @return true 表示具备超级管理员特权
      */
@@ -1890,9 +2003,14 @@ public final class LoginHelper {
     private static boolean matchesSuperAdmin(Set<String> roles, Set<String> permissions) {
         Set<String> configuredRoles = superAdminRoles;
         if (!configuredRoles.isEmpty() && roles != null && !roles.isEmpty()) {
-            for (String role : configuredRoles) {
-                if (roles.contains(role)) {
-                    return true;
+            for (String ownedRole : roles) {
+                if (ownedRole == null) {
+                    continue;
+                }
+                for (String configuredRole : configuredRoles) {
+                    if (ownedRole.equalsIgnoreCase(configuredRole)) {
+                        return true;
+                    }
                 }
             }
         }
@@ -1910,55 +2028,58 @@ public final class LoginHelper {
     // ==================== 二级安全认证 (Safe Mode) ====================
 
     /**
-     * 开启当前会话的二级安全认证模式（强类型 Duration 规范）
+     * 开启当前会话的二级安全认证模式（强类型 Duration 规范，必须 >= 1 秒）
      *
      * @param duration 安全模式维持时长
      */
     public static void openSafe(Duration duration) {
-        if (duration == null) {
-            throw new IllegalArgumentException("开启二级安全认证失败：维持时长不能为空");
-        }
-        StpUtil.openSafe((int) duration.toSeconds());
+        long seconds = validateSafeDurationSeconds(duration);
+        StpUtil.openSafe(seconds);
     }
 
     /**
-     * 开启当前会话指定业务的二级安全认证模式（强类型 Duration 规范）
+     * 开启当前会话指定业务的二级安全认证模式（强类型 Duration 规范，必须 >= 1 秒）
      *
      * @param service  指定业务标识
      * @param duration 安全模式维持时长
      */
     public static void openSafe(String service, Duration duration) {
-        if (duration == null) {
-            throw new IllegalArgumentException("开启二级安全认证失败：维持时长不能为空");
-        }
-        StpUtil.openSafe(service, (int) duration.toSeconds());
+        long seconds = validateSafeDurationSeconds(duration);
+        StpUtil.openSafe(service, seconds);
     }
 
     /**
-     * 开启指定账号体系当前会话的二级安全认证模式（强类型 Duration 规范）
+     * 开启指定账号体系当前会话的二级安全认证模式（强类型 Duration 规范，必须 >= 1 秒）
      *
      * @param loginType 账号体系标识
      * @param duration  安全模式维持时长
      */
     public static void openSafeByLoginType(String loginType, Duration duration) {
-        if (duration == null) {
-            throw new IllegalArgumentException("开启二级安全认证失败：维持时长不能为空");
-        }
-        getStpLogic(loginType).openSafe((int) duration.toSeconds());
+        long seconds = validateSafeDurationSeconds(duration);
+        getStpLogic(loginType).openSafe(seconds);
     }
 
     /**
-     * 开启指定账号体系当前会话指定业务的二级安全认证模式（强类型 Duration 规范）
+     * 开启指定账号体系当前会话指定业务的二级安全认证模式（强类型 Duration 规范，必须 >= 1 秒）
      *
      * @param loginType 账号体系标识
      * @param service   指定业务标识
      * @param duration  安全模式维持时长
      */
     public static void openSafeByLoginType(String loginType, String service, Duration duration) {
+        long seconds = validateSafeDurationSeconds(duration);
+        getStpLogic(loginType).openSafe(service, seconds);
+    }
+
+    private static long validateSafeDurationSeconds(Duration duration) {
         if (duration == null) {
             throw new IllegalArgumentException("开启二级安全认证失败：维持时长不能为空");
         }
-        getStpLogic(loginType).openSafe(service, (int) duration.toSeconds());
+        long seconds = duration.toSeconds();
+        if (duration.isZero() || duration.isNegative() || seconds <= 0L) {
+            throw new IllegalArgumentException("开启二级安全认证失败：维持时长必须为正数且不少于 1 秒: " + duration);
+        }
+        return seconds;
     }
 
     /**
@@ -2071,51 +2192,85 @@ public final class LoginHelper {
         getStpLogic(loginType).closeSafe(service);
     }
 
+    /**
+     * 获取当前会话二级安全认证剩余有效时间（秒），-1 表示永久有效，-2 表示未通过或已失效
+     *
+     * @return 剩余有效秒数
+     */
+    public static long getSafeTime() {
+        return StpUtil.getSafeTime();
+    }
+
+    /**
+     * 获取当前会话指定业务二级安全认证剩余有效时间（秒）
+     *
+     * @param service 指定业务标识
+     * @return 剩余有效秒数
+     */
+    public static long getSafeTime(String service) {
+        return StpUtil.getSafeTime(service);
+    }
+
+    /**
+     * 获取指定账号体系当前会话二级安全认证剩余有效时间（秒）
+     *
+     * @param loginType 账号体系标识
+     * @return 剩余有效秒数
+     */
+    public static long getSafeTimeByLoginType(String loginType) {
+        return getStpLogic(loginType).getSafeTime();
+    }
+
+    /**
+     * 获取指定账号体系当前会话指定业务二级安全认证剩余有效时间（秒）
+     *
+     * @param loginType 账号体系标识
+     * @param service   指定业务标识
+     * @return 剩余有效秒数
+     */
+    public static long getSafeTimeByLoginType(String loginType, String service) {
+        return getStpLogic(loginType).getSafeTime(service);
+    }
+
     // ==================== 账号封禁治理 (Account Disabling) ====================
 
     /**
-     * 封禁指定账号（强类型 Duration 规范）
+     * 封禁指定账号（强类型 Duration 规范，必须 >= 1 秒；永久封禁请使用 {@link #disablePermanently(Object)}）
      *
      * @param loginId  登录账号唯一标识
      * @param duration 封禁时长
      */
     public static void disable(Object loginId, Duration duration) {
-        if (duration == null) {
-            throw new IllegalArgumentException("封禁账号失败：封禁时长不能为空");
-        }
-        StpUtil.disable(loginId, duration.toSeconds());
+        long seconds = validateDisableDurationSeconds(duration, "封禁账号");
+        StpUtil.disable(loginId, seconds);
     }
 
     /**
-     * 封禁指定账号指定服务（强类型 Duration 规范）
+     * 封禁指定账号指定服务（强类型 Duration 规范，必须 >= 1 秒）
      *
      * @param loginId  登录账号唯一标识
      * @param service  指定服务标识
      * @param duration 封禁时长
      */
     public static void disable(Object loginId, String service, Duration duration) {
-        if (duration == null) {
-            throw new IllegalArgumentException("封禁服务失败：封禁时长不能为空");
-        }
-        StpUtil.disable(loginId, service, duration.toSeconds());
+        long seconds = validateDisableDurationSeconds(duration, "封禁服务");
+        StpUtil.disable(loginId, service, seconds);
     }
 
     /**
-     * 封禁指定账号体系下的指定账号（强类型 Duration 规范）
+     * 封禁指定账号体系下的指定账号（强类型 Duration 规范，必须 >= 1 秒）
      *
      * @param loginType 账号体系标识
      * @param loginId   登录账号唯一标识
      * @param duration  封禁时长
      */
     public static void disableByLoginType(String loginType, Object loginId, Duration duration) {
-        if (duration == null) {
-            throw new IllegalArgumentException("封禁账号失败：封禁时长不能为空");
-        }
-        getStpLogic(loginType).disable(loginId, duration.toSeconds());
+        long seconds = validateDisableDurationSeconds(duration, "封禁账号");
+        getStpLogic(loginType).disable(loginId, seconds);
     }
 
     /**
-     * 封禁指定账号体系下的指定账号指定服务（强类型 Duration 规范）
+     * 封禁指定账号体系下的指定账号指定服务（强类型 Duration 规范，必须 >= 1 秒）
      *
      * @param loginType 账号体系标识
      * @param loginId   登录账号唯一标识
@@ -2123,10 +2278,265 @@ public final class LoginHelper {
      * @param duration  封禁时长
      */
     public static void disableByLoginType(String loginType, Object loginId, String service, Duration duration) {
+        long seconds = validateDisableDurationSeconds(duration, "封禁服务");
+        getStpLogic(loginType).disable(loginId, service, seconds);
+    }
+
+    private static long validateDisableDurationSeconds(Duration duration, String action) {
         if (duration == null) {
-            throw new IllegalArgumentException("封禁服务失败：封禁时长不能为空");
+            throw new IllegalArgumentException(action + "失败：封禁时长不能为空");
         }
-        getStpLogic(loginType).disable(loginId, service, duration.toSeconds());
+        long seconds = duration.toSeconds();
+        if (duration.isZero() || duration.isNegative() || seconds <= 0L) {
+            throw new IllegalArgumentException(action + "失败：封禁时长必须为正数且不少于 1 秒（永久封禁请调用 disablePermanently）: " + duration);
+        }
+        return seconds;
+    }
+
+    /**
+     * 永久封禁指定账号（底层使用 Sa-Token {@code -1L} 语义）
+     *
+     * @param loginId 登录账号唯一标识
+     */
+    public static void disablePermanently(Object loginId) {
+        StpUtil.disable(loginId, -1L);
+    }
+
+    /**
+     * 永久封禁指定账号的指定业务服务
+     *
+     * @param loginId 登录账号唯一标识
+     * @param service 指定服务标识
+     */
+    public static void disablePermanently(Object loginId, String service) {
+        StpUtil.disable(loginId, service, -1L);
+    }
+
+    /**
+     * 永久封禁指定账号体系下的指定账号
+     *
+     * @param loginType 账号体系标识
+     * @param loginId   登录账号唯一标识
+     */
+    public static void disablePermanentlyByLoginType(String loginType, Object loginId) {
+        getStpLogic(loginType).disable(loginId, -1L);
+    }
+
+    /**
+     * 永久封禁指定账号体系下指定账号的指定服务
+     *
+     * @param loginType 账号体系标识
+     * @param loginId   登录账号唯一标识
+     * @param service   指定服务标识
+     */
+    public static void disablePermanentlyByLoginType(String loginType, Object loginId, String service) {
+        getStpLogic(loginType).disable(loginId, service, -1L);
+    }
+
+    /**
+     * 按阶梯封禁等级封禁指定账号（如 1=轻度限流、2=禁言、3=禁止登录）
+     *
+     * @param loginId  登录账号唯一标识
+     * @param level    封禁等级（必须 >= 1）
+     * @param duration 封禁时长（必须 >= 1 秒）
+     */
+    public static void disableLevel(Object loginId, int level, Duration duration) {
+        validateDisableLevel(level);
+        long seconds = TempTokenHelper.validatePositiveDurationSeconds(duration, "阶梯封禁账号");
+        StpUtil.disableLevel(loginId, level, seconds);
+    }
+
+    /**
+     * 按阶梯封禁等级封禁指定账号的指定服务
+     *
+     * @param loginId  登录账号唯一标识
+     * @param service  指定服务标识
+     * @param level    封禁等级（必须 >= 1）
+     * @param duration 封禁时长（必须 >= 1 秒）
+     */
+    public static void disableLevel(Object loginId, String service, int level, Duration duration) {
+        validateDisableLevel(level);
+        long seconds = TempTokenHelper.validatePositiveDurationSeconds(duration, "阶梯封禁服务");
+        StpUtil.disableLevel(loginId, service, level, seconds);
+    }
+
+    /**
+     * 按阶梯封禁等级封禁指定账号体系下的指定账号
+     *
+     * @param loginType 账号体系标识
+     * @param loginId   登录账号唯一标识
+     * @param level     封禁等级（必须 >= 1）
+     * @param duration  封禁时长（必须 >= 1 秒）
+     */
+    public static void disableLevelByLoginType(String loginType, Object loginId, int level, Duration duration) {
+        validateDisableLevel(level);
+        long seconds = TempTokenHelper.validatePositiveDurationSeconds(duration, "阶梯封禁账号");
+        getStpLogic(loginType).disableLevel(loginId, level, seconds);
+    }
+
+    /**
+     * 按阶梯封禁等级封禁指定账号体系下指定账号的指定服务
+     *
+     * @param loginType 账号体系标识
+     * @param loginId   登录账号唯一标识
+     * @param service   指定服务标识
+     * @param level     封禁等级（必须 >= 1）
+     * @param duration  封禁时长（必须 >= 1 秒）
+     */
+    public static void disableLevelByLoginType(String loginType, Object loginId, String service, int level, Duration duration) {
+        validateDisableLevel(level);
+        long seconds = TempTokenHelper.validatePositiveDurationSeconds(duration, "阶梯封禁服务");
+        getStpLogic(loginType).disableLevel(loginId, service, level, seconds);
+    }
+
+    /**
+     * 判断指定账号是否已达到指定封禁等级
+     *
+     * @param loginId 登录账号唯一标识
+     * @param level   封禁等级（必须 >= 1）
+     * @return true 表示已达到或超过该封禁等级
+     */
+    public static boolean isDisableLevel(Object loginId, int level) {
+        validateDisableLevel(level);
+        return StpUtil.isDisableLevel(loginId, level);
+    }
+
+    /**
+     * 判断指定账号指定服务是否已达到指定封禁等级
+     *
+     * @param loginId 登录账号唯一标识
+     * @param service 指定服务标识
+     * @param level   封禁等级（必须 >= 1）
+     * @return true 表示已达到或超过该封禁等级
+     */
+    public static boolean isDisableLevel(Object loginId, String service, int level) {
+        validateDisableLevel(level);
+        return StpUtil.isDisableLevel(loginId, service, level);
+    }
+
+    /**
+     * 判断指定账号体系下指定账号是否已达到指定封禁等级
+     *
+     * @param loginType 账号体系标识
+     * @param loginId   登录账号唯一标识
+     * @param level     封禁等级（必须 >= 1）
+     * @return true 表示已达到或超过该封禁等级
+     */
+    public static boolean isDisableLevelByLoginType(String loginType, Object loginId, int level) {
+        validateDisableLevel(level);
+        return getStpLogic(loginType).isDisableLevel(loginId, level);
+    }
+
+    /**
+     * 判断指定账号体系下指定账号指定服务是否已达到指定封禁等级
+     *
+     * @param loginType 账号体系标识
+     * @param loginId   登录账号唯一标识
+     * @param service   指定服务标识
+     * @param level     封禁等级（必须 >= 1）
+     * @return true 表示已达到或超过该封禁等级
+     */
+    public static boolean isDisableLevelByLoginType(String loginType, Object loginId, String service, int level) {
+        validateDisableLevel(level);
+        return getStpLogic(loginType).isDisableLevel(loginId, service, level);
+    }
+
+    /**
+     * 校验指定账号是否已达到指定封禁等级，命中则抛出 DisableServiceException
+     *
+     * @param loginId 登录账号唯一标识
+     * @param level   封禁等级（必须 >= 1）
+     */
+    public static void checkDisableLevel(Object loginId, int level) {
+        validateDisableLevel(level);
+        StpUtil.checkDisableLevel(loginId, level);
+    }
+
+    /**
+     * 校验指定账号指定服务是否已达到指定封禁等级，命中则抛出 DisableServiceException
+     *
+     * @param loginId 登录账号唯一标识
+     * @param service 指定服务标识
+     * @param level   封禁等级（必须 >= 1）
+     */
+    public static void checkDisableLevel(Object loginId, String service, int level) {
+        validateDisableLevel(level);
+        StpUtil.checkDisableLevel(loginId, service, level);
+    }
+
+    /**
+     * 校验指定账号体系下指定账号是否已达到指定封禁等级
+     *
+     * @param loginType 账号体系标识
+     * @param loginId   登录账号唯一标识
+     * @param level     封禁等级（必须 >= 1）
+     */
+    public static void checkDisableLevelByLoginType(String loginType, Object loginId, int level) {
+        validateDisableLevel(level);
+        getStpLogic(loginType).checkDisableLevel(loginId, level);
+    }
+
+    /**
+     * 校验指定账号体系下指定账号指定服务是否已达到指定封禁等级
+     *
+     * @param loginType 账号体系标识
+     * @param loginId   登录账号唯一标识
+     * @param service   指定服务标识
+     * @param level     封禁等级（必须 >= 1）
+     */
+    public static void checkDisableLevelByLoginType(String loginType, Object loginId, String service, int level) {
+        validateDisableLevel(level);
+        getStpLogic(loginType).checkDisableLevel(loginId, service, level);
+    }
+
+    /**
+     * 获取指定账号当前的封禁等级（未封禁返回 -2）
+     *
+     * @param loginId 登录账号唯一标识
+     * @return 封禁等级
+     */
+    public static int getDisableLevel(Object loginId) {
+        return StpUtil.getDisableLevel(loginId);
+    }
+
+    /**
+     * 获取指定账号指定服务当前的封禁等级（未封禁返回 -2）
+     *
+     * @param loginId 登录账号唯一标识
+     * @param service 指定服务标识
+     * @return 封禁等级
+     */
+    public static int getDisableLevel(Object loginId, String service) {
+        return StpUtil.getDisableLevel(loginId, service);
+    }
+
+    /**
+     * 获取指定账号体系下指定账号当前的封禁等级（未封禁返回 -2）
+     *
+     * @param loginType 账号体系标识
+     * @param loginId   登录账号唯一标识
+     * @return 封禁等级
+     */
+    public static int getDisableLevelByLoginType(String loginType, Object loginId) {
+        return getStpLogic(loginType).getDisableLevel(loginId);
+    }
+
+    /**
+     * 获取指定账号体系下指定账号指定服务当前的封禁等级（未封禁返回 -2）
+     *
+     * @param loginType 账号体系标识
+     * @param loginId   登录账号唯一标识
+     * @param service   指定服务标识
+     * @return 封禁等级
+     */
+    public static int getDisableLevelByLoginType(String loginType, Object loginId, String service) {
+        return getStpLogic(loginType).getDisableLevel(loginId, service);
+    }
+
+    private static void validateDisableLevel(int level) {
+        if (level < 1) {
+            throw new IllegalArgumentException("阶梯封禁等级 level 必须大于等于 1: " + level);
+        }
     }
 
     /**
@@ -2446,6 +2856,429 @@ public final class LoginHelper {
         getStpLogic(loginType).renewTimeout(tokenValue.trim(), seconds);
     }
 
+    // ==================== 活跃超时与终端设备治理 (Active Timeout & Terminals - Sa-Token 1.46.0) ====================
+
+    /**
+     * 刷新当前会话 Token 的最后活跃时间为当前时刻（用于关闭 autoRenew 时的按需续签或长连接心跳保活）
+     */
+    public static void updateLastActiveToNow() {
+        StpUtil.updateLastActiveToNow();
+    }
+
+    /**
+     * 刷新指定账号体系下当前会话 Token 的最后活跃时间为当前时刻
+     *
+     * @param loginType 账号体系标识
+     */
+    public static void updateLastActiveToNow(String loginType) {
+        getStpLogic(loginType).updateLastActiveToNow();
+    }
+
+    /**
+     * 校验当前会话 Token 是否已因空闲超过 activeTimeout 被冻结，若已冻结则抛出 NotLoginException(TOKEN_FREEZE)
+     */
+    public static void checkActiveTimeout() {
+        StpUtil.checkActiveTimeout();
+    }
+
+    /**
+     * 校验指定账号体系下当前会话 Token 是否已因空闲超过 activeTimeout 被冻结
+     *
+     * @param loginType 账号体系标识
+     */
+    public static void checkActiveTimeout(String loginType) {
+        getStpLogic(loginType).checkActiveTimeout();
+    }
+
+    /**
+     * 判断当前会话 Token 是否处于活跃超时冻结状态
+     *
+     * @return true 表示已冻结
+     */
+    public static boolean isFreeze() {
+        return isFreeze(StpUtil.TYPE);
+    }
+
+    /**
+     * 判断指定账号体系下当前会话 Token 是否处于活跃超时冻结状态
+     *
+     * @param loginType 账号体系标识
+     * @return true 表示已冻结
+     */
+    public static boolean isFreeze(String loginType) {
+        StpLogic logic = getStpLogic(loginType);
+        String tokenValue = logic.getTokenValue();
+        return tokenValue != null && !tokenValue.isBlank() && logic.isFreeze(tokenValue);
+    }
+
+    /**
+     * 判断指定 Token 凭据是否处于活跃超时冻结状态
+     *
+     * @param tokenValue Token 凭据
+     * @return true 表示已冻结
+     */
+    public static boolean isFreezeByToken(String tokenValue) {
+        return isFreezeByToken(StpUtil.TYPE, tokenValue);
+    }
+
+    /**
+     * 判断指定账号体系下指定 Token 凭据是否处于活跃超时冻结状态
+     *
+     * @param loginType  账号体系标识
+     * @param tokenValue Token 凭据
+     * @return true 表示已冻结
+     */
+    public static boolean isFreezeByToken(String loginType, String tokenValue) {
+        if (tokenValue == null || tokenValue.isBlank()) {
+            return false;
+        }
+        return getStpLogic(loginType).isFreeze(tokenValue.trim());
+    }
+
+    /**
+     * 获取当前会话 Token 距离活跃超时被冻结的剩余时间（秒），-1 表示永不冻结，-2 表示已冻结或未登录
+     *
+     * @return 剩余活跃秒数
+     */
+    public static long getTokenActiveTimeout() {
+        return StpUtil.getTokenActiveTimeout();
+    }
+
+    /**
+     * 获取指定账号体系下当前会话 Token 距离活跃超时被冻结的剩余时间（秒）
+     *
+     * @param loginType 账号体系标识
+     * @return 剩余活跃秒数
+     */
+    public static long getTokenActiveTimeout(String loginType) {
+        return getStpLogic(loginType).getTokenActiveTimeout();
+    }
+
+    /**
+     * 获取当前会话 Token 最后一次活跃时间戳（毫秒）
+     *
+     * @return 毫秒时间戳；未记录返回 -2
+     */
+    public static long getTokenLastActiveTime() {
+        return StpUtil.getTokenLastActiveTime();
+    }
+
+    /**
+     * 获取指定账号体系下当前会话 Token 最后一次活跃时间戳（毫秒）
+     *
+     * @param loginType 账号体系标识
+     * @return 毫秒时间戳；未记录返回 -2
+     */
+    public static long getTokenLastActiveTime(String loginType) {
+        return getStpLogic(loginType).getTokenLastActiveTime();
+    }
+
+    /**
+     * 获取当前会话完整的 Sa-Token 凭据元数据对象
+     *
+     * @return SaTokenInfo
+     */
+    public static SaTokenInfo getTokenInfo() {
+        return StpUtil.getTokenInfo();
+    }
+
+    /**
+     * 获取指定账号体系下当前会话完整的 Sa-Token 凭据元数据对象
+     *
+     * @param loginType 账号体系标识
+     * @return SaTokenInfo
+     */
+    public static SaTokenInfo getTokenInfo(String loginType) {
+        return getStpLogic(loginType).getTokenInfo();
+    }
+
+    /**
+     * 判断指定账号当前是否存在至少一个有效在线终端会话
+     *
+     * @param loginId 登录账号唯一标识
+     * @return true 表示在线
+     */
+    public static boolean isOnline(Object loginId) {
+        return isOnlineByLoginType(StpUtil.TYPE, loginId);
+    }
+
+    /**
+     * 判断指定账号体系下指定账号当前是否存在至少一个有效在线终端会话
+     *
+     * @param loginType 账号体系标识
+     * @param loginId   登录账号唯一标识
+     * @return true 表示在线
+     */
+    public static boolean isOnlineByLoginType(String loginType, Object loginId) {
+        if (loginId == null) {
+            return false;
+        }
+        return getStpLogic(loginType).isLogin(loginId);
+    }
+
+    /**
+     * 查询指定账号的全部在线终端信息列表（空安全保底，无终端时返回空列表）
+     *
+     * @param loginId 登录账号唯一标识
+     * @return 在线终端列表
+     */
+    public static List<SaTerminalInfo> getTerminalList(Object loginId) {
+        return getTerminalListByLoginType(StpUtil.TYPE, loginId);
+    }
+
+    /**
+     * 查询指定账号在指定设备类型下的在线终端信息列表
+     *
+     * @param loginId    登录账号唯一标识
+     * @param deviceType 设备端类型（如 PC、APP）
+     * @return 在线终端列表
+     */
+    public static List<SaTerminalInfo> getTerminalList(Object loginId, String deviceType) {
+        return getTerminalListByLoginType(StpUtil.TYPE, loginId, deviceType);
+    }
+
+    /**
+     * 查询指定账号体系下指定账号的全部在线终端信息列表
+     *
+     * @param loginType 账号体系标识
+     * @param loginId   登录账号唯一标识
+     * @return 在线终端列表
+     */
+    public static List<SaTerminalInfo> getTerminalListByLoginType(String loginType, Object loginId) {
+        if (loginId == null) {
+            return Collections.emptyList();
+        }
+        List<SaTerminalInfo> list = getStpLogic(loginType).getTerminalListByLoginId(loginId);
+        return list != null ? list : Collections.emptyList();
+    }
+
+    /**
+     * 查询指定账号体系下指定账号在指定设备类型下的在线终端信息列表
+     *
+     * @param loginType  账号体系标识
+     * @param loginId    登录账号唯一标识
+     * @param deviceType 设备端类型
+     * @return 在线终端列表
+     */
+    public static List<SaTerminalInfo> getTerminalListByLoginType(String loginType, Object loginId, String deviceType) {
+        if (loginId == null) {
+            return Collections.emptyList();
+        }
+        List<SaTerminalInfo> list = getStpLogic(loginType).getTerminalListByLoginId(loginId, deviceType);
+        return list != null ? list : Collections.emptyList();
+    }
+
+    /**
+     * 获取当前会话的终端详情对象
+     *
+     * @return 当前终端信息；未登录时返回 null
+     */
+    public static SaTerminalInfo getTerminalInfo() {
+        return StpUtil.getTerminalInfo();
+    }
+
+    /**
+     * 获取指定账号体系下当前会话的终端详情对象
+     *
+     * @param loginType 账号体系标识
+     * @return 当前终端信息；未登录时返回 null
+     */
+    public static SaTerminalInfo getTerminalInfo(String loginType) {
+        return getStpLogic(loginType).getTerminalInfo();
+    }
+
+    /**
+     * 获取指定 Token 对应的终端详情对象
+     *
+     * @param tokenValue Token 凭据
+     * @return 终端信息；不存在时返回 null
+     */
+    public static SaTerminalInfo getTerminalInfoByToken(String tokenValue) {
+        return getTerminalInfoByToken(StpUtil.TYPE, tokenValue);
+    }
+
+    /**
+     * 获取指定账号体系下指定 Token 对应的终端详情对象
+     *
+     * @param loginType  账号体系标识
+     * @param tokenValue Token 凭据
+     * @return 终端信息；不存在时返回 null
+     */
+    public static SaTerminalInfo getTerminalInfoByToken(String loginType, String tokenValue) {
+        if (tokenValue == null || tokenValue.isBlank()) {
+            return null;
+        }
+        return getStpLogic(loginType).getTerminalInfoByToken(tokenValue.trim());
+    }
+
+    /**
+     * 获取当前会话绑定的设备唯一指纹标识 (deviceId)
+     *
+     * @return 设备唯一标识；未设置或未登录时返回 null
+     */
+    public static String getLoginDeviceId() {
+        return StpUtil.getLoginDeviceId();
+    }
+
+    /**
+     * 获取指定账号体系下当前会话绑定的设备唯一指纹标识 (deviceId)
+     *
+     * @param loginType 账号体系标识
+     * @return 设备唯一标识；未设置或未登录时返回 null
+     */
+    public static String getLoginDeviceId(String loginType) {
+        return getStpLogic(loginType).getLoginDeviceId();
+    }
+
+    /**
+     * 判断指定设备标识是否属于目标账号的受信任历史登录设备（可用于异地/新设备登录风控告警与 MFA 免检）
+     *
+     * @param loginId  登录账号唯一标识
+     * @param deviceId 设备唯一指纹标识
+     * @return true 表示该设备为历史可信设备
+     */
+    public static boolean isTrustDeviceId(Object loginId, String deviceId) {
+        return isTrustDeviceIdByLoginType(StpUtil.TYPE, loginId, deviceId);
+    }
+
+    /**
+     * 判断指定账号体系下目标设备标识是否为指定账号的受信任历史设备
+     *
+     * @param loginType 账号体系标识
+     * @param loginId   登录账号唯一标识
+     * @param deviceId  设备唯一指纹标识
+     * @return true 表示该设备为历史可信设备
+     */
+    public static boolean isTrustDeviceIdByLoginType(String loginType, Object loginId, String deviceId) {
+        if (loginId == null || deviceId == null || deviceId.isBlank()) {
+            return false;
+        }
+        return getStpLogic(loginType).isTrustDeviceId(loginId, deviceId.trim());
+    }
+
+    /**
+     * 按设备唯一指纹标识将指定账号的对应终端踢下线
+     *
+     * @param loginId  登录账号唯一标识
+     * @param deviceId 设备唯一指纹标识
+     */
+    public static void kickoutByDeviceId(Object loginId, String deviceId) {
+        kickoutByDeviceIdByLoginType(StpUtil.TYPE, loginId, deviceId);
+    }
+
+    /**
+     * 按设备唯一指纹标识将指定账号体系下的对应终端踢下线
+     *
+     * @param loginType 账号体系标识
+     * @param loginId   登录账号唯一标识
+     * @param deviceId  设备唯一指纹标识
+     */
+    public static void kickoutByDeviceIdByLoginType(String loginType, Object loginId, String deviceId) {
+        if (loginId == null || deviceId == null || deviceId.isBlank()) {
+            return;
+        }
+        getStpLogic(loginType).kickout(loginId, new SaLogoutParameter().setDeviceId(deviceId.trim()));
+    }
+
+    /**
+     * 按完整注销参数精确控制指定账号下线策略（支持 deviceType/deviceId/keepTokenSession/keepFreezeOps 等）
+     *
+     * @param loginId         登录账号唯一标识
+     * @param logoutParameter 细粒度注销参数
+     */
+    public static void logout(Object loginId, SaLogoutParameter logoutParameter) {
+        logoutByLoginType(StpUtil.TYPE, loginId, logoutParameter);
+    }
+
+    /**
+     * 按完整注销参数精确控制指定账号体系下目标账号的下线策略
+     *
+     * @param loginType       账号体系标识
+     * @param loginId         登录账号唯一标识
+     * @param logoutParameter 细粒度注销参数
+     */
+    public static void logoutByLoginType(String loginType, Object loginId, SaLogoutParameter logoutParameter) {
+        if (loginId == null) {
+            return;
+        }
+        SaLogoutParameter actual = logoutParameter != null ? logoutParameter : new SaLogoutParameter();
+        getStpLogic(loginType).logout(loginId, actual);
+    }
+
+    /**
+     * 按 Token 凭据精准顶替指定会话下线
+     *
+     * @param tokenValue Token 凭据
+     */
+    public static void replacedByTokenValue(String tokenValue) {
+        replacedByTokenValue(StpUtil.TYPE, tokenValue);
+    }
+
+    /**
+     * 按 Token 凭据精准顶替指定账号体系下的目标会话下线
+     *
+     * @param loginType  账号体系标识
+     * @param tokenValue Token 凭据
+     */
+    public static void replacedByTokenValue(String loginType, String tokenValue) {
+        if (tokenValue == null || tokenValue.isBlank()) {
+            return;
+        }
+        getStpLogic(loginType).replacedByTokenValue(tokenValue.trim());
+    }
+
+    /**
+     * 应急批量踢出指定租户下的所有活跃在线会话（默认账号体系，SaaS 租户停服/欠费/安全应急处置原语）
+     *
+     * @param tenantId 目标租户唯一标识
+     * @return 本次成功踢下线的活跃 Token 会话数量
+     */
+    public static int kickoutByTenant(String tenantId) {
+        return kickoutByTenant(StpUtil.TYPE, tenantId);
+    }
+
+    /**
+     * 应急批量踢出指定账号体系与指定租户下的所有活跃在线会话
+     *
+     * @param loginType 账号体系标识
+     * @param tenantId  目标租户唯一标识
+     * @return 本次成功踢下线的活跃 Token 会话数量
+     */
+    public static int kickoutByTenant(String loginType, String tenantId) {
+        if (tenantId == null || tenantId.isBlank()) {
+            throw new IllegalArgumentException("按租户批量下线失败：tenantId 不能为空");
+        }
+        String normalizedTenant = tenantId.trim();
+        StpLogic logic = getStpLogic(loginType);
+        List<String> rawTokens = logic.searchTokenValue("", 0, -1, false);
+        if (rawTokens == null || rawTokens.isEmpty()) {
+            return 0;
+        }
+        String tokenPrefix = logic.splicingKeyTokenValue("");
+        Set<String> seenTokens = new HashSet<>();
+        Map<Object, SaSession> sessionCache = new HashMap<>();
+        int kickedCount = 0;
+        for (String rawKey : rawTokens) {
+            String tokenValue = extractPureTokenValue(rawKey, tokenPrefix);
+            if (tokenValue.isBlank() || !seenTokens.add(tokenValue)) {
+                continue;
+            }
+            Object loginId = logic.getLoginIdByToken(tokenValue);
+            if (!isValidOnlineLoginId(loginId)) {
+                continue;
+            }
+            OnlineUser onlineUser = buildOnlineUser(logic, loginId, tokenValue, sessionCache);
+            if (onlineUser != null && onlineUser.getTenantId() != null
+                    && normalizedTenant.equals(onlineUser.getTenantId().trim())) {
+                logic.kickoutByTokenValue(tokenValue);
+                kickedCount++;
+            }
+        }
+        log.info("【SaaS 应急处置】按租户批量踢出在线会话完成: loginType={}, tenantId={}, kickedCount={}",
+                logic.getLoginType(), normalizedTenant, kickedCount);
+        return kickedCount;
+    }
+
     // ==================== 临时业务令牌便捷委托 (TempToken Delegation) ====================
 
     /**
@@ -2520,6 +3353,52 @@ public final class LoginHelper {
      */
     public static <T> T consumeTempToken(String token, Class<T> clazz) {
         return TempTokenHelper.consumeTempToken(token, clazz);
+    }
+
+    /**
+     * 签发临时业务令牌并按需记录反向索引（委托 {@link TempTokenHelper#createTempToken(Object, Duration, boolean)}）
+     *
+     * @param value         业务载荷
+     * @param timeout       令牌有效期
+     * @param isRecordIndex 是否记录反向索引
+     * @return 生成的临时令牌凭据
+     */
+    public static String createTempToken(Object value, Duration timeout, boolean isRecordIndex) {
+        return TempTokenHelper.createTempToken(value, timeout, isRecordIndex);
+    }
+
+    /**
+     * 反查指定载荷的活跃临时令牌列表（委托 {@link TempTokenHelper#getTempTokenList(Object)}）
+     *
+     * @param value 业务载荷
+     * @return 活跃临时令牌列表
+     */
+    public static List<String> getTempTokenList(Object value) {
+        return TempTokenHelper.getTempTokenList(value);
+    }
+
+    /**
+     * 解析临时业务令牌并反序列化为复杂泛型对象（委托 {@link TempTokenHelper#parseTempToken(String, TypeReference)}）
+     *
+     * @param token         临时令牌凭据
+     * @param typeReference Jackson 泛型类型引用
+     * @param <T>           目标返回类型泛型
+     * @return 强类型对象；过期或不存在返回 null
+     */
+    public static <T> T parseTempToken(String token, TypeReference<T> typeReference) {
+        return TempTokenHelper.parseTempToken(token, typeReference);
+    }
+
+    /**
+     * 单次原子消费临时业务令牌并反序列化为复杂泛型对象（委托 {@link TempTokenHelper#consumeTempToken(String, TypeReference)}）
+     *
+     * @param token         临时令牌凭据
+     * @param typeReference Jackson 泛型类型引用
+     * @param <T>           目标返回类型泛型
+     * @return 强类型对象；过期、不存在或已被其他请求消费返回 {@code null}
+     */
+    public static <T> T consumeTempToken(String token, TypeReference<T> typeReference) {
+        return TempTokenHelper.consumeTempToken(token, typeReference);
     }
 
     /**
@@ -2956,9 +3835,14 @@ public final class LoginHelper {
                 session.set(SaTokenConstant.ORIGINAL_USER_ID_KEY, realUserId.trim());
             }
         }
-        session.set(SaTokenConstant.SWITCH_TARGET_USER_ID_KEY, targetUserId.trim());
+        String trimmedTarget = targetUserId.trim();
+        session.set(SaTokenConstant.SWITCH_TARGET_USER_ID_KEY, trimmedTarget);
+        // 若当前线程已由 Web 拦截器显式压入真实用户上下文，同步刷新使其在同一请求后续链路立即生效
+        if (UserContextHolder.getExplicit() != null) {
+            UserContextHolder.set(trimmedTarget);
+        }
         log.info("会话身份模拟切换: originalUserId={}, targetUserId={}",
-                session.get(SaTokenConstant.ORIGINAL_USER_ID_KEY), targetUserId.trim());
+                session.get(SaTokenConstant.ORIGINAL_USER_ID_KEY), trimmedTarget);
     }
 
     /**
@@ -2987,9 +3871,13 @@ public final class LoginHelper {
                 session.set(SaTokenConstant.ORIGINAL_USER_ID_KEY, realUserId.trim());
             }
         }
-        session.set(SaTokenConstant.SWITCH_TARGET_USER_ID_KEY, targetUserId.trim());
+        String trimmedTarget = targetUserId.trim();
+        session.set(SaTokenConstant.SWITCH_TARGET_USER_ID_KEY, trimmedTarget);
+        if (UserContextHolder.getExplicit() != null) {
+            UserContextHolder.set(trimmedTarget);
+        }
         log.info("会话身份模拟切换 [loginType={}]: originalUserId={}, targetUserId={}",
-                loginType, session.get(SaTokenConstant.ORIGINAL_USER_ID_KEY), targetUserId.trim());
+                loginType, session.get(SaTokenConstant.ORIGINAL_USER_ID_KEY), trimmedTarget);
     }
 
     /**
@@ -3026,6 +3914,12 @@ public final class LoginHelper {
             Object originalUserId = session.get(SaTokenConstant.ORIGINAL_USER_ID_KEY);
             session.delete(SaTokenConstant.ORIGINAL_USER_ID_KEY);
             session.delete(SaTokenConstant.SWITCH_TARGET_USER_ID_KEY);
+            if (UserContextHolder.getExplicit() != null) {
+                String realUserId = getRealUserId();
+                if (realUserId != null && !realUserId.isBlank()) {
+                    UserContextHolder.set(realUserId);
+                }
+            }
             log.info("会话身份模拟结束，已恢复原始身份: originalUserId={}", originalUserId);
         }
     }
@@ -3048,13 +3942,20 @@ public final class LoginHelper {
             Object originalUserId = session.get(SaTokenConstant.ORIGINAL_USER_ID_KEY);
             session.delete(SaTokenConstant.ORIGINAL_USER_ID_KEY);
             session.delete(SaTokenConstant.SWITCH_TARGET_USER_ID_KEY);
+            if (UserContextHolder.getExplicit() != null) {
+                String realUserId = getRealUserId(loginType);
+                if (realUserId != null && !realUserId.isBlank()) {
+                    UserContextHolder.set(realUserId);
+                }
+            }
             log.info("会话身份模拟结束，已恢复原始身份 [loginType={}]: originalUserId={}", loginType, originalUserId);
         }
     }
 
     /**
      * 在当前线程瞬态切换为指定目标用户身份执行逻辑（带返回值）
-     * 采用 ThreadLocal 栈式暂存现场，finally 严格恢复，杜绝线程污染与嵌套失效
+     * 采用 ThreadLocal 栈式暂存现场并同步压栈 {@link UserContextHolder}，确保 Web 请求内 MyBatis-Plus 审计字段与
+     * {@code @OperateLog} 双维身份实时生效，finally 严格恢复，杜绝线程污染与嵌套失效
      *
      * @param targetUserId 目标用户唯一标识
      * @param supplier     待执行业务代码块
@@ -3068,13 +3969,14 @@ public final class LoginHelper {
         if (supplier == null) {
             throw new IllegalArgumentException("RunAs 执行失败：执行体 supplier 不能为空");
         }
+        String normalizedTarget = targetUserId.trim();
         RunAsContext previous = RUN_AS_CONTEXT.get();
-        // 原始用户：若已有上一层 RunAsContext 则沿用其 originalUserId；否则若处于模拟态则取 getOriginalUserId()；否则取真实用户 ID
-        String originalUserId = previous != null ? previous.getOriginalUserId()
-                : (isRunAs() ? getOriginalUserId() : (getRealUserId() != null ? getRealUserId() : getUserId()));
+        // 原始用户：优先沿用外层 RunAs -> 会话模拟原人 -> 默认/路由体系真实登录人 -> 当前线程显式 UserContextHolder 操作人
+        String originalUserId = resolveRunAsOriginalUserId(previous);
         try {
-            RUN_AS_CONTEXT.set(new RunAsContext(targetUserId.trim(), originalUserId));
-            return supplier.get();
+            RUN_AS_CONTEXT.set(new RunAsContext(normalizedTarget, originalUserId));
+            // 同步覆盖 UserContextHolder 显式栈，防止 Web 拦截器预先写入的真实操作人遮蔽模拟身份
+            return UserContextHolder.runWithUser(normalizedTarget, supplier);
         } finally {
             if (previous != null) {
                 RUN_AS_CONTEXT.set(previous);
@@ -3082,6 +3984,34 @@ public final class LoginHelper {
                 RUN_AS_CONTEXT.remove();
             }
         }
+    }
+
+    private static String resolveRunAsOriginalUserId(RunAsContext previous) {
+        if (previous != null && previous.getOriginalUserId() != null) {
+            return previous.getOriginalUserId();
+        }
+        if (isRunAs()) {
+            String orig = getOriginalUserId();
+            if (orig != null && !orig.isBlank()) {
+                return orig;
+            }
+        }
+        String realUser = getRealUserId();
+        if (realUser != null && !realUser.isBlank()) {
+            return realUser;
+        }
+        String routeType = io.github.atengk.boot.satoken.context.SaTokenRouteContextHolder.get();
+        if (routeType != null && !routeType.isBlank() && !StpUtil.TYPE.equals(routeType.trim())) {
+            String routeRealUser = getRealUserId(routeType.trim());
+            if (routeRealUser != null && !routeRealUser.isBlank()) {
+                return routeRealUser;
+            }
+        }
+        String currentUser = getUserId();
+        if (currentUser != null && !currentUser.isBlank()) {
+            return currentUser;
+        }
+        return UserContextHolder.getExplicit();
     }
 
     /**
@@ -3432,10 +4362,11 @@ public final class LoginHelper {
                 int start = (int) startOffset;
                 int end = (int) Math.min(startOffset + actualSize, total);
                 records = new ArrayList<>(end - start);
+                Map<Object, SaSession> sessionCache = new HashMap<>();
                 for (int i = start; i < end; i++) {
                     String tokenValue = validTokens.get(i);
                     Object loginId = logic.getLoginIdByToken(tokenValue);
-                    OnlineUser user = buildOnlineUser(logic, loginId, tokenValue);
+                    OnlineUser user = buildOnlineUser(logic, loginId, tokenValue, sessionCache);
                     if (user != null) {
                         records.add(user);
                     }
@@ -3502,6 +4433,7 @@ public final class LoginHelper {
         String tokenPrefix = logic.splicingKeyTokenValue("");
         List<OnlineUser> matchedList = new ArrayList<>();
         Set<String> seenTokens = new HashSet<>();
+        Map<Object, SaSession> sessionCache = new HashMap<>();
         int scannedCount = 0;
 
         if (rawTokens != null && !rawTokens.isEmpty()) {
@@ -3519,7 +4451,7 @@ public final class LoginHelper {
                 }
                 seenTokens.add(tokenValue);
 
-                OnlineUser onlineUser = resolveMatchedOnlineUser(logic, tokenValue, query, hasFilters);
+                OnlineUser onlineUser = resolveMatchedOnlineUser(logic, tokenValue, query, hasFilters, sessionCache);
                 if (onlineUser != null) {
                     matchedList.add(onlineUser);
                 }
@@ -3528,7 +4460,7 @@ public final class LoginHelper {
 
         // 未落入扫描窗口的置顶目标执行 O(1) 直查兜底（仍严格执行有效性及全部过滤条件校验）
         if (prioritizeToken != null && !seenTokens.contains(prioritizeToken)) {
-            OnlineUser prioritizedUser = resolveMatchedOnlineUser(logic, prioritizeToken, query, hasFilters);
+            OnlineUser prioritizedUser = resolveMatchedOnlineUser(logic, prioritizeToken, query, hasFilters, sessionCache);
             if (prioritizedUser != null) {
                 matchedList.add(prioritizedUser);
             }
@@ -3541,12 +4473,13 @@ public final class LoginHelper {
     private static OnlineUser resolveMatchedOnlineUser(StpLogic logic,
                                                        String tokenValue,
                                                        OnlineUserQuery query,
-                                                       boolean hasFilters) {
+                                                       boolean hasFilters,
+                                                       Map<Object, SaSession> sessionCache) {
         Object loginId = logic.getLoginIdByToken(tokenValue);
         if (!isValidOnlineLoginId(loginId)) {
             return null;
         }
-        OnlineUser onlineUser = buildOnlineUser(logic, loginId, tokenValue);
+        OnlineUser onlineUser = buildOnlineUser(logic, loginId, tokenValue, sessionCache);
         if (onlineUser == null) {
             return null;
         }
@@ -3632,6 +4565,13 @@ public final class LoginHelper {
     }
 
     private static OnlineUser buildOnlineUser(StpLogic logic, Object loginId, String tokenValue) {
+        return buildOnlineUser(logic, loginId, tokenValue, null);
+    }
+
+    private static OnlineUser buildOnlineUser(StpLogic logic,
+                                              Object loginId,
+                                              String tokenValue,
+                                              Map<Object, SaSession> sessionCache) {
         if (loginId == null || tokenValue == null || tokenValue.isBlank()) {
             return null;
         }
@@ -3651,7 +4591,17 @@ public final class LoginHelper {
         String loginIp = "";
         Long loginTime = null;
 
-        SaSession userSession = logic.getSessionByLoginId(loginId, false);
+        SaSession userSession;
+        if (sessionCache != null) {
+            if (sessionCache.containsKey(loginId)) {
+                userSession = sessionCache.get(loginId);
+            } else {
+                userSession = logic.getSessionByLoginId(loginId, false);
+                sessionCache.put(loginId, userSession);
+            }
+        } else {
+            userSession = logic.getSessionByLoginId(loginId, false);
+        }
         SaSession tokenSession = null;
         LoginUser loginUser = null;
         if (userSession != null) {
@@ -3743,7 +4693,6 @@ public final class LoginHelper {
         if (loginId == null) {
             return false;
         }
-        String str = loginId.toString();
-        return !"-1".equals(str) && !"-2".equals(str) && !"-3".equals(str) && !"-4".equals(str) && !"-5".equals(str);
+        return !NotLoginException.ABNORMAL_LIST.contains(loginId.toString());
     }
 }

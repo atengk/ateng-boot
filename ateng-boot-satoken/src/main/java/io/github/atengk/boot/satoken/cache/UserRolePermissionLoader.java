@@ -112,4 +112,21 @@ public interface UserRolePermissionLoader {
                 ? loadDirectPermissionsByUserId(userId)
                 : loadDirectPermissionsByUserId(userId, loginType);
     }
+
+    /**
+     * 校验指定用户在业务持久层中是否处于封禁/禁用状态（对接 Sa-Token 1.46.0 {@code StpInterface#isDisabled}）
+     * <p>
+     * 当 Redis 重启或封禁键缺失时，Sa-Token 自动回源此方法核实数据库账号封禁状态；
+     * 默认返回 {@code false}，业务侧可按需覆写以实现数据库级持久化封禁联动。
+     * </p>
+     *
+     * @param userId    剥离租户前缀后的业务侧纯净用户唯一标识
+     * @param service   封禁业务标识（如 {@code login}、{@code comment}）
+     * @param loginType 账号体系类型标识（如 admin / member）
+     * @param tenantId  用户主体归属租户标识（可能为 null）
+     * @return true 表示该账号在业务数据源中处于封禁状态
+     */
+    default boolean isDisabled(String userId, String service, String loginType, String tenantId) {
+        return false;
+    }
 }

@@ -178,7 +178,9 @@ class TempTokenHelperTest {
                 .isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> TempTokenHelper.parseTempToken(null, FileDownloadTicket.class))
                 .isInstanceOf(IllegalArgumentException.class);
-        assertThatThrownBy(() -> TempTokenHelper.parseTempToken("valid-token", null))
+        assertThatThrownBy(() -> TempTokenHelper.parseTempToken("valid-token", (Class<?>) null))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> TempTokenHelper.parseTempToken("valid-token", (com.fasterxml.jackson.core.type.TypeReference<?>) null))
                 .isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> TempTokenHelper.getTempTokenTimeout(null))
                 .isInstanceOf(IllegalArgumentException.class);
@@ -201,7 +203,9 @@ class TempTokenHelperTest {
         createdTokens.add(strToken);
 
         // 入参 clazz 为 null 时先 Fail-Fast，不得误销毁有效令牌
-        assertThatThrownBy(() -> TempTokenHelper.consumeTempToken(strToken, null))
+        assertThatThrownBy(() -> TempTokenHelper.consumeTempToken(strToken, (Class<?>) null))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> TempTokenHelper.consumeTempToken(strToken, (com.fasterxml.jackson.core.type.TypeReference<?>) null))
                 .isInstanceOf(IllegalArgumentException.class);
         assertThat(TempTokenHelper.parseTempToken(strToken)).isEqualTo("once-secret-payload");
 
@@ -273,6 +277,37 @@ class TempTokenHelperTest {
         assertThat(successCount.get()).isEqualTo(1);
         assertThat(nullCount.get()).isEqualTo(99);
         assertThat(redisKv).isEmpty();
+    }
+
+    @Test
+    @DisplayName("8. 复杂泛型 TypeReference 解析消费与 1.46.0 反向索引反查")
+    void testTypeReferenceAndReverseIndex() {
+        List<FileDownloadTicket> batch = List.of(
+                new FileDownloadTicket("F-1", "u-1", "a.pdf"),
+                new FileDownloadTicket("F-2", "u-1", "b.pdf")
+        );
+        String token = LoginHelper.createTempToken(batch, Duration.ofMinutes(5));
+        createdTokens.add(token);
+
+        var typeRef = new com.fasterxml.jackson.core.type.TypeReference<List<FileDownloadTicket>>() {
+        };
+        List<FileDownloadTicket> parsed = LoginHelper.parseTempToken(token, typeRef);
+        assertThat(parsed).hasSize(2);
+        assertThat(parsed.get(0).getFileId()).isEqualTo("F-1");
+
+        List<FileDownloadTicket> consumed = LoginHelper.consumeTempToken(token, typeRef);
+        assertThat(consumed).hasSize(2);
+        assertThat(LoginHelper.consumeTempToken(token, typeRef)).isNull();
+
+        // 1.46.0 反向索引
+        String indexedPayload = "reverse-index-owner-" + UUID.randomUUID();
+        String t1 = LoginHelper.createTempToken(indexedPayload, Duration.ofMinutes(5), true);
+        String t2 = LoginHelper.createTempToken(indexedPayload, Duration.ofMinutes(5), true);
+        createdTokens.add(t1);
+        createdTokens.add(t2);
+        assertThat(LoginHelper.getTempTokenList(indexedPayload)).contains(t1, t2);
+        LoginHelper.deleteTempToken(t1);
+        assertThat(LoginHelper.getTempTokenList(indexedPayload)).doesNotContain(t1).contains(t2);
     }
 
     private static void runConcurrentRace(int threads, Runnable task) throws Exception {

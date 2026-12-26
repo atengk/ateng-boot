@@ -4,32 +4,36 @@ import com.fasterxml.jackson.core.type.TypeReference;
 import io.github.atengk.boot.core.code.CommonResultCode;
 import io.github.atengk.boot.core.exception.BusinessException;
 import io.github.atengk.boot.core.util.ConvertUtil;
-import io.github.atengk.boot.core.util.CryptoUtil;
 import io.github.atengk.boot.core.util.JsonUtil;
+import io.github.atengk.boot.core.util.RandomUtil;
+import io.github.atengk.boot.satoken.metrics.SaTokenMetricsRecorder;
 import io.github.atengk.boot.satoken.model.ChallengeFailureResult;
 import io.github.atengk.boot.satoken.model.ChallengeTokenSnapshot;
+import io.github.atengk.boot.satoken.properties.SaTokenProperties;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.script.DefaultRedisScript;
 
-import java.security.SecureRandom;
 import java.time.Duration;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.Function;
 
 /**
  * 通用防并发双花与带试错上限的挑战令牌原语
  * <p>
  * 面向多阶段认证挑战、一次性扫码换票与一次性高敏操作确认等场景：
  * 1. 当容器存在可用 {@link StringRedisTemplate} 时，依托单键 Redis Hash 与 Lua 脚本原子实现创建、
- * 只读探查、单次消费核销（并发仅首次成功）以及失败计数满 {@code maxAttempts} 原子自毁，100% 兼容 Redis Cluster；
- * 2. 当无 Redis 可用时，自动降级为基于 64 分段 {@link ReentrantLock} 与有界容量的纯内存存储容器，
- * 杜绝 JDK 21+ 虚拟线程 Carrier Pinning 与恶意签发导致的 OOM 风险。
+ * 只读探查、单次消费核销（并发仅首次成功）、原子续期（{@link #extendTtl}）以及失败计数满 {@code maxAttempts} 原子自毁，100% 兼容 Redis Cluster；
+ * 2. 当无 Redis 可用时，自动降级为基于 64 分段 {@link ReentrantLock}、单调时钟 {@link System#nanoTime()} 与有界容量的纯内存存储容器，
+ * 免疫 NTP 墙上时钟跳变、杜绝 JDK 21+ 虚拟线程 Carrier Pinning 与恶意签发导致的 OOM 风险；
+ * 3. 高熵令牌生成统一复用 {@code ateng-boot-core} 的 {@link RandomUtil#secureTokenBase64Url(int)}，支持复杂泛型 {@link TypeReference} 反序列化。
  * </p>
  *
  * @author Ateng
@@ -50,7 +54,7 @@ public class ChallengeTokenHelper {
 
     private static final int TOKEN_ENTROPY_BYTES = 32;
     private static final int STRIPE_COUNT = 64;
-    private static final SecureRandom SECURE_RANDOM = new SecureRandom();
+    private static final long MAX_SAFE_TTL_NANOS = Long.MAX_VALUE / 4L;
     private static final TypeReference<Map<String, String>> METADATA_TYPE_REF = new TypeReference<>() {
     };
     private static final boolean REDIS_SCRIPT_SUPPORTED = isClassPresent(
@@ -60,6 +64,7 @@ public class ChallengeTokenHelper {
     private final StringRedisTemplate directRedisTemplate;
     private final String keyPrefix;
     private final int maxLocalEntries;
+    private final SaTokenMetricsRecorder metricsRecorder;
 
     private final ConcurrentHashMap<String, LocalChallengeEntry> localStore = new ConcurrentHashMap<>();
     private final ReentrantLock[] stripeLocks = new ReentrantLock[STRIPE_COUNT];
@@ -69,7 +74,7 @@ public class ChallengeTokenHelper {
      * 构造纯内存有界回退模式的挑战令牌助手
      */
     public ChallengeTokenHelper() {
-        this(null, null, DEFAULT_KEY_PREFIX, DEFAULT_MAX_LOCAL_ENTRIES);
+        this(null, null, DEFAULT_KEY_PREFIX, DEFAULT_MAX_LOCAL_ENTRIES, SaTokenMetricsRecorder.NOOP);
     }
 
     /**
@@ -78,7 +83,7 @@ public class ChallengeTokenHelper {
      * @param stringRedisTemplate Redis 操作模板（可为 null，为 null 时降级本地内存模式）
      */
     public ChallengeTokenHelper(StringRedisTemplate stringRedisTemplate) {
-        this(null, stringRedisTemplate, DEFAULT_KEY_PREFIX, DEFAULT_MAX_LOCAL_ENTRIES);
+        this(null, stringRedisTemplate, DEFAULT_KEY_PREFIX, DEFAULT_MAX_LOCAL_ENTRIES, SaTokenMetricsRecorder.NOOP);
     }
 
     /**
@@ -87,7 +92,26 @@ public class ChallengeTokenHelper {
      * @param redisTemplateProvider Redis 模板延迟提供者（可为 null）
      */
     public ChallengeTokenHelper(ObjectProvider<StringRedisTemplate> redisTemplateProvider) {
-        this(redisTemplateProvider, null, DEFAULT_KEY_PREFIX, DEFAULT_MAX_LOCAL_ENTRIES);
+        this(redisTemplateProvider, null, DEFAULT_KEY_PREFIX, DEFAULT_MAX_LOCAL_ENTRIES, SaTokenMetricsRecorder.NOOP);
+    }
+
+    /**
+     * 基于配置属性与低基数指标记录器构造挑战令牌助手
+     *
+     * @param redisTemplateProvider Redis 模板延迟提供者（可为 null）
+     * @param properties            Sa-Token 配置属性（读取 {@code challengeToken.keyPrefix} 与 {@code maxLocalEntries}）
+     * @param metricsRecorder       指标记录器（可为 null）
+     */
+    public ChallengeTokenHelper(ObjectProvider<StringRedisTemplate> redisTemplateProvider,
+                                SaTokenProperties properties,
+                                SaTokenMetricsRecorder metricsRecorder) {
+        this(redisTemplateProvider,
+                null,
+                properties != null && properties.getChallengeToken() != null
+                        ? properties.getChallengeToken().getKeyPrefix() : DEFAULT_KEY_PREFIX,
+                properties != null && properties.getChallengeToken() != null
+                        ? properties.getChallengeToken().getMaxLocalEntries() : DEFAULT_MAX_LOCAL_ENTRIES,
+                metricsRecorder);
     }
 
     /**
@@ -100,13 +124,14 @@ public class ChallengeTokenHelper {
     public ChallengeTokenHelper(ObjectProvider<StringRedisTemplate> redisTemplateProvider,
                                 String keyPrefix,
                                 int maxLocalEntries) {
-        this(redisTemplateProvider, null, keyPrefix, maxLocalEntries);
+        this(redisTemplateProvider, null, keyPrefix, maxLocalEntries, SaTokenMetricsRecorder.NOOP);
     }
 
     private ChallengeTokenHelper(ObjectProvider<StringRedisTemplate> redisTemplateProvider,
                                  StringRedisTemplate directRedisTemplate,
                                  String keyPrefix,
-                                 int maxLocalEntries) {
+                                 int maxLocalEntries,
+                                 SaTokenMetricsRecorder metricsRecorder) {
         if (maxLocalEntries < 1) {
             throw new IllegalArgumentException("本地挑战令牌最大容量上限 maxLocalEntries 必须大于 0: " + maxLocalEntries);
         }
@@ -114,6 +139,7 @@ public class ChallengeTokenHelper {
         this.directRedisTemplate = directRedisTemplate;
         this.keyPrefix = (keyPrefix != null && !keyPrefix.isBlank()) ? keyPrefix.trim() : DEFAULT_KEY_PREFIX;
         this.maxLocalEntries = maxLocalEntries;
+        this.metricsRecorder = metricsRecorder != null ? metricsRecorder : SaTokenMetricsRecorder.NOOP;
         for (int i = 0; i < STRIPE_COUNT; i++) {
             this.stripeLocks[i] = new ReentrantLock();
         }
@@ -162,6 +188,7 @@ public class ChallengeTokenHelper {
             try {
                 RedisScriptsHolder.executeCreate(
                         redis, buildKey(token), rawPayload, metadataJson, maxAttempts, ttlMillis);
+                metricsRecorder.recordChallengeToken("create");
                 return token;
             } catch (Exception ex) {
                 throw new BusinessException(CommonResultCode.INTERNAL_SERVER_ERROR,
@@ -169,17 +196,19 @@ public class ChallengeTokenHelper {
             }
         }
 
-        evictIfNeeded(System.currentTimeMillis());
-        long expireAt = System.currentTimeMillis() + ttlMillis;
+        long nowNanos = System.nanoTime();
+        evictIfNeeded(nowNanos);
+        long expireAtNanos = nowNanos + safeDurationToNanos(ttl);
         ReentrantLock lock = stripeLock(token);
         lock.lock();
         try {
-            localStore.put(token, new LocalChallengeEntry(rawPayload, normalizedMeta, maxAttempts, expireAt));
+            localStore.put(token, new LocalChallengeEntry(rawPayload, normalizedMeta, maxAttempts, expireAtNanos));
         } finally {
             if (lock.isHeldByCurrentThread()) {
                 lock.unlock();
             }
         }
+        metricsRecorder.recordChallengeToken("create");
         return token;
     }
 
@@ -219,6 +248,19 @@ public class ChallengeTokenHelper {
     }
 
     /**
+     * 当挑战令牌存在且有效时原子读取并立刻销毁，还原为复杂泛型对象（并发场景仅首次调用成功）
+     *
+     * @param token         挑战令牌
+     * @param typeReference Jackson 泛型类型引用，不能为 {@code null}
+     * @param <T>           目标载荷泛型
+     * @return 强类型对象；若令牌不存在、已过期或已被销毁则返回 {@code null}
+     */
+    public <T> T consumeIfValid(String token, TypeReference<T> typeReference) {
+        ChallengeTokenSnapshot<T> snapshot = consumeSnapshotIfValid(token, typeReference);
+        return snapshot != null ? snapshot.payload() : null;
+    }
+
+    /**
      * 当挑战令牌存在且有效时原子消费并立刻销毁，返回完整挑战快照（含载荷、只读元数据、试错次数与剩余 TTL）
      *
      * @param token 挑战令牌
@@ -227,10 +269,29 @@ public class ChallengeTokenHelper {
      * @return {@link ChallengeTokenSnapshot}；若令牌不存在、已过期、已达试错上限或已消费则返回 {@code null}
      */
     public <T> ChallengeTokenSnapshot<T> consumeSnapshotIfValid(String token, Class<T> clazz) {
-        String normalizedToken = validateToken(token, "原子消费挑战令牌");
         if (clazz == null) {
             throw new IllegalArgumentException("原子消费挑战令牌失败：目标类型 (clazz) 不能为 null");
         }
+        return consumeSnapshotInternal(token, raw -> deserializePayload(raw, clazz));
+    }
+
+    /**
+     * 当挑战令牌存在且有效时原子消费并立刻销毁，返回复杂泛型载荷的完整挑战快照
+     *
+     * @param token         挑战令牌
+     * @param typeReference Jackson 泛型类型引用，不能为 {@code null}
+     * @param <T>           目标载荷泛型
+     * @return {@link ChallengeTokenSnapshot}；若令牌不存在、已过期、已达试错上限或已消费则返回 {@code null}
+     */
+    public <T> ChallengeTokenSnapshot<T> consumeSnapshotIfValid(String token, TypeReference<T> typeReference) {
+        if (typeReference == null) {
+            throw new IllegalArgumentException("原子消费挑战令牌失败：目标泛型引用 (typeReference) 不能为 null");
+        }
+        return consumeSnapshotInternal(token, raw -> deserializePayload(raw, typeReference));
+    }
+
+    private <T> ChallengeTokenSnapshot<T> consumeSnapshotInternal(String token, Function<String, T> deserializer) {
+        String normalizedToken = validateToken(token, "原子消费挑战令牌");
 
         StringRedisTemplate redis = resolveRedisTemplate();
         if (redis != null && REDIS_SCRIPT_SUPPORTED) {
@@ -241,19 +302,24 @@ public class ChallengeTokenHelper {
                 throw new BusinessException(CommonResultCode.INTERNAL_SERVER_ERROR,
                         "原子消费 Redis 挑战令牌失败: " + ex.getMessage(), ex);
             }
-            return parseSnapshotFromLuaResult(rawList, clazz);
+            ChallengeTokenSnapshot<T> snapshot = parseSnapshotFromLuaResult(rawList, deserializer);
+            metricsRecorder.recordChallengeToken(snapshot != null ? "consume_hit" : "consume_miss");
+            return snapshot;
         }
 
-        long now = System.currentTimeMillis();
+        long nowNanos = System.nanoTime();
         ReentrantLock lock = stripeLock(normalizedToken);
         LocalChallengeEntry entry;
         lock.lock();
         try {
             entry = localStore.remove(normalizedToken);
-            if (entry == null || isExpired(entry, now) || entry.failedAttempts >= entry.maxAttempts) {
+            if (entry == null || isExpired(entry, nowNanos) || entry.failedAttempts >= entry.maxAttempts) {
+                metricsRecorder.recordChallengeToken("consume_miss");
                 return null;
             }
-            return buildLocalSnapshot(entry, now, clazz);
+            ChallengeTokenSnapshot<T> snapshot = buildLocalSnapshot(entry, nowNanos, deserializer);
+            metricsRecorder.recordChallengeToken("consume_hit");
+            return snapshot;
         } finally {
             if (lock.isHeldByCurrentThread()) {
                 lock.unlock();
@@ -279,15 +345,21 @@ public class ChallengeTokenHelper {
                 throw new BusinessException(CommonResultCode.INTERNAL_SERVER_ERROR,
                         "原子记录 Redis 挑战令牌失败次数异常: " + ex.getMessage(), ex);
             }
-            return parseFailureResultFromLuaResult(rawList);
+            ChallengeFailureResult result = parseFailureResultFromLuaResult(rawList);
+            if (result.isExhausted()) {
+                metricsRecorder.recordChallengeToken("failure_exhausted");
+            } else if (result.isRecorded()) {
+                metricsRecorder.recordChallengeToken("failure_recorded");
+            }
+            return result;
         }
 
-        long now = System.currentTimeMillis();
+        long nowNanos = System.nanoTime();
         ReentrantLock lock = stripeLock(normalizedToken);
         lock.lock();
         try {
             LocalChallengeEntry entry = localStore.get(normalizedToken);
-            if (entry == null || isExpired(entry, now)) {
+            if (entry == null || isExpired(entry, nowNanos)) {
                 localStore.remove(normalizedToken, entry);
                 return ChallengeFailureResult.notFound();
             }
@@ -298,9 +370,58 @@ public class ChallengeTokenHelper {
             int nextAttempts = ++entry.failedAttempts;
             if (nextAttempts >= entry.maxAttempts) {
                 localStore.remove(normalizedToken, entry);
+                metricsRecorder.recordChallengeToken("failure_exhausted");
                 return ChallengeFailureResult.exhaustedDestroyed(nextAttempts, entry.maxAttempts);
             }
+            metricsRecorder.recordChallengeToken("failure_recorded");
             return ChallengeFailureResult.recorded(nextAttempts, entry.maxAttempts);
+        } finally {
+            if (lock.isHeldByCurrentThread()) {
+                lock.unlock();
+            }
+        }
+    }
+
+    /**
+     * 原子延长有效挑战令牌的剩余过期时间（例如多步扫码确认/MFA 二次挑战延长等待窗口）
+     *
+     * @param token  挑战令牌
+     * @param newTtl 新的有效期（从当前时刻起算，必须为正数且至少 1 毫秒）
+     * @return true 表示令牌存在且续期成功；false 表示令牌不存在、已过期或已耗尽
+     */
+    public boolean extendTtl(String token, Duration newTtl) {
+        String normalizedToken = validateToken(token, "续期挑战令牌");
+        long ttlMillis = validatePositiveDurationMillis(newTtl, "续期挑战令牌");
+
+        StringRedisTemplate redis = resolveRedisTemplate();
+        if (redis != null && REDIS_SCRIPT_SUPPORTED) {
+            try {
+                Long res = RedisScriptsHolder.executeExtendTtl(redis, buildKey(normalizedToken), ttlMillis);
+                boolean extended = res != null && res == 1L;
+                if (extended) {
+                    metricsRecorder.recordChallengeToken("extend_ttl");
+                }
+                return extended;
+            } catch (Exception ex) {
+                throw new BusinessException(CommonResultCode.INTERNAL_SERVER_ERROR,
+                        "续期 Redis 挑战令牌有效期失败: " + ex.getMessage(), ex);
+            }
+        }
+
+        long nowNanos = System.nanoTime();
+        ReentrantLock lock = stripeLock(normalizedToken);
+        lock.lock();
+        try {
+            LocalChallengeEntry entry = localStore.get(normalizedToken);
+            if (entry == null || isExpired(entry, nowNanos) || entry.failedAttempts >= entry.maxAttempts) {
+                if (entry != null) {
+                    localStore.remove(normalizedToken, entry);
+                }
+                return false;
+            }
+            entry.expireAtNanos = nowNanos + safeDurationToNanos(newTtl);
+            metricsRecorder.recordChallengeToken("extend_ttl");
+            return true;
         } finally {
             if (lock.isHeldByCurrentThread()) {
                 lock.unlock();
@@ -317,10 +438,29 @@ public class ChallengeTokenHelper {
      * @return {@link ChallengeTokenSnapshot}；不存在或已过期返回 {@code null}
      */
     public <T> ChallengeTokenSnapshot<T> inspect(String token, Class<T> clazz) {
-        String normalizedToken = validateToken(token, "探查挑战令牌");
         if (clazz == null) {
             throw new IllegalArgumentException("探查挑战令牌失败：目标类型 (clazz) 不能为 null");
         }
+        return inspectInternal(token, raw -> deserializePayload(raw, clazz));
+    }
+
+    /**
+     * 只读探查当前挑战令牌完整状态快照（支持复杂泛型 {@link TypeReference}，不消费令牌、不递增失败计数）
+     *
+     * @param token         挑战令牌
+     * @param typeReference Jackson 泛型类型引用，不能为 {@code null}
+     * @param <T>           目标载荷泛型
+     * @return {@link ChallengeTokenSnapshot}；不存在或已过期返回 {@code null}
+     */
+    public <T> ChallengeTokenSnapshot<T> inspect(String token, TypeReference<T> typeReference) {
+        if (typeReference == null) {
+            throw new IllegalArgumentException("探查挑战令牌失败：目标泛型引用 (typeReference) 不能为 null");
+        }
+        return inspectInternal(token, raw -> deserializePayload(raw, typeReference));
+    }
+
+    private <T> ChallengeTokenSnapshot<T> inspectInternal(String token, Function<String, T> deserializer) {
+        String normalizedToken = validateToken(token, "探查挑战令牌");
 
         StringRedisTemplate redis = resolveRedisTemplate();
         if (redis != null && REDIS_SCRIPT_SUPPORTED) {
@@ -331,21 +471,21 @@ public class ChallengeTokenHelper {
                 throw new BusinessException(CommonResultCode.INTERNAL_SERVER_ERROR,
                         "探查 Redis 挑战令牌状态失败: " + ex.getMessage(), ex);
             }
-            return parseSnapshotFromLuaResult(rawList, clazz);
+            return parseSnapshotFromLuaResult(rawList, deserializer);
         }
 
-        long now = System.currentTimeMillis();
+        long nowNanos = System.nanoTime();
         ReentrantLock lock = stripeLock(normalizedToken);
         lock.lock();
         try {
             LocalChallengeEntry entry = localStore.get(normalizedToken);
-            if (entry == null || isExpired(entry, now)) {
+            if (entry == null || isExpired(entry, nowNanos)) {
                 if (entry != null) {
                     localStore.remove(normalizedToken, entry);
                 }
                 return null;
             }
-            return buildLocalSnapshot(entry, now, clazz);
+            return buildLocalSnapshot(entry, nowNanos, deserializer);
         } finally {
             if (lock.isHeldByCurrentThread()) {
                 lock.unlock();
@@ -375,7 +515,7 @@ public class ChallengeTokenHelper {
         StringRedisTemplate redis = resolveRedisTemplate();
         if (redis != null) {
             try {
-                Long expire = redis.getExpire(buildKey(normalizedToken), java.util.concurrent.TimeUnit.SECONDS);
+                Long expire = redis.getExpire(buildKey(normalizedToken), TimeUnit.SECONDS);
                 return expire != null ? expire : -2L;
             } catch (Exception ex) {
                 throw new BusinessException(CommonResultCode.INTERNAL_SERVER_ERROR,
@@ -383,18 +523,19 @@ public class ChallengeTokenHelper {
             }
         }
 
-        long now = System.currentTimeMillis();
+        long nowNanos = System.nanoTime();
         ReentrantLock lock = stripeLock(normalizedToken);
         lock.lock();
         try {
             LocalChallengeEntry entry = localStore.get(normalizedToken);
-            if (entry == null || isExpired(entry, now)) {
+            if (entry == null || isExpired(entry, nowNanos)) {
                 if (entry != null) {
                     localStore.remove(normalizedToken, entry);
                 }
                 return -2L;
             }
-            return toCeilingSeconds(entry.expireAtMillis - now);
+            long remainMillis = TimeUnit.NANOSECONDS.toMillis(entry.expireAtNanos - nowNanos);
+            return toCeilingSeconds(Math.max(1L, remainMillis));
         } finally {
             if (lock.isHeldByCurrentThread()) {
                 lock.unlock();
@@ -428,6 +569,24 @@ public class ChallengeTokenHelper {
                 lock.unlock();
             }
         }
+    }
+
+    /**
+     * 获取当前配置的 Redis 存储键前缀
+     *
+     * @return Redis 键前缀
+     */
+    public String getKeyPrefix() {
+        return keyPrefix;
+    }
+
+    /**
+     * 获取当前配置的非 Redis 本地内存最大容量上限
+     *
+     * @return 最大容量上限
+     */
+    public int getMaxLocalEntries() {
+        return maxLocalEntries;
     }
 
     /**
@@ -469,21 +628,21 @@ public class ChallengeTokenHelper {
         return stripeLocks[Math.floorMod(token.hashCode(), STRIPE_COUNT)];
     }
 
-    private void evictIfNeeded(long now) {
+    private void evictIfNeeded(long nowNanos) {
         if (localStore.size() < maxLocalEntries) {
             return;
         }
         evictionLock.lock();
         try {
-            localStore.entrySet().removeIf(e -> isExpired(e.getValue(), now));
+            localStore.entrySet().removeIf(e -> isExpired(e.getValue(), nowNanos));
             while (localStore.size() >= maxLocalEntries) {
                 String oldestKey = null;
                 LocalChallengeEntry oldestEntry = null;
-                long minExpireAt = Long.MAX_VALUE;
+                long minRemainingNanos = Long.MAX_VALUE;
                 for (Map.Entry<String, LocalChallengeEntry> item : localStore.entrySet()) {
-                    long expireAt = item.getValue().expireAtMillis;
-                    if (expireAt < minExpireAt) {
-                        minExpireAt = expireAt;
+                    long remaining = item.getValue().expireAtNanos - nowNanos;
+                    if (remaining < minRemainingNanos) {
+                        minRemainingNanos = remaining;
                         oldestKey = item.getKey();
                         oldestEntry = item.getValue();
                     }
@@ -500,15 +659,18 @@ public class ChallengeTokenHelper {
         }
     }
 
-    private <T> ChallengeTokenSnapshot<T> buildLocalSnapshot(LocalChallengeEntry entry, long now, Class<T> clazz) {
-        T payloadObj = deserializePayload(entry.rawPayload, clazz);
+    private <T> ChallengeTokenSnapshot<T> buildLocalSnapshot(LocalChallengeEntry entry,
+                                                             long nowNanos,
+                                                             Function<String, T> deserializer) {
+        T payloadObj = deserializer.apply(entry.rawPayload);
         int remaining = Math.max(0, entry.maxAttempts - entry.failedAttempts);
-        long ttlSeconds = toCeilingSeconds(entry.expireAtMillis - now);
+        long remainMillis = Math.max(0L, TimeUnit.NANOSECONDS.toMillis(entry.expireAtNanos - nowNanos));
+        long ttlSeconds = toCeilingSeconds(remainMillis);
         return new ChallengeTokenSnapshot<>(
                 payloadObj, entry.metadata, entry.maxAttempts, entry.failedAttempts, remaining, ttlSeconds);
     }
 
-    private <T> ChallengeTokenSnapshot<T> parseSnapshotFromLuaResult(List<?> rawList, Class<T> clazz) {
+    private <T> ChallengeTokenSnapshot<T> parseSnapshotFromLuaResult(List<?> rawList, Function<String, T> deserializer) {
         if (rawList == null || rawList.size() < 5 || rawList.get(0) == null) {
             return null;
         }
@@ -520,7 +682,7 @@ public class ChallengeTokenHelper {
         if (maxAttempts <= 0 || pttlMillis == -2L) {
             return null;
         }
-        T payloadObj = deserializePayload(rawPayload, clazz);
+        T payloadObj = deserializer.apply(rawPayload);
         Map<String, String> metadata = deserializeMetadata(metaJson);
         int remaining = Math.max(0, maxAttempts - failedAttempts);
         long ttlSeconds = pttlMillis == -1L ? -1L : toCeilingSeconds(pttlMillis);
@@ -563,6 +725,18 @@ public class ChallengeTokenHelper {
         }
     }
 
+    private static <T> T deserializePayload(String rawPayload, TypeReference<T> typeReference) {
+        if (rawPayload == null) {
+            return null;
+        }
+        try {
+            return JsonUtil.parseObject(rawPayload, typeReference);
+        } catch (Exception ex) {
+            throw new BusinessException(CommonResultCode.BAD_REQUEST,
+                    "挑战令牌载荷反序列化为目标泛型失败: " + ex.getMessage(), ex);
+        }
+    }
+
     private static Map<String, String> deserializeMetadata(String metadataJson) {
         if (metadataJson == null || metadataJson.isBlank()) {
             return Collections.emptyMap();
@@ -594,9 +768,7 @@ public class ChallengeTokenHelper {
     }
 
     private static String generateHighEntropyToken() {
-        byte[] bytes = new byte[TOKEN_ENTROPY_BYTES];
-        SECURE_RANDOM.nextBytes(bytes);
-        return CryptoUtil.encodeBase64Url(bytes);
+        return RandomUtil.secureTokenBase64Url(TOKEN_ENTROPY_BYTES);
     }
 
     private static String validateToken(String token, String action) {
@@ -620,6 +792,14 @@ public class ChallengeTokenHelper {
         return millis;
     }
 
+    private static long safeDurationToNanos(Duration duration) {
+        try {
+            return Math.min(duration.toNanos(), MAX_SAFE_TTL_NANOS);
+        } catch (ArithmeticException ex) {
+            return MAX_SAFE_TTL_NANOS;
+        }
+    }
+
     private static long toCeilingSeconds(long remainingMillis) {
         if (remainingMillis <= 0L) {
             return 0L;
@@ -627,8 +807,8 @@ public class ChallengeTokenHelper {
         return (remainingMillis + 999L) / 1000L;
     }
 
-    private static boolean isExpired(LocalChallengeEntry entry, long now) {
-        return now >= entry.expireAtMillis;
+    private static boolean isExpired(LocalChallengeEntry entry, long nowNanos) {
+        return (nowNanos - entry.expireAtNanos) >= 0L;
     }
 
     private static boolean isClassPresent(String className) {
@@ -644,17 +824,17 @@ public class ChallengeTokenHelper {
         private final String rawPayload;
         private final Map<String, String> metadata;
         private final int maxAttempts;
-        private final long expireAtMillis;
+        private volatile long expireAtNanos;
         private int failedAttempts;
 
         private LocalChallengeEntry(String rawPayload,
                                     Map<String, String> metadata,
                                     int maxAttempts,
-                                    long expireAtMillis) {
+                                    long expireAtNanos) {
             this.rawPayload = rawPayload;
             this.metadata = metadata;
             this.maxAttempts = maxAttempts;
-            this.expireAtMillis = expireAtMillis;
+            this.expireAtNanos = expireAtNanos;
         }
     }
 
@@ -670,6 +850,7 @@ public class ChallengeTokenHelper {
         private static final DefaultRedisScript<List> RECORD_FAILURE_SCRIPT = createRecordFailureScript();
         @SuppressWarnings("rawtypes")
         private static final DefaultRedisScript<List> INSPECT_SCRIPT = createInspectScript();
+        private static final DefaultRedisScript<Long> EXTEND_TTL_SCRIPT = createExtendTtlScript();
 
         private static DefaultRedisScript<Long> createCreateScript() {
             DefaultRedisScript<Long> script = new DefaultRedisScript<>();
@@ -744,6 +925,24 @@ public class ChallengeTokenHelper {
             return script;
         }
 
+        private static DefaultRedisScript<Long> createExtendTtlScript() {
+            DefaultRedisScript<Long> script = new DefaultRedisScript<>();
+            script.setScriptText("""
+                    if redis.call('EXISTS', KEYS[1]) == 0 then
+                        return 0
+                    end
+                    local vals = redis.call('HMGET', KEYS[1], 'maxAttempts', 'attempts')
+                    local maxAtt = tonumber(vals[1]) or 0
+                    local curAtt = tonumber(vals[2]) or 0
+                    if maxAtt <= 0 or curAtt >= maxAtt then
+                        return 0
+                    end
+                    return redis.call('PEXPIRE', KEYS[1], tonumber(ARGV[1]))
+                    """);
+            script.setResultType(Long.class);
+            return script;
+        }
+
         static void executeCreate(StringRedisTemplate redis,
                                   String key,
                                   String rawPayload,
@@ -770,6 +969,10 @@ public class ChallengeTokenHelper {
 
         static List<?> executeInspect(StringRedisTemplate redis, String key) {
             return redis.execute(INSPECT_SCRIPT, Collections.singletonList(key));
+        }
+
+        static Long executeExtendTtl(StringRedisTemplate redis, String key, long ttlMillis) {
+            return redis.execute(EXTEND_TTL_SCRIPT, Collections.singletonList(key), String.valueOf(ttlMillis));
         }
     }
 }

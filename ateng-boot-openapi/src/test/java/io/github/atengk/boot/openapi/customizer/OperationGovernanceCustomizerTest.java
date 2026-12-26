@@ -419,4 +419,127 @@ class OperationGovernanceCustomizerTest {
                 .extracting(Parameter::getRequired)
                 .isEqualTo(Boolean.TRUE);
     }
+
+    @Test
+    @DisplayName("测试识别 ateng-boot-satoken 的 @Anonymous / @Anonymous(false) / @CheckDataOwner / @CheckSameToken 治理契约")
+    @SuppressWarnings("unchecked")
+    void shouldRecognizeAtengSaTokenAnonymousDataOwnerAndSameTokenAnnotations() throws Exception {
+        ClassLoader parentCl = getClass().getClassLoader();
+        ByteBuddy byteBuddy = new ByteBuddy();
+
+        AnnotationDescription runtimeRetention = AnnotationDescription.Builder.ofType(Retention.class)
+                .define("value", RetentionPolicy.RUNTIME)
+                .build();
+        AnnotationDescription methodAndTypeTarget = AnnotationDescription.Builder.ofType(Target.class)
+                .defineEnumerationArray("value", ElementType.class, ElementType.METHOD, ElementType.TYPE)
+                .build();
+
+        Class<? extends Annotation> anonymousAnn = (Class<? extends Annotation>) byteBuddy
+                .makeAnnotation()
+                .name("io.github.atengk.boot.satoken.annotation.Anonymous")
+                .annotateType(runtimeRetention, methodAndTypeTarget)
+                .defineMethod("value", boolean.class, Visibility.PUBLIC).defaultValue(true, boolean.class)
+                .make()
+                .load(parentCl, ClassLoadingStrategy.Default.CHILD_FIRST)
+                .getLoaded();
+
+        ClassLoader dynamicCl = anonymousAnn.getClassLoader();
+
+        Class<?> customProviderClass = byteBuddy
+                .subclass(Object.class)
+                .name("io.github.atengk.boot.openapi.customizer.OrderDataOwnerProvider")
+                .make()
+                .load(dynamicCl, ClassLoadingStrategy.Default.INJECTION)
+                .getLoaded();
+
+        Class<? extends Annotation> checkDataOwnerAnn = (Class<? extends Annotation>) byteBuddy
+                .makeAnnotation()
+                .name("io.github.atengk.boot.satoken.annotation.CheckDataOwner")
+                .annotateType(runtimeRetention, methodAndTypeTarget)
+                .defineMethod("expr", String.class, Visibility.PUBLIC).defaultValue("", String.class)
+                .defineMethod("type", String.class, Visibility.PUBLIC).defaultValue("", String.class)
+                .defineMethod("provider", Class.class, Visibility.PUBLIC).defaultValue(Object.class, Class.class)
+                .defineMethod("allowAdmin", boolean.class, Visibility.PUBLIC).defaultValue(true, boolean.class)
+                .defineMethod("message", String.class, Visibility.PUBLIC).defaultValue("无权访问该资源", String.class)
+                .make()
+                .load(dynamicCl, ClassLoadingStrategy.Default.INJECTION)
+                .getLoaded();
+
+        Class<? extends Annotation> checkSameTokenAnn = (Class<? extends Annotation>) byteBuddy
+                .makeAnnotation()
+                .name("io.github.atengk.boot.satoken.annotation.CheckSameToken")
+                .annotateType(runtimeRetention, methodAndTypeTarget)
+                .make()
+                .load(dynamicCl, ClassLoadingStrategy.Default.INJECTION)
+                .getLoaded();
+
+        Class<?> controllerType = byteBuddy
+                .subclass(Object.class)
+                .name("io.github.atengk.boot.openapi.customizer.DynamicAtengSaTokenGovController")
+                .annotateType(AnnotationDescription.Builder.ofType(anonymousAnn).define("value", true).build())
+                .defineMethod("openCatalog", void.class, Visibility.PUBLIC)
+                .intercept(net.bytebuddy.implementation.StubMethod.INSTANCE)
+                .defineMethod("convergedPrivate", void.class, Visibility.PUBLIC)
+                .intercept(net.bytebuddy.implementation.StubMethod.INSTANCE)
+                .annotateMethod(AnnotationDescription.Builder.ofType(anonymousAnn).define("value", false).build())
+                .defineMethod("securedOwnerAndInternal", void.class, Visibility.PUBLIC)
+                .intercept(net.bytebuddy.implementation.StubMethod.INSTANCE)
+                .annotateMethod(
+                        AnnotationDescription.Builder.ofType(SaCheckLogin.class).build(),
+                        AnnotationDescription.Builder.ofType(cn.dev33.satoken.annotation.SaCheckSafe.class).define("value", "pay").build(),
+                        AnnotationDescription.Builder.ofType(cn.dev33.satoken.annotation.SaCheckDisable.class)
+                                .defineArray("value", "comment").define("level", 2).build(),
+                        AnnotationDescription.Builder.ofType(checkDataOwnerAnn)
+                                .define("expr", "#orderId")
+                                .define("type", "member")
+                                .define("provider", customProviderClass)
+                                .define("allowAdmin", false)
+                                .build(),
+                        AnnotationDescription.Builder.ofType(checkSameTokenAnn).build()
+                )
+                .make()
+                .load(dynamicCl, ClassLoadingStrategy.Default.INJECTION)
+                .getLoaded();
+
+        Object controller = controllerType.getDeclaredConstructor().newInstance();
+        ClassLoader originalCl = Thread.currentThread().getContextClassLoader();
+        try {
+            Thread.currentThread().setContextClassLoader(dynamicCl);
+            OperationGovernanceCustomizer customizer = new OperationGovernanceCustomizer(new OpenApiProperties());
+
+            // 1. 类级 @Anonymous 继承 -> 自动摘除锁头并生成 @Anonymous 说明
+            Operation openOp = new Operation().security(List.of(new SecurityRequirement().addList("satoken")));
+            customizer.customize(openOp, new HandlerMethod(controller, controllerType.getMethod("openCatalog")));
+            assertThat(openOp.getSecurity()).isEmpty();
+            assertThat(openOp.getDescription()).contains("免鉴权公开访问 (`@Anonymous`)");
+
+            // 2. 方法级 @Anonymous(false) 反向收敛 -> 保留锁头，不标注免鉴权
+            Operation convergedOp = new Operation().security(List.of(new SecurityRequirement().addList("satoken")));
+            customizer.customize(convergedOp, new HandlerMethod(controller, controllerType.getMethod("convergedPrivate")));
+            assertThat(convergedOp.getSecurity()).hasSize(1);
+            assertThat(convergedOp.getDescription()).isNull();
+
+            // 3. 方法级 @SaCheckLogin + @SaCheckSafe + @SaCheckDisable + @CheckDataOwner + @CheckSameToken -> Fail-Closed 保留锁头并完整渲染真实契约属性
+            Operation securedOp = new Operation().security(List.of(new SecurityRequirement().addList("satoken")));
+            customizer.customize(securedOp, new HandlerMethod(controller, controllerType.getMethod("securedOwnerAndInternal")));
+            assertThat(securedOp.getSecurity()).hasSize(1);
+            assertThat(securedOp.getDescription())
+                    .contains("需要登录认证 (`@SaCheckLogin`)")
+                    .contains("二级安全认证")
+                    .contains("pay")
+                    .contains("`@SaCheckSafe`")
+                    .contains("封禁状态校验")
+                    .contains("comment")
+                    .contains("`@SaCheckDisable`")
+                    .contains("数据归属防越权")
+                    .contains("#orderId")
+                    .contains("OrderDataOwnerProvider")
+                    .contains("member")
+                    .contains("`@CheckDataOwner`")
+                    .contains("内部零信任")
+                    .contains("`@CheckSameToken`");
+        } finally {
+            Thread.currentThread().setContextClassLoader(originalCl);
+        }
+    }
 }
