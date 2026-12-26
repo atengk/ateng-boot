@@ -7,11 +7,15 @@ import io.github.atengk.boot.sample.redis.model.OrderStreamEvent;
 import io.github.atengk.boot.sample.redis.model.stream.OrderStreamSendRequest;
 import io.github.atengk.boot.sample.redis.model.stream.PendingMessageVO;
 import io.github.atengk.boot.sample.redis.model.stream.StreamClaimRequest;
+import io.github.atengk.boot.sample.redis.model.stream.StreamDeadLetterRecordVO;
 import io.github.atengk.boot.sample.redis.model.stream.StreamEventVO;
+import io.github.atengk.boot.sample.redis.model.stream.StreamInfoVO;
 import io.github.atengk.boot.sample.redis.model.stream.StreamPendingSummaryVO;
 import io.github.atengk.boot.sample.redis.model.stream.StreamTrimRequest;
 import io.github.atengk.boot.sample.redis.service.StreamEventScenarioService;
 import jakarta.validation.Valid;
+import jakarta.validation.constraints.Min;
+import jakarta.validation.constraints.NotBlank;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.data.redis.connection.stream.MapRecord;
@@ -22,7 +26,9 @@ import org.springframework.data.redis.connection.stream.RecordId;
 import org.springframework.util.CollectionUtils;
 import org.springframework.util.StringUtils;
 import org.springframework.validation.annotation.Validated;
+import org.springframework.web.bind.annotation.DeleteMapping;
 import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
@@ -34,7 +40,6 @@ import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
-import java.util.Map;
 
 /**
  * Redis 5.0+ Stream 消息流控制器
@@ -109,6 +114,51 @@ public class RedisStreamController {
     }
 
     /**
+     * 事务提交后投递订单流事件（防事务回滚产生幽灵事件）
+     *
+     * @param request 投递请求参数
+     * @return 投递结果 VO
+     */
+    @PostMapping("/events/after-commit")
+    public Result<StreamEventVO> sendEventAfterCommit(@Valid @RequestBody OrderStreamSendRequest request) {
+        OrderStreamEvent event = OrderStreamEvent.builder()
+                .orderId(request.getOrderId())
+                .eventType(request.getEventType())
+                .amount(request.getAmount())
+                .timestamp(System.currentTimeMillis())
+                .build();
+        streamEventScenarioService.sendOrderEventAfterCommit(event);
+        return Result.success(StreamEventVO.builder()
+                .recordId("AFTER_COMMIT")
+                .orderId(request.getOrderId())
+                .eventType(request.getEventType())
+                .amount(request.getAmount())
+                .eventTime(LocalDateTime.now())
+                .build());
+    }
+
+    /**
+     * 获取 Stream 长度与消费组运维概览（XLEN + XINFO GROUPS）
+     *
+     * @return 运维概览 VO
+     */
+    @GetMapping("/info")
+    public Result<StreamInfoVO> getStreamInfo() {
+        return Result.success(streamEventScenarioService.getStreamInfo());
+    }
+
+    /**
+     * 清理僵尸或离线消费者（XGROUP DELCONSUMER）
+     *
+     * @param consumerName 消费者名称
+     * @return 是否清理成功
+     */
+    @DeleteMapping("/consumers/{consumerName}")
+    public Result<Boolean> deleteConsumer(@PathVariable("consumerName") @NotBlank(message = "consumerName 不能为空") String consumerName) {
+        return Result.success(streamEventScenarioService.deleteConsumer(consumerName));
+    }
+
+    /**
      * 查询已被 @RedisStreamListener 声明式消费组消费的订单事件列表
      *
      * @return 已消费订单事件列表
@@ -164,7 +214,8 @@ public class RedisStreamController {
      * @return 待决消息明细列表
      */
     @GetMapping("/pending/messages")
-    public Result<List<PendingMessageVO>> getPendingMessages(@RequestParam(value = "count", defaultValue = "10") long count) {
+    public Result<List<PendingMessageVO>> getPendingMessages(
+            @RequestParam(value = "count", defaultValue = "10") @Min(value = 1, message = "count 不能小于 1") long count) {
         PendingMessages pending = streamEventScenarioService.getPendingMessages(count);
         if (pending == null) {
             return Result.success(Collections.emptyList());
@@ -193,10 +244,10 @@ public class RedisStreamController {
      */
     @PostMapping({"/pending/claim", "/claim"})
     public Result<List<String>> claimOrphans(
-            @RequestBody(required = false) StreamClaimRequest request,
+            @Valid @RequestBody(required = false) StreamClaimRequest request,
             @RequestParam(value = "newConsumer", required = false) String newConsumer,
-            @RequestParam(value = "minIdleSeconds", defaultValue = "0") long minIdleSeconds,
-            @RequestParam(value = "count", defaultValue = "10") int count) {
+            @RequestParam(value = "minIdleSeconds", defaultValue = "0") @Min(value = 0, message = "minIdleSeconds 不能小于 0") long minIdleSeconds,
+            @RequestParam(value = "count", defaultValue = "10") @Min(value = 1, message = "count 不能小于 1") int count) {
         if (request != null && !CollectionUtils.isEmpty(request.getRecordIds())) {
             log.info("[RedisStreamController] 显式认领孤儿待决消息: stream={}, group={}, newConsumer={}, ids={}",
                     request.getStream(), request.getGroup(), request.getNewConsumer(), request.getRecordIds());
@@ -265,14 +316,15 @@ public class RedisStreamController {
     }
 
     /**
-     * 查询死信流消息记录清单 ({stream}:dlq)
+     * 查询死信流强类型消息记录清单 ({stream}:dlq)
      *
      * @param count 拉取上限条数
-     * @return 死信消息记录列表
+     * @return 强类型死信消息记录 VO 列表
      */
     @GetMapping({"/dead-letter", "/dlq/peek", "/dead-letter/peek"})
-    public Result<List<Map<String, Object>>> getDeadLetterRecords(@RequestParam(value = "count", defaultValue = "10") long count) {
-        List<Map<String, Object>> records = streamEventScenarioService.getDeadLetterRecords(count);
+    public Result<List<StreamDeadLetterRecordVO>> getDeadLetterRecords(
+            @RequestParam(value = "count", defaultValue = "10") @Min(value = 1, message = "count 不能小于 1") long count) {
+        List<StreamDeadLetterRecordVO> records = streamEventScenarioService.getDeadLetterRecords(count);
         return Result.success(records);
     }
 
@@ -285,8 +337,9 @@ public class RedisStreamController {
      * @return 实际成功重放的消息条数
      */
     @PostMapping({"/dlq/replay", "/dead-letter/replay"})
-    public Result<Integer> replayDeadLetters(@RequestParam(value = "count", defaultValue = "1") int count,
-                                             @RequestParam(value = "recordId", required = false) String recordId) {
+    public Result<Integer> replayDeadLetters(
+            @RequestParam(value = "count", defaultValue = "1") @Min(value = 1, message = "count 不能小于 1") int count,
+            @RequestParam(value = "recordId", required = false) String recordId) {
         log.info("[RedisStreamController] 受控重放 Stream 死信: count={}, recordId={}", count, recordId);
         if (StringUtils.hasText(recordId)) {
             boolean success = streamEventScenarioService.replayDeadLetter(recordId.trim());

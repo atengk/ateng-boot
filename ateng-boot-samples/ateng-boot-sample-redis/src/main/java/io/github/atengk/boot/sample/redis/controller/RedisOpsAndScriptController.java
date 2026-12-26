@@ -5,6 +5,9 @@ import io.github.atengk.boot.redis.util.RedisUtil;
 import io.github.atengk.boot.sample.redis.model.ops.*;
 import io.github.atengk.boot.sample.redis.service.ScriptExecutionScenarioService;
 import jakarta.validation.Valid;
+import jakarta.validation.constraints.Max;
+import jakarta.validation.constraints.Min;
+import jakarta.validation.constraints.NotBlank;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.data.redis.core.ZSetOperations;
@@ -89,7 +92,7 @@ public class RedisOpsAndScriptController {
      * 5. 热销榜：查询 Top N 热销榜单 (ZSet 结构，按热度倒序)
      */
     @GetMapping("/rank/top")
-    public Result<List<ProductRankVO>> getTopProducts(@RequestParam(defaultValue = "10") int limit) {
+    public Result<List<ProductRankVO>> getTopProducts(@RequestParam(defaultValue = "10") @Min(value = 1, message = "limit 不能小于 1") int limit) {
         Set<ZSetOperations.TypedTuple<Object>> tupleSet = RedisUtil.zRevRangeWithScores(RANK_KEY, 0, limit - 1);
         List<ProductRankVO> ranks = new ArrayList<>();
         if (tupleSet != null) {
@@ -115,8 +118,8 @@ public class RedisOpsAndScriptController {
      * 6. 游标扫描：基于 SCAN 安全巡检匹配的键集合
      */
     @GetMapping("/keys/scan")
-    public Result<ScanResultVO> scanKeys(@RequestParam(defaultValue = "sample:*") String pattern,
-                                         @RequestParam(defaultValue = "100") long count) {
+    public Result<ScanResultVO> scanKeys(@RequestParam(defaultValue = "sample:*") @NotBlank(message = "pattern 不能为空") String pattern,
+                                         @RequestParam(defaultValue = "100") @Min(value = 1, message = "count 不能小于 1") long count) {
         Set<String> matched = scriptExecutionScenarioService.scanKeys(pattern, count);
         return Result.success(ScanResultVO.builder()
                 .pattern(pattern)
@@ -124,6 +127,15 @@ public class RedisOpsAndScriptController {
                 .matchedKeys(matched)
                 .totalMatched(matched.size())
                 .build());
+    }
+
+    /**
+     * 6.1 非阻塞模式清理：基于 SCAN + UNLINK 批量安全删除匹配键
+     */
+    @DeleteMapping("/keys/pattern")
+    public Result<Long> deleteByPattern(@RequestParam(defaultValue = "sample:temp:*") @NotBlank(message = "pattern 不能为空") String pattern,
+                                        @RequestParam(defaultValue = "100") @Min(value = 1, message = "count 不能小于 1") long count) {
+        return Result.success(scriptExecutionScenarioService.deleteByPattern(pattern, count));
     }
 
     /**
@@ -176,11 +188,26 @@ public class RedisOpsAndScriptController {
     }
 
     /**
+     * 8.1 纯字符串参数 Lua 执行：演示 RedisScriptExecutor.executeWithStringArgs 避免 JSON 双引号干扰
+     */
+    @PostMapping("/script/string-args")
+    public Result<String> executeStringArgsScript(@RequestParam(defaultValue = "sample:script:echo") @NotBlank String key,
+                                                  @RequestParam(defaultValue = "HELLO_LUA") @NotBlank String payload) {
+        String echoed = scriptExecutionScenarioService.executeInlineWithStringArgs(
+                "return ARGV[1]",
+                String.class,
+                List.of(key),
+                payload
+        );
+        return Result.success(echoed);
+    }
+
+    /**
      * 9. 原子发号：生成跨天自重置原子订单流水号
      */
     @PostMapping("/seq/daily")
-    public Result<SequenceVO> generateDailyOrderNo(@RequestParam(defaultValue = "ORD") String prefix,
-                                                   @RequestParam(defaultValue = "6") int width) {
+    public Result<SequenceVO> generateDailyOrderNo(@RequestParam(defaultValue = "ORD") @NotBlank String prefix,
+                                                   @RequestParam(defaultValue = "6") @Min(value = 1, message = "width 须大于 0") @Max(value = 18, message = "width 不能超过 18") int width) {
         String fullOrderNo = scriptExecutionScenarioService.generateDailyOrderNo(prefix, width);
         String todayStr = LocalDate.now().format(DateTimeFormatter.BASIC_ISO_DATE);
         String seqPart = fullOrderNo.substring(prefix.length() + todayStr.length());
@@ -193,13 +220,12 @@ public class RedisOpsAndScriptController {
     }
 
     /**
-     * 10. 水位控制：CAS 原子比较替换
+     * 10. 水位控制：CAS 原子比较替换（通过 RedisAtomicUtil 对齐全局键前缀读取当前值）
      */
     @PostMapping("/watermark/cas")
     public Result<WatermarkUpdateVO> casWatermark(@RequestBody @Valid WatermarkCasRequest request) {
         boolean success = scriptExecutionScenarioService.compareAndSet(request.getKey(), request.getExpect(), request.getUpdate());
-        Object current = RedisUtil.get(request.getKey());
-        Long currentVal = current instanceof Number n ? n.longValue() : (current != null ? Long.parseLong(String.valueOf(current)) : null);
+        Long currentVal = scriptExecutionScenarioService.getAtomicLong(request.getKey());
         return Result.success(WatermarkUpdateVO.builder()
                 .key(request.getKey())
                 .expect(request.getExpect())

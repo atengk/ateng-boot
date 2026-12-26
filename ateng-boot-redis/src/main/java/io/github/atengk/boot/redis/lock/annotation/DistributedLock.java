@@ -60,4 +60,14 @@ public @interface DistributedLock {
      * 获取锁失败时的错误提示信息
      */
     String message() default "系统繁忙，获取分布式锁超时，请稍后再试";
+
+    /**
+     * 争锁超时后的同类降级方法名称（留空则直接抛出 429 业务异常；支持与原方法同参、末尾追加 Throwable 或无参签名）
+     */
+    String fallbackMethod() default "";
+
+    /**
+     * 锁切面生效条件 SpEL 表达式（留空表示始终生效；求值结果为 false 时跳过加锁直接放行）
+     */
+    String condition() default "";
 }

@@ -423,4 +423,63 @@ class RedisCacheTemplateTest {
         assertThat(prefixedTemplate.buildLockKey("lock:cache:user:1")).isEqualTo("prod:lock:cache:user:1");
         assertThat(prefixedTemplate.buildLockKey("prod:lock:cache:user:1")).isEqualTo("prod:lock:cache:user:1");
     }
+
+    @Test
+    @DisplayName("14. 加固验证：batchPut/batchGet/evictAfterCommit、put(null)禁用空值缓存同步驱逐、批量上限与锁切片")
+    void testHardenedBatchOpsAfterCommitAndLimits() throws Exception {
+        // 1. 禁用空值缓存时 put(key, null) 同步驱逐旧键防脏读
+        redisProperties.getCache().setCacheNullValues(false);
+        when(redisTemplate.delete("app:stale:key")).thenReturn(true);
+        cacheTemplate.put("stale:key", null, Duration.ofMinutes(1));
+        verify(redisTemplate).delete("app:stale:key");
+        redisProperties.getCache().setCacheNullValues(true);
+
+        // 2. evictAfterCommit / batchEvictAfterCommit 无事务时平滑降级就地执行
+        when(redisTemplate.delete("app:tx:1")).thenReturn(true);
+        cacheTemplate.evictAfterCommit("tx:1");
+        verify(redisTemplate).delete("app:tx:1");
+
+        // 3. batchGet 过滤空值哨兵
+        when(valueOperations.multiGet(List.of("app:bg:1", "app:bg:2")))
+                .thenReturn(Arrays.asList("V1", RedisCacheTemplate.NULL_SENTINEL));
+        Map<String, String> got = cacheTemplate.batchGet(List.of("bg:1", "bg:2"), String.class);
+        assertThat(got).containsExactlyEntriesOf(Map.of("bg:1", "V1"));
+
+        // 4. 超过 maxBatchKeys 快速失败
+        redisProperties.getCache().setMaxBatchKeys(2);
+        assertThatThrownBy(() -> cacheTemplate.batchGetOrLoad(List.of("a", "b", "c"), String.class, m -> Map.of()))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("上限");
+
+        // 5. 批量锁切片：batchLockSliceSize=2，3 个缺失键拆分为 2 个切片独立加锁回源
+        redisProperties.getCache().setMaxBatchKeys(10);
+        redisProperties.getCache().setBatchLockSliceSize(2);
+        when(valueOperations.multiGet(List.of("app:s1", "app:s2", "app:s3")))
+                .thenReturn(Arrays.asList(null, null, null));
+        when(valueOperations.multiGet(List.of("app:s1", "app:s2")))
+                .thenReturn(Arrays.asList(null, null));
+        when(valueOperations.multiGet(List.of("app:s3")))
+                .thenReturn(Collections.singletonList(null));
+        when(rLock.tryLock(anyLong(), anyLong(), any(TimeUnit.class))).thenReturn(true);
+        when(rLock.isHeldByCurrentThread()).thenReturn(true);
+        doAnswer(inv -> {
+            SessionCallback<?> cb = inv.getArgument(0);
+            RedisOperations ops = mock(RedisOperations.class);
+            ValueOperations vOps = mock(ValueOperations.class);
+            when(ops.opsForValue()).thenReturn(vOps);
+            return cb.execute(ops);
+        }).when(redisTemplate).executePipelined(any(SessionCallback.class));
+
+        AtomicInteger sliceCalls = new AtomicInteger();
+        Map<String, String> slicedResult = cacheTemplate.batchGetOrLoad(List.of("s1", "s2", "s3"), String.class, missing -> {
+            sliceCalls.incrementAndGet();
+            Map<String, String> map = new HashMap<>();
+            for (String k : missing) {
+                map.put(k, "V_" + k);
+            }
+            return map;
+        });
+        assertThat(sliceCalls.get()).isEqualTo(2);
+        assertThat(slicedResult).containsEntry("s1", "V_s1").containsEntry("s2", "V_s2").containsEntry("s3", "V_s3");
+    }
 }

@@ -4,20 +4,27 @@ import com.fasterxml.jackson.databind.JavaType;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.github.atengk.boot.core.context.ContextCopyingTaskDecorator;
 import io.github.atengk.boot.core.util.IdUtil;
+import io.github.atengk.boot.redis.metrics.RedisMetricsRecorder;
 import io.github.atengk.boot.redis.properties.RedisProperties;
+import io.github.atengk.boot.redis.pubsub.RedisMessagePublisher;
 import io.github.atengk.boot.redis.pubsub.annotation.ChannelTopicListener;
+import io.github.atengk.boot.redis.pubsub.spi.LoggingPubSubFailureHandler;
+import io.github.atengk.boot.redis.pubsub.spi.PubSubFailureHandler;
 import io.github.atengk.boot.redis.serializer.RedisSerializerFactory;
 import io.github.atengk.boot.redis.util.RedisConsumptionContext;
 import lombok.extern.slf4j.Slf4j;
 import org.slf4j.MDC;
 import org.springframework.aop.framework.autoproxy.AutoProxyUtils;
 import org.springframework.aop.scope.ScopedProxyUtils;
+import org.springframework.aop.support.AopUtils;
 import org.springframework.beans.BeansException;
 import org.springframework.beans.factory.DisposableBean;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.SmartInitializingSingleton;
 import org.springframework.beans.factory.config.ConfigurableListableBeanFactory;
 import org.springframework.context.ApplicationContext;
 import org.springframework.context.ApplicationContextAware;
+import org.springframework.context.ConfigurableApplicationContext;
 import org.springframework.context.EmbeddedValueResolverAware;
 import org.springframework.context.SmartLifecycle;
 import org.springframework.core.MethodIntrospector;
@@ -40,20 +47,26 @@ import java.lang.reflect.Method;
 import java.lang.reflect.Parameter;
 import java.lang.reflect.Type;
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
-import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.locks.ReentrantLock;
 
 /**
  * 声明式 Redis Pub/Sub 广播主题生命周期调度器
- * 负责在 Spring 单例加载完毕后自动扫描 {@link ChannelTopicListener} 注解方法，
- * 并将其安全挂载到 {@link RedisMessageListenerContainer} 中，提供强类型安全反序列化与受管线程池隔离调度
+ * <p>
+ * 严格遵循 Spring {@link SmartInitializingSingleton} + {@link SmartLifecycle} 两阶段分离契约：
+ * 单例初始化阶段仅扫描、校验并收集 {@link ChannelTopicListener} 监听端点（绝不提前触发 {@code @Lazy} 监听容器初始化）；
+ * {@link #start()} 时统一向 {@link RedisMessageListenerContainer} 注册订阅（支持 {@link #stop()} 后重启）；
+ * 停机销毁时若未注册任何监听，绝不反向唤醒懒加载容器。支持全局 {@code key-prefix} 隔离与 {@code rawTopic} 豁免、
+ * {@code String} 引号对称解码、{@code ignoreSelf} 本节点自回环忽略与 {@link PubSubFailureHandler} SPI 故障路由。
+ * </p>
  *
  * @author Ateng
  * @since 2026-10-19
@@ -65,42 +78,72 @@ public class ChannelTopicBootstrap implements SmartInitializingSingleton, SmartL
     public static final String MDC_TRACE_ID_KEY = "traceId";
 
     private final RedisMessageListenerContainer listenerContainer;
-    private final org.springframework.beans.factory.ObjectProvider<RedisMessageListenerContainer> containerProvider;
+    private final ObjectProvider<RedisMessageListenerContainer> containerProvider;
     private final ObjectMapper objectMapper;
     private final RedisProperties redisProperties;
+    private final PubSubFailureHandler failureHandler;
+    private final RedisMetricsRecorder metricsRecorder;
+    private final String instanceId;
+
+    private final ReentrantLock lifecycleLock = new ReentrantLock();
+    private final List<ListenerEndpoint> endpoints = new CopyOnWriteArrayList<>();
+    private final Map<MessageListener, List<Topic>> registeredListeners = new ConcurrentHashMap<>();
+    private final List<ThreadPoolTaskExecutor> executors = new CopyOnWriteArrayList<>();
 
     private volatile RedisMessageListenerContainer resolvedContainer;
     private ApplicationContext applicationContext;
     private StringValueResolver embeddedValueResolver;
-
-    private final Map<MessageListener, List<Topic>> registeredListeners = new ConcurrentHashMap<>();
-    private final List<ThreadPoolTaskExecutor> executors = new CopyOnWriteArrayList<>();
+    private volatile boolean running = false;
 
     public ChannelTopicBootstrap(RedisMessageListenerContainer listenerContainer) {
-        this(listenerContainer, null, null);
+        this(listenerContainer, null, null, null, RedisMetricsRecorder.NOOP, IdUtil.fastSimpleUUID());
     }
 
     public ChannelTopicBootstrap(RedisMessageListenerContainer listenerContainer,
                                  ObjectMapper objectMapper) {
-        this(listenerContainer, objectMapper, null);
+        this(listenerContainer, objectMapper, null, null, RedisMetricsRecorder.NOOP, IdUtil.fastSimpleUUID());
     }
 
     public ChannelTopicBootstrap(RedisMessageListenerContainer listenerContainer,
                                  ObjectMapper objectMapper,
                                  RedisProperties redisProperties) {
-        this.listenerContainer = listenerContainer;
-        this.containerProvider = null;
-        this.objectMapper = objectMapper != null ? objectMapper : RedisSerializerFactory.createSafeObjectMapper();
-        this.redisProperties = redisProperties;
+        this(listenerContainer, objectMapper, redisProperties, null, RedisMetricsRecorder.NOOP, IdUtil.fastSimpleUUID());
     }
 
-    public ChannelTopicBootstrap(org.springframework.beans.factory.ObjectProvider<RedisMessageListenerContainer> containerProvider,
+    public ChannelTopicBootstrap(RedisMessageListenerContainer listenerContainer,
+                                 ObjectMapper objectMapper,
+                                 RedisProperties redisProperties,
+                                 PubSubFailureHandler failureHandler,
+                                 RedisMetricsRecorder metricsRecorder,
+                                 String instanceId) {
+        this.listenerContainer = listenerContainer;
+        this.containerProvider = null;
+        this.objectMapper = objectMapper != null ? objectMapper : RedisSerializerFactory.sharedSafeObjectMapper();
+        this.redisProperties = redisProperties;
+        this.failureHandler = failureHandler != null ? failureHandler : new LoggingPubSubFailureHandler();
+        this.metricsRecorder = metricsRecorder != null ? metricsRecorder : RedisMetricsRecorder.NOOP;
+        this.instanceId = StringUtils.hasText(instanceId) ? instanceId.trim() : IdUtil.fastSimpleUUID();
+    }
+
+    public ChannelTopicBootstrap(ObjectProvider<RedisMessageListenerContainer> containerProvider,
                                  ObjectMapper objectMapper,
                                  RedisProperties redisProperties) {
+        this(containerProvider, objectMapper, redisProperties, null, RedisMetricsRecorder.NOOP, IdUtil.fastSimpleUUID());
+    }
+
+    public ChannelTopicBootstrap(ObjectProvider<RedisMessageListenerContainer> containerProvider,
+                                 ObjectMapper objectMapper,
+                                 RedisProperties redisProperties,
+                                 PubSubFailureHandler failureHandler,
+                                 RedisMetricsRecorder metricsRecorder,
+                                 String instanceId) {
         this.listenerContainer = null;
         this.containerProvider = containerProvider;
-        this.objectMapper = objectMapper != null ? objectMapper : RedisSerializerFactory.createSafeObjectMapper();
+        this.objectMapper = objectMapper != null ? objectMapper : RedisSerializerFactory.sharedSafeObjectMapper();
         this.redisProperties = redisProperties;
+        this.failureHandler = failureHandler != null ? failureHandler : new LoggingPubSubFailureHandler();
+        this.metricsRecorder = metricsRecorder != null ? metricsRecorder : RedisMetricsRecorder.NOOP;
+        this.instanceId = StringUtils.hasText(instanceId) ? instanceId.trim() : IdUtil.fastSimpleUUID();
     }
 
     @Override
@@ -118,9 +161,15 @@ public class ChannelTopicBootstrap implements SmartInitializingSingleton, SmartL
         if (applicationContext == null) {
             return;
         }
+        if (redisProperties != null && redisProperties.getPubSub() != null
+                && !redisProperties.getPubSub().isEnabled()) {
+            log.info("[ChannelTopicBootstrap] Pub/Sub 声明式广播调度器已通过配置显式禁用，跳过扫描注册");
+            return;
+        }
 
-        String[] beanNames = applicationContext.getBeanNamesForType(Object.class);
-        ConfigurableListableBeanFactory beanFactory = (applicationContext instanceof org.springframework.context.ConfigurableApplicationContext cac)
+        // 不触发懒加载与非单例 Bean 提前实例化
+        String[] beanNames = applicationContext.getBeanNamesForType(Object.class, false, false);
+        ConfigurableListableBeanFactory beanFactory = (applicationContext instanceof ConfigurableApplicationContext cac)
                 ? cac.getBeanFactory() : null;
 
         for (String beanName : beanNames) {
@@ -128,7 +177,7 @@ public class ChannelTopicBootstrap implements SmartInitializingSingleton, SmartL
                 continue;
             }
 
-            Class<?> beanType = null;
+            Class<?> beanType;
             try {
                 if (beanFactory != null) {
                     beanType = AutoProxyUtils.determineTargetClass(beanFactory, beanName);
@@ -154,54 +203,41 @@ public class ChannelTopicBootstrap implements SmartInitializingSingleton, SmartL
             }
 
             Object bean = applicationContext.getBean(beanName);
-            annotatedMethods.forEach((method, listener) -> registerListener(bean, method, listener));
+            annotatedMethods.forEach((method, listener) -> {
+                Method invocableMethod = AopUtils.selectInvocableMethod(method, bean.getClass());
+                registerListener(bean, invocableMethod, listener);
+            });
         }
     }
 
     /**
-     * 注册单个声明式广播监听方法
-     *
-     * @param bean 目标 Bean 实例
-     * @param method 标注了 @ChannelTopicListener 的方法
-     * @param listener 注解配置元数据
+     * 校验并登记单个声明式广播监听方法（订阅挂载由 {@link #start()} 统一执行）
      */
     protected void registerListener(Object bean, Method method, ChannelTopicListener listener) {
         int parameterCount = method.getParameterCount();
         if (parameterCount > 3) {
-            throw new IllegalArgumentException("@ChannelTopicListener 标注的方法最多支持 3 个参数 (payload, channel, pattern)，异常方法: " + method);
+            throw new IllegalArgumentException(
+                    "@ChannelTopicListener 标注的方法最多支持 3 个参数 (payload, channel, pattern)，异常方法: " + method);
         }
+
+        Parameter[] parameters = method.getParameters();
+        if (parameterCount >= 2 && !String.class.equals(parameters[1].getType())) {
+            throw new IllegalArgumentException(
+                    "@ChannelTopicListener 第 2 个参数 (channel) 必须为 String 类型，异常方法: " + method);
+        }
+        if (parameterCount >= 3 && !String.class.equals(parameters[2].getType())) {
+            throw new IllegalArgumentException(
+                    "@ChannelTopicListener 第 3 个参数 (pattern) 必须为 String 类型，异常方法: " + method);
+        }
+
+        int concurrency = listener.concurrency();
+        Assert.isTrue(concurrency > 0, "@ChannelTopicListener concurrency 必须大于 0，异常方法: " + method);
 
         List<Topic> topics = resolveTopics(listener);
         Assert.notEmpty(topics, "@ChannelTopicListener 必须至少指定一个有效的 topic 或 pattern，异常方法: " + method);
 
-        RedisMessageListenerContainer container = obtainListenerContainer();
-        if (container == null) {
-            log.warn("RedisMessageListenerContainer 未注入或不可用，忽略 @ChannelTopicListener 注册: method={}#{}",
-                    bean.getClass().getSimpleName(), method.getName());
-            return;
-        }
-
         ReflectionUtils.makeAccessible(method);
 
-        int concurrency = Math.max(1, listener.concurrency());
-        String cleanTopicName = sanitizeTopicName(topics.get(0).getTopic());
-
-        // 1. 初始化受管线程池
-        ThreadPoolTaskExecutor executor = new ThreadPoolTaskExecutor();
-        executor.setThreadNamePrefix("redis-pubsub-" + cleanTopicName + "-");
-        executor.setCorePoolSize(concurrency);
-        executor.setMaxPoolSize(concurrency);
-        executor.setQueueCapacity(concurrency * 32);
-        executor.setRejectedExecutionHandler(new ThreadPoolExecutor.CallerRunsPolicy());
-        executor.setDaemon(true);
-        executor.setTaskDecorator(new ContextCopyingTaskDecorator());
-        executor.setWaitForTasksToCompleteOnShutdown(true);
-        executor.setAwaitTerminationSeconds(5);
-        executor.initialize();
-        executors.add(executor);
-
-        // 2. 预解析参数类型
-        Parameter[] parameters = method.getParameters();
         JavaType javaType = null;
         Class<?> param0Type = null;
         if (parameterCount > 0) {
@@ -210,56 +246,163 @@ public class ChannelTopicBootstrap implements SmartInitializingSingleton, SmartL
             javaType = objectMapper.getTypeFactory().constructType(genericType);
         }
 
-        final Class<?> finalParam0Type = param0Type;
-        final JavaType finalJavaType = javaType;
+        boolean ignoreSelf = listener.ignoreSelf()
+                || (redisProperties != null && redisProperties.getPubSub() != null
+                && redisProperties.getPubSub().isIgnoreSelf());
 
-        // 3. 构建 MessageListener
-        MessageListener messageListener = (message, pattern) -> {
-            executor.submit(() -> {
-                // 清理 Dispatcher 可能经 TaskDecorator 复制过来的全部历史上下文，并为单次广播消费生成独立 traceId
-                RedisConsumptionContext.clearAll();
-                MDC.put(MDC_TRACE_ID_KEY, IdUtil.fastSimpleUUID());
-                try {
-                    invokeListenerMethod(bean, method, parameters, parameterCount, finalParam0Type, finalJavaType, message, pattern);
-                } catch (Throwable ex) {
-                    Throwable cause = (ex instanceof InvocationTargetException ite) ? ite.getTargetException() : ex;
-                    String ch = (message != null && message.getChannel() != null)
-                            ? new String(message.getChannel(), StandardCharsets.UTF_8) : "unknown";
-                    log.error("Redis Pub/Sub 广播消息消费异常: channel={}, method={}#{}, error={}",
-                            ch, bean.getClass().getSimpleName(), method.getName(), cause.getMessage(), cause);
-                } finally {
-                    RedisConsumptionContext.clearAll();
+        ListenerEndpoint endpoint = new ListenerEndpoint(
+                bean, method, parameters, parameterCount, param0Type, javaType, topics, concurrency, ignoreSelf);
+        endpoints.add(endpoint);
+
+        // 若生命周期已处于运行态，即时挂载
+        if (running) {
+            lifecycleLock.lock();
+            try {
+                if (running) {
+                    mountEndpoint(endpoint);
                 }
-            });
-        };
-
-        // 4. 注册到 Redis 监听容器
-        container.addMessageListener(messageListener, topics);
-        registeredListeners.put(messageListener, topics);
-
-        log.info("已成功注册 Redis Pub/Sub 广播监听器 [topics={}, concurrency={}, method={}#{}]",
-                topics, concurrency, bean.getClass().getSimpleName(), method.getName());
+            } finally {
+                if (lifecycleLock.isHeldByCurrentThread()) {
+                    lifecycleLock.unlock();
+                }
+            }
+        }
     }
 
-    private void invokeListenerMethod(Object bean,
-                                      Method method,
-                                      Parameter[] parameters,
-                                      int parameterCount,
-                                      Class<?> param0Type,
-                                      JavaType javaType,
-                                      Message message,
-                                      byte[] pattern) throws Exception {
-        if (parameterCount == 0) {
-            method.invoke(bean);
+    @Override
+    public void start() {
+        lifecycleLock.lock();
+        try {
+            if (running) {
+                return;
+            }
+            running = true;
+            if (endpoints.isEmpty()) {
+                return;
+            }
+            for (ListenerEndpoint endpoint : endpoints) {
+                mountEndpoint(endpoint);
+            }
+        } finally {
+            if (lifecycleLock.isHeldByCurrentThread()) {
+                lifecycleLock.unlock();
+            }
+        }
+    }
+
+    private void mountEndpoint(ListenerEndpoint endpoint) {
+        RedisMessageListenerContainer container = obtainListenerContainer();
+        if (container == null) {
+            log.warn("RedisMessageListenerContainer 未注入或不可用，忽略 @ChannelTopicListener 注册: method={}#{}",
+                    endpoint.bean().getClass().getSimpleName(), endpoint.method().getName());
             return;
         }
 
+        int concurrency = endpoint.concurrency();
+        int awaitSeconds = resolveShutdownTimeoutSeconds();
+        String cleanTopicName = sanitizeTopicName(endpoint.topics().get(0).getTopic());
+
+        ThreadPoolTaskExecutor executor = new ThreadPoolTaskExecutor();
+        executor.setThreadNamePrefix("redis-pubsub-" + cleanTopicName + "-");
+        executor.setCorePoolSize(concurrency);
+        executor.setMaxPoolSize(concurrency);
+        executor.setQueueCapacity(Math.max(32, concurrency * 32));
+        executor.setRejectedExecutionHandler(new ThreadPoolExecutor.CallerRunsPolicy());
+        executor.setDaemon(true);
+        executor.setTaskDecorator(new ContextCopyingTaskDecorator());
+        executor.setWaitForTasksToCompleteOnShutdown(true);
+        executor.setAwaitTerminationSeconds(awaitSeconds);
+        executor.initialize();
+        executors.add(executor);
+
+        MessageListener messageListener = (message, pattern) -> executor.submit(() -> dispatchMessage(endpoint, message, pattern));
+
+        container.addMessageListener(messageListener, endpoint.topics());
+        registeredListeners.put(messageListener, endpoint.topics());
+
+        log.info("已成功注册 Redis Pub/Sub 广播监听器 [topics={}, concurrency={}, ignoreSelf={}, method={}#{}]",
+                endpoint.topics(), concurrency, endpoint.ignoreSelf(),
+                endpoint.bean().getClass().getSimpleName(), endpoint.method().getName());
+    }
+
+    private void dispatchMessage(ListenerEndpoint endpoint, Message message, byte[] pattern) {
+        // 清理 Dispatcher 可能经 TaskDecorator 复制过来的全部历史上下文，并为单次广播消费生成独立 traceId
+        RedisConsumptionContext.clearAll();
+        MDC.put(MDC_TRACE_ID_KEY, IdUtil.fastSimpleUUID());
+        try {
+            boolean invoked = invokeListenerMethod(endpoint, message, pattern);
+            if (invoked) {
+                metricsRecorder.recordPubSub("receive");
+            }
+        } catch (Throwable ex) {
+            Throwable cause = (ex instanceof InvocationTargetException ite && ite.getTargetException() != null)
+                    ? ite.getTargetException() : ex;
+            if (cause instanceof VirtualMachineError) {
+                throw (Error) cause;
+            }
+            metricsRecorder.recordPubSub("error");
+            String ch = (message != null && message.getChannel() != null)
+                    ? new String(message.getChannel(), StandardCharsets.UTF_8) : "unknown";
+            String pat = (pattern != null) ? new String(pattern, StandardCharsets.UTF_8) : null;
+            byte[] body = (message != null) ? message.getBody() : null;
+            try {
+                failureHandler.onFailure(ch, pat, body, cause);
+            } catch (Exception handlerEx) {
+                log.error("Redis Pub/Sub PubSubFailureHandler 回调自身异常: channel={}, error={}",
+                        ch, handlerEx.getMessage(), handlerEx);
+            }
+        } finally {
+            RedisConsumptionContext.clearAll();
+        }
+    }
+
+    private boolean invokeListenerMethod(ListenerEndpoint endpoint,
+                                         Message message,
+                                         byte[] pattern) throws Exception {
+        byte[] body = (message != null) ? message.getBody() : null;
+        Object unwrappedEnvelopePayload = null;
+        boolean envelopeDetected = false;
+
+        // 探测是否携带自回环识别信封
+        if (body != null && body.length > 0 && !Message.class.isAssignableFrom(
+                endpoint.param0Type() != null ? endpoint.param0Type() : Object.class)
+                && !byte[].class.equals(endpoint.param0Type())) {
+            String rawText = new String(body, StandardCharsets.UTF_8).trim();
+            if (rawText.startsWith("{") && rawText.contains(RedisMessagePublisher.ENVELOPE_MARKER_FIELD)) {
+                try {
+                    Map<?, ?> map = objectMapper.readValue(rawText, Map.class);
+                    if (Boolean.TRUE.equals(map.get(RedisMessagePublisher.ENVELOPE_MARKER_FIELD))) {
+                        envelopeDetected = true;
+                        Object origin = map.get(RedisMessagePublisher.ENVELOPE_ORIGIN_FIELD);
+                        if (endpoint.ignoreSelf() && origin != null && instanceId.equals(String.valueOf(origin))) {
+                            metricsRecorder.recordPubSub("self_ignored");
+                            log.debug("Redis Pub/Sub 忽略本实例自回环广播: instanceId={}, method={}#{}",
+                                    instanceId, endpoint.bean().getClass().getSimpleName(), endpoint.method().getName());
+                            return false;
+                        }
+                        unwrappedEnvelopePayload = map.get(RedisMessagePublisher.ENVELOPE_PAYLOAD_FIELD);
+                    }
+                } catch (Exception ignored) {
+                    // 非受管信封 JSON，按普通载荷反序列化
+                }
+            }
+        }
+
+        int parameterCount = endpoint.parameterCount();
+        if (parameterCount == 0) {
+            endpoint.method().invoke(endpoint.bean());
+            return true;
+        }
+
         Object[] args = new Object[parameterCount];
+        Class<?> param0Type = endpoint.param0Type();
+        JavaType javaType = endpoint.javaType();
 
         // 解析参数 0 (Payload)
-        byte[] body = (message != null) ? message.getBody() : null;
         if (Message.class.isAssignableFrom(param0Type)) {
             args[0] = message;
+        } else if (envelopeDetected) {
+            args[0] = convertEnvelopePayload(unwrappedEnvelopePayload, param0Type, javaType);
         } else if (body == null || body.length == 0) {
             if (byte[].class.equals(param0Type)) {
                 args[0] = new byte[0];
@@ -271,7 +414,7 @@ public class ChannelTopicBootstrap implements SmartInitializingSingleton, SmartL
         } else if (byte[].class.equals(param0Type)) {
             args[0] = body;
         } else if (String.class.equals(param0Type)) {
-            args[0] = new String(body, StandardCharsets.UTF_8);
+            args[0] = unquoteStringBody(body);
         } else {
             args[0] = objectMapper.readValue(body, javaType);
         }
@@ -287,24 +430,53 @@ public class ChannelTopicBootstrap implements SmartInitializingSingleton, SmartL
             args[2] = (pattern != null) ? new String(pattern, StandardCharsets.UTF_8) : null;
         }
 
-        method.invoke(bean, args);
+        endpoint.method().invoke(endpoint.bean(), args);
+        return true;
+    }
+
+    private Object convertEnvelopePayload(Object payload, Class<?> param0Type, JavaType javaType) throws Exception {
+        if (payload == null) {
+            return String.class.equals(param0Type) ? "" : null;
+        }
+        if (String.class.equals(param0Type)) {
+            return (payload instanceof String s) ? s : objectMapper.writeValueAsString(payload);
+        }
+        if (param0Type.isInstance(payload)) {
+            return payload;
+        }
+        return objectMapper.convertValue(payload, javaType);
+    }
+
+    private String unquoteStringBody(byte[] body) {
+        String raw = new String(body, StandardCharsets.UTF_8);
+        String trimmed = raw.trim();
+        if (trimmed.length() >= 2 && trimmed.startsWith("\"") && trimmed.endsWith("\"")) {
+            try {
+                return objectMapper.readValue(trimmed, String.class);
+            } catch (Exception ignored) {
+                return raw;
+            }
+        }
+        return raw;
     }
 
     private List<Topic> resolveTopics(ChannelTopicListener listener) {
         Set<String> channelNames = new LinkedHashSet<>();
         Set<String> patternNames = new LinkedHashSet<>();
 
+        boolean applyPrefix = !listener.rawTopic() && isApplyKeyPrefixEnabled();
+
         // 1. 解析精确主题 (topics / value)
         String[] directTopics = listener.topics().length > 0 ? listener.topics() : listener.value();
-        addResolvedTopics(directTopics, channelNames);
+        addResolvedTopics(directTopics, channelNames, applyPrefix, true);
 
         // 2. 解析单个主题别名 (topic)
         if (StringUtils.hasText(listener.topic())) {
-            addResolvedTopic(listener.topic(), channelNames);
+            addResolvedTopic(listener.topic(), channelNames, applyPrefix, true);
         }
 
         // 3. 解析通配模式 (patterns)
-        addResolvedTopics(listener.patterns(), patternNames);
+        addResolvedTopics(listener.patterns(), patternNames, applyPrefix, false);
 
         List<Topic> topics = new ArrayList<>(channelNames.size() + patternNames.size());
         for (String ch : channelNames) {
@@ -316,21 +488,34 @@ public class ChannelTopicBootstrap implements SmartInitializingSingleton, SmartL
         return topics;
     }
 
-    private void addResolvedTopics(String[] rawTopics, Set<String> targetSet) {
+    private void addResolvedTopics(String[] rawTopics, Set<String> targetSet, boolean applyPrefix, boolean warnOnWildcard) {
         if (rawTopics != null) {
             for (String raw : rawTopics) {
-                addResolvedTopic(raw, targetSet);
+                addResolvedTopic(raw, targetSet, applyPrefix, warnOnWildcard);
             }
         }
     }
 
-    private void addResolvedTopic(String rawTopic, Set<String> targetSet) {
+    private void addResolvedTopic(String rawTopic, Set<String> targetSet, boolean applyPrefix, boolean warnOnWildcard) {
         if (StringUtils.hasText(rawTopic)) {
             String resolved = resolveString(rawTopic);
             if (StringUtils.hasText(resolved)) {
-                targetSet.add(resolved.trim());
+                String trimmed = resolved.trim();
+                if (warnOnWildcard && (trimmed.contains("*") || trimmed.contains("?"))) {
+                    log.warn("@ChannelTopicListener 精确频道 topics 包含通配符 [{}]，Redis SUBSCRIBE 不会按通配匹配，建议改配 patterns 属性",
+                            trimmed);
+                }
+                String effective = applyPrefix ? redisProperties.buildKey(trimmed) : trimmed;
+                targetSet.add(effective);
             }
         }
+    }
+
+    private boolean isApplyKeyPrefixEnabled() {
+        return redisProperties != null
+                && redisProperties.getPubSub() != null
+                && redisProperties.getPubSub().isApplyKeyPrefix()
+                && StringUtils.hasText(redisProperties.getKeyPrefix());
     }
 
     private String resolveString(String value) {
@@ -347,6 +532,15 @@ public class ChannelTopicBootstrap implements SmartInitializingSingleton, SmartL
         return topic.replaceAll("[^a-zA-Z0-9.-]", "_");
     }
 
+    private int resolveShutdownTimeoutSeconds() {
+        Duration d = (redisProperties != null && redisProperties.getPubSub() != null)
+                ? redisProperties.getPubSub().getShutdownTimeout() : null;
+        if (d == null || d.isNegative()) {
+            return 15;
+        }
+        return (int) Math.min(Integer.MAX_VALUE, d.toSeconds());
+    }
+
     private RedisMessageListenerContainer obtainListenerContainer() {
         if (listenerContainer != null) {
             return listenerContainer;
@@ -356,10 +550,8 @@ public class ChannelTopicBootstrap implements SmartInitializingSingleton, SmartL
         }
         if (containerProvider != null) {
             try {
-                resolvedContainer = containerProvider.getIfAvailable();
-                if (resolvedContainer == null) {
-                    resolvedContainer = containerProvider.getObject();
-                }
+                resolvedContainer = containerProvider.getIfUnique(
+                        () -> containerProvider.orderedStream().findFirst().orElse(null));
             } catch (Throwable ex) {
                 log.warn("通过 ObjectProvider 获取 RedisMessageListenerContainer 失败: {}", ex.getMessage());
             }
@@ -367,22 +559,22 @@ public class ChannelTopicBootstrap implements SmartInitializingSingleton, SmartL
         return resolvedContainer;
     }
 
-    private volatile boolean running = true;
-
     @Override
     public boolean isAutoStartup() {
         return true;
     }
 
     @Override
-    public void start() {
-        this.running = true;
-    }
-
-    @Override
     public void stop() {
-        this.running = false;
-        destroy();
+        lifecycleLock.lock();
+        try {
+            running = false;
+            unregisterListenersAndShutdownExecutors();
+        } finally {
+            if (lifecycleLock.isHeldByCurrentThread()) {
+                lifecycleLock.unlock();
+            }
+        }
     }
 
     @Override
@@ -405,26 +597,48 @@ public class ChannelTopicBootstrap implements SmartInitializingSingleton, SmartL
 
     @Override
     public void destroy() {
-        RedisMessageListenerContainer container = obtainListenerContainer();
-        if (container != null && !registeredListeners.isEmpty()) {
-            registeredListeners.forEach((listener, topics) -> {
-                try {
-                    container.removeMessageListener(listener, topics);
-                } catch (Throwable ex) {
-                    log.warn("注销 Redis Pub/Sub 广播监听器异常: topics={}", topics, ex);
-                }
-            });
+        stop();
+    }
+
+    private void unregisterListenersAndShutdownExecutors() {
+        // 关键防卫：无已注册监听时绝不调用 obtainListenerContainer() 反向激活 @Lazy 容器
+        if (!registeredListeners.isEmpty()) {
+            RedisMessageListenerContainer container = (listenerContainer != null) ? listenerContainer : resolvedContainer;
+            if (container != null) {
+                registeredListeners.forEach((listener, topics) -> {
+                    try {
+                        container.removeMessageListener(listener, topics);
+                    } catch (Throwable ex) {
+                        log.warn("注销 Redis Pub/Sub 广播监听器异常: topics={}", topics, ex);
+                    }
+                });
+            }
             registeredListeners.clear();
         }
 
-        for (ThreadPoolTaskExecutor executor : executors) {
-            try {
-                executor.shutdown();
-            } catch (Throwable ex) {
-                log.warn("关闭 Pub/Sub 消费线程池异常: {}", ex.getMessage());
+        if (!executors.isEmpty()) {
+            for (ThreadPoolTaskExecutor executor : executors) {
+                try {
+                    executor.shutdown();
+                } catch (Throwable ex) {
+                    log.warn("关闭 Pub/Sub 消费线程池异常: {}", ex.getMessage());
+                }
             }
+            executors.clear();
+            log.info("ChannelTopicBootstrap 已成功注销所有广播监听器并安全释放线程池资源");
         }
-        executors.clear();
-        log.info("ChannelTopicBootstrap 已成功注销所有广播监听器并安全释放线程池资源");
+    }
+
+    private record ListenerEndpoint(
+            Object bean,
+            Method method,
+            Parameter[] parameters,
+            int parameterCount,
+            Class<?> param0Type,
+            JavaType javaType,
+            List<Topic> topics,
+            int concurrency,
+            boolean ignoreSelf
+    ) {
     }
 }

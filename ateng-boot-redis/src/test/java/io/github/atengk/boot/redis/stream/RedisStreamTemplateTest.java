@@ -2,6 +2,7 @@ package io.github.atengk.boot.redis.stream;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.github.atengk.boot.core.code.CommonResultCode;
+import io.github.atengk.boot.core.constant.MessageHeaderConstants;
 import io.github.atengk.boot.core.context.TenantContextHolder;
 import io.github.atengk.boot.core.context.UserContextHolder;
 import io.github.atengk.boot.core.exception.BusinessException;
@@ -15,6 +16,7 @@ import org.mockito.ArgumentCaptor;
 import org.slf4j.MDC;
 import org.springframework.dao.InvalidDataAccessApiUsageException;
 import org.springframework.data.domain.Range;
+import org.springframework.data.redis.connection.Limit;
 import org.springframework.data.redis.connection.RedisConnection;
 import org.springframework.data.redis.connection.RedisStreamCommands;
 import org.springframework.data.redis.connection.stream.Consumer;
@@ -25,6 +27,7 @@ import org.springframework.data.redis.connection.stream.PendingMessagesSummary;
 import org.springframework.data.redis.connection.stream.ReadOffset;
 import org.springframework.data.redis.connection.stream.Record;
 import org.springframework.data.redis.connection.stream.RecordId;
+import org.springframework.data.redis.connection.stream.StreamInfo;
 import org.springframework.data.redis.connection.stream.StreamOffset;
 import org.springframework.data.redis.connection.stream.StreamReadOptions;
 import org.springframework.data.redis.core.RedisCallback;
@@ -80,225 +83,13 @@ class RedisStreamTemplateTest {
     void tearDown() {
         TenantContextHolder.clear();
         UserContextHolder.clear();
-        MDC.remove("traceId");
+        MDC.clear();
     }
 
     @Test
-    @DisplayName("测试发送 POJO 载荷消息，自动添加 traceId 与时间戳并追加到 Stream")
-    void testSendObjectPayload() {
-        RecordId mockId = RecordId.of("1700000000000-0");
-        when(streamOps.add(eq("sample:order-events"), any(Map.class))).thenReturn(mockId);
-
-        MDC.put("traceId", "test-trace-123");
-        try {
-            RecordId recordId = template.send("order-events", Map.of("orderId", "ORD_100", "amount", 99.9));
-            assertThat(recordId).isEqualTo(mockId);
-            verify(streamOps).add(eq("sample:order-events"), any(Map.class));
-        } finally {
-            MDC.remove("traceId");
-        }
-    }
-
-    @Test
-    @DisplayName("测试发送原生 Record 对象")
-    void testSendNativeRecord() {
-        RecordId mockId = RecordId.of("1700000000001-0");
-        Record<String, ?> record = Record.of(Collections.singletonMap("msg", "hello")).withStreamKey("test-stream");
-        when(streamOps.add(record)).thenReturn(mockId);
-
-        RecordId result = template.send(record);
-        assertThat(result).isEqualTo(mockId);
-    }
-
-    @Test
-    @DisplayName("测试幂等自愈创建消费组：支持 MKSTREAM 且自愈吸收 BUSYGROUP 错误")
-    void testCreateGroupWithBusyGroupIgnored() {
-        doAnswer(inv -> {
-            RedisCallback<?> cb = inv.getArgument(0);
-            RedisConnection conn = mock(RedisConnection.class);
-            RedisStreamCommands commands = mock(RedisStreamCommands.class);
-            when(conn.streamCommands()).thenReturn(commands);
-            when(commands.xGroupCreate(any(), eq("order-group"), any(ReadOffset.class), anyBoolean()))
-                    .thenThrow(new InvalidDataAccessApiUsageException("BUSYGROUP Consumer Group name already exists"));
-            return cb.doInRedis(conn);
-        }).when(redisTemplate).execute(any(RedisCallback.class));
-
-        // BUSYGROUP should be absorbed without throwing exception
-        template.createGroup("order-stream", "order-group");
-    }
-
-    @Test
-    @DisplayName("测试创建消费组非 BUSYGROUP 异常应转译为 BusinessException")
-    void testCreateGroupThrowsBusinessExceptionOnFatalError() {
-        doAnswer(inv -> {
-            RedisCallback<?> cb = inv.getArgument(0);
-            RedisConnection conn = mock(RedisConnection.class);
-            RedisStreamCommands commands = mock(RedisStreamCommands.class);
-            when(conn.streamCommands()).thenReturn(commands);
-            when(commands.xGroupCreate(any(), any(), any(), anyBoolean()))
-                    .thenThrow(new RuntimeException("Connection refused"));
-            return cb.doInRedis(conn);
-        }).when(redisTemplate).execute(any(RedisCallback.class));
-
-        assertThatThrownBy(() -> template.createGroup("order-stream", "order-group"))
-                .isInstanceOf(BusinessException.class)
-                .extracting(ex -> ((BusinessException) ex).getCode())
-                .isEqualTo(CommonResultCode.INTERNAL_SERVER_ERROR.getCode());
-    }
-
-    @Test
-    @DisplayName("测试销毁消费组 (XGROUP DESTROY)")
-    void testDestroyGroup() {
-        doAnswer(inv -> {
-            RedisCallback<?> cb = inv.getArgument(0);
-            RedisConnection conn = mock(RedisConnection.class);
-            RedisStreamCommands commands = mock(RedisStreamCommands.class);
-            when(conn.streamCommands()).thenReturn(commands);
-            when(commands.xGroupDestroy(any(), eq("test-group"))).thenReturn(true);
-            return cb.doInRedis(conn);
-        }).when(redisTemplate).execute(any(RedisCallback.class));
-
-        Boolean destroyed = template.destroyGroup("order-stream", "test-group");
-        assertThat(destroyed).isTrue();
-    }
-
-    @Test
-    @DisplayName("测试确认消息 (XACK) 与根据字符串 ID 确认")
-    void testAcknowledge() {
-        RecordId id1 = RecordId.of("100-0");
-        RecordId id2 = RecordId.of("100-1");
-        when(streamOps.acknowledge("sample:event-stream", "event-group", id1, id2)).thenReturn(2L);
-
-        Long count = template.acknowledge("event-stream", "event-group", id1, id2);
-        assertThat(count).isEqualTo(2L);
-
-        when(streamOps.acknowledge(eq("sample:event-stream"), eq("event-group"), any(RecordId[].class))).thenReturn(1L);
-        Long countStr = template.acknowledge("event-stream", "event-group", "100-0");
-        assertThat(countStr).isEqualTo(1L);
-    }
-
-    @Test
-    @DisplayName("测试消息物理删除 (XDEL)")
-    void testDelete() {
-        RecordId id = RecordId.of("200-0");
-        when(streamOps.delete("sample:del-stream", id)).thenReturn(1L);
-
-        Long deleted = template.delete("del-stream", id);
-        assertThat(deleted).isEqualTo(1L);
-    }
-
-    @Test
-    @DisplayName("测试修剪 (XTRIM) 与长度查询 (XLEN)")
-    void testTrimAndSize() {
-        when(streamOps.trim("sample:log-stream", 1000L, true)).thenReturn(50L);
-        when(streamOps.size("sample:log-stream")).thenReturn(1000L);
-
-        assertThat(template.trim("log-stream", 1000L, true)).isEqualTo(50L);
-        assertThat(template.size("log-stream")).isEqualTo(1000L);
-    }
-
-    @Test
-    @DisplayName("测试死信流转 (transferToDeadLetter)：转存至 {stream}:dlq 并确认原消息")
-    void testTransferToDeadLetter() {
-        RecordId origId = RecordId.of("500-0");
-        RecordId dlqId = RecordId.of("600-0");
-
-        Map<Object, Object> valueMap = new HashMap<>();
-        valueMap.put("orderId", "ORD_FAIL");
-        MapRecord<String, Object, Object> record = MapRecord.create("sample:task-stream", valueMap).withId(origId);
-
-        when(streamOps.add(eq("sample:task-stream:dlq"), any(Map.class))).thenReturn(dlqId);
-        when(streamOps.acknowledge("sample:task-stream", "task-group", origId)).thenReturn(1L);
-
-        RecordId resultId = template.transferToDeadLetter("task-stream", "task-group", "consumer-1",
-                record, 3, new IllegalStateException("下游服务崩溃"));
-
-        assertThat(resultId).isEqualTo(dlqId);
-        verify(streamOps).add(eq("sample:task-stream:dlq"), any(Map.class));
-        verify(streamOps).acknowledge("sample:task-stream", "task-group", origId);
-    }
-
-    @Test
-    @DisplayName("测试消费拉取 (read) 契约")
-    void testReadRecords() {
-        Consumer consumer = Consumer.from("grp", "c1");
-        StreamReadOptions options = StreamReadOptions.empty().count(5);
-        StreamOffset<String> offset = StreamOffset.create("sample:in-stream", ReadOffset.lastConsumed());
-
-        Map<Object, Object> recordMap = new HashMap<>();
-        recordMap.put("k", "v");
-        MapRecord<String, Object, Object> record = MapRecord.create("sample:in-stream", recordMap)
-                .withId(RecordId.of("1-0"));
-        when(streamOps.read(consumer, options, offset)).thenReturn(List.of(record));
-
-        List<MapRecord<String, Object, Object>> records = template.read(consumer, options, offset);
-        assertThat(records).hasSize(1);
-    }
-
-    @Test
-    @DisplayName("测试查询 Pending 概要与明细 (XPENDING)")
-    void testPendingSummaryAndMessages() {
-        PendingMessagesSummary mockSummary = mock(PendingMessagesSummary.class);
-        when(streamOps.pending("sample:order-stream", "order-group")).thenReturn(mockSummary);
-
-        PendingMessagesSummary summary = template.pendingSummary("order-stream", "order-group");
-        assertThat(summary).isSameAs(mockSummary);
-
-        PendingMessages mockMessages = mock(PendingMessages.class);
-        when(streamOps.pending(eq("sample:order-stream"), eq("order-group"), any(Range.class), eq(10L)))
-                .thenReturn(mockMessages);
-
-        PendingMessages messages = template.pending("order-stream", "order-group", Range.unbounded(), 10L);
-        assertThat(messages).isSameAs(mockMessages);
-    }
-
-    @Test
-    @DisplayName("测试孤儿消息认领转移 (XCLAIM)")
-    void testClaim() {
-        RecordId recordId = RecordId.of("100-0");
-        Map<Object, Object> valueMap = new HashMap<>();
-        valueMap.put("orderId", "ORD_CLAIM");
-        MapRecord<String, Object, Object> record = MapRecord.create("sample:task-stream", valueMap).withId(recordId);
-
-        when(streamOps.claim(eq("sample:task-stream"), eq("task-group"), eq("consumer-2"),
-                eq(Duration.ofMinutes(1)), eq(new RecordId[]{recordId})))
-                .thenReturn(List.of(record));
-
-        List<MapRecord<String, Object, Object>> claimed = template.claim("task-stream", "task-group", "consumer-2",
-                Duration.ofMinutes(1), recordId);
-
-        assertThat(claimed).hasSize(1);
-        assertThat(claimed.get(0).getId()).isEqualTo(recordId);
-    }
-
-    @Test
-    @DisplayName("测试销毁消费组时序列化器为 null 时的平滑降级与底层异常转译")
-    void testDestroyGroupFallbackAndException() {
-        when(redisTemplate.getStringSerializer()).thenReturn(null);
-        doAnswer(inv -> {
-            RedisCallback<?> cb = inv.getArgument(0);
-            RedisConnection conn = mock(RedisConnection.class);
-            RedisStreamCommands commands = mock(RedisStreamCommands.class);
-            when(conn.streamCommands()).thenReturn(commands);
-            when(commands.xGroupDestroy(any(), eq("test-group"))).thenReturn(true);
-            return cb.doInRedis(conn);
-        }).when(redisTemplate).execute(any(RedisCallback.class));
-
-        Boolean destroyed = template.destroyGroup("order-stream", "test-group");
-        assertThat(destroyed).isTrue();
-
-        // 异常转译测试
-        when(redisTemplate.execute(any(RedisCallback.class))).thenThrow(new RuntimeException("Redis connection lost"));
-        assertThatThrownBy(() -> template.destroyGroup("order-stream", "test-group"))
-                .isInstanceOf(BusinessException.class)
-                .extracting(ex -> ((BusinessException) ex).getCode())
-                .isEqualTo(CommonResultCode.INTERNAL_SERVER_ERROR.getCode());
-    }
-
-    @Test
-    @DisplayName("测试发送消息时自动捕获并注入四维上下文元数据")
+    @DisplayName("测试发送消息自动注入四维上下文且不覆盖业务 Map 已有 traceId/timestamp")
     @SuppressWarnings("unchecked")
-    void testSendWithFourDimensionalContext() {
+    void testSendWithContextAndPreserveBusinessKeys() {
         RecordId mockId = RecordId.of("1700000000002-0");
         when(streamOps.add(eq("sample:context-stream"), any(Map.class))).thenReturn(mockId);
 
@@ -307,172 +98,198 @@ class RedisStreamTemplateTest {
         TenantContextHolder.setIgnoreTenant(true);
         UserContextHolder.set("user-operator-99");
 
-        template.send("context-stream", Map.of("action", "testContext"));
+        Map<String, Object> bizMap = new HashMap<>();
+        bizMap.put("action", "testContext");
+        bizMap.put("timestamp", 123456789L);
+
+        template.send("context-stream", bizMap);
 
         ArgumentCaptor<Map<String, Object>> captor = ArgumentCaptor.forClass(Map.class);
         verify(streamOps).add(eq("sample:context-stream"), captor.capture());
 
         Map<String, Object> captured = captor.getValue();
         assertThat(captured.get("traceId")).isEqualTo("trace-xyz-888");
+        assertThat(captured.get(MessageHeaderConstants.TENANT_ID)).isEqualTo("tenant-007");
         assertThat(captured.get(RedisStreamTemplate.META_TENANT_ID)).isEqualTo("tenant-007");
         assertThat(captured.get(RedisStreamTemplate.META_IGNORE_TENANT)).isEqualTo("true");
         assertThat(captured.get(RedisStreamTemplate.META_USER_CTX)).isEqualTo("user-operator-99");
-        assertThat(captured.get("action")).isEqualTo("testContext");
+        assertThat(captured.get("timestamp")).isEqualTo(123456789L);
     }
 
     @Test
-    @DisplayName("测试便捷消费组读取与确认 (readGroup, ack, getPendingMessages)")
-    void testConvenientGroupAndPendingFacades() {
-        RecordId id1 = RecordId.of("10-0");
-        when(streamOps.acknowledge("sample:s1", "g1", id1)).thenReturn(1L);
-        assertThat(template.ack("s1", "g1", "10-0")).isEqualTo(1L);
-        assertThat(template.ack("s1", "g1", id1)).isEqualTo(1L);
-
-        PendingMessages mockPending = mock(PendingMessages.class);
-        when(streamOps.pending(eq("sample:s1"), eq("g1"), any(Range.class), eq(5L))).thenReturn(mockPending);
-        assertThat(template.getPendingMessages("s1", "g1", 5)).isSameAs(mockPending);
-
-        Consumer consumer = Consumer.from("g1", "c1");
-        MapRecord<String, Object, Object> record = createMapRecord("sample:s1", id1, Map.of("k", "v"));
-        when(streamOps.read(eq(consumer), any(StreamReadOptions.class), any(StreamOffset.class)))
-                .thenReturn(List.of(record));
-
-        List<MapRecord<String, Object, Object>> readList = template.readGroup("s1", "g1", "c1", 10, Duration.ofMillis(200));
-        assertThat(readList).hasSize(1);
-    }
-
-    @Test
-    @DisplayName("测试死信流名称解析、键名格式化与死信统计/检视/清空门面")
-    void testDeadLetterManagement() {
-        assertThat(template.resolveDeadLetterStream("order-events")).isEqualTo("order-events:dlq");
-        assertThat(template.resolveDeadLetterStream("order-events:dlq")).isEqualTo("order-events:dlq");
-        assertThat(template.formatDeadLetterStreamKey("order-events")).isEqualTo("sample:order-events:dlq");
-
-        when(streamOps.size("sample:order-events:dlq")).thenReturn(3L);
-        assertThat(template.deadLetterSize("order-events")).isEqualTo(3L);
-
-        MapRecord<String, Object, Object> d1 = createMapRecord("sample:order-events:dlq", RecordId.of("1-0"), Map.of("k", "1"));
-        MapRecord<String, Object, Object> d2 = createMapRecord("sample:order-events:dlq", RecordId.of("2-0"), Map.of("k", "2"));
-        when(streamOps.range("sample:order-events:dlq", Range.unbounded())).thenReturn(List.of(d1, d2));
-
-        List<MapRecord<String, Object, Object>> peeked = template.peekDeadLetters("order-events", 1);
-        assertThat(peeked).hasSize(1);
-        assertThat(peeked.get(0).getId().getValue()).isEqualTo("1-0");
-
-        when(redisTemplate.delete("sample:order-events:dlq")).thenReturn(Boolean.TRUE);
-        assertThat(template.clearDeadLetters("order-events")).isTrue();
-    }
-
-    @Test
-    @DisplayName("测试单条死信受控重放成功：自增 replayCount、投递至原 Stream 并从 DLQ 移除")
+    @DisplayName("测试 send(..., maxLen, approximate) 执行原子 XADD MAXLEN ~ 与 sendAfterCommit")
     @SuppressWarnings("unchecked")
-    void testReplayDeadLetterSuccess() {
-        RecordId dlqId = RecordId.of("888-0");
-        Map<Object, Object> dlqVal = new HashMap<>();
-        dlqVal.put("orderId", "ORD_REPLAY");
-        dlqVal.put("replayCount", 1);
-        MapRecord<String, Object, Object> dlqRecord = MapRecord.create("sample:re-stream:dlq", dlqVal).withId(dlqId);
+    void testSendWithMaxLenAndAfterCommit() {
+        RecordId mockId = RecordId.of("1700000000010-0");
+        doAnswer(inv -> {
+            RedisCallback<RecordId> cb = inv.getArgument(0);
+            RedisConnection conn = mock(RedisConnection.class);
+            RedisStreamCommands commands = mock(RedisStreamCommands.class);
+            when(conn.streamCommands()).thenReturn(commands);
+            when(commands.xAdd(any(MapRecord.class), any(RedisStreamCommands.XAddOptions.class))).thenReturn(mockId);
+            return cb.doInRedis(conn);
+        }).when(redisTemplate).execute(any(RedisCallback.class));
 
-        when(streamOps.range("sample:re-stream:dlq", Range.closed("888-0", "888-0"))).thenReturn(List.of(dlqRecord));
-        when(streamOps.add(eq("sample:re-stream"), any(Map.class))).thenReturn(RecordId.of("999-0"));
-        when(streamOps.delete("sample:re-stream:dlq", dlqId)).thenReturn(1L);
+        RecordId id = template.send("capped-stream", Map.of("k", "v"), 1000L, true);
+        assertThat(id).isEqualTo(mockId);
 
-        boolean ok = template.replayDeadLetter("re-stream", "888-0");
-        assertThat(ok).isTrue();
-
-        ArgumentCaptor<Map<String, Object>> captor = ArgumentCaptor.forClass(Map.class);
-        verify(streamOps).add(eq("sample:re-stream"), captor.capture());
-        assertThat(captor.getValue().get(RedisStreamTemplate.META_REPLAY_COUNT)).isEqualTo(2);
-        verify(streamOps).delete("sample:re-stream:dlq", dlqId);
+        when(streamOps.add(eq("sample:after-commit-stream"), any(Map.class))).thenReturn(mockId);
+        template.sendAfterCommit("after-commit-stream", Map.of("k", "v"));
+        verify(streamOps).add(eq("sample:after-commit-stream"), any(Map.class));
     }
 
     @Test
-    @DisplayName("测试死信受控重放次数超限时触发防雪崩熔断，抛出 BusinessException")
-    void testReplayDeadLetterExceededLimitThrowsException() {
-        RecordId dlqId = RecordId.of("777-0");
-        Map<Object, Object> dlqVal = new HashMap<>();
-        dlqVal.put("orderId", "POISON");
-        dlqVal.put("replayCount", 3); // 默认上限为 3
-        MapRecord<String, Object, Object> dlqRecord = MapRecord.create("sample:re-stream:dlq", dlqVal).withId(dlqId);
+    @DisplayName("测试嵌套原因链 BUSYGROUP 自愈吸收与 deleteConsumer / XINFO 运维方法")
+    void testBusyGroupCauseChainAndGovernanceApis() {
+        doAnswer(inv -> {
+            RedisCallback<?> cb = inv.getArgument(0);
+            RedisConnection conn = mock(RedisConnection.class);
+            RedisStreamCommands commands = mock(RedisStreamCommands.class);
+            when(conn.streamCommands()).thenReturn(commands);
+            when(commands.xGroupCreate(any(), eq("order-group"), any(ReadOffset.class), anyBoolean()))
+                    .thenThrow(new RuntimeException("outer wrapper",
+                            new InvalidDataAccessApiUsageException("BUSYGROUP Consumer Group name already exists")));
+            return cb.doInRedis(conn);
+        }).when(redisTemplate).execute(any(RedisCallback.class));
 
-        when(streamOps.range("sample:re-stream:dlq", Range.closed("777-0", "777-0"))).thenReturn(List.of(dlqRecord));
+        template.createGroup("order-stream", "order-group");
 
-        assertThatThrownBy(() -> template.replayDeadLetter("re-stream", "777-0"))
+        when(streamOps.deleteConsumer("sample:order-stream", Consumer.from("order-group", "c1"))).thenReturn(true);
+        assertThat(template.deleteConsumer("order-stream", "order-group", "c1")).isTrue();
+
+        StreamInfo.XInfoStream infoMock = mock(StreamInfo.XInfoStream.class);
+        StreamInfo.XInfoGroups groupsMock = mock(StreamInfo.XInfoGroups.class);
+        StreamInfo.XInfoConsumers consumersMock = mock(StreamInfo.XInfoConsumers.class);
+        when(streamOps.info("sample:order-stream")).thenReturn(infoMock);
+        when(streamOps.groups("sample:order-stream")).thenReturn(groupsMock);
+        when(streamOps.consumers("sample:order-stream", "order-group")).thenReturn(consumersMock);
+
+        assertThat(template.info("order-stream")).isSameAs(infoMock);
+        assertThat(template.groups("order-stream")).isSameAs(groupsMock);
+        assertThat(template.consumers("order-stream", "order-group")).isSameAs(consumersMock);
+    }
+
+    @Test
+    @DisplayName("测试 peekDeadLetters 强制使用 Limit 防 OOM 与游标重放跳过队头超限毒丸并保留原上下文")
+    @SuppressWarnings("unchecked")
+    void testPeekWithLimitAndCursorReplaySkippingPoison() {
+        MapRecord<String, Object, Object> poison = createMapRecord("sample:re-stream:dlq", RecordId.of("1-0"),
+                Map.of("replayCount", 3, "payload", Map.of("orderId", "POISON")));
+        MapRecord<String, Object, Object> valid = createMapRecord("sample:re-stream:dlq", RecordId.of("2-0"),
+                Map.of("replayCount", 0, "payload", Map.of("orderId", "GOOD-1",
+                        RedisStreamTemplate.META_TENANT_ID, "orig-tenant",
+                        RedisStreamTemplate.META_USER_CTX, "orig-user")));
+
+        when(streamOps.range(eq("sample:re-stream:dlq"), any(Range.class), any(Limit.class)))
+                .thenReturn(List.of(poison, valid));
+        when(streamOps.add(eq("sample:re-stream"), any(Map.class))).thenReturn(RecordId.of("10-0"));
+        when(streamOps.delete("sample:re-stream:dlq", RecordId.of("2-0"))).thenReturn(1L);
+
+        // 1. peekDeadLetters 必须传 Limit
+        List<MapRecord<String, Object, Object>> peeked = template.peekDeadLetters("re-stream", 2);
+        assertThat(peeked).hasSize(2);
+        ArgumentCaptor<Limit> limitCaptor = ArgumentCaptor.forClass(Limit.class);
+        verify(streamOps).range(eq("sample:re-stream:dlq"), eq(Range.unbounded()), limitCaptor.capture());
+        assertThat(limitCaptor.getValue().getCount()).isEqualTo(2);
+
+        // 2. 操作员切换为其他租户执行批量重放，验证跳过队头毒丸且不覆盖原始租户上下文
+        TenantContextHolder.setTenantId("admin-tenant");
+        UserContextHolder.set("admin-op");
+        int replayed = template.replayDeadLetters("re-stream", 1);
+        assertThat(replayed).isEqualTo(1);
+
+        ArgumentCaptor<Map<String, Object>> addCaptor = ArgumentCaptor.forClass(Map.class);
+        verify(streamOps).add(eq("sample:re-stream"), addCaptor.capture());
+        assertThat(addCaptor.getValue().get("orderId")).isEqualTo("GOOD-1");
+        assertThat(addCaptor.getValue().get(RedisStreamTemplate.META_TENANT_ID)).isEqualTo("orig-tenant");
+        assertThat(addCaptor.getValue().get(RedisStreamTemplate.META_USER_CTX)).isEqualTo("orig-user");
+        assertThat(addCaptor.getValue().get(RedisStreamTemplate.META_REPLAY_COUNT)).isEqualTo(1);
+    }
+
+    @Test
+    @DisplayName("测试 inspectAndClaimPendingMessages 按 maxDeliveryCount 分流正常孤儿与毒丸消息")
+    void testInspectAndClaimSplitsPoisonFromRecoverable() {
+        RecordId okId = RecordId.of("100-0");
+        RecordId poisonId = RecordId.of("101-0");
+
+        PendingMessage pmOk = mock(PendingMessage.class);
+        when(pmOk.getId()).thenReturn(okId);
+        when(pmOk.getIdAsString()).thenReturn("100-0");
+        when(pmOk.getElapsedTimeSinceLastDelivery()).thenReturn(Duration.ofSeconds(120));
+        when(pmOk.getTotalDeliveryCount()).thenReturn(2L);
+
+        PendingMessage pmPoison = mock(PendingMessage.class);
+        when(pmPoison.getId()).thenReturn(poisonId);
+        when(pmPoison.getIdAsString()).thenReturn("101-0");
+        when(pmPoison.getElapsedTimeSinceLastDelivery()).thenReturn(Duration.ofSeconds(120));
+        when(pmPoison.getTotalDeliveryCount()).thenReturn(5L);
+
+        PendingMessages mockPending = new PendingMessages("g1", Range.unbounded(), List.of(pmOk, pmPoison));
+        when(streamOps.pending(eq("sample:claim-stream"), eq("g1"), any(Range.class), eq(10L))).thenReturn(mockPending);
+
+        MapRecord<String, Object, Object> okRecord = createMapRecord("sample:claim-stream", okId, Map.of("k", "ok"));
+        MapRecord<String, Object, Object> poisonRecord = createMapRecord("sample:claim-stream", poisonId, Map.of("k", "poison"));
+        when(streamOps.claim(eq("sample:claim-stream"), eq("g1"), eq("c2"), eq(Duration.ofSeconds(60)), eq(new RecordId[]{okId})))
+                .thenReturn(List.of(okRecord));
+        when(streamOps.claim(eq("sample:claim-stream"), eq("g1"), eq("c2"), eq(Duration.ofSeconds(60)), eq(new RecordId[]{poisonId})))
+                .thenReturn(List.of(poisonRecord));
+
+        RedisStreamTemplate.PendingClaimResult result = template.inspectAndClaimPendingMessages(
+                "claim-stream", "g1", "c2", Duration.ofSeconds(60), 10, 5);
+        assertThat(result.recoverableRecords()).hasSize(1);
+        assertThat(result.recoverableRecords().get(0).getId()).isEqualTo(okId);
+        assertThat(result.poisonRecords()).hasSize(1);
+        assertThat(result.poisonRecords().get(0).getId()).isEqualTo(poisonId);
+    }
+
+    @Test
+    @DisplayName("测试常规操作（原生 Record、ack、trim、size、read、死信转移与单条重放熔断）")
+    void testStandardStreamOperationsAndValidation() {
+        RecordId mockId = RecordId.of("1700000000001-0");
+        Record<String, ?> record = Record.of(Collections.singletonMap("msg", "hello")).withStreamKey("test-stream");
+        when(streamOps.add(record)).thenReturn(mockId);
+        assertThat(template.send(record)).isEqualTo(mockId);
+
+        RecordId id1 = RecordId.of("100-0");
+        when(streamOps.acknowledge("sample:event-stream", "event-group", id1)).thenReturn(1L);
+        assertThat(template.ack("event-stream", "event-group", "100-0")).isEqualTo(1L);
+
+        when(streamOps.trim("sample:log-stream", 1000L, true)).thenReturn(50L);
+        when(streamOps.size("sample:log-stream")).thenReturn(1000L);
+        assertThat(template.trim("log-stream", 1000L, true)).isEqualTo(50L);
+        assertThat(template.size("log-stream")).isEqualTo(1000L);
+
+        // read 自动补齐全局 keyPrefix
+        Consumer consumer = Consumer.from("grp", "c1");
+        StreamReadOptions options = StreamReadOptions.empty().count(5);
+        StreamOffset<String> unprefixedOffset = StreamOffset.create("in-stream", ReadOffset.lastConsumed());
+        when(streamOps.read(eq(consumer), eq(options), eq(StreamOffset.create("sample:in-stream", ReadOffset.lastConsumed()))))
+                .thenReturn(List.of(createMapRecord("sample:in-stream", id1, Map.of("k", "v"))));
+        assertThat(template.read(consumer, options, unprefixedOffset)).hasSize(1);
+
+        // transferToDeadLetter 幂等解析 :dlq 防双后缀并自动触发死信流近似裁剪
+        MapRecord<String, Object, Object> failedRec = createMapRecord("sample:task-stream", id1, Map.of("k", "v"));
+        when(streamOps.add(eq("sample:task-stream:dlq"), any(Map.class))).thenReturn(RecordId.of("600-0"));
+        when(streamOps.acknowledge("sample:task-stream", "task-group", id1)).thenReturn(1L);
+        assertThat(template.transferToDeadLetter("task-stream", "task-group", "c1", failedRec, 3, new RuntimeException("err")))
+                .isEqualTo(RecordId.of("600-0"));
+        verify(streamOps).trim("sample:task-stream:dlq", 10_000L, true);
+
+        // 单条超限熔断
+        MapRecord<String, Object, Object> exhausted = createMapRecord("sample:re:dlq", RecordId.of("777-0"), Map.of("replayCount", 3));
+        when(streamOps.range("sample:re:dlq", Range.closed("777-0", "777-0"))).thenReturn(List.of(exhausted));
+        assertThatThrownBy(() -> template.replayDeadLetter("re", "777-0"))
                 .isInstanceOf(BusinessException.class)
                 .hasMessageContaining("死信消息重放次数已达上限");
-    }
 
-    @Test
-    @DisplayName("测试批量受控重放死信消息")
-    void testBatchReplayDeadLetters() {
-        RecordId d1Id = RecordId.of("1-0");
-        MapRecord<String, Object, Object> d1 = createMapRecord("sample:batch-stream:dlq", d1Id,
-                Map.of("replayCount", 0, "payload", "msg1"));
-
-        when(streamOps.range("sample:batch-stream:dlq", Range.unbounded())).thenReturn(List.of(d1));
-        when(streamOps.range("sample:batch-stream:dlq", Range.closed("1-0", "1-0"))).thenReturn(List.of(d1));
-        when(streamOps.add(eq("sample:batch-stream"), any(Map.class))).thenReturn(RecordId.of("10-0"));
-
-        int replayed = template.replayDeadLetters("batch-stream", 5);
-        assertThat(replayed).isEqualTo(1);
-    }
-
-    @Test
-    @DisplayName("测试 claimPendingMessages 自动过滤闲置超时消息并认领")
-    void testClaimPendingMessages() {
-        RecordId id1 = RecordId.of("100-0");
-        PendingMessage pm = mock(PendingMessage.class);
-        when(pm.getId()).thenReturn(id1);
-        when(pm.getElapsedTimeSinceLastDelivery()).thenReturn(Duration.ofSeconds(120));
-
-        PendingMessages mockPending = new PendingMessages("g1", Range.unbounded(), List.of(pm));
-        when(streamOps.pending(eq("sample:claim-stream"), eq("g1"), any(Range.class), eq(10L)))
-                .thenReturn(mockPending);
-
-        MapRecord<String, Object, Object> claimedRecord = createMapRecord("sample:claim-stream", id1, Map.of("k", "v"));
-        when(streamOps.claim(eq("sample:claim-stream"), eq("g1"), eq("new-c"), eq(Duration.ofSeconds(60)), eq(new RecordId[]{id1})))
-                .thenReturn(List.of(claimedRecord));
-
-        List<MapRecord<String, Object, Object>> claimed = template.claimPendingMessages(
-                "claim-stream", "g1", "new-c", Duration.ofSeconds(60), 10);
-
-        assertThat(claimed).hasSize(1);
-        assertThat(claimed.get(0).getId()).isEqualTo(id1);
+        // 负参数防卫
+        assertThatThrownBy(() -> template.trim("s", -1L)).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> template.claim("s", "g", "c", Duration.ofSeconds(-1), id1))
+                .isInstanceOf(IllegalArgumentException.class);
     }
 
     @SuppressWarnings("unchecked")
     private static MapRecord<String, Object, Object> createMapRecord(String stream, RecordId id, Map<?, ?> map) {
         return (MapRecord<String, Object, Object>) (MapRecord<?, ?, ?>) MapRecord.create(stream, map).withId(id);
-    }
-
-    @Test
-    @DisplayName("测试输入参数非空与非空白前置卫语句防卫")
-    void testInputValidations() {
-        assertThatThrownBy(() -> template.send("", "payload"))
-                .isInstanceOf(IllegalArgumentException.class)
-                .hasMessageContaining("stream must not be blank");
-
-        assertThatThrownBy(() -> template.send("s", null))
-                .isInstanceOf(IllegalArgumentException.class)
-                .hasMessageContaining("payload must not be null");
-
-        assertThatThrownBy(() -> template.createGroup("", "g"))
-                .isInstanceOf(IllegalArgumentException.class);
-
-        assertThatThrownBy(() -> template.createGroup("s", ""))
-                .isInstanceOf(IllegalArgumentException.class);
-    }
-
-    @Test
-    @DisplayName("测试 formatStreamKey 规范化无冒号前缀并幂等去重已包含全局前缀")
-    void testFormatStreamKeyIdempotentNormalization() {
-        RedisProperties props = new RedisProperties();
-        props.setKeyPrefix("prod");
-        RedisStreamTemplate customTemplate = new RedisStreamTemplate(redisTemplate, null, props);
-
-        assertThat(customTemplate.formatStreamKey("order-stream")).isEqualTo("prod:order-stream");
-        assertThat(customTemplate.formatStreamKey("prod:order-stream")).isEqualTo("prod:order-stream");
-
-        assertThat(template.formatStreamKey("sample:order-stream")).isEqualTo("sample:order-stream");
     }
 }

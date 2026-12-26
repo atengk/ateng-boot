@@ -306,6 +306,63 @@ public class StockDeductScenarioService {
     }
 
     /**
+     * 栅栏锁受保护写入演练（LockMode.FENCED，返回严格单调递增 Fencing Token 防脑裂脏写）
+     *
+     * @param resourceId 受保护资源标识
+     * @return 栅栏锁执行结果 VO
+     */
+    public FencedLockResultVO executeFencedWrite(String resourceId) {
+        String key = "fenced:" + resourceId;
+        return distributedLockTemplate.executeFenced(
+                key,
+                java.time.Duration.ofSeconds(3),
+                java.time.Duration.ofSeconds(5),
+                token -> {
+                    log.info("[StockDeduct] 获取栅栏锁成功，颁发单调 Fencing Token: key={}, token={}", key, token);
+                    return FencedLockResultVO.builder()
+                            .resourceId(resourceId)
+                            .fencingToken(token)
+                            .message("栅栏锁受保护写入成功，下游存储可校验 token 单调性防过期写覆盖")
+                            .build();
+                },
+                null
+        );
+    }
+
+    /**
+     * 短临界区自旋锁演练（LockMode.SPIN，避免 Pub/Sub 通道建连开销）
+     *
+     * @param resourceId 资源标识
+     * @return 自旋加锁结果 VO
+     */
+    @DistributedLock(key = "'spin:' + #resourceId", waitTime = 1000, leaseTime = 3000, mode = LockMode.SPIN)
+    public StaticLockVO executeSpinCheck(String resourceId) {
+        log.info("[StockDeduct] 自旋锁获取成功: resourceId={}", resourceId);
+        return StaticLockVO.builder()
+                .resourceId(resourceId)
+                .locked(true)
+                .message("自旋锁短临界区校验成功")
+                .build();
+    }
+
+    /**
+     * 查询指定分布式锁当前持有状态与剩余租约 TTL（运维诊断）
+     *
+     * @param resourceId 资源标识
+     * @return 锁运行态 VO
+     */
+    public LockStatusVO getLockStatus(String resourceId) {
+        String key = "product:" + resourceId;
+        boolean locked = distributedLockTemplate.isLocked(key);
+        java.time.Duration remainTtl = distributedLockTemplate.remainTimeToLive(key);
+        return LockStatusVO.builder()
+                .resourceId(resourceId)
+                .locked(locked)
+                .remainTimeToLiveMs(remainTtl != null ? remainTtl.toMillis() : -2L)
+                .build();
+    }
+
+    /**
      * 获取指定商品当前剩余库存
      */
     public int getStock(Long productId) {

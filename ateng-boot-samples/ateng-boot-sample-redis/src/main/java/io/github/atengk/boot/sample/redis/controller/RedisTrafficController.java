@@ -3,6 +3,7 @@ package io.github.atengk.boot.sample.redis.controller;
 import io.github.atengk.boot.core.model.Result;
 import io.github.atengk.boot.redis.atomic.RedisAtomicUtil;
 import io.github.atengk.boot.redis.ratelimit.RedisRateLimiterClient;
+import io.github.atengk.boot.redis.ratelimit.model.RateLimitResult;
 import io.github.atengk.boot.sample.redis.model.traffic.CreditCheckRequest;
 import io.github.atengk.boot.sample.redis.model.traffic.CreditCheckVO;
 import io.github.atengk.boot.sample.redis.model.traffic.RateLimitResultVO;
@@ -13,6 +14,8 @@ import io.github.atengk.boot.sample.redis.model.traffic.TokenBucketRateLimitRequ
 import io.github.atengk.boot.sample.redis.model.traffic.TokenBucketResetRequest;
 import io.github.atengk.boot.sample.redis.service.SemaphoreThrottlingScenarioService;
 import jakarta.validation.Valid;
+import jakarta.validation.constraints.Min;
+import jakarta.validation.constraints.NotBlank;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.validation.annotation.Validated;
@@ -21,6 +24,7 @@ import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 
 import java.time.Duration;
@@ -70,6 +74,18 @@ public class RedisTrafficController {
     }
 
     /**
+     * 声明式 @RedisSemaphore 租约型信号量征信评估（宕机超期自动归还许可）
+     *
+     * @param request 征信评估请求
+     * @return 征信评估处理结果 VO
+     */
+    @PostMapping("/semaphore/declarative-check")
+    public Result<CreditCheckVO> declarativeCheck(@Valid @RequestBody CreditCheckRequest request) {
+        log.info("[RedisTrafficController] 声明式 @RedisSemaphore 征信评估: customerName={}", request.getCustomerName());
+        return Result.success(semaphoreService.checkCreditDeclarative(request));
+    }
+
+    /**
      * 动态设置/重置信号量总许可证配额
      *
      * @param request 配额调配请求
@@ -81,6 +97,26 @@ public class RedisTrafficController {
                 request.getSemaphoreName(), request.getNewPermits());
         boolean success = semaphoreService.resetPermits(request.getSemaphoreName(), request.getNewPermits());
         return Result.success(success);
+    }
+
+    /**
+     * 动态缩减信号量许可证配额
+     *
+     * @param semaphoreName 信号量名称
+     * @param permits       缩减数量
+     * @return 缩减后的剩余可用配额 VO
+     */
+    @PostMapping("/semaphore/permits/reduce")
+    public Result<SemaphorePermitsVO> reduceSemaphorePermits(
+            @RequestParam @NotBlank(message = "semaphoreName 不能为空") String semaphoreName,
+            @RequestParam(defaultValue = "1") @Min(value = 1, message = "permits 必须大于 0") int permits) {
+        semaphoreService.reducePermits(semaphoreName, permits);
+        int available = semaphoreService.getAvailablePermits(semaphoreName);
+        return Result.success(SemaphorePermitsVO.builder()
+                .semaphoreName(semaphoreName)
+                .currentPermits(available)
+                .resetSuccess(true)
+                .build());
     }
 
     /**
@@ -100,24 +136,38 @@ public class RedisTrafficController {
     }
 
     /**
-     * 令牌桶分布式限流获取（基于 RedisRateLimiterClient）
+     * 令牌桶分布式限流获取（基于 1-RTT 连续令牌桶 Lua 引擎，返回精确剩余额度与 Retry-After 毫秒）
      *
      * @param request 令牌桶获取请求
      * @return 限流结果 VO
      */
     @PostMapping("/rate-limit/token-bucket")
     public Result<RateLimitResultVO> tokenBucketRateLimit(@Valid @RequestBody TokenBucketRateLimitRequest request) {
-        boolean allowed = redisRateLimiterClient.tryAcquire(
+        RateLimitResult result = redisRateLimiterClient.tryAcquireWithResult(
                 request.getApiKey(),
                 request.getRate(),
                 Duration.ofSeconds(request.getIntervalSeconds())
         );
-        long remaining = redisRateLimiterClient.getAvailablePermits(request.getApiKey());
         return Result.success(RateLimitResultVO.builder()
                 .key(request.getApiKey())
-                .allowed(allowed)
-                .remainingPermits(remaining)
+                .allowed(result.acquired())
+                .remainingPermits(result.remaining())
+                .limit(result.limit())
+                .retryAfterMs(result.retryAfterMillis())
+                .resetEpochMs(result.resetEpochMillis())
                 .build());
+    }
+
+    /**
+     * 声明式 @RedisRateLimit 方法级限流演练（配合 RedisRateLimiterUtil 静态门面）
+     *
+     * @param apiKey 限流业务键
+     * @return 限流判定结果 VO
+     */
+    @PostMapping("/rate-limit/declarative")
+    public Result<RateLimitResultVO> declarativeRateLimit(
+            @RequestParam(defaultValue = "order:create") @NotBlank(message = "apiKey 不能为空") String apiKey) {
+        return Result.success(semaphoreService.checkDeclarativeRateLimit(apiKey));
     }
 
     /**

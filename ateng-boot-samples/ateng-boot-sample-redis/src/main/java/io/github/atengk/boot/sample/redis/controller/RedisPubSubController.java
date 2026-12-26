@@ -62,6 +62,50 @@ public class RedisPubSubController {
     }
 
     /**
+     * 事务提交后广播发布系统维护公告（无事务时立即发布）
+     *
+     * @param request 公告发布请求参数
+     * @return 广播发布结果 VO
+     */
+    @PostMapping("/broadcast/notice-after-commit")
+    public Result<BroadcastResultVO> broadcastNoticeAfterCommit(@Valid @RequestBody NoticeBroadcastRequest request) {
+        NoticeBroadcastPayload payload = new NoticeBroadcastPayload(
+                request.getNoticeId(),
+                request.getTitle(),
+                request.getContent(),
+                System.currentTimeMillis()
+        );
+        noticeBroadcastScenarioService.publishNoticeAfterCommit(payload);
+        return Result.success(BroadcastResultVO.builder()
+                .topic(NoticeBroadcastScenarioService.TOPIC_NOTICE_BROADCAST)
+                .subscriberCount(0L)
+                .success(true)
+                .build());
+    }
+
+    /**
+     * 携带本机来源信封广播发布公告（配合 @ChannelTopicListener(ignoreSelf = true) 防本机自回环消费）
+     *
+     * @param request 公告发布请求参数
+     * @return 广播发布结果 VO
+     */
+    @PostMapping("/broadcast/notice-ignore-self")
+    public Result<BroadcastResultVO> broadcastNoticeIgnoreSelf(@Valid @RequestBody NoticeBroadcastRequest request) {
+        NoticeBroadcastPayload payload = new NoticeBroadcastPayload(
+                request.getNoticeId(),
+                request.getTitle(),
+                request.getContent(),
+                System.currentTimeMillis()
+        );
+        Long subscribers = noticeBroadcastScenarioService.publishNoticeIgnoreSelf(payload);
+        return Result.success(BroadcastResultVO.builder()
+                .topic(NoticeBroadcastScenarioService.TOPIC_NOTICE_IGNORE_SELF)
+                .subscriberCount(subscribers != null ? subscribers : 0L)
+                .success(true)
+                .build());
+    }
+
+    /**
      * 向通配模式频道 (sample:system:*) 广播发布系统配置刷新事件
      *
      * @param request 系统事件广播请求参数

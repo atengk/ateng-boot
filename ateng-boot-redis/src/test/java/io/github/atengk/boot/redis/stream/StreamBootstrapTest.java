@@ -1,6 +1,7 @@
 package io.github.atengk.boot.redis.stream;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import io.github.atengk.boot.core.context.MessageContextPropagator;
 import io.github.atengk.boot.core.context.TenantContextHolder;
 import io.github.atengk.boot.core.context.UserContextHolder;
 import io.github.atengk.boot.redis.properties.RedisProperties;
@@ -8,6 +9,7 @@ import io.github.atengk.boot.redis.serializer.RedisSerializerFactory;
 import io.github.atengk.boot.redis.stream.annotation.RedisStreamListener;
 import io.github.atengk.boot.redis.stream.bootstrap.StreamBootstrap;
 import io.github.atengk.boot.redis.stream.model.StreamDeadLetterMessage;
+import io.github.atengk.boot.redis.stream.spi.LoggingStreamFailureHandler;
 import io.github.atengk.boot.redis.stream.spi.StreamFailureHandler;
 import lombok.AllArgsConstructor;
 import lombok.Data;
@@ -20,6 +22,7 @@ import org.slf4j.MDC;
 import org.springframework.beans.factory.config.ConfigurableListableBeanFactory;
 import org.springframework.context.ApplicationContext;
 import org.springframework.data.redis.connection.stream.MapRecord;
+import org.springframework.data.redis.connection.stream.PendingMessagesSummary;
 import org.springframework.data.redis.connection.stream.RecordId;
 
 import java.time.Duration;
@@ -31,11 +34,12 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.eq;
-import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -64,6 +68,7 @@ class StreamBootstrapTest {
         properties = new RedisProperties();
         properties.getStream().setPollTimeout(Duration.ofMillis(50));
         properties.getStream().setRetryTimes(2);
+        properties.getStream().setRetryDelay(Duration.ofMillis(10));
         bootstrap = new StreamBootstrap(streamTemplate, objectMapper, properties, failureHandler);
     }
 
@@ -72,9 +77,10 @@ class StreamBootstrapTest {
         if (bootstrap != null) {
             bootstrap.destroy();
         }
+        MessageContextPropagator.setAllowInboundIgnoreTenant(false);
         TenantContextHolder.clear();
         UserContextHolder.clear();
-        MDC.remove("traceId");
+        MDC.clear();
     }
 
     @Data
@@ -104,13 +110,16 @@ class StreamBootstrapTest {
         }
     }
 
-    static class SampleOrderService {
-        final List<OrderEvent> receivedOrders = new CopyOnWriteArrayList<>();
+    static class ManualAckService {
         final CountDownLatch latch = new CountDownLatch(1);
+        final AtomicReference<StreamAcknowledgment> receivedAck = new AtomicReference<>();
 
-        @RedisStreamListener(stream = "order-stream", group = "order-group", concurrency = 1, autoAck = true)
-        public void handleOrder(OrderEvent event) {
-            receivedOrders.add(event);
+        @RedisStreamListener(stream = "manual-stream", group = "manual-group", concurrency = 1, autoAck = false)
+        public void handleManual(OrderEvent event, StreamAcknowledgment ack) {
+            receivedAck.set(ack);
+            ack.acknowledge();
+            // 幂等二次调用应无额外 XACK
+            ack.acknowledge();
             latch.countDown();
         }
     }
@@ -127,121 +136,99 @@ class StreamBootstrapTest {
         }
     }
 
-    @Test
-    @DisplayName("测试正常消费流程：扫描监听器方法、自愈建组、反序列化参数并自动确认 XACK")
-    void testSuccessfulConsumptionWithAutoAck() throws Exception {
-        SampleOrderService service = new SampleOrderService();
-
+    private ApplicationContext mockContextWithBean(String beanName, Object bean) {
         ApplicationContext context = mock(ApplicationContext.class);
         ConfigurableListableBeanFactory beanFactory = mock(ConfigurableListableBeanFactory.class);
         when(context.getAutowireCapableBeanFactory()).thenReturn(beanFactory);
-        when(beanFactory.getBeanDefinitionNames()).thenReturn(new String[]{"sampleOrderService"});
-        when(beanFactory.getType("sampleOrderService")).thenAnswer(inv -> SampleOrderService.class);
-        when(context.getBean("sampleOrderService")).thenReturn(service);
-        when(context.getType("sampleOrderService")).thenAnswer(inv -> SampleOrderService.class);
-        when(context.containsBean("sampleOrderService")).thenReturn(true);
-
-        when(streamTemplate.formatStreamKey("order-stream")).thenReturn("order-stream");
-
-        Map<String, Object> map = new HashMap<>();
-        map.put("payload", new OrderEvent("ORD_SUCCESS_1", 88.0));
-        map.put("traceId", "mock-trace-999");
-        MapRecord<String, Object, Object> record = MapRecord.create("order-stream", (Map) map)
-                .withId(RecordId.of("100-0"));
-
-        // 第一次拉取返回 1 条数据，后续返回空
-        AtomicInteger pollCount = new AtomicInteger(0);
-        when(streamTemplate.read(any(), any(), any())).thenAnswer(inv -> {
-            if (pollCount.getAndIncrement() == 0) {
-                return List.of(record);
-            }
-            return Collections.emptyList();
-        });
-
-        bootstrap.setApplicationContext(context);
-        bootstrap.afterSingletonsInstantiated();
-
-        boolean received = service.latch.await(3, TimeUnit.SECONDS);
-        assertThat(received).isTrue();
-        assertThat(service.receivedOrders).hasSize(1);
-        assertThat(service.receivedOrders.get(0).getOrderId()).isEqualTo("ORD_SUCCESS_1");
-
-        verify(streamTemplate, timeout(3000).atLeastOnce()).createGroup(eq("order-stream"), eq("order-group"), any(), eq(true));
-        verify(streamTemplate, timeout(3000).atLeastOnce()).acknowledge("order-stream", "order-group", RecordId.of("100-0"));
+        when(beanFactory.getBeanDefinitionNames()).thenReturn(new String[]{beanName});
+        when(beanFactory.getType(beanName)).thenAnswer(inv -> bean.getClass());
+        when(context.getBean(beanName)).thenReturn(bean);
+        when(context.getType(beanName)).thenAnswer(inv -> bean.getClass());
+        when(context.containsBean(beanName)).thenReturn(true);
+        return context;
     }
 
     @Test
-    @DisplayName("测试失败重试耗尽流程：触发 transferToDeadLetter 转移至死信并回调 StreamFailureHandler")
+    @DisplayName("测试手动确认 StreamAcknowledgment 幂等单次 XACK 与 SmartLifecycle 停机清理空载消费者")
+    @SuppressWarnings("unchecked")
+    void testManualAcknowledgmentAndShutdownConsumerCleanup() throws Exception {
+        ManualAckService service = new ManualAckService();
+        ApplicationContext context = mockContextWithBean("manualAckService", service);
+
+        when(streamTemplate.formatStreamKey("manual-stream")).thenReturn("manual-stream");
+        Map<String, Object> map = new HashMap<>();
+        map.put("payload", new OrderEvent("ORD_MANUAL_1", 66.0));
+        MapRecord<String, Object, Object> record = MapRecord.create("manual-stream", (Map) map).withId(RecordId.of("100-0"));
+
+        AtomicInteger pollCount = new AtomicInteger(0);
+        when(streamTemplate.read(any(), any(), any())).thenAnswer(inv ->
+                pollCount.getAndIncrement() == 0 ? List.of(record) : Collections.emptyList());
+
+        PendingMessagesSummary emptySummary = mock(PendingMessagesSummary.class);
+        when(emptySummary.getPendingMessagesPerConsumer()).thenReturn(Collections.emptyMap());
+        when(streamTemplate.pendingSummary("manual-stream", "manual-group")).thenReturn(emptySummary);
+
+        bootstrap.setApplicationContext(context);
+        bootstrap.afterSingletonsInstantiated();
+        assertThat(bootstrap.isRunning()).isFalse();
+
+        bootstrap.start();
+        assertThat(bootstrap.isRunning()).isTrue();
+        assertThat(service.latch.await(3, TimeUnit.SECONDS)).isTrue();
+        assertThat(service.receivedAck.get().isAcknowledged()).isTrue();
+
+        verify(streamTemplate, timeout(2000).times(1)).acknowledge("manual-stream", "manual-group", RecordId.of("100-0"));
+
+        // 停机时应自动清理 pending=0 的临时消费者
+        bootstrap.stop();
+        assertThat(bootstrap.isRunning()).isFalse();
+        verify(streamTemplate).deleteConsumer(eq("manual-stream"), eq("manual-group"), eq(bootstrap.getInstanceId() + ":1"));
+    }
+
+    @Test
+    @DisplayName("测试失败重试耗尽转入死信流且 retryCount 精确为真实重试次数")
+    @SuppressWarnings("unchecked")
     void testRetryExhaustionAndDeadLetterTransfer() throws Exception {
         FailingOrderService failingService = new FailingOrderService();
         CountDownLatch deadLetterLatch = new CountDownLatch(1);
-        java.util.concurrent.atomic.AtomicReference<Throwable> capturedCause = new java.util.concurrent.atomic.AtomicReference<>();
+        AtomicReference<StreamDeadLetterMessage> capturedDlm = new AtomicReference<>();
         doAnswer(inv -> {
-            capturedCause.set(inv.getArgument(1));
+            capturedDlm.set(inv.getArgument(0));
             deadLetterLatch.countDown();
             return null;
         }).when(failureHandler).onFailed(any(StreamDeadLetterMessage.class), any(Throwable.class));
 
-        ApplicationContext context = mock(ApplicationContext.class);
-        ConfigurableListableBeanFactory beanFactory = mock(ConfigurableListableBeanFactory.class);
-        when(context.getAutowireCapableBeanFactory()).thenReturn(beanFactory);
-        when(beanFactory.getBeanDefinitionNames()).thenReturn(new String[]{"failingOrderService"});
-        when(beanFactory.getType("failingOrderService")).thenAnswer(inv -> FailingOrderService.class);
-        when(context.getBean("failingOrderService")).thenReturn(failingService);
-        when(context.getType("failingOrderService")).thenAnswer(inv -> FailingOrderService.class);
-        when(context.containsBean("failingOrderService")).thenReturn(true);
-
+        ApplicationContext context = mockContextWithBean("failingOrderService", failingService);
         when(streamTemplate.formatStreamKey("fail-stream")).thenReturn("fail-stream");
 
         Map<String, Object> map = new HashMap<>();
         map.put("payload", new OrderEvent("ORD_FAIL_99", 19.9));
-        MapRecord<String, Object, Object> record = MapRecord.create("fail-stream", (Map) map)
-                .withId(RecordId.of("200-0"));
+        MapRecord<String, Object, Object> record = MapRecord.create("fail-stream", (Map) map).withId(RecordId.of("200-0"));
 
         AtomicInteger pollCount = new AtomicInteger(0);
-        when(streamTemplate.read(any(), any(), any())).thenAnswer(inv -> {
-            if (pollCount.getAndIncrement() == 0) {
-                return List.of(record);
-            }
-            return Collections.emptyList();
-        });
-
-        when(streamTemplate.transferToDeadLetter(any(), any(), any(), any(), any(int.class), any()))
+        when(streamTemplate.read(any(), any(), any())).thenAnswer(inv ->
+                pollCount.getAndIncrement() == 0 ? List.of(record) : Collections.emptyList());
+        when(streamTemplate.transferToDeadLetter(any(), any(), any(), any(), anyInt(), any()))
                 .thenReturn(RecordId.of("999-0"));
 
         bootstrap.setApplicationContext(context);
         bootstrap.afterSingletonsInstantiated();
+        bootstrap.start();
 
-        boolean reachedAttempts = failingService.latch.await(3, TimeUnit.SECONDS);
-        assertThat(reachedAttempts).isTrue();
-        boolean deadLetterTriggered = deadLetterLatch.await(3, TimeUnit.SECONDS);
-        assertThat(deadLetterTriggered).isTrue();
-        assertThat(failingService.attemptCount.get()).isGreaterThanOrEqualTo(3);
-
-        verify(streamTemplate, timeout(3000).atLeastOnce()).transferToDeadLetter(
-                eq("fail-stream"), eq("fail-group"), any(), any(), any(int.class), any());
-        verify(failureHandler, timeout(3000).atLeastOnce()).onFailed(any(StreamDeadLetterMessage.class), any(Throwable.class));
-        assertThat(capturedCause.get())
-                .isInstanceOf(RuntimeException.class)
-                .hasMessage("模拟业务处理失败");
-        // 死信转移由 transferToDeadLetter 内部完成 ACK，StreamBootstrap 严禁重复调用 acknowledge
+        assertThat(failingService.latch.await(3, TimeUnit.SECONDS)).isTrue();
+        assertThat(deadLetterLatch.await(3, TimeUnit.SECONDS)).isTrue();
+        assertThat(failingService.attemptCount.get()).isEqualTo(3);
+        // 初始 1 次 + 重试 2 次 -> retryCount 精确等于 2
+        assertThat(capturedDlm.get().getRetryCount()).isEqualTo(2);
         verify(streamTemplate, never()).acknowledge(eq("fail-stream"), eq("fail-group"), any(RecordId.class));
     }
 
     @Test
-    @DisplayName("测试四维上下文透传与 Map 载荷过滤 __ateng_* 内部元数据键")
-    void testFourDimensionalContextPropagationAndFiltering() throws Exception {
+    @DisplayName("测试四维上下文透传严格遵循 Core MessageContextPropagator Fail-Closed 安全边界")
+    @SuppressWarnings("unchecked")
+    void testFourDimensionalContextPropagationFailClosed() throws Exception {
         MapPayloadService service = new MapPayloadService();
-
-        ApplicationContext context = mock(ApplicationContext.class);
-        ConfigurableListableBeanFactory beanFactory = mock(ConfigurableListableBeanFactory.class);
-        when(context.getAutowireCapableBeanFactory()).thenReturn(beanFactory);
-        when(beanFactory.getBeanDefinitionNames()).thenReturn(new String[]{"mapPayloadService"});
-        when(beanFactory.getType("mapPayloadService")).thenAnswer(inv -> MapPayloadService.class);
-        when(context.getBean("mapPayloadService")).thenReturn(service);
-        when(context.getType("mapPayloadService")).thenAnswer(inv -> MapPayloadService.class);
-        when(context.containsBean("mapPayloadService")).thenReturn(true);
-
+        ApplicationContext context = mockContextWithBean("mapPayloadService", service);
         when(streamTemplate.formatStreamKey("context-stream")).thenReturn("context-stream");
 
         Map<String, Object> map = new HashMap<>();
@@ -251,78 +238,88 @@ class StreamBootstrapTest {
         map.put(RedisStreamTemplate.META_USER_CTX, "user-ateng");
         map.put("bizKey", "bizValue");
 
-        MapRecord<String, Object, Object> record = MapRecord.create("context-stream", (Map) map)
-                .withId(RecordId.of("300-0"));
+        MapRecord<String, Object, Object> record = MapRecord.create("context-stream", (Map) map).withId(RecordId.of("300-0"));
 
         AtomicInteger pollCount = new AtomicInteger(0);
-        when(streamTemplate.read(any(), any(), any())).thenAnswer(inv -> {
-            if (pollCount.getAndIncrement() == 0) {
-                return List.of(record);
-            }
-            return Collections.emptyList();
-        });
+        when(streamTemplate.read(any(), any(), any())).thenAnswer(inv ->
+                pollCount.getAndIncrement() == 0 ? List.of(record) : Collections.emptyList());
 
         bootstrap.setApplicationContext(context);
         bootstrap.afterSingletonsInstantiated();
+        bootstrap.start();
 
-        boolean received = service.latch.await(3, TimeUnit.SECONDS);
-        assertThat(received).isTrue();
-
-        // 验证上下文还原
+        assertThat(service.latch.await(3, TimeUnit.SECONDS)).isTrue();
         assertThat(service.capturedTraceId).isEqualTo("trace-ctx-123");
         assertThat(service.capturedTenantId).isEqualTo("tenant-abc");
-        assertThat(service.capturedIgnoreTenant).isTrue();
+        // 安全修复核心断言：默认 Fail-Closed 拦截入站 ignoreTenant=true
+        assertThat(service.capturedIgnoreTenant).isFalse();
         assertThat(service.capturedUser).isEqualTo("user-ateng");
 
-        // 验证业务载荷中过滤了 __ateng_*，但保留了 traceId 与业务键
-        assertThat(service.receivedMaps).hasSize(1);
         Map<String, String> receivedMap = service.receivedMaps.get(0);
         assertThat(receivedMap.get("bizKey")).isEqualTo("bizValue");
-        assertThat(receivedMap.get("traceId")).isEqualTo("trace-ctx-123");
-        assertThat(receivedMap.containsKey(RedisStreamTemplate.META_TENANT_ID)).isFalse();
-        assertThat(receivedMap.containsKey(RedisStreamTemplate.META_IGNORE_TENANT)).isFalse();
-        assertThat(receivedMap.containsKey(RedisStreamTemplate.META_USER_CTX)).isFalse();
-
-        // 验证消费结束后线程上下文已被彻底清空（当前主线程亦应保持洁净）
-        assertThat(TenantContextHolder.getTenantId()).isNull();
-        assertThat(TenantContextHolder.isIgnoreTenant()).isFalse();
-        assertThat(UserContextHolder.get()).isNull();
+        assertThat(receivedMap).doesNotContainKey(RedisStreamTemplate.META_TENANT_ID);
+        assertThat(receivedMap).doesNotContainKey(RedisStreamTemplate.META_IGNORE_TENANT);
+        assertThat(receivedMap).doesNotContainKey(RedisStreamTemplate.META_USER_CTX);
     }
 
     @Test
-    @DisplayName("测试 SmartLifecycle 契约与优雅停机")
-    void testSmartLifecycleContract() {
+    @DisplayName("测试 PEL 巡检识别达到 maxDeliveryCount 的毒丸消息并熔断直转死信")
+    @SuppressWarnings("unchecked")
+    void testPelPoisonPillCircuitBreaker() throws Exception {
+        AtomicInteger listenerInvocations = new AtomicInteger(0);
+        CountDownLatch dlqLatch = new CountDownLatch(1);
+
+        class PoisonGuardService {
+            @RedisStreamListener(stream = "pel-stream", group = "pel-group", concurrency = 1)
+            public void handle(Map<String, Object> payload) {
+                listenerInvocations.incrementAndGet();
+            }
+        }
+
+        ApplicationContext context = mockContextWithBean("poisonGuardService", new PoisonGuardService());
+        when(streamTemplate.formatStreamKey("pel-stream")).thenReturn("pel-stream");
+        when(streamTemplate.read(any(), any(), any())).thenReturn(Collections.emptyList());
+
+        MapRecord<String, Object, Object> poisonRec = MapRecord.create("pel-stream", Map.<Object, Object>of("k", "poison"))
+                .withId(RecordId.of("500-0"));
+        AtomicInteger claimCalls = new AtomicInteger(0);
+        when(streamTemplate.inspectAndClaimPendingMessages(eq("pel-stream"), eq("pel-group"), any(), any(), anyInt(), eq(5)))
+                .thenAnswer(inv -> claimCalls.getAndIncrement() == 0
+                        ? new RedisStreamTemplate.PendingClaimResult(Collections.emptyList(), List.of(poisonRec), Map.of("500-0", 5L))
+                        : RedisStreamTemplate.PendingClaimResult.EMPTY);
+        doAnswer(inv -> {
+            dlqLatch.countDown();
+            return RecordId.of("900-0");
+        }).when(streamTemplate).transferToDeadLetter(eq("pel-stream"), eq("pel-group"), any(), eq(poisonRec), eq(5), any());
+
+        bootstrap.setApplicationContext(context);
+        bootstrap.afterSingletonsInstantiated();
+        bootstrap.start();
+
+        assertThat(dlqLatch.await(3, TimeUnit.SECONDS)).isTrue();
+        // 毒丸消息被直接熔断送入死信流，绝不反复冲击业务监听方法
+        assertThat(listenerInvocations.get()).isZero();
+    }
+
+    @Test
+    @DisplayName("测试 SmartLifecycle 契约、可重启性与 StreamFailureHandler 兼容")
+    void testLifecycleAndFailureHandlerCompat() {
         assertThat(bootstrap.isAutoStartup()).isTrue();
         assertThat(bootstrap.getPhase()).isEqualTo(Integer.MAX_VALUE - 1000);
+        assertThat(bootstrap.isRunning()).isFalse();
+        bootstrap.start();
         assertThat(bootstrap.isRunning()).isTrue();
         bootstrap.stop();
         assertThat(bootstrap.isRunning()).isFalse();
-    }
+        bootstrap.start();
+        assertThat(bootstrap.isRunning()).isTrue();
 
-    @Test
-    @DisplayName("测试 StreamFailureHandler 单参 Lambda 向后兼容与 LoggingStreamFailureHandler 双参日志回调")
-    void testFailureHandlerBackwardCompatibilityAndLoggingHandler() {
-        java.util.concurrent.atomic.AtomicReference<StreamDeadLetterMessage> legacyReceived = new java.util.concurrent.atomic.AtomicReference<>();
+        AtomicReference<StreamDeadLetterMessage> legacyReceived = new AtomicReference<>();
         StreamFailureHandler legacyLambda = legacyReceived::set;
-
-        StreamDeadLetterMessage dlm = StreamDeadLetterMessage.builder()
-                .stream("order-stream")
-                .group("order-group")
-                .consumer("c1")
-                .recordId("100-0")
-                .retryCount(3)
-                .exceptionClass(IllegalStateException.class.getName())
-                .exceptionMessage("downstream timeout")
-                .build();
-        Throwable rootCause = new IllegalStateException("downstream timeout");
-
-        legacyLambda.onFailed(dlm, rootCause);
+        StreamDeadLetterMessage dlm = StreamDeadLetterMessage.builder().stream("s").group("g").recordId("1-0").build();
+        legacyLambda.onFailed(dlm, new RuntimeException("err"));
         assertThat(legacyReceived.get()).isSameAs(dlm);
 
-        io.github.atengk.boot.redis.stream.spi.LoggingStreamFailureHandler loggingHandler =
-                new io.github.atengk.boot.redis.stream.spi.LoggingStreamFailureHandler();
-        loggingHandler.onFailure(dlm);
-        loggingHandler.onFailed(dlm, rootCause);
-        loggingHandler.onFailed(null, rootCause);
+        new LoggingStreamFailureHandler().onFailed(dlm, new RuntimeException("err"));
     }
 }

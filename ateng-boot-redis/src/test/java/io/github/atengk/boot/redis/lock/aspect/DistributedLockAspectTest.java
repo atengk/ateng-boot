@@ -83,6 +83,11 @@ class DistributedLockAspectTest {
             return "transfer:" + fromUser + "->" + toUser;
         }
 
+        @DistributedLock(keys = {"#id", "   "})
+        public String transferWithBlankLiteralKey(String id) {
+            return "transfer:" + id;
+        }
+
         @DistributedLock(key = "#id", leaseTime = 10)
         public String processExplicitLease(String id) {
             return "lease:" + id;
@@ -92,6 +97,15 @@ class DistributedLockAspectTest {
         public String processSlow(String id) throws InterruptedException {
             Thread.sleep(30);
             return "slow:" + id;
+        }
+
+        @DistributedLock(key = "#tenantId + ':' + #p0", condition = "#p0 != 'SKIP'", fallbackMethod = "processWithFallbackHandler")
+        public String processWithConditionAndFallback(String orderId) {
+            return "locked:" + orderId;
+        }
+
+        public String processWithFallbackHandler(String orderId, Throwable cause) {
+            return "fallback:" + orderId + ":" + cause.getClass().getSimpleName();
         }
     }
 
@@ -313,5 +327,61 @@ class DistributedLockAspectTest {
         assertThat(result).isEqualTo("ok:ORD_999");
         verify(redissonClient).getLock("custom-lock:ORD_999");
         verify(rLock).unlock();
+    }
+
+    @Test
+    @DisplayName("验证切面 Order 优先级、#tenantId/#p0 安全 SpEL、condition 跳过与 fallbackMethod 降级")
+    void shouldHonorOrderTenantSpelConditionAndFallbackMethod() throws Throwable {
+        assertThat(aspect.getOrder()).isEqualTo(RedisProperties.LockProperties.DEFAULT_ASPECT_ORDER);
+        assertThat(aspect.getOrder()).isLessThan(org.springframework.core.Ordered.LOWEST_PRECEDENCE);
+
+        SampleService target = new SampleService();
+        Method method = SampleService.class.getMethod("processWithConditionAndFallback", String.class);
+        DistributedLock annotation = method.getAnnotation(DistributedLock.class);
+
+        // 1. condition 为 false 时跳过加锁直接放行
+        when(joinPoint.getTarget()).thenReturn(target);
+        when(joinPoint.getSignature()).thenReturn(methodSignature);
+        when(methodSignature.getMethod()).thenReturn(method);
+        when(joinPoint.getArgs()).thenReturn(new Object[]{"SKIP"});
+        when(joinPoint.proceed()).thenReturn("bypassed");
+        assertThat(aspect.around(joinPoint, annotation)).isEqualTo("bypassed");
+        verify(redissonClient, never()).getLock(org.mockito.ArgumentMatchers.anyString());
+
+        // 2. 结合 #tenantId 与 #p0 解析键名，并在争锁超时时触发同类 fallbackMethod
+        io.github.atengk.boot.core.context.TenantContextHolder.setTenantId("T100");
+        try {
+            when(joinPoint.getArgs()).thenReturn(new Object[]{"ORD_88"});
+            when(redissonClient.getLock("lock:T100:ORD_88")).thenReturn(rLock);
+            when(rLock.tryLock(anyLong(), any(TimeUnit.class))).thenReturn(false);
+
+            Object res = aspect.around(joinPoint, annotation);
+            assertThat(res).isEqualTo("fallback:ORD_88:BusinessException");
+        } finally {
+            io.github.atengk.boot.core.context.TenantContextHolder.clear();
+        }
+    }
+
+    @Test
+    @DisplayName("多键联锁 @DistributedLock(keys = ...) 含空白元素或空白 SpEL 结果时均 Fail-Fast 阻断")
+    void shouldFailFastWhenMultiLockKeysContainBlankElement() throws Exception {
+        // 1. 注解 keys 数组存在空白字面量元素 -> IllegalArgumentException
+        mockJoinPoint("transferWithBlankLiteralKey", new Class<?>[]{String.class}, new Object[]{"Alice"});
+        Method literalMethod = SampleService.class.getMethod("transferWithBlankLiteralKey", String.class);
+        DistributedLock literalAnnotation = literalMethod.getAnnotation(DistributedLock.class);
+
+        assertThatThrownBy(() -> aspect.around(joinPoint, literalAnnotation))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("不能包含空白键表达式");
+
+        // 2. SpEL 表达式求值为空白字符串 -> BusinessException
+        mockJoinPoint("transfer", new Class<?>[]{String.class, String.class}, new Object[]{"Alice", "   "});
+        Method spelMethod = SampleService.class.getMethod("transfer", String.class, String.class);
+        DistributedLock spelAnnotation = spelMethod.getAnnotation(DistributedLock.class);
+
+        assertThatThrownBy(() -> aspect.around(joinPoint, spelAnnotation))
+                .isInstanceOf(BusinessException.class)
+                .hasMessageContaining("空白字符");
+        verify(redissonClient, never()).getLock(org.mockito.ArgumentMatchers.anyString());
     }
 }

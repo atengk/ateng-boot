@@ -2,11 +2,15 @@ package io.github.atengk.boot.redis.properties;
 
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.springframework.util.unit.DataSize;
+import org.springframework.validation.BeanPropertyBindingResult;
+
+import java.time.Duration;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
- * RedisProperties 全局键前缀幂等合成规则单元测试
+ * RedisProperties 全局键前缀幂等合成规则与纯 Spring Validator 启动期校验单元测试
  *
  * @author Ateng
  * @since 2026-11-13
@@ -31,18 +35,14 @@ class RedisPropertiesTest {
     void testBuildKeySingleArg() {
         RedisProperties properties = new RedisProperties();
 
-        // 1. null 键透传与空前缀
         assertThat(properties.buildKey(null)).isNull();
         assertThat(properties.buildKey("order:1")).isEqualTo("order:1");
 
-        // 2. 不带冒号前缀自动补齐 ":"
         properties.setKeyPrefix("prod");
         assertThat(properties.buildKey("order:1")).isEqualTo("prod:order:1");
         assertThat(properties.buildKey("prod:order:1")).isEqualTo("prod:order:1");
-        // 近似词 "product:1" 不应被 "prod" 误判为已含前缀
         assertThat(properties.buildKey("product:1")).isEqualTo("prod:product:1");
 
-        // 3. 带冒号与空白前缀规范化
         properties.setKeyPrefix("  app:  ");
         assertThat(properties.buildKey("user:100")).isEqualTo("app:user:100");
         assertThat(properties.buildKey("app:user:100")).isEqualTo("app:user:100");
@@ -50,29 +50,54 @@ class RedisPropertiesTest {
     }
 
     @Test
-    @DisplayName("buildKey(modulePrefix, rawKey): 覆盖空前缀、带冒号/不带冒号、已含全局前缀与已含模块前缀组合")
+    @DisplayName("buildKey(modulePrefix, rawKey): 覆盖空前缀、幂等去重以及 rawKey 恰等于 global 的边界")
     void testBuildKeyWithModulePrefix() {
         RedisProperties properties = new RedisProperties();
 
-        // 1. 全局前缀为空 + 模块前缀无冒号
         assertThat(properties.buildKey("lock", "order:1")).isEqualTo("lock:order:1");
         assertThat(properties.buildKey("lock", "lock:order:1")).isEqualTo("lock:order:1");
         assertThat(properties.buildKey("", "order:1")).isEqualTo("order:1");
 
-        // 2. 全局前缀无冒号 + 模块前缀无冒号
         properties.setKeyPrefix("prod");
         assertThat(properties.buildKey("lock", "order:1")).isEqualTo("prod:lock:order:1");
-        // 已含模块前缀：前置补齐全局前缀且不重复叠加模块前缀
         assertThat(properties.buildKey("lock", "lock:order:1")).isEqualTo("prod:lock:order:1");
-        // 已含完整全局+模块前缀：幂等返回
         assertThat(properties.buildKey("lock:", "prod:lock:order:1")).isEqualTo("prod:lock:order:1");
-        // 已含全局前缀但未含模块前缀：保留全局命名空间且保持模块隔离，不叠加双份全局前缀
         assertThat(properties.buildKey("lock:", "prod:order:1")).isEqualTo("prod:lock:order:1");
+        // rawKey 恰好等于全局前缀时必须保留模块前缀，不得跳过模块隔离
+        assertThat(properties.buildKey("lock:", "prod:")).isEqualTo("prod:lock:");
 
-        // 3. 全局前缀带冒号 + 多层模块前缀
         properties.setKeyPrefix("sample:");
         assertThat(properties.buildKey("lock:cache:", "sample:user:1")).isEqualTo("sample:lock:cache:user:1");
         assertThat(properties.buildKey("bloom:", "bloom:blacklist")).isEqualTo("sample:bloom:blacklist");
         assertThat(properties.buildKey("idemp", ":pay:99")).isEqualTo("sample:idemp:pay:99");
+    }
+
+    @Test
+    @DisplayName("Spring 原生 Validator: 默认配置 0 错误，非法配置全部精准拦截")
+    void testSpringNativeValidator() {
+        RedisProperties valid = new RedisProperties();
+        assertThat(valid.supports(RedisProperties.class)).isTrue();
+        BeanPropertyBindingResult okErrors = new BeanPropertyBindingResult(valid, "redisProperties");
+        valid.validate(valid, okErrors);
+        assertThat(okErrors.hasErrors()).isFalse();
+
+        RedisProperties invalid = new RedisProperties();
+        invalid.getLock().setWaitTime(Duration.ofSeconds(-1));
+        invalid.getLock().setMaxMultiLockKeys(0);
+        invalid.getRedisson().setConnectionPoolSize(8);
+        invalid.getRedisson().setConnectionMinimumIdleSize(16);
+        invalid.getRedisson().setReadMode("INVALID_MODE");
+        invalid.getIdempotent().setDefaultExpire(Duration.ZERO);
+        invalid.getIdempotent().setMaxResultSize(DataSize.ofBytes(0));
+        invalid.getSemaphore().setDefaultLeaseTime(Duration.ZERO);
+        invalid.getRatelimit().setMaxAcquireWait(Duration.ofMillis(-5));
+        invalid.getBloom().setWarnThreshold(1.5);
+        invalid.getStream().setMaxDeliveryCount(0);
+        invalid.getPubSub().setConcurrency(0);
+        invalid.getScript().setMaxCacheSize(0);
+
+        BeanPropertyBindingResult errors = new BeanPropertyBindingResult(invalid, "redisProperties");
+        invalid.validate(invalid, errors);
+        assertThat(errors.getErrorCount()).isGreaterThanOrEqualTo(12);
     }
 }

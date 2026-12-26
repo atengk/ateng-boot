@@ -1,1 +1,2 @@
+io.github.atengk.boot.redis.autoconfigure.RedisMetricsConfiguration
 io.github.atengk.boot.redis.autoconfigure.AtengRedisAutoConfiguration

@@ -8,6 +8,7 @@ import org.springframework.data.redis.connection.stream.PendingMessagesSummary;
 import org.springframework.data.redis.connection.stream.ReadOffset;
 import org.springframework.data.redis.connection.stream.Record;
 import org.springframework.data.redis.connection.stream.RecordId;
+import org.springframework.data.redis.connection.stream.StreamInfo;
 import org.springframework.data.redis.connection.stream.StreamOffset;
 import org.springframework.data.redis.connection.stream.StreamReadOptions;
 import org.springframework.util.Assert;
@@ -18,7 +19,7 @@ import java.util.Map;
 
 /**
  * 生产级 Redis 5.0+ Stream 消息流全局静态操作门面
- * 静态委托给受管单例 RedisStreamTemplate，提供轻量无侵入调用范式
+ * 静态委托给受管单例 {@link RedisStreamTemplate}，提供轻量无侵入调用范式；支持容器销毁期 {@link #reset()} 对称解绑。
  *
  * @author Ateng
  * @since 2026-10-27
@@ -40,6 +41,13 @@ public final class RedisStreamUtil {
         staticTemplate = template;
     }
 
+    /**
+     * 容器销毁时重置静态受管实例引用，杜绝僵尸引用与跨测试上下文污染
+     */
+    public static void reset() {
+        staticTemplate = null;
+    }
+
     private static RedisStreamTemplate getTemplate() {
         RedisStreamTemplate template = staticTemplate;
         if (template == null) {
@@ -52,12 +60,20 @@ public final class RedisStreamUtil {
         return getTemplate().send(stream, payload);
     }
 
+    public static RecordId send(String stream, Object payload, long maxLen, boolean approximate) {
+        return getTemplate().send(stream, payload, maxLen, approximate);
+    }
+
     public static RecordId send(String stream, Map<String, Object> content) {
         return getTemplate().send(stream, content);
     }
 
     public static RecordId send(Record<String, ?> record) {
         return getTemplate().send(record);
+    }
+
+    public static void sendAfterCommit(String stream, Object payload) {
+        getTemplate().sendAfterCommit(stream, payload);
     }
 
     public static void createGroup(String stream, String group) {
@@ -70,6 +86,22 @@ public final class RedisStreamUtil {
 
     public static Boolean destroyGroup(String stream, String group) {
         return getTemplate().destroyGroup(stream, group);
+    }
+
+    public static Boolean deleteConsumer(String stream, String group, String consumer) {
+        return getTemplate().deleteConsumer(stream, group, consumer);
+    }
+
+    public static StreamInfo.XInfoStream info(String stream) {
+        return getTemplate().info(stream);
+    }
+
+    public static StreamInfo.XInfoGroups groups(String stream) {
+        return getTemplate().groups(stream);
+    }
+
+    public static StreamInfo.XInfoConsumers consumers(String stream, String group) {
+        return getTemplate().consumers(stream, group);
     }
 
     public static Long acknowledge(String stream, String group, RecordId... recordIds) {

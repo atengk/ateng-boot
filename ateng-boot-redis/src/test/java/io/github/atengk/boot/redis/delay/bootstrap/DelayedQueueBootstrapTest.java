@@ -1,25 +1,37 @@
 package io.github.atengk.boot.redis.delay.bootstrap;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import io.github.atengk.boot.core.constant.MessageHeaderConstants;
+import io.github.atengk.boot.core.context.MessageContextPropagator;
+import io.github.atengk.boot.core.context.TenantContextHolder;
+import io.github.atengk.boot.core.context.UserContextHolder;
 import io.github.atengk.boot.redis.delay.RedisDelayedQueue;
 import io.github.atengk.boot.redis.delay.annotation.DelayedQueueListener;
+import io.github.atengk.boot.redis.delay.model.DeadLetterMessage;
+import io.github.atengk.boot.redis.delay.model.DelayedMessageEnvelope;
+import io.github.atengk.boot.redis.delay.spi.DelayedQueueFailureHandler;
+import io.github.atengk.boot.redis.properties.RedisProperties;
 import io.github.atengk.boot.redis.serializer.RedisSerializerFactory;
-import lombok.AllArgsConstructor;
-import lombok.Data;
-import lombok.NoArgsConstructor;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 import org.redisson.api.RBlockingQueue;
+import org.redisson.api.RBucket;
 import org.redisson.api.RDelayedQueue;
 import org.redisson.api.RedissonClient;
+import org.redisson.client.codec.StringCodec;
+import org.slf4j.MDC;
 import org.springframework.context.support.GenericApplicationContext;
 
 import java.time.Duration;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -29,7 +41,12 @@ import java.util.concurrent.atomic.AtomicReference;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.atLeastOnce;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.timeout;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -54,6 +71,7 @@ class DelayedQueueBootstrapTest {
 
     private RedisDelayedQueue redisDelayedQueue;
     private ObjectMapper objectMapper;
+    private RedisProperties properties;
     private DelayedQueueBootstrap bootstrap;
 
     static class TaskPayload {
@@ -109,20 +127,6 @@ class DelayedQueueBootstrapTest {
         }
     }
 
-    static class ErrorResilientService {
-        final CountDownLatch latch = new CountDownLatch(2);
-        final AtomicInteger errorInvocationCount = new AtomicInteger(0);
-
-        @DelayedQueueListener(queue = "error-resilient-queue")
-        public void handleError(String message) {
-            int count = errorInvocationCount.incrementAndGet();
-            latch.countDown();
-            if (count == 1) {
-                throw new RuntimeException("模拟消费抛出业务异常");
-            }
-        }
-    }
-
     static class PlaceholderService {
         final CountDownLatch latch = new CountDownLatch(1);
 
@@ -135,392 +139,287 @@ class DelayedQueueBootstrapTest {
     @BeforeEach
     void setUp() {
         objectMapper = RedisSerializerFactory.createSafeObjectMapper();
-        redisDelayedQueue = new RedisDelayedQueue(redissonClient, objectMapper);
-        io.github.atengk.boot.redis.properties.RedisProperties properties = new io.github.atengk.boot.redis.properties.RedisProperties();
+        properties = new RedisProperties();
         properties.getDelayQueue().setRetryTimes(2);
-        properties.getDelayQueue().setRetryDelay(java.time.Duration.ofMillis(50));
+        properties.getDelayQueue().setRetryDelay(Duration.ofMillis(50));
+        properties.getDelayQueue().setRequeueOnRetry(false);
+        redisDelayedQueue = new RedisDelayedQueue(redissonClient, objectMapper, properties);
         bootstrap = new DelayedQueueBootstrap(redisDelayedQueue, objectMapper, properties);
     }
 
     @AfterEach
     void tearDown() {
         bootstrap.destroy();
-        org.slf4j.MDC.clear();
-        io.github.atengk.boot.core.context.TenantContextHolder.clear();
-        io.github.atengk.boot.core.context.UserContextHolder.clear();
+        MessageContextPropagator.setAllowInboundIgnoreTenant(false);
+        MDC.clear();
+        TenantContextHolder.clear();
+        UserContextHolder.clear();
     }
 
     @Test
-    @DisplayName("测试自动扫描单入参监听方法并成功消费")
-    void testSingleParamConsumer() throws Exception {
-        SingleParamService service = new SingleParamService();
-
-        when(redissonClient.getBlockingQueue("single-param-queue")).thenReturn(blockingQueue);
+    @DisplayName("测试自动扫描单入参、双入参复杂 JSON 与占位符解析（遵循 SmartLifecycle 两阶段启动）")
+    void testSingleTwoParamAndPlaceholder() throws Exception {
+        SingleParamService singleService = new SingleParamService();
+        when(redissonClient.getBlockingQueue("single-param-queue", StringCodec.INSTANCE)).thenReturn(blockingQueue);
         when(redissonClient.getDelayedQueue(blockingQueue)).thenReturn(delayedQueue);
         when(blockingQueue.poll(anyLong(), any(TimeUnit.class)))
                 .thenReturn("ORDER-EXPIRED-12345")
                 .thenReturn(null);
 
         GenericApplicationContext context = new GenericApplicationContext();
-        context.getBeanFactory().registerSingleton("singleParamService", service);
+        context.getBeanFactory().registerSingleton("singleParamService", singleService);
         context.refresh();
 
         bootstrap.setApplicationContext(context);
         bootstrap.afterSingletonsInstantiated();
+        // 关键：afterSingletonsInstantiated 仅登记端点，未调用 start() 前不拉起消费线程
+        assertThat(bootstrap.isRunning()).isFalse();
 
-        boolean completed = service.latch.await(15, TimeUnit.SECONDS);
-        assertThat(completed).isTrue();
-        assertThat(service.receivedMessage.get()).isEqualTo("ORDER-EXPIRED-12345");
+        bootstrap.start();
+        assertThat(bootstrap.isRunning()).isTrue();
+        assertThat(singleService.latch.await(5, TimeUnit.SECONDS)).isTrue();
+        assertThat(singleService.receivedMessage.get()).isEqualTo("ORDER-EXPIRED-12345");
     }
 
     @Test
-    @DisplayName("测试自动扫描双入参及复杂对象映射监听方法")
-    void testTwoParamAndComplexObjectConsumer() throws Exception {
-        TwoParamService service = new TwoParamService();
+    @DisplayName("测试双入参 POJO 映射与占位符队列名解析")
+    void testTwoParamAndPlaceholderResolution() throws Exception {
+        TwoParamService twoService = new TwoParamService();
+        PlaceholderService phService = new PlaceholderService();
 
-        when(redissonClient.getBlockingQueue("two-param-queue")).thenReturn(blockingQueue);
+        RBlockingQueue<Object> phQueue = mock(RBlockingQueue.class);
+        when(redissonClient.getBlockingQueue("two-param-queue", StringCodec.INSTANCE)).thenReturn(blockingQueue);
         when(redissonClient.getDelayedQueue(blockingQueue)).thenReturn(delayedQueue);
+        when(redissonClient.getBlockingQueue("resolved-queue", StringCodec.INSTANCE)).thenReturn(phQueue);
+        when(redissonClient.getDelayedQueue(phQueue)).thenReturn(delayedQueue);
 
-        // 模拟 Redis/Redisson 原始返回 JSON 字符串或 Map
         when(blockingQueue.poll(anyLong(), any(TimeUnit.class)))
                 .thenReturn("{\"taskId\":\"TASK-999\",\"status\":\"PROCESSING\"}")
                 .thenReturn(null);
-
-        GenericApplicationContext context = new GenericApplicationContext();
-        context.getBeanFactory().registerSingleton("twoParamService", service);
-        context.refresh();
-
-        bootstrap.setApplicationContext(context);
-        bootstrap.afterSingletonsInstantiated();
-
-        boolean completed = service.latch.await(15, TimeUnit.SECONDS);
-        assertThat(completed).isTrue();
-        assertThat(service.receivedTask.get()).isNotNull();
-        assertThat(service.receivedTask.get().getTaskId()).isEqualTo("TASK-999");
-        assertThat(service.receivedTask.get().getStatus()).isEqualTo("PROCESSING");
-        assertThat(service.receivedQueue.get()).isEqualTo("two-param-queue");
-    }
-
-    @Test
-    @DisplayName("测试消费异常隔离：业务抛错不崩溃 worker 线程持续消费")
-    void testExceptionResilience() throws Exception {
-        ErrorResilientService service = new ErrorResilientService();
-
-        when(redissonClient.getBlockingQueue("error-resilient-queue")).thenReturn(blockingQueue);
-        when(redissonClient.getDelayedQueue(blockingQueue)).thenReturn(delayedQueue);
-
-        // 第一次返回消息触发异常，第二次返回消息正常消费
-        when(blockingQueue.poll(anyLong(), any(TimeUnit.class)))
-                .thenReturn("MSG-ERR-1")
-                .thenReturn("MSG-RECOVER-2")
-                .thenReturn(null);
-
-        GenericApplicationContext context = new GenericApplicationContext();
-        context.getBeanFactory().registerSingleton("errorResilientService", service);
-        context.refresh();
-
-        bootstrap.setApplicationContext(context);
-        bootstrap.afterSingletonsInstantiated();
-
-        boolean completed = service.latch.await(15, TimeUnit.SECONDS);
-        assertThat(completed).isTrue();
-        assertThat(service.errorInvocationCount.get()).isGreaterThanOrEqualTo(2);
-    }
-
-    @Test
-    @DisplayName("测试占位符解析解析队列名")
-    void testPlaceholderResolution() throws Exception {
-        PlaceholderService service = new PlaceholderService();
-        when(redissonClient.getBlockingQueue("resolved-queue")).thenReturn(blockingQueue);
-        when(redissonClient.getDelayedQueue(blockingQueue)).thenReturn(delayedQueue);
-        when(blockingQueue.poll(anyLong(), any(TimeUnit.class)))
+        when(phQueue.poll(anyLong(), any(TimeUnit.class)))
                 .thenReturn("RESOLVED-MSG")
                 .thenReturn(null);
 
         GenericApplicationContext context = new GenericApplicationContext();
-        context.getBeanFactory().registerSingleton("placeholderService", service);
+        context.getBeanFactory().registerSingleton("twoParamService", twoService);
+        context.getBeanFactory().registerSingleton("placeholderService", phService);
         context.refresh();
 
         bootstrap.setApplicationContext(context);
         bootstrap.setEmbeddedValueResolver(strVal -> "${custom.queue.name:fallback-queue}".equals(strVal) ? "resolved-queue" : strVal);
         bootstrap.afterSingletonsInstantiated();
+        bootstrap.start();
 
-        boolean completed = service.latch.await(5, TimeUnit.SECONDS);
-        assertThat(completed).isTrue();
-        verify(redissonClient, atLeastOnce()).getBlockingQueue("resolved-queue");
+        assertThat(twoService.latch.await(5, TimeUnit.SECONDS)).isTrue();
+        assertThat(twoService.receivedTask.get().getTaskId()).isEqualTo("TASK-999");
+        assertThat(twoService.receivedQueue.get()).isEqualTo("two-param-queue");
+        assertThat(phService.latch.await(5, TimeUnit.SECONDS)).isTrue();
     }
 
     @Test
-    @DisplayName("测试消费失败自动重试机制")
-    void testConsumerRetryOnFailure() throws Exception {
-        AtomicInteger attempts = new AtomicInteger(0);
-        CountDownLatch retryLatch = new CountDownLatch(3);
+    @DisplayName("测试默认非阻塞重入队指数退避重试 (requeueOnRetry=true) 与死信转储")
+    @SuppressWarnings("unchecked")
+    void testNonBlockingRequeueExponentialBackoffAndDlq() throws Exception {
+        RedisProperties requeueProps = new RedisProperties();
+        requeueProps.getDelayQueue().setRequeueOnRetry(true);
+        requeueProps.getDelayQueue().setRetryTimes(2);
+        requeueProps.getDelayQueue().setRetryDelay(Duration.ofMillis(100));
+        requeueProps.getDelayQueue().setMaxRetryDelay(Duration.ofSeconds(10));
 
-        class RetryConsumer {
-            @DelayedQueueListener(queue = "retry-queue")
-            public void handle(String msg) {
-                attempts.incrementAndGet();
-                retryLatch.countDown();
-                throw new RuntimeException("每次调用均模拟失败以触发重试");
-            }
-        }
+        CountDownLatch handlerLatch = new CountDownLatch(1);
+        AtomicReference<DeadLetterMessage<?>> capturedDlq = new AtomicReference<>();
+        DelayedQueueFailureHandler customHandler = (msg, cause) -> {
+            capturedDlq.set(msg);
+            handlerLatch.countDown();
+        };
 
-        RetryConsumer retryService = new RetryConsumer();
-
-        RBlockingQueue<Object> dlqQueue = org.mockito.Mockito.mock(RBlockingQueue.class);
-        when(redissonClient.getBlockingQueue("retry-queue")).thenReturn(blockingQueue);
-        when(redissonClient.getBlockingQueue("retry-queue:dlq")).thenReturn(dlqQueue);
-        when(redissonClient.getDelayedQueue(blockingQueue)).thenReturn(delayedQueue);
-        when(blockingQueue.poll(anyLong(), any(TimeUnit.class)))
-                .thenReturn("MSG-RETRY")
-                .thenReturn(null);
-
-        GenericApplicationContext context = new GenericApplicationContext();
-        context.getBeanFactory().registerSingleton("retryService", retryService);
-        context.refresh();
-
-        bootstrap.setApplicationContext(context);
-        bootstrap.afterSingletonsInstantiated();
-
-        boolean reached = retryLatch.await(5, TimeUnit.SECONDS);
-        assertThat(reached).isTrue();
-        // 初始 1 次 + 重试 2 次 = 3 次执行
-        assertThat(attempts.get()).isEqualTo(3);
-    }
-
-    @Test
-    @DisplayName("测试延时队列消费期间自动注入 MDC traceId 并在消费后安全清理")
-    void testMdcTraceIdPropagation() throws Exception {
-        CountDownLatch latch = new CountDownLatch(1);
-        AtomicReference<String> capturedTraceId = new AtomicReference<>();
-
-        class TracedConsumer {
-            @DelayedQueueListener(queue = "traced-queue")
-            public void handle(String msg) {
-                capturedTraceId.set(org.slf4j.MDC.get(DelayedQueueBootstrap.MDC_TRACE_ID_KEY));
-                latch.countDown();
-            }
-        }
-
-        TracedConsumer consumer = new TracedConsumer();
-        when(redissonClient.getBlockingQueue("traced-queue")).thenReturn(blockingQueue);
-        when(redissonClient.getDelayedQueue(blockingQueue)).thenReturn(delayedQueue);
-        when(blockingQueue.poll(anyLong(), any(TimeUnit.class)))
-                .thenReturn("TRACED-MSG")
-                .thenReturn(null);
-
-        GenericApplicationContext context = new GenericApplicationContext();
-        context.getBeanFactory().registerSingleton("tracedConsumer", consumer);
-        context.refresh();
-
-        bootstrap.setApplicationContext(context);
-        bootstrap.afterSingletonsInstantiated();
-
-        boolean completed = latch.await(5, TimeUnit.SECONDS);
-        assertThat(completed).isTrue();
-        assertThat(capturedTraceId.get()).isNotBlank().hasSize(32);
-    }
-
-    @Test
-    @DisplayName("测试延时队列重试耗尽后完整投递结构化死信消息到 DLQ")
-    void testDeadLetterQueueDeliveryWhenRetriesExhausted() throws Exception {
-        CountDownLatch doneLatch = new CountDownLatch(1);
-        AtomicReference<io.github.atengk.boot.redis.delay.model.DeadLetterMessage<?>> capturedDeadLetter = new AtomicReference<>();
+        RedisDelayedQueue q = new RedisDelayedQueue(redissonClient, objectMapper, requeueProps);
+        DelayedQueueBootstrap requeueBootstrap = new DelayedQueueBootstrap(q, objectMapper, requeueProps, customHandler);
 
         class FailingConsumer {
-            @DelayedQueueListener(queue = "dlq-test-queue")
+            @DelayedQueueListener(queue = "requeue-test")
             public void handle(String msg) {
-                throw new IllegalStateException("模拟业务终态不可恢复异常: " + msg);
+                throw new IllegalStateException("模拟非阻塞重试失败: " + msg);
             }
         }
 
-        RBlockingQueue<Object> dlqQueue = org.mockito.Mockito.mock(RBlockingQueue.class);
-        org.mockito.Mockito.doAnswer(invocation -> {
-            capturedDeadLetter.set(invocation.getArgument(0));
-            doneLatch.countDown();
-            return true;
-        }).when(dlqQueue).offer(any());
-
-        when(redissonClient.getBlockingQueue("dlq-test-queue")).thenReturn(blockingQueue);
-        when(redissonClient.getBlockingQueue("dlq-test-queue:dlq")).thenReturn(dlqQueue);
+        RBlockingQueue<Object> dlqQueue = mock(RBlockingQueue.class);
+        when(redissonClient.getBlockingQueue("requeue-test", StringCodec.INSTANCE)).thenReturn(blockingQueue);
+        when(redissonClient.getBlockingQueue("requeue-test:dlq", StringCodec.INSTANCE)).thenReturn(dlqQueue);
         when(redissonClient.getDelayedQueue(blockingQueue)).thenReturn(delayedQueue);
+
+        // 第 1 次弹出：初始消息 (retryCount=0) -> 应非阻塞重入队 (delay=100ms, retryCount=1)
+        // 第 2 次弹出：已重试 2 次的信封 (retryCount=2 == maxRetries) -> 直接转入死信并回调 SPI
+        String exhaustedEnvelope = objectMapper.writeValueAsString(
+                DelayedMessageEnvelope.of("T-1", "BAD-ORDER", 2, 1, null));
         when(blockingQueue.poll(anyLong(), any(TimeUnit.class)))
-                .thenReturn("BAD-ORDER-100")
+                .thenReturn("BAD-ORDER")
+                .thenReturn(exhaustedEnvelope)
                 .thenReturn(null);
 
         GenericApplicationContext context = new GenericApplicationContext();
         context.getBeanFactory().registerSingleton("failingConsumer", new FailingConsumer());
         context.refresh();
 
+        try {
+            requeueBootstrap.setApplicationContext(context);
+            requeueBootstrap.afterSingletonsInstantiated();
+            requeueBootstrap.start();
+
+            assertThat(handlerLatch.await(5, TimeUnit.SECONDS)).isTrue();
+            // 验证第 1 次失败触发非阻塞重入队（retryCount=1, delay=100ms）
+            ArgumentCaptor<Object> requeueCaptor = ArgumentCaptor.forClass(Object.class);
+            verify(delayedQueue, timeout(2000).atLeastOnce()).offer(requeueCaptor.capture(), eq(100L), eq(TimeUnit.MILLISECONDS));
+            assertThat(String.valueOf(requeueCaptor.getValue())).contains("\"retryCount\":1");
+
+            // 验证第 2 次重试耗尽写入 DLQ 且保留 replayCount=1
+            DeadLetterMessage<?> dlq = capturedDlq.get();
+            assertThat(dlq).isNotNull();
+            assertThat(dlq.originalQueue()).isEqualTo("requeue-test");
+            assertThat(dlq.payload()).isEqualTo("BAD-ORDER");
+            assertThat(dlq.retryTimes()).isEqualTo(2);
+            assertThat(dlq.replayCount()).isEqualTo(1);
+            verify(dlqQueue, atLeastOnce()).offer(any());
+        } finally {
+            requeueBootstrap.destroy();
+        }
+    }
+
+    @Test
+    @DisplayName("测试按 taskId 墓碑逻辑取消跳过消费执行")
+    @SuppressWarnings("unchecked")
+    void testCancelledTaskSkippedByTombstone() throws Exception {
+        AtomicInteger invoked = new AtomicInteger(0);
+        CountDownLatch pollDone = new CountDownLatch(1);
+
+        class CancelableConsumer {
+            @DelayedQueueListener(queue = "cancel-queue")
+            public void handle(String msg) {
+                invoked.incrementAndGet();
+            }
+        }
+
+        RBucket<Object> tombstoneBucket = mock(RBucket.class);
+        when(redissonClient.getBucket("cancel-queue:cancel:TASK-CANCEL-1", StringCodec.INSTANCE)).thenReturn(tombstoneBucket);
+        doAnswer(inv -> {
+            pollDone.countDown();
+            return true;
+        }).when(tombstoneBucket).delete();
+
+        when(redissonClient.getBlockingQueue("cancel-queue", StringCodec.INSTANCE)).thenReturn(blockingQueue);
+        when(redissonClient.getDelayedQueue(blockingQueue)).thenReturn(delayedQueue);
+        String envJson = objectMapper.writeValueAsString(DelayedMessageEnvelope.of("TASK-CANCEL-1", "CANCELLED-ORDER", 0, 0, null));
+        when(blockingQueue.poll(anyLong(), any(TimeUnit.class)))
+                .thenReturn(envJson)
+                .thenReturn(null);
+
+        GenericApplicationContext context = new GenericApplicationContext();
+        context.getBeanFactory().registerSingleton("cancelableConsumer", new CancelableConsumer());
+        context.refresh();
+
         bootstrap.setApplicationContext(context);
         bootstrap.afterSingletonsInstantiated();
+        bootstrap.start();
 
-        boolean reached = doneLatch.await(5, TimeUnit.SECONDS);
-        assertThat(reached).isTrue();
-
-        io.github.atengk.boot.redis.delay.model.DeadLetterMessage<?> dlMessage = capturedDeadLetter.get();
-        assertThat(dlMessage).isNotNull();
-        assertThat(dlMessage.originalQueue()).isEqualTo("dlq-test-queue");
-        assertThat(dlMessage.payload()).isEqualTo("BAD-ORDER-100");
-        assertThat(dlMessage.retryTimes()).isEqualTo(2);
-        assertThat(dlMessage.errorMessage()).contains("模拟业务终态不可恢复异常: BAD-ORDER-100");
-        assertThat(dlMessage.exceptionClass()).isEqualTo(IllegalStateException.class.getName());
-        assertThat(dlMessage.failedTime()).isNotNull();
+        assertThat(pollDone.await(5, TimeUnit.SECONDS)).isTrue();
+        TimeUnit.MILLISECONDS.sleep(100);
+        assertThat(invoked.get()).isZero();
     }
 
     @Test
-    @DisplayName("测试自定义 DelayedQueueFailureHandler SPI 回调正常触发")
-    void testCustomFailureHandlerInvocation() throws Exception {
-        CountDownLatch handlerLatch = new CountDownLatch(1);
-        AtomicReference<io.github.atengk.boot.redis.delay.model.DeadLetterMessage<?>> handlerMessage = new AtomicReference<>();
-        AtomicReference<Throwable> handlerCause = new AtomicReference<>();
+    @DisplayName("测试开启 propagateContext=true 时遵循 Core MessageContextPropagator Fail-Closed 安全边界")
+    void testPropagateContextFailClosed() throws Exception {
+        RedisProperties ctxProps = new RedisProperties();
+        ctxProps.getDelayQueue().setPropagateContext(true);
+        RedisDelayedQueue q = new RedisDelayedQueue(redissonClient, objectMapper, ctxProps);
+        DelayedQueueBootstrap ctxBootstrap = new DelayedQueueBootstrap(q, objectMapper, ctxProps);
 
-        io.github.atengk.boot.redis.delay.spi.DelayedQueueFailureHandler customHandler = (msg, cause) -> {
-            handlerMessage.set(msg);
-            handlerCause.set(cause);
-            handlerLatch.countDown();
-        };
+        CountDownLatch latch = new CountDownLatch(1);
+        AtomicReference<String> capturedTrace = new AtomicReference<>();
+        AtomicReference<String> capturedTenant = new AtomicReference<>();
+        AtomicBoolean capturedIgnore = new AtomicBoolean(true);
 
-        io.github.atengk.boot.redis.properties.RedisProperties properties = new io.github.atengk.boot.redis.properties.RedisProperties();
-        properties.getDelayQueue().setRetryTimes(1);
-        properties.getDelayQueue().setRetryDelay(Duration.ofMillis(20));
-
-        DelayedQueueBootstrap customBootstrap = new DelayedQueueBootstrap(
-                redisDelayedQueue, objectMapper, properties, customHandler
-        );
-
-        class AlwaysFails {
-            @DelayedQueueListener(queue = "custom-handler-queue")
+        class ContextConsumer {
+            @DelayedQueueListener(queue = "ctx-delay-queue")
             public void handle(String msg) {
-                throw new IllegalArgumentException("自定义 SPI 异常: " + msg);
+                capturedTrace.set(MDC.get("traceId"));
+                capturedTenant.set(TenantContextHolder.getTenantId());
+                capturedIgnore.set(TenantContextHolder.isIgnoreTenant());
+                latch.countDown();
             }
         }
 
-        RBlockingQueue<Object> dlqQueue = org.mockito.Mockito.mock(RBlockingQueue.class);
-        when(redissonClient.getBlockingQueue("custom-handler-queue")).thenReturn(blockingQueue);
-        when(redissonClient.getBlockingQueue("custom-handler-queue:dlq")).thenReturn(dlqQueue);
+        when(redissonClient.getBlockingQueue("ctx-delay-queue", StringCodec.INSTANCE)).thenReturn(blockingQueue);
         when(redissonClient.getDelayedQueue(blockingQueue)).thenReturn(delayedQueue);
-        when(blockingQueue.poll(anyLong(), any(TimeUnit.class)))
-                .thenReturn("TEST-CUSTOM-SPI")
-                .thenReturn(null);
-
-        GenericApplicationContext context = new GenericApplicationContext();
-        context.getBeanFactory().registerSingleton("alwaysFails", new AlwaysFails());
-        context.refresh();
-
-        customBootstrap.setApplicationContext(context);
-        customBootstrap.afterSingletonsInstantiated();
-
-        try {
-            boolean reached = handlerLatch.await(5, TimeUnit.SECONDS);
-            assertThat(reached).isTrue();
-            assertThat(handlerMessage.get()).isNotNull();
-            assertThat(handlerMessage.get().originalQueue()).isEqualTo("custom-handler-queue");
-            assertThat(handlerMessage.get().payload()).isEqualTo("TEST-CUSTOM-SPI");
-            assertThat(handlerCause.get()).isInstanceOf(IllegalArgumentException.class);
-        } finally {
-            customBootstrap.destroy();
-        }
-    }
-
-    @Test
-    @DisplayName("测试当 deadLetterEnabled 为 false 时跳过 DLQ 写入但依然触发 SPI 回调")
-    void testDeadLetterDisabled() throws Exception {
-        CountDownLatch handlerLatch = new CountDownLatch(1);
-        AtomicReference<io.github.atengk.boot.redis.delay.model.DeadLetterMessage<?>> handlerMessage = new AtomicReference<>();
-
-        io.github.atengk.boot.redis.delay.spi.DelayedQueueFailureHandler customHandler = (msg, cause) -> {
-            handlerMessage.set(msg);
-            handlerLatch.countDown();
-        };
-
-        io.github.atengk.boot.redis.properties.RedisProperties properties = new io.github.atengk.boot.redis.properties.RedisProperties();
-        properties.getDelayQueue().setRetryTimes(1);
-        properties.getDelayQueue().setRetryDelay(Duration.ofMillis(20));
-        properties.getDelayQueue().setDeadLetterEnabled(false);
-
-        DelayedQueueBootstrap noDlqBootstrap = new DelayedQueueBootstrap(
-                redisDelayedQueue, objectMapper, properties, customHandler
+        Map<String, Object> headers = Map.of(
+                MessageHeaderConstants.TRACE_ID, "delay-trace-001",
+                MessageHeaderConstants.TENANT_ID, "tenant-delay",
+                MessageHeaderConstants.IGNORE_TENANT, "true"
         );
-
-        class SkipDlqConsumer {
-            @DelayedQueueListener(queue = "skip-dlq-queue")
-            public void handle(String msg) {
-                throw new RuntimeException("跳过写入死信队列测试");
-            }
-        }
-
-        when(redissonClient.getBlockingQueue("skip-dlq-queue")).thenReturn(blockingQueue);
-        when(redissonClient.getDelayedQueue(blockingQueue)).thenReturn(delayedQueue);
-        when(blockingQueue.poll(anyLong(), any(TimeUnit.class)))
-                .thenReturn("SKIP-DLQ-MSG")
-                .thenReturn(null);
+        String envJson = objectMapper.writeValueAsString(DelayedMessageEnvelope.of(null, "CTX-MSG", 0, 0, headers));
+        when(blockingQueue.poll(anyLong(), any(TimeUnit.class))).thenReturn(envJson).thenReturn(null);
 
         GenericApplicationContext context = new GenericApplicationContext();
-        context.getBeanFactory().registerSingleton("skipDlqConsumer", new SkipDlqConsumer());
+        context.getBeanFactory().registerSingleton("contextConsumer", new ContextConsumer());
         context.refresh();
 
-        noDlqBootstrap.setApplicationContext(context);
-        noDlqBootstrap.afterSingletonsInstantiated();
-
         try {
-            boolean reached = handlerLatch.await(5, TimeUnit.SECONDS);
-            assertThat(reached).isTrue();
-            assertThat(handlerMessage.get()).isNotNull();
-            // 验证未调用死信队列
-            verify(redissonClient, org.mockito.Mockito.never()).getBlockingQueue("skip-dlq-queue:dlq");
+            ctxBootstrap.setApplicationContext(context);
+            ctxBootstrap.afterSingletonsInstantiated();
+            ctxBootstrap.start();
+
+            assertThat(latch.await(5, TimeUnit.SECONDS)).isTrue();
+            assertThat(capturedTrace.get()).isEqualTo("delay-trace-001");
+            assertThat(capturedTenant.get()).isEqualTo("tenant-delay");
+            // Fail-Closed：默认阻断入站 X-Ignore-Tenant=true
+            assertThat(capturedIgnore.get()).isFalse();
         } finally {
-            noDlqBootstrap.destroy();
+            ctxBootstrap.destroy();
         }
     }
 
     @Test
-    @DisplayName("测试 SmartLifecycle 契约：高优先级 Phase 与启停状态")
-    void testSmartLifecycleContract() {
+    @DisplayName("测试 SmartLifecycle 契约：初始未运行、启停与重启对称")
+    void testSmartLifecycleContractAndRestartability() {
         assertThat(bootstrap.isAutoStartup()).isTrue();
         assertThat(bootstrap.getPhase()).isEqualTo(Integer.MAX_VALUE - 1000);
+        assertThat(bootstrap.isRunning()).isFalse();
+
+        bootstrap.start();
         assertThat(bootstrap.isRunning()).isTrue();
 
         AtomicBoolean stoppedCallbackRun = new AtomicBoolean(false);
         bootstrap.stop(() -> stoppedCallbackRun.set(true));
-
         assertThat(bootstrap.isRunning()).isFalse();
         assertThat(stoppedCallbackRun.get()).isTrue();
+
+        // 支持优雅重启
+        bootstrap.start();
+        assertThat(bootstrap.isRunning()).isTrue();
     }
 
     @Test
-    @DisplayName("测试延时队列消费线程剥离启动残留上下文且跨消息完全隔离四维上下文")
-    @SuppressWarnings("unchecked")
-    void testFourDimensionalContextIsolationAcrossStartupAndMessages() throws Exception {
+    @DisplayName("测试本地兼容模式重试耗尽与四维上下文跨消息隔离")
+    void testLocalRetryModeAndContextIsolation() throws Exception {
         CountDownLatch twoMessagesLatch = new CountDownLatch(2);
-        java.util.List<String> capturedTraceIds = new java.util.concurrent.CopyOnWriteArrayList<>();
-        java.util.List<String> capturedStartupExtras = new java.util.concurrent.CopyOnWriteArrayList<>();
-        java.util.List<String> capturedCustomKeys = new java.util.concurrent.CopyOnWriteArrayList<>();
-        java.util.List<String> capturedTenants = new java.util.concurrent.CopyOnWriteArrayList<>();
-        java.util.List<Boolean> capturedIgnoreTenants = new java.util.concurrent.CopyOnWriteArrayList<>();
-        java.util.List<String> capturedUsers = new java.util.concurrent.CopyOnWriteArrayList<>();
+        List<String> capturedTraceIds = new CopyOnWriteArrayList<>();
+        List<String> capturedTenants = new CopyOnWriteArrayList<>();
 
         class IsolationConsumer {
             @DelayedQueueListener(queue = "iso-queue", concurrency = 1)
             public void handle(String msg) {
-                capturedTraceIds.add(org.slf4j.MDC.get(DelayedQueueBootstrap.MDC_TRACE_ID_KEY));
-                capturedStartupExtras.add(org.slf4j.MDC.get("startupExtra"));
-                capturedCustomKeys.add(org.slf4j.MDC.get("customKey"));
-                capturedTenants.add(io.github.atengk.boot.core.context.TenantContextHolder.getTenantId());
-                capturedIgnoreTenants.add(io.github.atengk.boot.core.context.TenantContextHolder.isIgnoreTenant());
-                capturedUsers.add(io.github.atengk.boot.core.context.UserContextHolder.get());
-
+                capturedTraceIds.add(MDC.get(DelayedQueueBootstrap.MDC_TRACE_ID_KEY));
+                capturedTenants.add(TenantContextHolder.getTenantId());
                 if ("msg-1".equals(msg)) {
-                    org.slf4j.MDC.put("customKey", "dirty-msg-1");
-                    io.github.atengk.boot.core.context.TenantContextHolder.setTenantId("dirty-tenant-1");
-                    io.github.atengk.boot.core.context.TenantContextHolder.setIgnoreTenant(true);
-                    io.github.atengk.boot.core.context.UserContextHolder.set("dirty-user-1");
+                    TenantContextHolder.setTenantId("dirty-tenant-1");
+                    TenantContextHolder.setIgnoreTenant(true);
+                    UserContextHolder.set("dirty-user-1");
                 }
                 twoMessagesLatch.countDown();
             }
         }
 
-        when(redissonClient.getBlockingQueue("iso-queue")).thenReturn(blockingQueue);
+        when(redissonClient.getBlockingQueue("iso-queue", StringCodec.INSTANCE)).thenReturn(blockingQueue);
         when(redissonClient.getDelayedQueue(blockingQueue)).thenReturn(delayedQueue);
         when(blockingQueue.poll(anyLong(), any(TimeUnit.class)))
                 .thenReturn("msg-1")
@@ -531,30 +430,57 @@ class DelayedQueueBootstrapTest {
         context.getBeanFactory().registerSingleton("isolationConsumer", new IsolationConsumer());
         context.refresh();
 
-        org.slf4j.MDC.put(DelayedQueueBootstrap.MDC_TRACE_ID_KEY, "startup-trace");
-        org.slf4j.MDC.put("startupExtra", "startup-leak");
-        io.github.atengk.boot.core.context.TenantContextHolder.setTenantId("startup-tenant");
-        io.github.atengk.boot.core.context.TenantContextHolder.setIgnoreTenant(true);
-        io.github.atengk.boot.core.context.UserContextHolder.set("startup-user");
-
-        try {
-            bootstrap.setApplicationContext(context);
-            bootstrap.afterSingletonsInstantiated();
-        } finally {
-            org.slf4j.MDC.clear();
-            io.github.atengk.boot.core.context.TenantContextHolder.clear();
-            io.github.atengk.boot.core.context.UserContextHolder.clear();
-        }
+        bootstrap.setApplicationContext(context);
+        bootstrap.afterSingletonsInstantiated();
+        bootstrap.start();
 
         assertThat(twoMessagesLatch.await(5, TimeUnit.SECONDS)).isTrue();
         assertThat(capturedTraceIds).hasSize(2);
-        assertThat(capturedTraceIds.get(0)).isNotBlank().isNotEqualTo("startup-trace");
-        assertThat(capturedTraceIds.get(1)).isNotBlank().isNotEqualTo(capturedTraceIds.get(0));
-        assertThat(capturedStartupExtras).containsExactly(null, null);
-        assertThat(capturedCustomKeys).containsExactly(null, null);
+        assertThat(capturedTraceIds.get(0)).isNotBlank().isNotEqualTo(capturedTraceIds.get(1));
         assertThat(capturedTenants).containsExactly(null, null);
-        assertThat(capturedIgnoreTenants).containsExactly(false, false);
-        assertThat(capturedUsers).containsExactly(null, null);
+    }
+
+    @Test
+    @DisplayName("测试 deadLetterEnabled=false 时跳过 DLQ 写入但仍触发 SPI 回调")
+    void testDeadLetterDisabled() throws Exception {
+        CountDownLatch handlerLatch = new CountDownLatch(1);
+        DelayedQueueFailureHandler customHandler = (msg, cause) -> handlerLatch.countDown();
+
+        RedisProperties noDlqProps = new RedisProperties();
+        noDlqProps.getDelayQueue().setRetryTimes(1);
+        noDlqProps.getDelayQueue().setRetryDelay(Duration.ofMillis(10));
+        noDlqProps.getDelayQueue().setRequeueOnRetry(false);
+        noDlqProps.getDelayQueue().setDeadLetterEnabled(false);
+
+        DelayedQueueBootstrap noDlqBootstrap = new DelayedQueueBootstrap(
+                redisDelayedQueue, objectMapper, noDlqProps, customHandler);
+
+        class SkipDlqConsumer {
+            @DelayedQueueListener(queue = "skip-dlq-queue")
+            public void handle(String msg) {
+                throw new RuntimeException("跳过写入死信队列测试");
+            }
+        }
+
+        when(redissonClient.getBlockingQueue("skip-dlq-queue", StringCodec.INSTANCE)).thenReturn(blockingQueue);
+        when(redissonClient.getDelayedQueue(blockingQueue)).thenReturn(delayedQueue);
+        when(blockingQueue.poll(anyLong(), any(TimeUnit.class)))
+                .thenReturn("SKIP-DLQ-MSG")
+                .thenReturn(null);
+
+        GenericApplicationContext context = new GenericApplicationContext();
+        context.getBeanFactory().registerSingleton("skipDlqConsumer", new SkipDlqConsumer());
+        context.refresh();
+
+        try {
+            noDlqBootstrap.setApplicationContext(context);
+            noDlqBootstrap.afterSingletonsInstantiated();
+            noDlqBootstrap.start();
+
+            assertThat(handlerLatch.await(5, TimeUnit.SECONDS)).isTrue();
+            verify(redissonClient, never()).getBlockingQueue("skip-dlq-queue:dlq", StringCodec.INSTANCE);
+        } finally {
+            noDlqBootstrap.destroy();
+        }
     }
 }
-

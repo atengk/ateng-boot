@@ -51,6 +51,7 @@ import org.redisson.api.RBlockingQueue;
 import org.redisson.api.RBucket;
 import org.redisson.api.RDelayedQueue;
 import org.redisson.api.RLock;
+import org.redisson.api.RPermitExpirableSemaphore;
 import org.redisson.api.RRateLimiter;
 import org.redisson.api.RSemaphore;
 import org.redisson.api.RedissonClient;
@@ -243,6 +244,12 @@ class SampleRedisIntegrationTest {
             } catch (Exception ignore) {
             }
         }
+        if (redisBloomFilter != null) {
+            try {
+                redisBloomFilter.tryInit("user-blacklist", 50_000L, 0.01);
+            } catch (Exception ignore) {
+            }
+        }
     }
 
     @AfterEach
@@ -256,10 +263,10 @@ class SampleRedisIntegrationTest {
         if (redisTemplate != null && redisTemplate.getConnectionFactory() != null) {
             try {
                 String[] patterns = {
-                        "lock*", "reentrant*", "resource*", "watchdog*",
+                        "lock*", "reentrant*", "resource*", "watchdog*", "fenced*", "spin*",
                         "sample*", "stream*", "idemp*", "idempotent*", "sem*", "semaphore*",
-                        "atomic*", "rate*", "product*", "user-profile*",
-                        "user-blacklist*", "bloom*", "redisson*"
+                        "atomic*", "rate*", "ratelimit*", "product*", "sys-dict*",
+                        "user-profile*", "user-blacklist*", "bloom*", "{bloom*", "redisson*", "ateng:cache:*"
                 };
                 for (String p : patterns) {
                     Set<String> keys = redisTemplate.keys(p);
@@ -395,8 +402,8 @@ class SampleRedisIntegrationTest {
     void testOrderDelayDeadLetterTransferAndPoll() throws Exception {
         orderDelayScenarioService.sendPoisonOrder("POISON_ORD_DLQ_002");
 
-        // 轮询等待重试耗尽并自动封送死信队列（3 次重试 * 200ms）
-        long deadline = System.currentTimeMillis() + 5000;
+        // 轮询等待重试耗尽并自动封送死信队列（默认非阻塞重新入队指数退避 200ms + 400ms + 800ms）
+        long deadline = System.currentTimeMillis() + 8000;
         while (System.currentTimeMillis() < deadline && orderDelayScenarioService.getCancelOrderDeadLetterSize() == 0) {
             Thread.sleep(100);
         }
@@ -495,15 +502,16 @@ class SampleRedisIntegrationTest {
                 "payment-gateway", 10, Duration.ofMillis(500));
         assertThat(normalResult).isEqualTo("SUCCESS_DOWNSTREAM_payment-gateway");
 
-        // 模拟争锁超时触发降级：在真实 Redis 模式下预先耗尽 1 个配额
-        RSemaphore sem = null;
+        // 模拟争锁超时触发降级：在真实 Redis 模式下预先耗尽 1 个可过期租约配额
+        RPermitExpirableSemaphore sem = null;
+        String acquiredPermitId = null;
         if (isLocalProfileActive() && redissonClient != null) {
             try {
-                sem = redisSemaphoreTemplate.getSemaphore("sem:heavy:timeout-gateway");
+                sem = redisSemaphoreTemplate.getExpirableSemaphore("sem:heavy:timeout-gateway");
                 sem.trySetPermits(1);
-                sem.tryAcquire(1);
+                acquiredPermitId = sem.tryAcquire(100, 5000, TimeUnit.MILLISECONDS);
             } catch (Exception ex) {
-                log.warn("[SampleRedisIntegrationTest] 信号量配额预占异常: {}", ex.getMessage());
+                log.warn("[SampleRedisIntegrationTest] 租约信号量配额预占异常: {}", ex.getMessage());
             }
         }
 
@@ -512,11 +520,11 @@ class SampleRedisIntegrationTest {
                     "timeout-gateway", 1, Duration.ofMillis(100));
             assertThat(fallbackResult).isEqualTo("FALLBACK_DOWNSTREAM_timeout-gateway");
         } finally {
-            if (sem != null) {
+            if (sem != null && acquiredPermitId != null) {
                 try {
-                    sem.release(1);
+                    sem.tryRelease(acquiredPermitId);
                 } catch (Exception ex) {
-                    log.warn("[SampleRedisIntegrationTest] 信号量释放异常: {}", ex.getMessage());
+                    log.warn("[SampleRedisIntegrationTest] 租约信号量释放异常: {}", ex.getMessage());
                 }
             }
         }
@@ -910,6 +918,24 @@ class SampleRedisIntegrationTest {
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.code").value(200))
                 .andExpect(jsonPath("$.data.key").value("sample:watermark:sync"));
+
+        // 验证纯字符串参数执行受管 Lua 脚本
+        mockMvc.perform(post("/sample/redis/ops/script/string-args")
+                        .param("key", "sample:script:echo")
+                        .param("payload", "ATENG_LUA_OK"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code").value(200))
+                .andExpect(jsonPath("$.data").value("ATENG_LUA_OK"));
+
+        // 验证非阻塞 SCAN + UNLINK 按模式安全清理
+        RedisUtil.set("sample:temp:clean:1", "v1");
+        RedisUtil.set("sample:temp:clean:2", "v2");
+        mockMvc.perform(delete("/sample/redis/ops/keys/pattern")
+                        .param("pattern", "sample:temp:clean:*")
+                        .param("count", "50"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code").value(200))
+                .andExpect(jsonPath("$.data").value(2));
     }
 
     // =========================================================================
@@ -1037,6 +1063,38 @@ class SampleRedisIntegrationTest {
                 .andExpect(jsonPath("$.code").value(200))
                 .andExpect(jsonPath("$.data.resourceId").value("sync:report:001"))
                 .andExpect(jsonPath("$.data.locked").value(true));
+
+        // 栅栏锁 Fencing Token 单调递增验证（ADR-0005 全局 Long 序列化为字符串防前端精度失真）
+        String fencedBody1 = mockMvc.perform(post("/sample/redis/lock/fenced-write")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(request)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code").value(200))
+                .andExpect(jsonPath("$.data.fencingToken").isNotEmpty())
+                .andReturn().getResponse().getContentAsString();
+        String fencedBody2 = mockMvc.perform(post("/sample/redis/lock/fenced-write")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(request)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code").value(200))
+                .andReturn().getResponse().getContentAsString();
+        long token1 = objectMapper.readTree(fencedBody1).path("data").path("fencingToken").asLong();
+        long token2 = objectMapper.readTree(fencedBody2).path("data").path("fencingToken").asLong();
+        assertThat(token1).isGreaterThanOrEqualTo(1L);
+        assertThat(token2).isGreaterThan(token1);
+
+        // 短临界区自旋锁与锁状态诊断探针
+        mockMvc.perform(post("/sample/redis/lock/spin-check")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(request)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code").value(200))
+                .andExpect(jsonPath("$.data.locked").value(true));
+
+        mockMvc.perform(get("/sample/redis/lock/status/1001"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code").value(200))
+                .andExpect(jsonPath("$.data.locked").value(false));
     }
 
     // =========================================================================
@@ -1060,6 +1118,32 @@ class SampleRedisIntegrationTest {
                 .andExpect(jsonPath("$.code").value(200))
                 .andExpect(jsonPath("$.data.paymentNo").value("PAY_NOTIFY_1001"))
                 .andExpect(jsonPath("$.data.processed").value(true));
+
+        // 验证 DuplicateStrategy.REPLAY_RESULT：重复提交直接安全重放首次结果而不重复执行业务
+        idempotentScenarioService.resetCounts();
+        PaymentCallbackRequest replayReq = PaymentCallbackRequest.builder()
+                .paymentNo("PAY_REPLAY_2001")
+                .orderId("ORD_REPLAY_2001")
+                .amount(new BigDecimal("188.00"))
+                .payStatus("SUCCESS")
+                .build();
+        String firstResp = mockMvc.perform(post("/sample/redis/idempotent/payment/replay-notify")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(replayReq)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code").value(200))
+                .andExpect(jsonPath("$.data.paymentNo").value("PAY_REPLAY_2001"))
+                .andReturn().getResponse().getContentAsString();
+        String secondResp = mockMvc.perform(post("/sample/redis/idempotent/payment/replay-notify")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(replayReq)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code").value(200))
+                .andExpect(jsonPath("$.data.paymentNo").value("PAY_REPLAY_2001"))
+                .andReturn().getResponse().getContentAsString();
+        assertThat(objectMapper.readTree(secondResp).path("data").path("message").asText())
+                .isEqualTo(objectMapper.readTree(firstResp).path("data").path("message").asText());
+        assertThat(idempotentScenarioService.getSuccessProcessCount()).isEqualTo(1);
     }
 
     @Test
@@ -1124,13 +1208,27 @@ class SampleRedisIntegrationTest {
                 .customerName("张三")
                 .build();
 
+        // ADR-0012 验证：内存中保持 100% 原始明文，出站 JSON 经 @FieldSensitive 自动脱敏
+        CreditCheckVO inMemoryVo = semaphoreThrottlingScenarioService.checkCredit(request);
+        assertThat(inMemoryVo.getIdCard()).isEqualTo("110101199003072345");
+
         mockMvc.perform(post("/sample/redis/traffic/semaphore/credit-check")
                         .contentType(MediaType.APPLICATION_JSON)
                         .content(objectMapper.writeValueAsString(request)))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.code").value(200))
                 .andExpect(jsonPath("$.data.customerName").value("张三"))
+                .andExpect(jsonPath("$.data.idCard").value(not("110101199003072345")))
+                .andExpect(jsonPath("$.data.idCard").value(org.hamcrest.Matchers.containsString("*")))
                 .andExpect(jsonPath("$.data.creditScore").value(750));
+
+        mockMvc.perform(post("/sample/redis/traffic/semaphore/declarative-check")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(request)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code").value(200))
+                .andExpect(jsonPath("$.data.creditScore").value(790))
+                .andExpect(jsonPath("$.data.idCard").value(org.hamcrest.Matchers.containsString("*")));
 
         mockMvc.perform(post("/sample/redis/traffic/semaphore/static-check")
                         .contentType(MediaType.APPLICATION_JSON)
@@ -1152,6 +1250,13 @@ class SampleRedisIntegrationTest {
                 .andExpect(jsonPath("$.code").value(200))
                 .andExpect(jsonPath("$.data").value(true));
 
+        mockMvc.perform(post("/sample/redis/traffic/semaphore/permits/reduce")
+                        .param("semaphoreName", "sem:heavy:credit-eval")
+                        .param("permits", "5"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code").value(200))
+                .andExpect(jsonPath("$.data.currentPermits").value(15));
+
         mockMvc.perform(get("/sample/redis/traffic/semaphore/permits/credit-eval"))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.code").value(200))
@@ -1159,7 +1264,7 @@ class SampleRedisIntegrationTest {
     }
 
     @Test
-    @DisplayName("控制器端点：/sample/redis/traffic/rate-limit 令牌桶限流与滑动窗口防刷")
+    @DisplayName("控制器端点：/sample/redis/traffic/rate-limit 令牌桶限流、声明式限流与滑动窗口防刷")
     void testRedisTrafficRateLimitEndpoints() throws Exception {
         TokenBucketRateLimitRequest tbRequest = TokenBucketRateLimitRequest.builder()
                 .apiKey("api:gateway:order")
@@ -1172,11 +1277,21 @@ class SampleRedisIntegrationTest {
                         .content(objectMapper.writeValueAsString(tbRequest)))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.code").value(200))
-                .andExpect(jsonPath("$.data.allowed").value(true));
+                .andExpect(jsonPath("$.data.allowed").value(true))
+                .andExpect(jsonPath("$.data.limit").value(10))
+                .andExpect(jsonPath("$.data.retryAfterMs").value(0));
 
-        // 校验限流键族已自动挂载空闲过期 TTL（!local 仿真桩及真实 Redis 均不为 -1 永不过期）
-        RRateLimiter rateLimiter = redissonClient.getRateLimiter("api:gateway:order");
-        assertThat(rateLimiter.remainTimeToLive()).isGreaterThan(0L);
+        // 校验 1-RTT 连续令牌桶单 Key Hash 已自动挂载自适应空闲 TTL（!local 仿真桩及真实 Redis 均 > 0）
+        Long remainTtlMs = redisTemplate.getExpire("ratelimit:api:gateway:order", TimeUnit.MILLISECONDS);
+        assertThat(remainTtlMs).isNotNull().isGreaterThan(0L);
+
+        // 校验声明式 @RedisRateLimit 方法级限流端点
+        mockMvc.perform(post("/sample/redis/traffic/rate-limit/declarative")
+                        .param("apiKey", "order:create"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code").value(200))
+                .andExpect(jsonPath("$.data.allowed").value(true))
+                .andExpect(jsonPath("$.data.limit").value(10));
 
         TokenBucketResetRequest tbReset = TokenBucketResetRequest.builder()
                 .apiKey("api:gateway:order")
@@ -1210,18 +1325,28 @@ class SampleRedisIntegrationTest {
     @Test
     @DisplayName("控制器端点：/sample/redis/cache 单级字典、商品安全缓存、两级用户档案与布隆黑名单")
     void testRedisCacheEndpoints() throws Exception {
-        // 1. 单级字典查询与驱逐
+        // 1. 单级字典查询、泛型列表反序列化验证与驱逐
         mockMvc.perform(get("/sample/redis/cache/dict/GENDER"))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.code").value(200))
                 .andExpect(jsonPath("$.data.dictCode").value("GENDER"));
+
+        mockMvc.perform(get("/sample/redis/cache/dict/list/ORDER_STATUS"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code").value(200))
+                .andExpect(jsonPath("$.data[0].dictCode").value("ORDER_STATUS_1"));
+        // 二次命中验证泛型 List<SysDictVO> 反序列化零 ClassCastException
+        mockMvc.perform(get("/sample/redis/cache/dict/list/ORDER_STATUS"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code").value(200))
+                .andExpect(jsonPath("$.data[1].dictCode").value("ORDER_STATUS_2"));
 
         mockMvc.perform(delete("/sample/redis/cache/dict/GENDER"))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.code").value(200))
                 .andExpect(jsonPath("$.data").value(true));
 
-        // 2. 单商品与批量商品
+        // 2. 单商品、批量商品与事务提交后驱逐
         mockMvc.perform(get("/sample/redis/cache/product/1001"))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.code").value(200))
@@ -1234,6 +1359,11 @@ class SampleRedisIntegrationTest {
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.code").value(200))
                 .andExpect(jsonPath("$.data['1001'].name").value("iPhone 16 Pro"));
+
+        mockMvc.perform(post("/sample/redis/cache/product/1001/evict-after-commit"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code").value(200))
+                .andExpect(jsonPath("$.data").value(true));
 
         mockMvc.perform(delete("/sample/redis/cache/product/1001"))
                 .andExpect(status().isOk())
@@ -1252,7 +1382,7 @@ class SampleRedisIntegrationTest {
                 .andExpect(jsonPath("$.code").value(200))
                 .andExpect(jsonPath("$.data").value(true));
 
-        // 4. 布隆黑名单
+        // 4. 布隆黑名单与双槽原子重建扩容
         mockMvc.perform(post("/sample/redis/cache/blacklist/risk_user_99"))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.code").value(200))
@@ -1266,7 +1396,20 @@ class SampleRedisIntegrationTest {
         mockMvc.perform(get("/sample/redis/cache/blacklist/metrics"))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.code").value(200))
-                .andExpect(jsonPath("$.data.filterName").value("user-blacklist"));
+                .andExpect(jsonPath("$.data.filterName").value("user-blacklist"))
+                .andExpect(jsonPath("$.data.overCapacity").value(false));
+
+        mockMvc.perform(post("/sample/redis/cache/blacklist/rebuild")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(List.of("risk_rebuild_1", "risk_rebuild_2"))))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code").value(200))
+                .andExpect(jsonPath("$.data").value(2));
+
+        mockMvc.perform(get("/sample/redis/cache/blacklist/check/risk_rebuild_1"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code").value(200))
+                .andExpect(jsonPath("$.data").value(true));
     }
 
     // =========================================================================
@@ -1291,6 +1434,26 @@ class SampleRedisIntegrationTest {
                 .andExpect(jsonPath("$.data.orderId").value("ORD_DELAY_CTRL_001"))
                 .andExpect(jsonPath("$.data.status").value("SCHEDULED"));
 
+        // 1.1 O(1) 墓碑撤单与事务提交后投递演练
+        mockMvc.perform(post("/sample/redis/delay-queue/order/cancel/revoke")
+                        .param("taskId", "TASK_REVOKE_001"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code").value(200))
+                .andExpect(jsonPath("$.data").value(true));
+        assertThat(orderDelayScenarioService.isOrderTaskCancelled("TASK_REVOKE_001")).isTrue();
+
+        OrderDelaySendRequest afterCommitReq = OrderDelaySendRequest.builder()
+                .orderId("ORD_DELAY_AFTER_COMMIT_001")
+                .delaySeconds(1L)
+                .reason("事务提交后投递测试")
+                .build();
+        mockMvc.perform(post("/sample/redis/delay-queue/order/cancel/send-after-commit")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(afterCommitReq)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code").value(200))
+                .andExpect(jsonPath("$.data.status").value("SCHEDULED_AFTER_COMMIT"));
+
         // 2. 查询已消费列表
         mockMvc.perform(get("/sample/redis/delay-queue/order/cancel/consumed"))
                 .andExpect(status().isOk())
@@ -1304,8 +1467,8 @@ class SampleRedisIntegrationTest {
                 .andExpect(jsonPath("$.code").value(200))
                 .andExpect(jsonPath("$.data").value(org.hamcrest.Matchers.containsString("POISON_ORD_CTRL_002")));
 
-        // 等待重试耗尽并自动封送死信队列（3 次重试 * 200ms）
-        long deadline = System.currentTimeMillis() + 5000;
+        // 等待重试耗尽并自动封送死信队列（指数退避 200ms + 400ms + 800ms）
+        long deadline = System.currentTimeMillis() + 8000;
         while (System.currentTimeMillis() < deadline && orderDelayScenarioService.getCancelOrderDeadLetterSize() == 0) {
             Thread.sleep(100);
         }
@@ -1333,7 +1496,7 @@ class SampleRedisIntegrationTest {
                 .andExpect(jsonPath("$.data").value(1));
 
         // 等待重放后的毒丸再次消费重试耗尽回到死信队列（replayCount = 1）
-        long replayDeadline = System.currentTimeMillis() + 5000;
+        long replayDeadline = System.currentTimeMillis() + 8000;
         while (System.currentTimeMillis() < replayDeadline && orderDelayScenarioService.getCancelOrderDeadLetterSize() == 0) {
             Thread.sleep(100);
         }
@@ -1491,6 +1654,23 @@ class SampleRedisIntegrationTest {
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.code").value(200))
                 .andExpect(jsonPath("$.data").isArray());
+
+        // 13. 事务提交后投递、Stream 运维概览与僵尸消费者清理
+        mockMvc.perform(post("/sample/redis/stream/events/after-commit")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(streamReq1)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code").value(200))
+                .andExpect(jsonPath("$.data.recordId").value("AFTER_COMMIT"));
+
+        mockMvc.perform(get("/sample/redis/stream/info"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code").value(200))
+                .andExpect(jsonPath("$.data.stream").value("stream:order:events"));
+
+        mockMvc.perform(delete("/sample/redis/stream/consumers/orphan-recover-worker"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code").value(200));
     }
 
     // =========================================================================
@@ -1541,5 +1721,23 @@ class SampleRedisIntegrationTest {
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.code").value(200))
                 .andExpect(jsonPath("$.data").isArray());
+
+        // 5. 事务提交后广播与 ignoreSelf 防本机自回环广播验证
+        noticeBroadcastScenarioService.reset(1, 1);
+        mockMvc.perform(post("/sample/redis/pubsub/broadcast/notice-after-commit")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(noticeReq)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code").value(200))
+                .andExpect(jsonPath("$.data.success").value(true));
+
+        mockMvc.perform(post("/sample/redis/pubsub/broadcast/notice-ignore-self")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(noticeReq)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code").value(200))
+                .andExpect(jsonPath("$.data.topic").value(NoticeBroadcastScenarioService.TOPIC_NOTICE_IGNORE_SELF));
+        TimeUnit.MILLISECONDS.sleep(150);
+        assertThat(noticeBroadcastScenarioService.getReceivedIgnoreSelfNotices()).isEmpty();
     }
 }

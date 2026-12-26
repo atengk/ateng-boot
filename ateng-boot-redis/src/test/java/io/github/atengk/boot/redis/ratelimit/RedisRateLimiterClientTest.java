@@ -1,238 +1,220 @@
 package io.github.atengk.boot.redis.ratelimit;
 
+import io.github.atengk.boot.core.code.CommonResultCode;
+import io.github.atengk.boot.core.exception.BusinessException;
 import io.github.atengk.boot.redis.properties.RedisProperties;
+import io.github.atengk.boot.redis.ratelimit.annotation.RedisRateLimit;
+import io.github.atengk.boot.redis.ratelimit.aspect.RedisRateLimitAspect;
+import io.github.atengk.boot.redis.ratelimit.model.RateLimitResult;
+import org.aspectj.lang.ProceedingJoinPoint;
+import org.aspectj.lang.reflect.MethodSignature;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
-import org.mockito.InOrder;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
-import org.redisson.api.RFuture;
+import org.redisson.api.RBucket;
 import org.redisson.api.RRateLimiter;
+import org.redisson.api.RScript;
 import org.redisson.api.RateType;
 import org.redisson.api.RedissonClient;
+import org.redisson.client.codec.StringCodec;
 
+import java.lang.reflect.Method;
 import java.time.Duration;
-import java.util.concurrent.CompletableFuture;
+import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.Mockito.clearInvocations;
+import static org.mockito.ArgumentMatchers.anyList;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doReturn;
-import static org.mockito.Mockito.doThrow;
-import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
-import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 /**
- * 业务级分布式并发限流客户端单元测试
+ * 业务级 1-RTT 连续令牌桶限流客户端、静态门面与 @RedisRateLimit 切面单元测试
  *
  * @author Ateng
  * @since 2026-10-16
  */
 @ExtendWith(MockitoExtension.class)
-@DisplayName("RedisRateLimiterClient 单元测试")
+@DisplayName("RedisRateLimiterClient 与 @RedisRateLimit 单元测试")
 class RedisRateLimiterClientTest {
 
     @Mock
     private RedissonClient redissonClient;
 
     @Mock
+    private RScript rScript;
+
+    @Mock
     private RRateLimiter rateLimiter;
 
-    private RedisRateLimiterClient rateLimiterClient;
+    @Mock
+    private RBucket<String> bucket;
+
+    private RedisProperties properties;
+    private RedisRateLimiterClient client;
 
     @BeforeEach
     void setUp() {
-        rateLimiterClient = new RedisRateLimiterClient(redissonClient);
+        properties = new RedisProperties();
+        client = new RedisRateLimiterClient(redissonClient, properties);
+        RedisRateLimiterUtil.init(client);
+    }
+
+    @AfterEach
+    void tearDown() {
+        RedisRateLimiterUtil.reset();
+    }
+
+    static class SmsService {
+        @RedisRateLimit(key = "#phone", rate = 2, interval = "1s", fallbackMethod = "sendSmsFallback")
+        public String sendSms(String phone) {
+            return "sent:" + phone;
+        }
+
+        public String sendSmsFallback(String phone, Throwable ex) {
+            return "throttled:" + phone;
+        }
     }
 
     @Test
-    @DisplayName("测试非阻塞 tryAcquire 令牌获取")
-    void testTryAcquire() {
-        when(redissonClient.getRateLimiter("api:order:create")).thenReturn(rateLimiter);
-        when(rateLimiter.tryAcquire(1L)).thenReturn(true);
-        when(rateLimiter.tryAcquire(5L)).thenReturn(false);
+    @DisplayName("1-RTT Lua 令牌桶：放行返回精确 remaining，拒绝返回精确 retryAfterMillis，参数变更即时传递")
+    void testTryAcquireWithResultAndInstantRateChange() {
+        when(redissonClient.getScript(StringCodec.INSTANCE)).thenReturn(rScript);
+        when(rScript.eval(eq(RScript.Mode.READ_WRITE), eq(RedisRateLimiterClient.TOKEN_BUCKET_LUA_SCRIPT),
+                eq(RScript.ReturnType.MULTI), eq(List.of("ratelimit:api:order")),
+                eq("10"), eq("1000"), eq("1"), eq("60000")))
+                .thenReturn(List.of(1L, 9L, 10L, 0L, 1700000000100L));
+        when(rScript.eval(eq(RScript.Mode.READ_WRITE), eq(RedisRateLimiterClient.TOKEN_BUCKET_LUA_SCRIPT),
+                eq(RScript.ReturnType.MULTI), eq(List.of("ratelimit:api:order")),
+                eq("20"), eq("2000"), eq("5"), eq("60000")))
+                .thenReturn(List.of(0L, 2L, 20L, 300L, 1700000001800L));
 
-        boolean acquired1 = rateLimiterClient.tryAcquire("api:order:create", 100L, Duration.ofSeconds(1));
-        assertThat(acquired1).isTrue();
-        verify(rateLimiter).trySetRate(RateType.OVERALL, 100L, Duration.ofSeconds(1));
+        RateLimitResult allowed = client.tryAcquireWithResult("api:order", 10L, Duration.ofSeconds(1));
+        assertThat(allowed.acquired()).isTrue();
+        assertThat(allowed.remaining()).isEqualTo(9L);
+        assertThat(allowed.limit()).isEqualTo(10L);
+        assertThat(allowed.retryAfterMillis()).isZero();
 
-        boolean acquired5 = rateLimiterClient.tryAcquire("api:order:create", 100L, Duration.ofSeconds(1), 5L);
-        assertThat(acquired5).isFalse();
+        // 参数变更（rate=20, interval=2s）无需重建键即时生效
+        RateLimitResult rejected = client.tryAcquireWithResult("api:order", 20L, Duration.ofSeconds(2), 5L);
+        assertThat(rejected.acquired()).isFalse();
+        assertThat(rejected.remaining()).isEqualTo(2L);
+        assertThat(rejected.retryAfterMillis()).isEqualTo(300L);
     }
 
     @Test
-    @DisplayName("测试超时阻塞 tryAcquire 令牌获取")
-    void testTryAcquireWithTimeout() {
-        when(redissonClient.getRateLimiter("rpc:payment")).thenReturn(rateLimiter);
-        when(rateLimiter.tryAcquire(2L, Duration.ofMillis(500))).thenReturn(true);
+    @DisplayName("带超时平滑等待 tryAcquire、有界阻塞 acquire 与 execute 降级闭环")
+    void testTimeoutAcquireAndExecuteFallback() {
+        when(redissonClient.getScript(StringCodec.INSTANCE)).thenReturn(rScript);
+        // 首次被拒（建议 10ms 后重试），第二次放行
+        when(rScript.eval(eq(RScript.Mode.READ_WRITE), eq(RedisRateLimiterClient.TOKEN_BUCKET_LUA_SCRIPT),
+                eq(RScript.ReturnType.MULTI), anyList(), any(Object[].class)))
+                .thenReturn(
+                        List.of(0L, 0L, 10L, 10L, System.currentTimeMillis() + 100),
+                        List.of(1L, 0L, 10L, 0L, System.currentTimeMillis() + 100)
+                );
 
-        boolean acquired = rateLimiterClient.tryAcquire("rpc:payment", 10L, Duration.ofSeconds(1), 2L, Duration.ofMillis(500));
-        assertThat(acquired).isTrue();
-        verify(rateLimiter).tryAcquire(2L, Duration.ofMillis(500));
+        assertThat(client.tryAcquire("rpc:pay", 10L, Duration.ofSeconds(1), 1L, Duration.ofMillis(200))).isTrue();
+
+        // 阻塞 acquire 受 maxAcquireWait 上限保护，超时报 429 杜绝无界挂起
+        properties.getRatelimit().setMaxAcquireWait(Duration.ofMillis(50));
+        when(rScript.eval(eq(RScript.Mode.READ_WRITE), eq(RedisRateLimiterClient.TOKEN_BUCKET_LUA_SCRIPT),
+                eq(RScript.ReturnType.MULTI), anyList(), any(Object[].class)))
+                .thenReturn(List.of(0L, 0L, 10L, 5000L, System.currentTimeMillis() + 5000));
+        assertThatThrownBy(() -> client.acquire("rpc:blocked", 10L, Duration.ofSeconds(1)))
+                .isInstanceOf(BusinessException.class)
+                .extracting(ex -> ((BusinessException) ex).getCode())
+                .isEqualTo(CommonResultCode.TOO_MANY_REQUESTS.getCode());
+
+        // execute 降级兜底
+        String fb = client.execute("rpc:blocked", 10L, Duration.ofSeconds(1), () -> "PRIMARY", () -> "FALLBACK");
+        assertThat(fb).isEqualTo("FALLBACK");
     }
 
     @Test
-    @DisplayName("测试阻塞 acquire 令牌获取")
-    void testAcquire() {
-        when(redissonClient.getRateLimiter("batch:job")).thenReturn(rateLimiter);
+    @DisplayName("可用令牌查询、原子 updateRate/reset、delete、前缀规范化与原生 RRateLimiter 逃生舱")
+    void testAvailablePermitsUpdateRateDeletePrefixAndEscapeHatch() {
+        properties.setKeyPrefix("prod");
+        properties.getRatelimit().setPrefix("rl");
+        client = new RedisRateLimiterClient(redissonClient, properties);
 
-        rateLimiterClient.acquire("batch:job", 50L, Duration.ofSeconds(1));
-        verify(rateLimiter).acquire(1L);
+        assertThat(client.resolveKey("sms:send")).isEqualTo("prod:rl:sms:send");
+        assertThat(client.resolveKey("rl:sms:send")).isEqualTo("prod:rl:sms:send");
+        assertThat(client.resolveKey("prod:rl:sms:send")).isEqualTo("prod:rl:sms:send");
 
-        rateLimiterClient.acquire("batch:job", 50L, Duration.ofSeconds(1), 10L);
-        verify(rateLimiter).acquire(10L);
+        when(redissonClient.getScript(StringCodec.INSTANCE)).thenReturn(rScript);
+        when(rScript.eval(eq(RScript.Mode.READ_ONLY), eq(RedisRateLimiterClient.READ_PERMITS_LUA_SCRIPT),
+                eq(RScript.ReturnType.INTEGER), eq(List.of("prod:rl:sms:send")), eq("0"), eq("0")))
+                .thenReturn(8L);
+        when(rScript.eval(eq(RScript.Mode.READ_WRITE), eq(RedisRateLimiterClient.RESET_BUCKET_LUA_SCRIPT),
+                eq(RScript.ReturnType.INTEGER), eq(List.of("prod:rl:sms:send")), eq("50"), eq("1000"), eq("60000")))
+                .thenReturn(1L);
+        doReturn(bucket).when(redissonClient).getBucket("prod:rl:sms:send", StringCodec.INSTANCE);
+        when(bucket.delete()).thenReturn(true);
+
+        assertThat(client.getAvailablePermits("sms:send")).isEqualTo(8L);
+        assertThat(client.updateRate("sms:send", 50L, Duration.ofSeconds(1))).isTrue();
+        assertThat(client.delete("sms:send")).isTrue();
+
+        // 逃生舱仍可用
+        when(redissonClient.getRateLimiter("prod:rl:native:rl")).thenReturn(rateLimiter);
+        RRateLimiter nativeLimiter = client.getRateLimiter("native:rl", 10L, Duration.ofSeconds(1), RateType.OVERALL);
+        assertThat(nativeLimiter).isSameAs(rateLimiter);
+        verify(rateLimiter).trySetRate(RateType.OVERALL, 10L, Duration.ofSeconds(1));
     }
 
     @Test
-    @DisplayName("测试查看可用令牌与删除配置")
-    void testAvailablePermitsAndDelete() {
-        when(redissonClient.getRateLimiter("sms:send")).thenReturn(rateLimiter);
-        when(rateLimiter.availablePermits()).thenReturn(8L);
-        when(rateLimiter.delete()).thenReturn(true);
+    @DisplayName("@RedisRateLimit 切面最外层优先级 (+200)、SpEL 键名解析、降级方法与参数 Fail-Fast 校验")
+    void testRateLimitAspectAndValidation() throws Throwable {
+        RedisRateLimitAspect aspect = new RedisRateLimitAspect(client, properties);
+        assertThat(aspect.getOrder()).isEqualTo(RedisProperties.RateLimitProperties.DEFAULT_ASPECT_ORDER);
+        assertThat(aspect.getOrder()).isLessThan(RedisProperties.IdempotentProperties.DEFAULT_ASPECT_ORDER);
 
-        assertThat(rateLimiterClient.getAvailablePermits("sms:send")).isEqualTo(8L);
-        assertThat(rateLimiterClient.delete("sms:send")).isTrue();
-    }
+        SmsService target = new SmsService();
+        Method method = SmsService.class.getMethod("sendSms", String.class);
+        RedisRateLimit annotation = method.getAnnotation(RedisRateLimit.class);
 
-    @Test
-    @DisplayName("测试重置限流器状态配置 (reset)")
-    void testReset() {
-        when(redissonClient.getRateLimiter("sms:reset")).thenReturn(rateLimiter);
-        when(rateLimiter.delete()).thenReturn(true);
-        when(rateLimiter.trySetRate(RateType.OVERALL, 50L, Duration.ofSeconds(1))).thenReturn(true);
+        ProceedingJoinPoint jp = mock(ProceedingJoinPoint.class);
+        MethodSignature sig = mock(MethodSignature.class);
+        when(jp.getTarget()).thenReturn(target);
+        when(jp.getSignature()).thenReturn(sig);
+        when(sig.getMethod()).thenReturn(method);
+        when(jp.getArgs()).thenReturn(new Object[]{"13800001111"});
+        when(jp.proceed()).thenReturn("sent:13800001111");
 
-        assertThat(rateLimiterClient.reset("sms:reset")).isTrue();
-        assertThat(rateLimiterClient.reset("sms:reset", 50L, Duration.ofSeconds(1))).isTrue();
-        verify(rateLimiter).trySetRate(RateType.OVERALL, 50L, Duration.ofSeconds(1));
-    }
+        when(redissonClient.getScript(StringCodec.INSTANCE)).thenReturn(rScript);
+        when(rScript.eval(eq(RScript.Mode.READ_WRITE), eq(RedisRateLimiterClient.TOKEN_BUCKET_LUA_SCRIPT),
+                eq(RScript.ReturnType.MULTI), eq(List.of("ratelimit:13800001111")), any(Object[].class)))
+                .thenReturn(
+                        List.of(1L, 1L, 2L, 0L, 1700000000000L),
+                        List.of(0L, 0L, 2L, 500L, 1700000000500L)
+                );
 
-    @Test
-    @DisplayName("测试全局 key-prefix 前缀挂载与兼容性")
-    void testKeyPrefixBehavior() {
-        io.github.atengk.boot.redis.properties.RedisProperties properties = new io.github.atengk.boot.redis.properties.RedisProperties();
-        properties.setKeyPrefix("sample:");
-        RedisRateLimiterClient clientWithPrefix = new RedisRateLimiterClient(redissonClient, properties);
+        assertThat(aspect.around(jp, annotation)).isEqualTo("sent:13800001111");
+        assertThat(aspect.around(jp, annotation)).isEqualTo("throttled:13800001111");
 
-        when(redissonClient.getRateLimiter("sample:api:prefix")).thenReturn(rateLimiter);
-        when(rateLimiter.tryAcquire(1L)).thenReturn(true);
-        when(rateLimiter.availablePermits()).thenReturn(5L);
-        when(rateLimiter.delete()).thenReturn(true);
-
-        assertThat(clientWithPrefix.tryAcquire("api:prefix", 10L, Duration.ofSeconds(1))).isTrue();
-        assertThat(clientWithPrefix.getAvailablePermits("api:prefix")).isEqualTo(5L);
-        assertThat(clientWithPrefix.delete("api:prefix")).isTrue();
-        verify(redissonClient, org.mockito.Mockito.times(3)).getRateLimiter("sample:api:prefix");
-    }
-
-    @Test
-    @DisplayName("测试入参防御性校验")
-    void testValidation() {
-        assertThatThrownBy(() -> rateLimiterClient.tryAcquire("", 10, Duration.ofSeconds(1)))
+        // 入参防御校验
+        assertThatThrownBy(() -> client.tryAcquire("", 10, Duration.ofSeconds(1))).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> client.tryAcquire("k", 0, Duration.ofSeconds(1))).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> client.tryAcquire("k", 5, Duration.ofSeconds(1), 6)).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> client.tryAcquire("k", 5, Duration.ofNanos(100))).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> client.tryAcquire("k", 5, Duration.ofSeconds(1), 1, Duration.ofSeconds(-1)))
                 .isInstanceOf(IllegalArgumentException.class);
 
-        assertThatThrownBy(() -> rateLimiterClient.tryAcquire("key", 0, Duration.ofSeconds(1)))
-                .isInstanceOf(IllegalArgumentException.class);
-
-        assertThatThrownBy(() -> rateLimiterClient.tryAcquire("key", 10, null))
-                .isInstanceOf(IllegalArgumentException.class);
-    }
-
-    @Test
-    @DisplayName("测试限流键名无冒号前缀规范化与幂等防重")
-    void testKeyPrefixIdempotentNormalization() {
-        io.github.atengk.boot.redis.properties.RedisProperties props = new io.github.atengk.boot.redis.properties.RedisProperties();
-        props.setKeyPrefix("prod");
-        RedisRateLimiterClient clientWithNoColon = new RedisRateLimiterClient(redissonClient, props);
-
-        when(redissonClient.getRateLimiter("prod:api:limit")).thenReturn(rateLimiter);
-        when(rateLimiter.tryAcquire(1L)).thenReturn(true);
-
-        assertThat(clientWithNoColon.tryAcquire("api:limit", 10L, Duration.ofSeconds(1))).isTrue();
-        assertThat(clientWithNoColon.tryAcquire("prod:api:limit", 10L, Duration.ofSeconds(1))).isTrue();
-        verify(redissonClient, org.mockito.Mockito.times(2)).getRateLimiter("prod:api:limit");
-    }
-
-    @Test
-    @DisplayName("测试 tryAcquire / acquire / reset 后按空闲 TTL 策略异步续期，且 getRateLimiter 不提前触发")
-    void shouldRefreshIdleTtlAfterLimiterOperations() {
-        when(redissonClient.getRateLimiter("ttl:api")).thenReturn(rateLimiter);
-        when(rateLimiter.tryAcquire(1L)).thenReturn(true);
-        when(rateLimiter.tryAcquire(2L, Duration.ofMillis(200))).thenReturn(true);
-
-        // 1. tryAcquire 非阻塞短窗口 1s -> 默认保底 60s，且严格发生在 tryAcquire 之后
-        assertThat(rateLimiterClient.tryAcquire("ttl:api", 10L, Duration.ofSeconds(1))).isTrue();
-        InOrder inOrder = inOrder(rateLimiter);
-        inOrder.verify(rateLimiter).trySetRate(RateType.OVERALL, 10L, Duration.ofSeconds(1));
-        inOrder.verify(rateLimiter).tryAcquire(1L);
-        inOrder.verify(rateLimiter).expireAsync(Duration.ofSeconds(60));
-
-        // 2. tryAcquire 阻塞超时长窗口 45s -> 90s
-        assertThat(rateLimiterClient.tryAcquire("ttl:api", 10L, Duration.ofSeconds(45), 2L, Duration.ofMillis(200))).isTrue();
-        verify(rateLimiter).expireAsync(Duration.ofSeconds(90));
-
-        // 3. acquire 阻塞获取后刷新 TTL
-        rateLimiterClient.acquire("ttl:api", 10L, Duration.ofSeconds(50), 1L);
-        verify(rateLimiter).expireAsync(Duration.ofSeconds(100));
-
-        // 4. reset(key, rate, interval) 重设速率后刷新 TTL
-        when(rateLimiter.trySetRate(RateType.OVERALL, 20L, Duration.ofSeconds(45))).thenReturn(true);
-        assertThat(rateLimiterClient.reset("ttl:api", 20L, Duration.ofSeconds(45))).isTrue();
-        verify(rateLimiter, org.mockito.Mockito.times(2)).expireAsync(Duration.ofSeconds(90));
-
-        // 5. getRateLimiter 直接获取不提前调用 expireAsync
-        clearInvocations(rateLimiter);
-        rateLimiterClient.getRateLimiter("ttl:api", 10L, Duration.ofSeconds(10), RateType.OVERALL);
-        verify(rateLimiter, never()).expireAsync(any(Duration.class));
-    }
-
-    @Test
-    @DisplayName("测试 RateLimitProperties 显式覆写、纯 window*2 退化、禁用 TTL 及异常隔离")
-    @SuppressWarnings("unchecked")
-    void shouldHonorRateLimitTtlOverridesDisableAndFailureIsolation() {
-        RedisProperties props = new RedisProperties();
-        props.getRatelimit().setMinIdleTtl(Duration.ZERO);
-        RedisRateLimiterClient pureDoubleClient = new RedisRateLimiterClient(redissonClient, props);
-        when(redissonClient.getRateLimiter("ttl:override")).thenReturn(rateLimiter);
-        when(rateLimiter.tryAcquire(1L)).thenReturn(true);
-
-        // minIdleTtl = 0s -> 纯 window * 2
-        assertThat(pureDoubleClient.tryAcquire("ttl:override", 5L, Duration.ofSeconds(10))).isTrue();
-        verify(rateLimiter).expireAsync(Duration.ofSeconds(20));
-
-        // 显式 idleTtl 正值与窗口下限保护
-        props.getRatelimit().setIdleTtl(Duration.ofMinutes(3));
-        assertThat(pureDoubleClient.tryAcquire("ttl:override", 5L, Duration.ofSeconds(10))).isTrue();
-        verify(rateLimiter).expireAsync(Duration.ofMinutes(3));
-
-        props.getRatelimit().setIdleTtl(Duration.ofSeconds(15));
-        assertThat(pureDoubleClient.tryAcquire("ttl:override", 5L, Duration.ofSeconds(40))).isTrue();
-        verify(rateLimiter).expireAsync(Duration.ofSeconds(40));
-
-        // idleTtl = 0s 禁用过期
-        props.getRatelimit().setIdleTtl(Duration.ZERO);
-        clearInvocations(rateLimiter);
-        assertThat(pureDoubleClient.tryAcquire("ttl:override", 5L, Duration.ofSeconds(10))).isTrue();
-        verify(rateLimiter, never()).expireAsync(any(Duration.class));
-
-        // 同步/异步 expireAsync 异常隔离不影响正常放行
-        props.getRatelimit().setIdleTtl(Duration.ofSeconds(90));
-        doThrow(new RuntimeException("sync expire failure"))
-                .when(rateLimiter).expireAsync(Duration.ofSeconds(90));
-        assertThat(pureDoubleClient.tryAcquire("ttl:override", 5L, Duration.ofSeconds(10))).isTrue();
-
-        RFuture<Boolean> failedFuture = mock(RFuture.class);
-        CompletableFuture<Boolean> completedFailure = CompletableFuture.failedFuture(new RuntimeException("async expire failure"));
-        when(failedFuture.whenComplete(any())).thenAnswer(invocation -> {
-            completedFailure.whenComplete(invocation.getArgument(0));
-            return failedFuture;
-        });
-        doReturn(failedFuture).when(rateLimiter).expireAsync(Duration.ofSeconds(90));
-        assertThat(pureDoubleClient.tryAcquire("ttl:override", 5L, Duration.ofSeconds(10))).isTrue();
+        // SDK 异常转译
+        RuntimeException sdkErr = new RuntimeException("connection reset");
+        when(rScript.eval(any(), anyString(), any(), anyList(), any(Object[].class))).thenThrow(sdkErr);
+        assertThatThrownBy(() -> client.tryAcquire("err:key", 10L, Duration.ofSeconds(1)))
+                .isInstanceOf(BusinessException.class)
+                .hasCause(sdkErr);
     }
 }

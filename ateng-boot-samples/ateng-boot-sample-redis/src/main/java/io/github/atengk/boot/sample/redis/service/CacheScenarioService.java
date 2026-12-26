@@ -60,6 +60,22 @@ public class CacheScenarioService {
     }
 
     /**
+     * 单级泛型列表字典缓存查询（验证 SafeCacheEnvelopeSerializer 无 @class 泛型 List 反序列化零 ClassCastException）
+     *
+     * @param group 字典分组标识
+     * @return 字典项列表
+     */
+    @Cacheable(cacheNames = "sys-dict", key = "'list:' + #group", cacheManager = "redisCacheManager")
+    public List<SysDictVO> getSysDictList(String group) {
+        dbQueryCount.incrementAndGet();
+        log.info("[CacheScenario] 泛型列表字典缓存未命中，回源模拟数据库: group={}", group);
+        return List.of(
+                SysDictVO.builder().dictCode(group + "_1").dictName("分组项1_" + group).dictValue("1").sortOrder(1).build(),
+                SysDictVO.builder().dictCode(group + "_2").dictName("分组项2_" + group).dictValue("2").sortOrder(2).build()
+        );
+    }
+
+    /**
      * 淘汰单级系统字典缓存
      *
      * @param dictCode 字典编码
@@ -121,6 +137,16 @@ public class CacheScenarioService {
     public void evictProduct(Long productId) {
         redisCacheTemplate.evict("product:" + productId);
         log.info("[CacheScenario] 已驱逐商品缓存: productId={}", productId);
+    }
+
+    /**
+     * 事务提交后延迟驱逐商品缓存（无活跃事务时平滑降级立即驱逐）
+     *
+     * @param productId 商品 ID
+     */
+    public void evictProductAfterCommit(Long productId) {
+        redisCacheTemplate.evictAfterCommit("product:" + productId);
+        log.info("[CacheScenario] 已注册事务提交后商品缓存驱逐: productId={}", productId);
     }
 
     /**
@@ -197,6 +223,18 @@ public class CacheScenarioService {
     }
 
     /**
+     * 双槽原子重建扩容黑名单布隆过滤器（零停机平滑切换）
+     *
+     * @param seedUserIds 全量历史黑名单种子集合
+     * @return 成功写入新槽位的元素数量
+     */
+    public long rebuildBlacklist(List<String> seedUserIds) {
+        long inserted = redisBloomFilter.rebuild("user-blacklist", 100_000L, 0.01, seedUserIds);
+        log.info("[CacheScenario] 黑名单布隆过滤器双槽原子重建完成: inserted={}", inserted);
+        return inserted;
+    }
+
+    /**
      * 获取黑名单布隆过滤器监控指标
      *
      * @return 指标 VO
@@ -208,6 +246,7 @@ public class CacheScenarioService {
                 .expectedInsertions(redisBloomFilter.getExpectedInsertions("user-blacklist"))
                 .usageRate(redisBloomFilter.getUsageRate("user-blacklist"))
                 .falseProbability(redisBloomFilter.getFalseProbability("user-blacklist"))
+                .overCapacity(redisBloomFilter.isOverCapacity("user-blacklist", 0.8))
                 .build();
     }
 

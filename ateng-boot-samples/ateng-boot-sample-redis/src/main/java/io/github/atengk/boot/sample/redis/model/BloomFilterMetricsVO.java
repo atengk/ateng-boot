@@ -46,4 +46,9 @@ public class BloomFilterMetricsVO implements Serializable {
      * 容许误判概率 (如 0.01 表示 1%)
      */
     private double falseProbability;
+
+    /**
+     * 是否已触发容量预警阈值（超过 80% 建议双槽原子重建扩容）
+     */
+    private boolean overCapacity;
 }
