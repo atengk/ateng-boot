@@ -42,18 +42,24 @@ import org.springframework.http.HttpHeaders;
 import org.springframework.ui.Model;
 import org.springframework.ui.ModelMap;
 import org.springframework.util.StringUtils;
+import org.springframework.util.unit.DataSize;
 import org.springframework.validation.BindingResult;
 import org.springframework.web.context.request.WebRequest;
 import org.springframework.web.multipart.MultipartFile;
 import org.springframework.web.servlet.HandlerMapping;
 
+import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.io.Reader;
 import java.io.Writer;
 import java.lang.reflect.Method;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.security.Principal;
 import java.util.Arrays;
+import java.util.Collection;
+import java.util.HexFormat;
 import java.util.Locale;
 import java.util.Objects;
 import java.util.concurrent.Executor;
@@ -67,7 +73,7 @@ import java.util.regex.Pattern;
  * 1. 全量迁移至 Core 只读安全沙箱 {@link SpelUtil}（杜绝 RCE / ReDoS / 无界表达式缓存）；
  * 2. 依托每次请求唯一 {@code ownerToken} 实现原子比对解锁，杜绝超时后前序请求误删后序请求锁；
  * 3. 支持标准 {@code Idempotency-Key} 请求头模式（含 {@code headerRequired} Fail-Closed）、类级注解与 {@code delKeyOnSuccess}；
- * 4. 自动指纹包含租户、匿名 IP 隔离、原始数组全类型序列化以及剥离 {@link FieldSensitive} 脱敏干扰的明文克隆 {@link ObjectMapper}；
+ * 4. 自动指纹包含租户、匿名 IP 隔离、原始数组全类型序列化、{@link MultipartFile} 有界流式内容摘要以及剥离 {@link FieldSensitive} 脱敏干扰的明文克隆 {@link ObjectMapper}；
  * 5. 实现 {@link DisposableBean} 确定性释放容灾内存存储，并完整保留 {@link CommonResultCode#REPEAT_SUBMIT} 国际化消息键。
  * </p>
  *
@@ -84,6 +90,7 @@ public class IdempotentAspect implements Ordered, DisposableBean {
 
     private static final Logger log = LoggerFactory.getLogger(IdempotentAspect.class);
     private static final int MAX_KEY_SEGMENT_LENGTH = 64;
+    private static final int MULTIPART_DIGEST_BUFFER_SIZE = 8192;
     private static final Pattern UNSAFE_KEY_CHAR_PATTERN = Pattern.compile("[\\s\\p{Cntrl}:]+");
 
     private final IdempotentKeyStore keyStore;
@@ -413,8 +420,6 @@ public class IdempotentAspect implements Ordered, DisposableBean {
         return arg == null
                 || arg instanceof ServletRequest
                 || arg instanceof ServletResponse
-                || arg instanceof MultipartFile
-                || arg instanceof MultipartFile[]
                 || arg instanceof BindingResult
                 || arg instanceof InputStream
                 || arg instanceof OutputStream
@@ -430,11 +435,20 @@ public class IdempotentAspect implements Ordered, DisposableBean {
     }
 
     /**
-     * 将入参稳健序列化为明文特征字符串（支持全部原始数组，并基于剥离 @FieldSensitive 的克隆 Mapper 避免脱敏碰撞）
+     * 将入参稳健序列化为明文特征字符串（支持全部原始数组、{@link MultipartFile} 有界流式摘要，并基于剥离 {@link FieldSensitive} 的克隆 Mapper 避免脱敏碰撞）
      */
     private String stringifyArg(Object arg) {
         if (arg == null) {
             return "null";
+        }
+        if (arg instanceof MultipartFile file) {
+            return stringifyMultipartFile(file);
+        }
+        if (arg instanceof MultipartFile[] files) {
+            return stringifyMultipartArray(files);
+        }
+        if (arg instanceof Collection<?> collection && containsMultipartFile(collection)) {
+            return stringifyMultipartCollection(collection);
         }
         if (arg instanceof byte[] arr) {
             return "bytes:" + DigestUtil.sha256Hex(arr);
@@ -461,6 +475,16 @@ public class IdempotentAspect implements Ordered, DisposableBean {
             return new String(arr);
         }
         if (arg instanceof Object[] objArray) {
+            if (containsMultipartFile(objArray)) {
+                StringBuilder sb = new StringBuilder("array:[");
+                for (int i = 0; i < objArray.length; i++) {
+                    if (i > 0) {
+                        sb.append(',');
+                    }
+                    sb.append(stringifyArg(objArray[i]));
+                }
+                return sb.append(']').toString();
+            }
             try {
                 return fingerprintMapper.writeValueAsString(objArray);
             } catch (Exception ignored) {
@@ -475,6 +499,102 @@ public class IdempotentAspect implements Ordered, DisposableBean {
         } catch (Exception ignored) {
             return arg.toString();
         }
+    }
+
+    /**
+     * 生成单个 {@link MultipartFile} 的稳定特征指纹（元数据 + 有界 8KB 分块流式 SHA-256 摘要）。
+     * <p>
+     * 超过 {@link IdempotentProperties#getMaxMultipartFingerprintSize()} 或配置为 {@code 0B}，或底层流不可读时，
+     * 安全降级为仅基于文件名、大小与 Content-Type 的元数据指纹，避免 OOM 并不阻断正常文件上传。
+     * </p>
+     */
+    private String stringifyMultipartFile(MultipartFile file) {
+        if (file == null) {
+            return "multipart:null";
+        }
+        String filename = StringUtils.hasText(file.getOriginalFilename()) ? file.getOriginalFilename().trim() : "unknown";
+        long size = file.getSize();
+        String contentType = StringUtils.hasText(file.getContentType()) ? file.getContentType().trim() : "";
+        String metadata = "multipart:" + filename + ":" + size + ":" + contentType;
+
+        if (file.isEmpty()) {
+            return metadata + ":empty";
+        }
+
+        DataSize limit = properties.getMaxMultipartFingerprintSize();
+        long maxBytes = limit != null ? limit.toBytes() : 0L;
+        if (maxBytes <= 0L) {
+            return metadata + ":digest_disabled";
+        }
+        if (size > maxBytes) {
+            return metadata + ":size_exceeded";
+        }
+
+        try (InputStream inputStream = file.getInputStream()) {
+            if (inputStream == null) {
+                return metadata + ":stream_unavailable";
+            }
+            MessageDigest digest = MessageDigest.getInstance("SHA-256");
+            byte[] buffer = new byte[MULTIPART_DIGEST_BUFFER_SIZE];
+            long totalRead = 0L;
+            int read;
+            while ((read = inputStream.read(buffer)) != -1) {
+                totalRead += read;
+                if (totalRead > maxBytes) {
+                    return metadata + ":size_exceeded";
+                }
+                digest.update(buffer, 0, read);
+            }
+            return metadata + ":" + HexFormat.of().formatHex(digest.digest());
+        } catch (IOException ex) {
+            log.warn("读取上传文件流计算幂等指纹失败，已降级使用文件元数据指纹: filename={}",
+                    sanitizeLogValue(filename), ex);
+            return metadata + ":stream_unavailable";
+        } catch (NoSuchAlgorithmException ex) {
+            throw new IllegalStateException("JDK SHA-256 摘要算法不可用", ex);
+        }
+    }
+
+    private String stringifyMultipartArray(MultipartFile[] files) {
+        StringBuilder sb = new StringBuilder("multipart_array:[");
+        for (int i = 0; i < files.length; i++) {
+            if (i > 0) {
+                sb.append(',');
+            }
+            sb.append(stringifyMultipartFile(files[i]));
+        }
+        return sb.append(']').toString();
+    }
+
+    private String stringifyMultipartCollection(Collection<?> collection) {
+        StringBuilder sb = new StringBuilder("multipart_collection:[");
+        boolean first = true;
+        for (Object item : collection) {
+            if (!first) {
+                sb.append(',');
+            }
+            first = false;
+            sb.append(stringifyArg(item));
+        }
+        return sb.append(']').toString();
+    }
+
+    private static boolean containsMultipartFile(Collection<?> collection) {
+        for (Object item : collection) {
+            if (item instanceof MultipartFile || item instanceof MultipartFile[]) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean containsMultipartFile(Object[] array) {
+        for (Object item : array) {
+            if (item instanceof MultipartFile || item instanceof MultipartFile[]) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static String sanitizeKeySegment(String raw) {

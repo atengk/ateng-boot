@@ -15,7 +15,7 @@
 | **接口审计日志** | 声明式接口耗时审计、长度截断与安全防 OOM | `@WebLog`, `WebLogAspect`, `AuditParamSanitizer` | `ateng.boot.web.log.enabled`, `default-exclude-params`, `max-param-length`, `max-result-length` | `@WebLog(value, printParams, printResult, printCostTime, excludeParams)`（默认关闭按需开启），合并全局 14 项默认敏感基线递归掩码为 `[EXCLUDED]`，入出参分别按 `max-param-length`/`max-result-length`（默认 `4096`）截断，大文件 `MultipartFile` 自动占位防 OOM | `WebLogAspectTest.java`, `WebObservabilityAndAuditControllerTest.java` |
 | **动态 CORS 跨域** | 精确 URI 跨域来源校验与凭证安全反射 | `CorsOriginProvider`, `DefaultCorsOriginProvider`, `DynamicCorsConfigurationSource` | `ateng.boot.web.cors.enabled`, `allowed-origins`, `allowed-methods`, `allowed-headers`, `allow-credentials`, `allow-localhost`, `exposed-headers`, `max-age` | 基于严格 `scheme + host + port` 解析校验 Origin（彻底拦截 `https://localhost.attacker.com`、`userinfo@trusted.com` 与 `null`），`allow-credentials=true` 启动期禁配 `*`/`null`；按名称 `@ConditionalOnMissingBean(name = "corsConfigurationSource")` 防 `mvcHandlerMappingIntrospector` 遮蔽；支持 `CorsOriginProvider.isAllowed(origin)` SPI 接管 | `DynamicCorsTest.java`, `WebSecurityAdversarialHardeningTest.java`, `WebSecurityAndSignControllerTest.java`, `WebHardenedFeaturesSampleTest.java` |
 | **自适应限流防刷** | 三级自适应多规则令牌桶与原子配额响应头 | `@RateLimiter`, `@RateLimiters`, `LimitType`, `RateLimitResult`, `RateLimiterStore`, `InMemoryRateLimiterStore`, `RedisRateLimiterStore`, `RedissonRateLimiterStore`, `RateLimiterProperties` | `ateng.boot.web.ratelimit.enabled`, `key-prefix`, `fail-open`, `include-headers`, `use-http-status`, `idle-ttl`, `min-idle-ttl`, `in-memory.max-capacity`, `in-memory.clean-interval` | `@RateLimiter(count, time, timeUnit, limitType, headerName, key, prefix, message, globalScope)` 支持 `@Repeatable` / `@RateLimiters` 多规则叠加（同维度重复基础键自动附加规则槽位后缀防桶覆盖）；`RateLimiterStore` 新增单次原子 `tryAcquireWithResult(...)` 返回 `RateLimitResult`（精确 `remaining`/`retryAfterMillis`）与对称 `getAvailablePermits`/`reset`；默认键纳入 HTTP Method（`rate_limit:<type>:<METHOD>:<pattern>`，可设 `globalScope=true` 跨路由共享）；SpEL `#header`/`#headers` 强制过滤 `Authorization`/`Cookie`；支持 `use-http-status=true` 物理 429；单机存储采用 `System.nanoTime()`、`ReentrantLock` 与 `AtomicBoolean` 单并发淘汰门闩 | `RateLimiterAspectTest.java`, `AtengRateLimiterAutoConfigurationTest.java`, `InMemoryRateLimiterStoreTest.java`, `RedisRateLimiterStoreTest.java`, `RedissonRateLimiterStoreTest.java`, `WebVirtualThreadConcurrencyTest.java`, `WebTrafficGovernanceControllerTest.java`, `WebTenantRateLimiterSampleTest.java`, `WebHardenedFeaturesSampleTest.java` |
-| **自适应防重幂等** | 三级自适应防重幂等、`ownerToken` 原子释锁与 `Idempotency-Key` | `@Idempotent`, `IdempotentKeyStore`, `InMemoryIdempotentKeyStore`, `RedisIdempotentKeyStore`, `RedissonIdempotentKeyStore`, `IdempotentProperties` | `ateng.boot.web.idempotent.enabled`, `key-prefix`, `fail-open`, `in-memory.max-capacity`, `in-memory.clean-interval` | `@Idempotent(key, header, headerRequired, prefix, timeout, timeUnit, message, delKeyOnException, delKeyOnSuccess)` 支持标准 `Idempotency-Key` 请求头与成功即释互斥模式；`IdempotentKeyStore` 新增 `supportsOwnerToken()` / `tryLock(key, ownerToken, ...)` / `unlock(key, ownerToken)` 持有者原子释锁（防超时后跨请求误删新锁）；SpEL 收敛 Core `SpelUtil` 只读沙箱；自动指纹克隆非脱敏 `ObjectMapper`（显式 `StringSerializer` 阻断 `@FieldSensitive` 脱敏碰撞）；单机存储基于 `System.nanoTime()` + `ReentrantLock` | `IdempotentAspectTest.java`, `AtengIdempotentAutoConfigurationTest.java`, `InMemoryIdempotentKeyStoreTest.java`, `WebVirtualThreadConcurrencyTest.java`, `WebTrafficGovernanceControllerTest.java`, `WebHardenedFeaturesSampleTest.java` |
+| **自适应防重幂等** | 三级自适应防重幂等、`ownerToken` 原子释锁与 `Idempotency-Key` | `@Idempotent`, `IdempotentKeyStore`, `InMemoryIdempotentKeyStore`, `RedisIdempotentKeyStore`, `RedissonIdempotentKeyStore`, `IdempotentProperties` | `ateng.boot.web.idempotent.enabled`, `key-prefix`, `fail-open`, `max-multipart-fingerprint-size`, `in-memory.max-capacity`, `in-memory.clean-interval` | `@Idempotent(key, header, headerRequired, prefix, timeout, timeUnit, message, delKeyOnException, delKeyOnSuccess)` 支持标准 `Idempotency-Key` 请求头与成功即释互斥模式；`IdempotentKeyStore` 新增 `supportsOwnerToken()` / `tryLock(key, ownerToken, ...)` / `unlock(key, ownerToken)` 持有者原子释锁（防超时后跨请求误删新锁）；SpEL 收敛 Core `SpelUtil` 只读沙箱；自动指纹克隆非脱敏 `ObjectMapper`（显式 `StringSerializer` 阻断 `@FieldSensitive` 脱敏碰撞）并支持 `MultipartFile`/`MultipartFile[]`/`List<MultipartFile>` 有界流式 SHA-256 内容摘要与超限元数据降级；单机存储基于 `System.nanoTime()` + `ReentrantLock` | `IdempotentAspectTest.java`, `AtengIdempotentAutoConfigurationTest.java`, `InMemoryIdempotentKeyStoreTest.java`, `WebVirtualThreadConcurrencyTest.java`, `WebTrafficGovernanceControllerTest.java`, `WebHardenedFeaturesSampleTest.java` |
 | **纯 JDK 图形验证码** | 零字体依赖仿射抖动 SVG/PNG、场景/租户隔离与受限重试 | `CaptchaTemplate`, `CaptchaResult`, `CaptchaType`, `CaptchaCharType`, `CaptchaRendererType`, `CaptchaStore`, `InMemoryCaptchaStore`, `RedisCaptchaStore`, `RedissonCaptchaStore`, `CaptchaRenderer`, `SvgCaptchaRenderer`, `PngCaptchaRenderer`, `CaptchaProperties`, `AtengCaptchaAutoConfiguration` | `ateng.boot.web.captcha.enabled`, `key-prefix`, `renderer`, `type`, `char-type`, `length`, `math-operators`, `width`, `height`, `expire`, `ignore-case`, `tenant-isolated`, `max-attempts`, `noise-line-count`, `noise-dot-count`, `fail-open`, `in-memory.max-capacity`, `in-memory.clean-interval` | `CaptchaTemplate.generate([type], [scene])`, `verify([scene], key, code)`, `verifyOrThrow([scene], key, code)`, `invalidate([scene], key)`；CSPRNG Key + 业务 `scene` 与 `tenant-isolated` 键空间隔离 + `max-attempts`（1~10）受限重试；`SvgCaptchaRenderer` 对字符轮廓叠加随机仿射缩放/旋转/微位移抖动防模板匹配且不含 `<text>`；`InMemoryCaptchaStore` 迁至 Core `ConcurrentLruCache`（O(1) LRU + 单调时钟 + `ReentrantLock` 零 Pinning）；Redisson/Redis/InMemory 三级自适应 | `CaptchaTemplateTest.java`, `AtengCaptchaAutoConfigurationTest.java`, `InMemoryCaptchaStoreTest.java`, `RedisCaptchaStoreTest.java`, `RedissonCaptchaStoreTest.java`, `SvgCaptchaRendererTest.java`, `PngCaptchaRendererTest.java`, `WebVirtualThreadConcurrencyTest.java`, `WebCaptchaControllerTest.java`, `WebCaptchaPngSampleTest.java`, `WebHardenedFeaturesSampleTest.java` |
 | **云原生优雅停机** | K8s 就绪探针排空、最小权限访问守卫与并发排空同步 | `AtengGracefulShutdownHandler`, `DrainResult`, `PreStopEndpoint`, `PreStopController`, `PreStopAccessGuard` | `ateng.boot.web.shutdown.enabled`, `drain-timeout`, `quiet-period`, `poll-interval`, `smart-lifecycle-enabled`, `actuator-endpoint-enabled`, `mvc-endpoint-enabled`, `mvc-endpoint-path`, `allowed-ips`, `token`, `allow-get-trigger` | `drain()`, `isDrained()`, `getInFlightRequestCount()`；`PreStopAccessGuard` 仅基于直连 `remoteAddr`（绝不读 XFF，默认仅 `127.0.0.1`/`::1`）与恒定时间 `X-Pre-Stop-Token` 鉴权；`GET /pre-stop` 默认只读返回状态快照（`allow-get-trigger=false`），仅 `POST` 触发摘流排空；内部 `CountDownLatch` 同步并发 `drain()` 与 `SmartLifecycle#stop()`；无 `TraceFilter` 时保守等满排空窗口 | `AtengGracefulShutdownHandlerTest.java`, `PreStopEndpointTest.java`, `PreStopControllerTest.java`, `AtengGracefulShutdownAutoConfigurationTest.java`, `WebSecurityAdversarialHardeningTest.java`, `WebCloudLifecycleControllerTest.java` |
 | **慢请求主动告警** | 单调时钟慢请求告警、领域事件与长连接/导出流放行 | `SlowRequestFilter`, `SlowRequestEvent`, `SlowRequestProperties` | `ateng.boot.web.slow-request.enabled`, `threshold`, `exclude-urls`, `skip-download-responses`, `skip-content-types` | 基于单调时钟 `System.nanoTime()` 统计请求总耗时，超阈值输出 `[SLOW_REQUEST]` 格式化 WARN 日志并发布不可变 `SlowRequestEvent` 事件供外部监控订阅；自动放行 WebSocket/SSE/异步挂起与附件/Office/CSV/PDF/压缩包导出流，校验失败回落 JSON 时不被 `Accept` 遮蔽 | `SlowRequestFilterTest.java`, `SlowRequestMockMvcTest.java`, `AtengWebAutoConfigurationTest.java`, `WebObservabilityAndAuditControllerTest.java` |
@@ -1630,6 +1630,8 @@ ateng:
         key-prefix: "idempotent:"
         # 分布式存储故障时是否降级回退单机 InMemoryIdempotentKeyStore（默认 false：严格抛出异常阻断）
         fail-open: false
+        # 自动指纹模式下对 MultipartFile 计算有界流式 SHA-256 内容摘要的单文件体积上限（默认 4MB；设为 0B 或超限时自动降级为仅元数据指纹）
+        max-multipart-fingerprint-size: 4MB
         in-memory:
           # 单机内存幂等存储最大键容量（防 OOM 软上限，默认 100000）
           max-capacity: 100000
@@ -1650,7 +1652,7 @@ ateng:
 - **标准 `Idempotency-Key` 请求头模式**：支持声明 `@Idempotent(header = "Idempotency-Key", headerRequired = true)` 直接从 HTTP 请求头提取客户端幂等键（缺头时快速失败抛 400）；
 - **成功即释并发互斥锁 (`delKeyOnSuccess = true`)**：除异常自动释锁（`delKeyOnException = true`）外，支持开启 `delKeyOnSuccess = true` 在业务成功返回后凭 `ownerToken` 立即释放，兼顾“处理中互斥 + 完成后可再发”场景；
 - **精准 SpEL 业务键与只读沙箱**：通过 `key = "#dto.orderNo"` 经由 Core `SpelUtil` 只读沙箱提取业务键，配合 `prefix = "order:pay:"` 实现细粒度防重；
-- **非脱敏自动特征指纹**：未指定 `key` 与 `header` 时，使用独立克隆的非脱敏 `ObjectMapper`（显式以 `StringSerializer` 阻断 `AnnotationIntrospectorPair` 回落 `@FieldSensitive`）计算包含类/方法/用户/原始数组入参的完整指纹，彻底消除脱敏字段导致的哈希碰撞。
+- **非脱敏自动特征指纹与文件上传防重**：未指定 `key` 与 `header` 时，使用独立克隆的非脱敏 `ObjectMapper`（显式以 `StringSerializer` 阻断 `AnnotationIntrospectorPair` 回落 `@FieldSensitive`）计算包含租户/路由/用户或匿名 IP/原始数组入参的完整指纹；对 `MultipartFile` / `MultipartFile[]` / `List<MultipartFile>` 自动执行 8KB 分块有界流式 SHA-256 摘要（默认上限 `4MB`，超限、设为 `0B` 或流异常时安全降级为文件名+大小+Content-Type 元数据指纹，不破坏下游读流）。
 
 #### 1:1 实测业务代码范式
 ```java
@@ -1704,6 +1706,14 @@ public Result<String> submitWithIdempotencyHeader(@Valid @RequestBody TrafficOrd
 @Idempotent(key = "#bizNo", prefix = "biz:mutex:", timeout = 5, delKeyOnSuccess = true)
 public Result<String> processWithReleaseOnSuccess(@NotBlank(message = "业务流水号不能为空") @RequestParam String bizNo) {
     return Result.success("PROCESSED:" + bizNo);
+}
+
+// 8. 文件上传自动指纹防重（无需 SpEL，自动基于租户/用户/文件名/体积/有界流式 SHA-256 摘要防重）
+@PostMapping("/idempotent/upload")
+@Idempotent(prefix = "file:upload:", timeout = 5, message = "相同文件正在处理中，请勿重复上传")
+public Result<String> uploadWithAutoFingerprint(@RequestParam("file") MultipartFile file) throws IOException {
+    byte[] content = file.getBytes();
+    return Result.success("UPLOADED:" + file.getOriginalFilename() + ":" + content.length);
 }
 ```
 
@@ -3306,6 +3316,8 @@ ateng:
         key-prefix: "idempotent:"
         # 分布式存储故障时是否降级回退单机 InMemoryIdempotentKeyStore（默认 false：严格抛出异常阻断）
         fail-open: false
+        # 自动指纹模式下对 MultipartFile 计算有界流式 SHA-256 内容摘要的单文件体积上限（默认 4MB；设为 0B 或超限时自动降级为仅元数据指纹）
+        max-multipart-fingerprint-size: 4MB
         in-memory:
           # 单机内存存储软上限（防爆防 OOM，默认 100000）
           max-capacity: 100000

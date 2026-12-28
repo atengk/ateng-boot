@@ -24,7 +24,9 @@ import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
+import org.springframework.web.multipart.MultipartFile;
 
+import java.io.IOException;
 import java.util.concurrent.TimeUnit;
 
 /**
@@ -262,5 +264,19 @@ public class WebTrafficGovernanceController {
     @Idempotent(key = "#bizNo", prefix = "biz:mutex:", timeout = 5, delKeyOnSuccess = true)
     public Result<String> processWithReleaseOnSuccess(@NotBlank(message = "业务流水号不能为空") @RequestParam String bizNo) {
         return Result.success("PROCESSED:" + bizNo);
+    }
+
+    /**
+     * 文件上传自动特征指纹防重示例（无需手写 SpEL，自动基于租户/用户/文件名/大小/内容 SHA-256 摘要防重）
+     *
+     * @param file 上传文件
+     * @return 文件名与实际读取到的字节数回执
+     * @throws IOException 读取上传文件失败时抛出
+     */
+    @PostMapping("/idempotent/upload")
+    @Idempotent(prefix = "file:upload:", timeout = 5, message = "相同文件正在处理中，请勿重复上传")
+    public Result<String> uploadWithAutoFingerprint(@RequestParam("file") MultipartFile file) throws IOException {
+        byte[] content = file.getBytes();
+        return Result.success("UPLOADED:" + file.getOriginalFilename() + ":" + content.length);
     }
 }

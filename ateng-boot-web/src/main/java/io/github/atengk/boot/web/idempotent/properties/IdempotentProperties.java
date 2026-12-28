@@ -3,6 +3,7 @@ package io.github.atengk.boot.web.idempotent.properties;
 import lombok.Data;
 import org.springframework.boot.context.properties.ConfigurationProperties;
 import org.springframework.boot.context.properties.NestedConfigurationProperty;
+import org.springframework.util.unit.DataSize;
 import org.springframework.validation.Errors;
 import org.springframework.validation.Validator;
 
@@ -10,7 +11,7 @@ import java.time.Duration;
 
 /**
  * 接口防重幂等运行时配置属性
- * 实现 Spring 原生 {@link Validator}，在启动期校验内存容量、清理周期与键前缀合法性
+ * 实现 Spring 原生 {@link Validator}，在启动期校验内存容量、清理周期、文件指纹体积上限与键前缀合法性
  *
  * @author Ateng
  * @since 2026-10-16
@@ -35,6 +36,12 @@ public class IdempotentProperties implements Validator {
     private boolean failOpen = false;
 
     /**
+     * 自动指纹模式下对 {@code MultipartFile} 执行有界流式 SHA-256 内容摘要的单文件体积上限（默认 4MB）。
+     * 设为 {@code 0B} 或文件体积超过该上限时，自动降级为仅基于文件名、体积与 Content-Type 元数据生成指纹。
+     */
+    private DataSize maxMultipartFingerprintSize = DataSize.ofMegabytes(4);
+
+    /**
      * 单机内存存储配置
      */
     @NestedConfigurationProperty
@@ -51,6 +58,10 @@ public class IdempotentProperties implements Validator {
         if (props.keyPrefix != null && (props.keyPrefix.indexOf('\r') >= 0 || props.keyPrefix.indexOf('\n') >= 0)) {
             errors.rejectValue("keyPrefix", "invalid.keyPrefix",
                     "ateng.boot.web.idempotent.key-prefix 不允许包含换行符");
+        }
+        if (props.maxMultipartFingerprintSize == null || props.maxMultipartFingerprintSize.isNegative()) {
+            errors.rejectValue("maxMultipartFingerprintSize", "invalid.maxMultipartFingerprintSize",
+                    "ateng.boot.web.idempotent.max-multipart-fingerprint-size 不能为空且不能为负数");
         }
         if (props.inMemory != null) {
             if (props.inMemory.getMaxCapacity() < 1) {

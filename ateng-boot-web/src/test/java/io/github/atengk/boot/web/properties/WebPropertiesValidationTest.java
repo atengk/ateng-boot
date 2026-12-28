@@ -187,16 +187,27 @@ class WebPropertiesValidationTest {
     }
 
     @Test
-    @DisplayName("IdempotentProperties 与 RateLimiterProperties 应阻断 CRLF 前缀与非法内存参数")
+    @DisplayName("IdempotentProperties 与 RateLimiterProperties 应阻断 CRLF 前缀、非法文件指纹上限与非法内存参数")
     void shouldRejectInvalidTrafficProperties() {
         IdempotentProperties idem = new IdempotentProperties();
         idem.setKeyPrefix("idem\r\n");
+        idem.setMaxMultipartFingerprintSize(DataSize.ofBytes(-1));
         idem.getInMemory().setMaxCapacity(0);
         idem.getInMemory().setCleanInterval(Duration.ZERO);
         Errors idemErrors = validate(idem);
         assertThat(idemErrors.hasFieldErrors("keyPrefix")).isTrue();
+        assertThat(idemErrors.hasFieldErrors("maxMultipartFingerprintSize")).isTrue();
         assertThat(idemErrors.hasFieldErrors("inMemory.maxCapacity")).isTrue();
         assertThat(idemErrors.hasFieldErrors("inMemory.cleanInterval")).isTrue();
+
+        // null 与 0B 边界：null 拒绝，0B 表示禁用流式内容摘要应放行
+        IdempotentProperties nullLimit = new IdempotentProperties();
+        nullLimit.setMaxMultipartFingerprintSize(null);
+        assertThat(validate(nullLimit).hasFieldErrors("maxMultipartFingerprintSize")).isTrue();
+
+        IdempotentProperties zeroLimit = new IdempotentProperties();
+        zeroLimit.setMaxMultipartFingerprintSize(DataSize.ofBytes(0));
+        assertValid(zeroLimit);
 
         RateLimiterProperties rl = new RateLimiterProperties();
         rl.setKeyPrefix("rl\n");
@@ -228,6 +239,11 @@ class WebPropertiesValidationTest {
         new ApplicationContextRunner()
                 .withConfiguration(AutoConfigurations.of(AllPropertiesConfig.class))
                 .withPropertyValues("ateng.boot.web.captcha.max-attempts=99")
+                .run(context -> assertThat(context).hasFailed());
+
+        new ApplicationContextRunner()
+                .withConfiguration(AutoConfigurations.of(AllPropertiesConfig.class))
+                .withPropertyValues("ateng.boot.web.idempotent.max-multipart-fingerprint-size=-1B")
                 .run(context -> assertThat(context).hasFailed());
     }
 

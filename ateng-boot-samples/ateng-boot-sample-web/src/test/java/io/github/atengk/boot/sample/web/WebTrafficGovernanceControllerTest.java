@@ -14,12 +14,15 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.http.MediaType;
+import org.springframework.mock.web.MockMultipartFile;
 import org.springframework.test.web.servlet.MockMvc;
 
 import java.math.BigDecimal;
+import java.nio.charset.StandardCharsets;
 
 import static org.hamcrest.Matchers.containsString;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.multipart;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.header;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
@@ -507,5 +510,42 @@ class WebTrafficGovernanceControllerTest {
                         .param("orderNo", "ORD-H-01"))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.code").value(200));
+    }
+
+    @Test
+    @DisplayName("14. @Idempotent 文件上传自动指纹防重：同用户同内容拦截，异内容/异文件名/异用户放行且下游无损读流")
+    void shouldPreventDuplicateMultipartUploadWithAutoFingerprint() throws Exception {
+        byte[] payloadV1 = ("multipart-content-v1-" + System.currentTimeMillis()).getBytes(StandardCharsets.UTF_8);
+        byte[] payloadV2 = ("multipart-content-v2-" + System.currentTimeMillis()).getBytes(StandardCharsets.UTF_8);
+
+        // 1. user-a 首次上传成功，验证控制器读到完整字节数
+        UserContextHolder.set("upload-user-a");
+        MockMultipartFile file1 = new MockMultipartFile("file", "batch.csv", "text/csv", payloadV1);
+        mockMvc.perform(multipart("/sample/web/traffic/idempotent/upload").file(file1))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code").value(200))
+                .andExpect(jsonPath("$.data").value("UPLOADED:batch.csv:" + payloadV1.length));
+
+        // 2. user-a 重复上传相同文件名与内容 -> 40003 拦截
+        MockMultipartFile file1Dup = new MockMultipartFile("file", "batch.csv", "text/csv", payloadV1);
+        mockMvc.perform(multipart("/sample/web/traffic/idempotent/upload").file(file1Dup))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code").value(40003))
+                .andExpect(jsonPath("$.msg").value("相同文件正在处理中，请勿重复上传"));
+
+        // 3. user-a 同文件名但内容变化 -> 放行
+        MockMultipartFile file2 = new MockMultipartFile("file", "batch.csv", "text/csv", payloadV2);
+        mockMvc.perform(multipart("/sample/web/traffic/idempotent/upload").file(file2))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code").value(200))
+                .andExpect(jsonPath("$.data").value("UPLOADED:batch.csv:" + payloadV2.length));
+
+        // 4. 切换为 user-b 上传与首次完全相同的文件 -> 放行
+        UserContextHolder.set("upload-user-b");
+        MockMultipartFile fileUserB = new MockMultipartFile("file", "batch.csv", "text/csv", payloadV1);
+        mockMvc.perform(multipart("/sample/web/traffic/idempotent/upload").file(fileUserB))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code").value(200))
+                .andExpect(jsonPath("$.data").value("UPLOADED:batch.csv:" + payloadV1.length));
     }
 }
