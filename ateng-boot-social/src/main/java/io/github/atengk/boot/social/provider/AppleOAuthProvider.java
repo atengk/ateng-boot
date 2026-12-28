@@ -1,5 +1,6 @@
 package io.github.atengk.boot.social.provider;
 
+import com.fasterxml.jackson.databind.ObjectMapper;
 import io.github.atengk.boot.core.util.CryptoUtil;
 import io.github.atengk.boot.core.util.DigestUtil;
 import io.github.atengk.boot.core.util.JsonUtil;
@@ -65,6 +66,12 @@ public class AppleOAuthProvider extends AbstractOAuth2Provider {
     private static final Duration MAX_CLIENT_SECRET_TTL = Duration.ofDays(180);
     private static final int ES256_P1363_SIGNATURE_LENGTH = 64;
     private static final ECParameterSpec P256_PARAM_SPEC = loadP256ParameterSpec();
+    /**
+     * 独立于全局 {@link JsonUtil#init(ObjectMapper)} 的不可变 JWT 协议序列化器。
+     * 避免宿主启用 {@code ateng.boot.web.long-to-string=true} 时将 {@code iat}/{@code exp}
+     * 序列化为 JSON 字符串，确保严格满足 RFC 7519 Section 2 NumericDate 数值规范。
+     */
+    private static final ObjectMapper JWT_OBJECT_MAPPER = JsonUtil.createDefaultObjectMapper();
 
     private final AtengSocialProperties.OidcGlobalConfig globalOidcConfig;
     private final OidcMetadataManager metadataManager;
@@ -368,11 +375,11 @@ public class AppleOAuthProvider extends AbstractOAuth2Provider {
         claims.put("aud", audienceIssuer);
         claims.put("sub", clientId);
 
-        String headerEnc = CryptoUtil.encodeBase64Url(JsonUtil.toJsonString(header).getBytes(StandardCharsets.UTF_8));
-        String payloadEnc = CryptoUtil.encodeBase64Url(JsonUtil.toJsonString(claims).getBytes(StandardCharsets.UTF_8));
-        byte[] signingInput = (headerEnc + "." + payloadEnc).getBytes(StandardCharsets.US_ASCII);
-
         try {
+            String headerEnc = CryptoUtil.encodeBase64Url(JWT_OBJECT_MAPPER.writeValueAsBytes(header));
+            String payloadEnc = CryptoUtil.encodeBase64Url(JWT_OBJECT_MAPPER.writeValueAsBytes(claims));
+            byte[] signingInput = (headerEnc + "." + payloadEnc).getBytes(StandardCharsets.US_ASCII);
+
             Signature signature = Signature.getInstance("SHA256withECDSAinP1363Format");
             signature.initSign(privateKey);
             signature.update(signingInput);

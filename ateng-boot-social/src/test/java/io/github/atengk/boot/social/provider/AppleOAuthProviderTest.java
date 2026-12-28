@@ -1,6 +1,9 @@
 package io.github.atengk.boot.social.provider;
 
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import io.github.atengk.boot.core.util.DigestUtil;
+import io.github.atengk.boot.core.util.JsonUtil;
 import io.github.atengk.boot.social.config.AppleAppConfig;
 import io.github.atengk.boot.social.config.SocialAppConfig;
 import io.github.atengk.boot.social.exception.SocialAuthException;
@@ -88,6 +91,7 @@ class AppleOAuthProviderTest {
 
     @AfterEach
     void tearDown() throws IOException {
+        JsonUtil.reset();
         mockWebServer.shutdown();
     }
 
@@ -296,6 +300,72 @@ class AppleOAuthProviderTest {
         config.getApple().setClientSecretTtl(Duration.ofDays(181));
         assertThatThrownBy(() -> provider.buildClientSecretJwt(config.getApple(), CLIENT_ID, baseUrl))
                 .isInstanceOf(SocialAuthException.class);
+    }
+
+    @Test
+    @DisplayName("ES256 client_secret 隔离全局 longToString：auth/token 与 auth/revoke 载荷 iat/exp 保持 RFC 7519 整型数值")
+    void testClientSecretJwtNumericClaimsIsolatedFromGlobalLongToString() throws Exception {
+        long validExp = FIXED_NOW.plusSeconds(600).getEpochSecond();
+        String nativeIdToken = signAppleIdToken("apple-user-long", CLIENT_ID, baseUrl, validExp, null, null, null);
+        String exchangedIdToken = signAppleIdToken("apple-user-long", CLIENT_ID, baseUrl, validExp, null, null, null);
+
+        enqueueJwks();
+        mockWebServer.enqueue(new MockResponse().setResponseCode(200)
+                .setHeader(HttpHeaders.CONTENT_TYPE, MediaType.APPLICATION_JSON_VALUE)
+                .setBody("{\"access_token\":\"apple_at_long\",\"refresh_token\":\"apple_rt_long\","
+                        + "\"expires_in\":3600,\"token_type\":\"Bearer\",\"id_token\":\"" + exchangedIdToken + "\"}"));
+        mockWebServer.enqueue(new MockResponse().setResponseCode(200));
+
+        // 模拟宿主引入 ateng-boot-web 且启用默认 long-to-string=true 覆盖全局 JsonUtil
+        JsonUtil.init(JsonUtil.createLongToStringObjectMapper());
+        try {
+            SocialAppConfig fullConfig = buildAppleConfig(true);
+            SocialUser user = provider.directExchangeUser(fullConfig, SocialCallback.builder()
+                    .code("apple_auth_code_long")
+                    .extraParams(Map.of("identityToken", nativeIdToken))
+                    .build());
+            assertThat(user.getToken().getRefreshToken()).isEqualTo("apple_rt_long");
+
+            provider.revokeToken(fullConfig, "apple_rt_long");
+        } finally {
+            JsonUtil.reset();
+        }
+
+        // 跳过 JWKS 请求，分别检查 /auth/token 与 /auth/revoke 发出的 client_secret 原始 JSON 数值类型
+        mockWebServer.takeRequest();
+        RecordedRequest tokenReq = mockWebServer.takeRequest();
+        RecordedRequest revokeReq = mockWebServer.takeRequest();
+
+        assertThat(tokenReq.getPath()).isEqualTo("/auth/token");
+        assertThat(revokeReq.getPath()).isEqualTo("/auth/revoke");
+
+        String tokenClientSecret = extractFormParam(tokenReq.getBody().readUtf8(), "client_secret");
+        String revokeClientSecret = extractFormParam(revokeReq.getBody().readUtf8(), "client_secret");
+
+        assertClientSecretNumericDateClaims(tokenClientSecret);
+        assertClientSecretNumericDateClaims(revokeClientSecret);
+        verifyEs256ClientSecret(tokenClientSecret);
+        verifyEs256ClientSecret(revokeClientSecret);
+    }
+
+    private void assertClientSecretNumericDateClaims(String clientSecret) throws Exception {
+        assertThat(clientSecret).isNotBlank();
+        String[] parts = clientSecret.split("\\.");
+        assertThat(parts).hasSize(3);
+
+        byte[] payloadBytes = Base64.getUrlDecoder().decode(parts[1]);
+        ObjectMapper strictMapper = JsonUtil.createDefaultObjectMapper();
+        JsonNode payloadNode = strictMapper.readTree(payloadBytes);
+
+        // RFC 7519 Section 2 要求 NumericDate（iat/exp）必须为标准 JSON 数值而非字符串
+        assertThat(payloadNode.get("iat").isIntegralNumber())
+                .as("client_secret payload iat 必须为 JSON 整型数值，实际 JSON=%s", payloadNode)
+                .isTrue();
+        assertThat(payloadNode.get("exp").isIntegralNumber())
+                .as("client_secret payload exp 必须为 JSON 整型数值，实际 JSON=%s", payloadNode)
+                .isTrue();
+        assertThat(payloadNode.get("iat").asLong()).isEqualTo(FIXED_NOW.getEpochSecond());
+        assertThat(payloadNode.get("exp").asLong()).isEqualTo(FIXED_NOW.plusSeconds(300).getEpochSecond());
     }
 
     private void enqueueJwks() {
