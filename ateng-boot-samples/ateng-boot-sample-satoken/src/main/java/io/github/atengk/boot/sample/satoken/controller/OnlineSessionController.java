@@ -61,7 +61,8 @@ public class OnlineSessionController {
      * @param userId               用户唯一标识（精确过滤）
      * @param userAccount          登录账号（模糊过滤）
      * @param userName             用户姓名（模糊过滤）
-     * @param loginDevice          终端设备类型（如 PC / APP）
+     * @param loginDevice          登录终端设备类型（如 PC / APP / WEB / DESKTOP）
+     * @param deviceId             终端设备唯一指纹标识（精确匹配，区分大小写）
      * @param loginIp              登录客户端 IP 或 CIDR 网段（如 10.10.5.0/24）
      * @param maxScanLimit         单次条件检索最大扫描上限覆盖值（可选）
      * @param sortByLoginTimeDesc  是否按登录时间倒序排列（可选，为空时跟随全局默认配置）
@@ -79,6 +80,7 @@ public class OnlineSessionController {
             @RequestParam(value = "userAccount", required = false) String userAccount,
             @RequestParam(value = "userName", required = false) String userName,
             @RequestParam(value = "loginDevice", required = false) String loginDevice,
+            @RequestParam(value = "deviceId", required = false) String deviceId,
             @RequestParam(value = "loginIp", required = false) String loginIp,
             @RequestParam(value = "maxScanLimit", required = false) Integer maxScanLimit,
             @RequestParam(value = "sortByLoginTimeDesc", required = false) Boolean sortByLoginTimeDesc,
@@ -93,6 +95,7 @@ public class OnlineSessionController {
                 .userAccount(userAccount)
                 .userName(userName)
                 .loginDevice(loginDevice)
+                .deviceId(deviceId)
                 .loginIp(loginIp)
                 .maxScanLimit(maxScanLimit)
                 .sortByLoginTimeDesc(sortByLoginTimeDesc)

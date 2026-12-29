@@ -4534,6 +4534,12 @@ public final class LoginHelper {
                 return false;
             }
         }
+        if (query.getDeviceId() != null && !query.getDeviceId().isBlank()) {
+            String actualDeviceId = user.getDeviceId() != null ? user.getDeviceId().trim() : null;
+            if (!Objects.equals(query.getDeviceId().trim(), actualDeviceId)) {
+                return false;
+            }
+        }
         if (query.getUserAccount() != null && !query.getUserAccount().isBlank()) {
             String targetAcct = query.getUserAccount().trim().toLowerCase();
             if (user.getUserAccount() == null || !user.getUserAccount().toLowerCase().contains(targetAcct)) {
@@ -4588,6 +4594,7 @@ public final class LoginHelper {
                 ? logic.getLoginType()
                 : StpUtil.TYPE;
         String loginDevice = "default";
+        String deviceId = null;
         String loginIp = "";
         Long loginTime = null;
 
@@ -4611,6 +4618,9 @@ public final class LoginHelper {
             if (term != null) {
                 if (term.getDeviceType() != null && !term.getDeviceType().isBlank()) {
                     loginDevice = term.getDeviceType();
+                }
+                if (term.getDeviceId() != null && !term.getDeviceId().isBlank()) {
+                    deviceId = term.getDeviceId().trim();
                 }
                 if (term.getCreateTime() > 0) {
                     loginTime = term.getCreateTime();
@@ -4673,6 +4683,7 @@ public final class LoginHelper {
                 .loginType(loginType)
                 .tokenValue(tokenValue)
                 .loginDevice(loginDevice)
+                .deviceId(deviceId)
                 .loginIp(loginIp)
                 .loginTime(loginTime)
                 .tokenTimeout(timeout)

@@ -60,7 +60,7 @@ public class OnlineUserQuery implements Serializable {
     private String userName;
 
     /**
-     * 登录终端设备标识（大小写不敏感精确匹配，如 PC / APP / H5）
+     * 登录终端设备类型（大小写不敏感精确匹配，如 PC / APP / WEB / DESKTOP）
      */
     private String loginDevice;
 
@@ -85,6 +85,11 @@ public class OnlineUserQuery implements Serializable {
     private String prioritizeTokenValue;
 
     /**
+     * 终端设备唯一指纹标识（trim 后大小写敏感精确匹配，对应 {@code SaTerminalInfo#getDeviceId()}）
+     */
+    private String deviceId;
+
+    /**
      * 保留既有 9 参构造器以维持源码与二进制向后兼容
      *
      * @param loginType    可选账号体系类型标识
@@ -93,7 +98,7 @@ public class OnlineUserQuery implements Serializable {
      * @param userId       用户唯一标识
      * @param userAccount  登录账号
      * @param userName     用户姓名或昵称
-     * @param loginDevice  登录终端设备标识
+     * @param loginDevice  登录终端设备类型
      * @param loginIp      登录客户端 IP 或 CIDR 网段条件
      * @param maxScanLimit 本次查询单次安全扫描上限覆盖值
      */
@@ -101,7 +106,29 @@ public class OnlineUserQuery implements Serializable {
                            String userAccount, String userName, String loginDevice, String loginIp,
                            Integer maxScanLimit) {
         this(loginType, tenantId, keyword, userId, userAccount, userName, loginDevice, loginIp,
-                maxScanLimit, null, null);
+                maxScanLimit, null, null, null);
+    }
+
+    /**
+     * 保留既有 11 参构造器以维持源码与二进制向后兼容
+     *
+     * @param loginType            可选账号体系类型标识
+     * @param tenantId             所属多租户标识
+     * @param keyword              综合模糊关键字
+     * @param userId               用户唯一标识
+     * @param userAccount          登录账号
+     * @param userName             用户姓名或昵称
+     * @param loginDevice          登录终端设备类型
+     * @param loginIp              登录客户端 IP 或 CIDR 网段条件
+     * @param maxScanLimit         本次查询单次安全扫描上限覆盖值
+     * @param sortByLoginTimeDesc  是否按登录时间倒序排列
+     * @param prioritizeTokenValue 需要置顶展示在第一页首位的目标 Token 凭据值
+     */
+    public OnlineUserQuery(String loginType, String tenantId, String keyword, String userId,
+                           String userAccount, String userName, String loginDevice, String loginIp,
+                           Integer maxScanLimit, Boolean sortByLoginTimeDesc, String prioritizeTokenValue) {
+        this(loginType, tenantId, keyword, userId, userAccount, userName, loginDevice, loginIp,
+                maxScanLimit, sortByLoginTimeDesc, prioritizeTokenValue, null);
     }
 
     /**
@@ -119,7 +146,8 @@ public class OnlineUserQuery implements Serializable {
                 && isBlank(userAccount)
                 && isBlank(userName)
                 && isBlank(loginDevice)
-                && isBlank(loginIp);
+                && isBlank(loginIp)
+                && isBlank(deviceId);
     }
 
     private static boolean isBlank(String val) {

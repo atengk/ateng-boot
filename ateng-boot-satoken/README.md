@@ -28,7 +28,7 @@
 | **权限 SPI** | 角色权限与封禁状态业务加载扩展 | `UserRolePermissionLoader`<br>`DefaultUserRolePermissionLoader` | - | `loadRolesByUserId(userId[, loginType[, tenantId]])` / `loadPermissionsByRole(roleCode[, loginType[, tenantId]])` / `loadDirectPermissionsByUserId(userId[, loginType[, tenantId]])` / `isDisabled(userId, service, loginType, tenantId)`（默认实现兼容复合 `{tenantId}_{userId}` 会话回退） | `CachedStpInterfaceTest` / `DefaultUserRolePermissionLoaderTest` / `SaTokenHardeningLifecycleAndDataTest` / `PermissionCacheController` |
 | **集群同步** | 前置租户捕获、频道前缀与受管守护线程池 | `SaTokenClusterBroadcaster`<br>`SaTokenClusterSyncListener`<br>`SaTokenClusterMessage` | `cluster-sync.enabled`<br>`cluster-sync.channel`<br>`cluster-sync.apply-key-prefix` | `broadcast(eventType, [loginType, [tenantId,]] targetKey[, extra])` / `resolveEffectiveChannel(...)`（支持叠加 `ateng.boot.redis.key-prefix`） / `getInstanceId()` / `processRemoteMessage(msg)`；通过 `SaBefore*Event` 预捕获会话 `tenantId` 并在发起节点本机同步清理 + 异地精准驱逐；独占受管守护线程池 `ateng-satoken-pubsub-*` 彻底消除多 `TaskExecutor` 歧义与线程泄漏 | `SaTokenClusterSyncTest` / `SaTokenHardeningLifecycleAndDataTest` / `TenantScopedRolePermissionCacheTest` / `InternalClusterController` |
 | **防暴力破解** | Fail-Closed 授信代理 + 原子 Lua + 对称解锁 | `LoginFailureLockService` | `login-defense.enabled`<br>`login-defense.max-retry-count`<br>`login-defense.lock-time`<br>`login-defense.window-time`<br>`login-defense.ip-max-retry-count`<br>`login-defense.ip-lock-time`<br>`login-defense.ip-window-time`<br>`login-defense.ip-white-list`<br>`login-defense.trusted-proxies` | `checkLocked` / `isLocked` / `recordFailure` / `clearFailure` / `clearAllFailure` / `unlockAccount` / `unlockIp` / `unlockAll` / `getFailureCount` / `getRemainRetryCount` / `getDisableTime` / `getLockTime` / `buildScopedAccountKey` + IP 限流与嗅探家族；弱桥接 Web `IpUtil` 授信代理防 XFF 伪造，复用 Core `CidrMatcher` + Core `ConcurrentLruCache`（单调时钟防满表 Fail-Open DoS），Redis 侧单 RTT 原子 Lua 计数与窗口锁定 | `LoginFailureLockServiceTest` / `LoginFailureLockServiceScopedTest` / `SaTokenHardeningLifecycleAndDataTest` / `LoginDefenseController` |
-| **在线会话** | 增量游标、去 N+1、确定性倒序置顶与防越权 | `LoginHelper`<br>`OnlineUser`<br>`OnlineUserQuery` | `online-session.max-scan-limit`<br>`online-session.default-sort-by-login-time-desc` | `getOnlineUserCount([loginType])` / `searchOnlineUsers(...)` / `searchOnlineUserPage(...)` / `getOnlineUserByToken([loginType,] token)` / `getTokenTenantId([loginType,] token)` / `isTokenBelongsToTenant([loginType,] token, tenantId)` / `kickoutByTokenForTenant` / `logoutByTokenValueForTenant`（基于 `NotLoginException.ABNORMAL_LIST` 过滤、单次会话复用消除 N+1 RTT、支持 CIDR IP 匹配、倒序置顶与 `max-scan-limit` 默认 `2000`） | `LoginHelperOnlineUserTest` / `SaTokenPropertiesTest` / `OnlineSessionController` / `SampleSaTokenTenantIsolationIntegrationTest` |
+| **在线会话** | 增量游标、去 N+1、终端指纹关联、确定性倒序置顶与防越权 | `LoginHelper`<br>`OnlineUser`<br>`OnlineUserQuery` | `online-session.max-scan-limit`<br>`online-session.default-sort-by-login-time-desc` | `getOnlineUserCount([loginType])` / `searchOnlineUsers(...)` / `searchOnlineUserPage(...)` / `getOnlineUserByToken([loginType,] token)` / `getTokenTenantId([loginType,] token)` / `isTokenBelongsToTenant([loginType,] token, tenantId)` / `kickoutByTokenForTenant` / `logoutByTokenValueForTenant`（基于 `NotLoginException.ABNORMAL_LIST` 过滤、单次会话复用消除 N+1 RTT、`OnlineUser#deviceId` 回显终端唯一指纹且 `OnlineUserQuery#deviceId` 区分大小写精确过滤、支持 CIDR IP 匹配、倒序置顶与 `max-scan-limit` 默认 `2000`） | `LoginHelperOnlineUserTest` / `SaTokenPropertiesTest` / `OnlineSessionController` / `SampleSaTokenTenantIsolationIntegrationTest` |
 | **身份模拟与异步穿透** | 双维模拟显式栈同步与 `AsyncContext` 穿透 | `LoginHelper`<br>`SaTokenCurrentUserProvider`<br>`SaTokenCurrentTenantProvider`<br>`SaTokenAsyncContextSnapshotProvider` | - | `switchTo([loginType,] String / Long targetUserId)` / `endSwitch([loginType])` / `runAs(String / Long targetUserId, Supplier<T> / Runnable)`（同步刷新 `UserContextHolder` 显式栈消除 Web 拦截器遮蔽） / `isRunAs([loginType])` / `getRealUserId([loginType])` / `getOriginalUserId([loginType])`；`SaTokenAsyncContextSnapshotProvider` 跨线程透传 `SaTokenRouteContextHolder` 与 `RUN_AS_CONTEXT`；Provider 优先感知路由上下文 | `LoginHelperTest` / `SaTokenHardeningLifecycleAndDataTest` / `ImpersonateAuditController` |
 | **内部零信任** | Same-Token 防外网泄密、双密钥轮换与全局门禁 | `@CheckSameToken`<br>`SameTokenGlobalFilter`<br>`SameTokenCheckSupport`<br>`SameTokenClientHttpRequestInterceptor`<br>`SameTokenClientInjectMode` | `same-token.enabled`<br>`same-token.header-name`<br>`same-token.token-value`<br>`same-token.previous-token-value`<br>`same-token.auto-inject-client`<br>`same-token.client-inject-mode`<br>`same-token.client-allowed-hosts`<br>`same-token.global-check`<br>`same-token.excludes` | `@CheckSameToken`（`@Order(+120)`）；`SameTokenGlobalFilter`（`ORDER=+25`，位于 Cors/Actuator 之后、`ContentCachingFilter` 之前）；`SameTokenCheckSupport` 支持 `previous-token-value` 双密钥平滑轮换、Core `CryptoUtil.constantTimeEquals` 恒定时间比对与 `ReentrantLock` 并发安全刷新；出站拦截器默认 `ALLOWLIST_OR_LOCAL` 仅放行白名单/环回/私网 IP/无点号内网服务名，严禁向公网第三方与 `169.254.169.254` 云元数据泄密 | `SaCheckSameTokenAspectTest` / `SameTokenGlobalFilterTest` / `SameTokenClientHttpRequestInterceptorTest` / `SaTokenHardeningSecurityTest` / `InternalClusterController` / `SampleSaTokenGlobalSameTokenIntegrationTest` |
 | **安全事件与生命周期** | 12 类 Spring 事件、异常隔离与对称注销守护 | `SaTokenEventPublisher`<br>`SaTokenStaticFacadesLifecycle` | - | 精准 `@ConditionalOnMissingBean(SaTokenEventPublisher.class)` 与业务自定义 `SaTokenListener` 零冲突共存；桥接 12 类事件（`SaLoginEvent` / `SaLogoutEvent` / `SaKickoutEvent` / `SaReplacedEvent` / `SaDisableEvent` / `SaUntieDisableEvent` / `SaOpenSafeEvent` / `SaCloseSafeEvent` / `SaRenewTimeoutEvent` / `SaBeforeLogoutEvent` / `SaBeforeKickoutEvent` / `SaBeforeReplacedEvent`）+ 监听器异常隔离 + Token 掩码日志；`SaTokenStaticFacadesLifecycle` 在容器销毁与多上下文切换时精确摘除/去重静态监听器并复位全部进程级静态注册表 | `SaTokenEventPublisherTest` / `SaTokenHardeningLifecycleAndDataTest` / `ImpersonateAuditController` |
@@ -1290,7 +1290,7 @@ public class OnlineSessionController {
     }
 
     /**
-     * 多维条件分页检索在线会话（支持 tenantId 精确筛选、keyword、CIDR IP 网段、默认登录时间倒序与可选置顶）
+     * 多维条件分页检索在线会话（支持 tenantId/deviceId 精确筛选、keyword、CIDR IP 网段、默认登录时间倒序与可选置顶）
      */
     @GetMapping("/page")
     public Result<PageResult<OnlineUser>> searchOnlineUserPage(
@@ -1301,6 +1301,7 @@ public class OnlineSessionController {
             @RequestParam(value = "userAccount", required = false) String userAccount,
             @RequestParam(value = "userName", required = false) String userName,
             @RequestParam(value = "loginDevice", required = false) String loginDevice,
+            @RequestParam(value = "deviceId", required = false) String deviceId,
             @RequestParam(value = "loginIp", required = false) String loginIp,
             @RequestParam(value = "maxScanLimit", required = false) Integer maxScanLimit,
             @RequestParam(value = "sortByLoginTimeDesc", required = false) Boolean sortByLoginTimeDesc,
@@ -1315,6 +1316,7 @@ public class OnlineSessionController {
                 .userAccount(userAccount)
                 .userName(userName)
                 .loginDevice(loginDevice)
+                .deviceId(deviceId)
                 .loginIp(loginIp)
                 .maxScanLimit(maxScanLimit)
                 .sortByLoginTimeDesc(sortByLoginTimeDesc)
@@ -1431,10 +1433,11 @@ public class OnlineSessionController {
         "tenantId": "tenant_sz",
         "loginType": "login",
         "tokenValue": "5a9f2d8e-7c41-4c72-9b1f-3d841a8c0e11",
-        "loginDevice": "PC",
+        "loginDevice": "DESKTOP",
         "loginIp": "127.0.0.1",
         "loginTime": 1762992000000,
-        "tokenTimeout": 86385
+        "tokenTimeout": 86385,
+        "deviceId": "desktop-mac-A01"
       }
     ],
     "total": 1,
@@ -1457,7 +1460,8 @@ public class OnlineSessionController {
 ### 8.4 核心机制与生产边界说明
 
 1. **确定性默认倒序与次级平局键**：分页结果默认按 `loginTime` 降序排列，保证最近登录会话优先出现在第 1 页；同毫秒会话以 `tokenValue` 自然升序确定性打破平局；若会话缺失创建时间，`loginTime` 保持 `null`（不伪造当前时间）并稳定置后。
-2. **置顶防越权与窗口外兜底**：传入 `prioritizeTokenValue` 时会在分页切片前将其置顶至第 1 页首位（翻页不重复且 `total` 准确），同时严格校验有效性与全部过滤条件（如 `tenantId` 隔离），跨租户或不符合条件时静默忽略；当目标 Token 恰好落于 `max-scan-limit` 窗口之外时，框架自动执行一次 `O(1)` 直查校验并纳入置顶，裁剪尾部维持上限约束。
+2. **置顶防越权与窗口外兜底**：传入 `prioritizeTokenValue` 时会在分页切片前将其置顶至第 1 页首位（翻页不重复且 `total` 准确），同时严格校验有效性与全部过滤条件（如 `tenantId` / `deviceId` 隔离），跨租户或不符合条件时静默忽略；当目标 Token 恰好落于 `max-scan-limit` 窗口之外时，框架自动执行一次 `O(1)` 直查校验并纳入置顶，裁剪尾部维持上限约束。
+3. **终端类型（`loginDevice`）与唯一指纹（`deviceId`）正交关联**：`OnlineUser#deviceId` 仅从 `SaTerminalInfo#getDeviceId()` 提取，未设置或纯空白统一归一化为 `null`（100% 兼容既有 10 参构造器与序列化）；`OnlineUserQuery#deviceId` 纳入 `hasNoFilterCriteria()` 并按 `trim` 后**大小写敏感精确匹配**（与 `kickoutByDeviceId` / `isTrustDeviceId` 语义完全一致），`keyword` 综合搜索保持仅匹配 `userId`/`userAccount`/`userName`/`tokenValue` 4 个字段不混入设备指纹。
 4. **单次会话复用消除 N+1 与 Sa-Token 1.46.0 终端/租户治理**：`searchOnlineUserPage` 内部按 `loginId` 复用单次 `SaSession` 读取结果并统一使用 `NotLoginException.ABNORMAL_LIST` 校验有效令牌，大幅压降多端在线用户的 Redis RTT；同时提供 `disableLevel*` / `disablePermanently*`、`getTerminalList*` / `getTerminalInfo*` / `isTrustDeviceId*` / `kickoutByDeviceId*`、`isOnline*` 与 SaaS 应急批量清理 `kickoutByTenant([loginType,] tenantId)`。
 
 ---

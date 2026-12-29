@@ -835,6 +835,118 @@ class LoginHelperOnlineUserTest {
         assertThat(sortAndPinOnly.hasNoFilterCriteria()).isTrue();
     }
 
+    @Test
+    @DisplayName("15. OnlineUser 与 OnlineUserQuery 增量暴露 deviceId：回显、大小写敏感精确过滤、空白归一化、keyword 隔离与构造兼容")
+    void testOnlineUserDeviceIdExposureAndExactFiltering() {
+        LoginUser targetUser = LoginUser.builder()
+                .userId("dev-user-01")
+                .tenantId("tenant-dev")
+                .userAccount("device_ops")
+                .userName("设备管理员")
+                .build();
+
+        // 1. 同一用户分别使用不同 deviceId、首尾带空格 deviceId、无 deviceId 及纯空白 deviceId 登录多端
+        LoginHelper.login(targetUser, new SaLoginParameter().setDeviceType("DESKTOP").setDeviceId("dev-mac-A01"));
+        String desktopToken = StpUtil.getTokenValue();
+
+        LoginHelper.login(targetUser, new SaLoginParameter().setDeviceType("APP").setDeviceId("dev-ios-b02"));
+        String appToken = StpUtil.getTokenValue();
+
+        LoginHelper.login(targetUser, new SaLoginParameter().setDeviceType("PC").setDeviceId("  dev-win-C03  "));
+        String paddedDeviceIdToken = StpUtil.getTokenValue();
+
+        LoginHelper.login(targetUser, new SaLoginParameter().setDeviceType("WEB"));
+        String webToken = StpUtil.getTokenValue();
+
+        LoginHelper.login(targetUser, new SaLoginParameter().setDeviceType("H5").setDeviceId("   "));
+        String blankDeviceIdToken = StpUtil.getTokenValue();
+
+        // 2. getOnlineUserByToken 准确回显 deviceId（自动 trim），未设置或纯空白统一归一化为 null
+        OnlineUser desktopOnline = LoginHelper.getOnlineUserByToken(desktopToken);
+        OnlineUser appOnline = LoginHelper.getOnlineUserByToken(appToken);
+        OnlineUser paddedOnline = LoginHelper.getOnlineUserByToken(paddedDeviceIdToken);
+        OnlineUser webOnline = LoginHelper.getOnlineUserByToken(webToken);
+        OnlineUser blankOnline = LoginHelper.getOnlineUserByToken(blankDeviceIdToken);
+
+        assertThat(desktopOnline).isNotNull();
+        assertThat(desktopOnline.getLoginDevice()).isEqualTo("DESKTOP");
+        assertThat(desktopOnline.getDeviceId()).isEqualTo("dev-mac-A01");
+
+        assertThat(appOnline).isNotNull();
+        assertThat(appOnline.getLoginDevice()).isEqualTo("APP");
+        assertThat(appOnline.getDeviceId()).isEqualTo("dev-ios-b02");
+
+        assertThat(paddedOnline).isNotNull();
+        assertThat(paddedOnline.getLoginDevice()).isEqualTo("PC");
+        assertThat(paddedOnline.getDeviceId()).isEqualTo("dev-win-C03");
+
+        assertThat(webOnline).isNotNull();
+        assertThat(webOnline.getLoginDevice()).isEqualTo("WEB");
+        assertThat(webOnline.getDeviceId()).isNull();
+
+        assertThat(blankOnline).isNotNull();
+        assertThat(blankOnline.getLoginDevice()).isEqualTo("H5");
+        assertThat(blankOnline.getDeviceId()).isNull();
+
+        // 3. OnlineUserQuery.deviceId 执行 trim 后大小写敏感精确过滤，且关闭默认排序时绝不误走无过滤快速路径
+        OnlineUserQuery exactQuery = OnlineUserQuery.builder().deviceId("  dev-mac-A01  ").build();
+        assertThat(exactQuery.hasNoFilterCriteria()).isFalse();
+
+        LoginHelper.setOnlineSessionDefaultSortByLoginTimeDesc(false);
+        PageResult<OnlineUser> exactPage = LoginHelper.searchOnlineUserPage(1, 10, exactQuery);
+        assertThat(exactPage.getTotal()).isEqualTo(1L);
+        assertThat(exactPage.getRecords()).singleElement().satisfies(u -> {
+            assertThat(u.getTokenValue()).isEqualTo(desktopToken);
+            assertThat(u.getLoginDevice()).isEqualTo("DESKTOP");
+            assertThat(u.getDeviceId()).isEqualTo("dev-mac-A01");
+        });
+
+        // 4. 大小写不匹配与部分子串均不命中（严格大小写敏感精确匹配）
+        assertThat(LoginHelper.searchOnlineUserPage(1, 10,
+                OnlineUserQuery.builder().deviceId("dev-mac-a01").build()).getTotal()).isZero();
+        assertThat(LoginHelper.searchOnlineUserPage(1, 10,
+                OnlineUserQuery.builder().deviceId("dev-mac").build()).getTotal()).isZero();
+
+        // 5. keyword 综合搜索保持原有 4 字段边界，不混入 deviceId 模糊匹配
+        assertThat(LoginHelper.searchOnlineUserPage(1, 10,
+                OnlineUserQuery.builder().keyword("dev-mac-A01").build()).getTotal()).isZero();
+        assertThat(LoginHelper.searchOnlineUserPage(1, 10,
+                OnlineUserQuery.builder().keyword("ios-b02").build()).getTotal()).isZero();
+
+        // 6. prioritizeTokenValue 结合 deviceId 过滤时严禁越权透出其他设备会话
+        PageResult<OnlineUser> guardedPinPage = LoginHelper.searchOnlineUserPage(1, 10,
+                OnlineUserQuery.builder()
+                        .deviceId("dev-mac-A01")
+                        .prioritizeTokenValue(appToken)
+                        .build());
+        assertThat(guardedPinPage.getTotal()).isEqualTo(1L);
+        assertThat(guardedPinPage.getRecords()).extracting(OnlineUser::getTokenValue).containsExactly(desktopToken);
+
+        // 7. 与 kickoutByDeviceId 联动：精准踢出指定终端后按该 deviceId 检索归零，其他终端不受影响
+        Object desktopLoginId = StpUtil.getLoginIdByToken(desktopToken);
+        LoginHelper.kickoutByDeviceId(desktopLoginId, "dev-mac-A01");
+        assertThat(LoginHelper.searchOnlineUserPage(1, 10,
+                OnlineUserQuery.builder().deviceId("dev-mac-A01").build()).getTotal()).isZero();
+        assertThat(LoginHelper.searchOnlineUserPage(1, 10,
+                OnlineUserQuery.builder().deviceId("dev-ios-b02").build()).getTotal()).isEqualTo(1L);
+
+        // 8. 验证 OnlineUser 10 参构造器及 OnlineUserQuery 9 参 / 11 参构造器 100% 向后兼容
+        OnlineUser legacyOnlineUser = new OnlineUser(
+                "u1", "acct", "name", "t1", "login", "tk1", "PC", "127.0.0.1", 1000L, 3600L);
+        assertThat(legacyOnlineUser.getDeviceId()).isNull();
+
+        OnlineUserQuery legacy9 = new OnlineUserQuery("login", "t1", null, null, null, null, "PC", null, 50);
+        assertThat(legacy9.getDeviceId()).isNull();
+        assertThat(legacy9.getSortByLoginTimeDesc()).isNull();
+
+        OnlineUserQuery legacy11 = new OnlineUserQuery(
+                "login", null, null, null, null, null, null, null, 50, true, "tk1");
+        assertThat(legacy11.getDeviceId()).isNull();
+        assertThat(legacy11.getSortByLoginTimeDesc()).isTrue();
+        assertThat(legacy11.getPrioritizeTokenValue()).isEqualTo("tk1");
+        assertThat(legacy11.hasNoFilterCriteria()).isTrue();
+    }
+
     private String loginWithExplicitTimes(String userId, String tenantId, String account, String name, long createTime) {
         LoginHelper.login(LoginUser.builder()
                 .userId(userId)

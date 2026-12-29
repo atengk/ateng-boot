@@ -113,11 +113,11 @@ _Avoid_: DynamicWhitelist, WhitelistService, WhitelistProvider, PathFilterSPI
 _Avoid_: PathPermissionChecker, UrlAuthService, DynamicRbacSPI
 
 **OnlineUser**:
-企业级在线会话聚合模型，封装在线用户 `userId`、`userAccount`、`userName`、`tenantId`、`loginType`、`tokenValue`、`loginDevice`、`loginIp`、`loginTime`（依次从终端/用户/令牌会话提取，缺失时保持 `null` 以便排序置后）及当前 Token 剩余有效时间（`tokenTimeout`），专供管理后台在线用户列表监控与强退治理。
+企业级在线会话聚合模型，封装在线用户 `userId`、`userAccount`、`userName`、`tenantId`、`loginType`、`tokenValue`、`loginDevice`（登录终端设备类型，如 `PC`/`APP`/`WEB`/`DESKTOP`）、`deviceId`（可选终端设备唯一指纹标识，映射自 `SaTerminalInfo#getDeviceId()`，未设置或空白时归一化为 `null`）、`loginIp`、`loginTime`（依次从终端/用户/令牌会话提取，缺失时保持 `null` 以便排序置后）及当前 Token 剩余有效时间（`tokenTimeout`），专供管理后台在线用户列表监控与强退治理。
 _Avoid_: OnlineSessionVO, ActiveUser, SessionDetail
 
 **OnlineUserQuery**:
-强类型在线会话条件分页检索条件模型，封装可选 `tenantId` 精确过滤、综合关键词（匹配 `userId`/`userAccount`/`userName`/`tokenValue`）、单列细化条件（`userId`/`userAccount`/`userName`/`loginDevice`）、`loginIp` 精确及复用 Core `CidrMatcher` 的网段匹配、单次扫描上限覆盖（`maxScanLimit`），以及展示控制参数 `sortByLoginTimeDesc`（默认随全局配置倒序）与 `prioritizeTokenValue`（置顶首位，不计入 `hasNoFilterCriteria()` 且严格受过滤条件约束）。
+强类型在线会话条件分页检索条件模型，封装可选 `tenantId` 精确过滤、综合关键词（匹配 `userId`/`userAccount`/`userName`/`tokenValue`，不混入 `deviceId`）、单列细化条件（`userId`/`userAccount`/`userName`、`loginDevice` 设备类型忽略大小写精确匹配、`deviceId` 设备唯一指纹大小写敏感精确匹配）、`loginIp` 精确及复用 Core `CidrMatcher` 的网段匹配、单次扫描上限覆盖（`maxScanLimit`），以及展示控制参数 `sortByLoginTimeDesc`（默认随全局配置倒序）与 `prioritizeTokenValue`（置顶首位，不计入 `hasNoFilterCriteria()` 且严格受过滤条件约束）。
 _Avoid_: OnlineSessionQuery, SessionFilterDTO, ActiveUserCriteria
 
 **OnlineSessionProperties**:
