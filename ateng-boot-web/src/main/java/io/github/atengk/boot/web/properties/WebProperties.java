@@ -1,6 +1,7 @@
 package io.github.atengk.boot.web.properties;
 
 import io.github.atengk.boot.web.audit.OperateLogUrlStrategy;
+import io.github.atengk.boot.web.cors.DefaultCorsOriginProvider;
 import io.github.atengk.boot.web.crypto.enums.CryptoAadMode;
 import io.github.atengk.boot.web.crypto.enums.CryptoAlgorithm;
 import io.github.atengk.boot.web.crypto.enums.CryptoResponseKeyMode;
@@ -194,6 +195,17 @@ public class WebProperties implements Validator {
          * 允许跨域请求的源域名模式列表
          */
         private List<String> allowedOrigins = new ArrayList<>(List.of("*"));
+
+        /**
+         * 允许放行的非 HTTP/HTTPS 自定义协议白名单（Opt-in，默认空集合保持 Fail-Closed）
+         * <p>
+         * 适用于跨平台桌面壳与混合壳（如 Tauri v2 {@code tauri://localhost}、Capacitor {@code capacitor://localhost}、
+         * Electron {@code app://localhost} 或浏览器扩展协议）。仅填写协议名（如 {@code tauri}、{@code capacitor}、{@code app}，
+         * 忽略大小写且须符合 RFC 3986 scheme 语法）；永久危险协议黑名单（如 {@code javascript}、{@code file}、{@code data} 等）
+         * 在启动期与运行期均会被强制拒绝。
+         * </p>
+         */
+        private List<String> allowedCustomSchemes = new ArrayList<>();
 
         /**
          * 允许跨域请求的 HTTP 方法列表
@@ -1356,6 +1368,27 @@ public class WebProperties implements Validator {
                     errors.rejectValue("cors.allowedOrigins", "cors.credentials.wildcard",
                             "开启 cors.allow-credentials=true 时严禁在 cors.allowed-origins 中配置 '*' 或 'null'");
                     break;
+                }
+            }
+        }
+        if (cors.isEnabled() && cors.getAllowedCustomSchemes() != null) {
+            List<String> schemes = cors.getAllowedCustomSchemes();
+            for (int i = 0; i < schemes.size(); i++) {
+                String rawScheme = schemes.get(i);
+                if (rawScheme == null || rawScheme.isBlank()) {
+                    errors.rejectValue("cors.allowedCustomSchemes", "cors.customScheme.blank",
+                            "cors.allowed-custom-schemes[" + i + "] 不能为空白");
+                    continue;
+                }
+                String trimmed = rawScheme.trim();
+                if (!DefaultCorsOriginProvider.isValidSchemeSyntax(trimmed)) {
+                    errors.rejectValue("cors.allowedCustomSchemes", "cors.customScheme.invalid",
+                            "cors.allowed-custom-schemes[" + i + "] 协议名格式非法（仅支持符合 RFC 3986 的纯协议名，如 tauri）: " + rawScheme);
+                    continue;
+                }
+                if (DefaultCorsOriginProvider.isBlockedCustomScheme(trimmed)) {
+                    errors.rejectValue("cors.allowedCustomSchemes", "cors.customScheme.blocked",
+                            "cors.allowed-custom-schemes[" + i + "] 命中永久禁止的危险协议黑名单: " + rawScheme);
                 }
             }
         }

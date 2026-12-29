@@ -51,7 +51,9 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 @SpringBootTest(properties = {
         "ateng.boot.web.cors.enabled=true",
         "ateng.boot.web.cors.allow-credentials=true",
-        "ateng.boot.web.cors.allowed-origins[0]=https://partner-portal.example.com"
+        "ateng.boot.web.cors.allowed-origins[0]=https://partner-portal.example.com",
+        "ateng.boot.web.cors.allowed-origins[1]=tauri://localhost",
+        "ateng.boot.web.cors.allowed-custom-schemes[0]=tauri"
 })
 @Import(WebHardenedFeaturesSampleTest.CustomSpiConfig.class)
 @AutoConfigureMockMvc
@@ -63,7 +65,8 @@ class WebHardenedFeaturesSampleTest {
 
         @Bean
         CorsOriginProvider sampleDynamicCorsOriginProvider() {
-            return origin -> "https://partner-portal.example.com".equals(origin);
+            return origin -> "https://partner-portal.example.com".equals(origin)
+                    || "tauri://localhost".equals(origin);
         }
 
         @Bean
@@ -110,13 +113,29 @@ class WebHardenedFeaturesSampleTest {
     }
 
     @Test
-    @DisplayName("2. CorsOriginProvider SPI 动态放行授权域名并拒绝未授权伪造域名")
+    @DisplayName("2. CorsOriginProvider SPI 与 allowed-custom-schemes 动态放行授权域名及 Tauri 桌面壳，拒绝未授权与黑名单协议")
     void shouldEnforceCustomCorsOriginProviderSpi() throws Exception {
         mockMvc.perform(get("/sample/web/security/cors/ping")
                         .header("Origin", "https://partner-portal.example.com"))
                 .andExpect(status().isOk())
                 .andExpect(header().string("Access-Control-Allow-Origin", "https://partner-portal.example.com"))
                 .andExpect(header().string("Access-Control-Allow-Credentials", "true"));
+
+        // Opt-in 授权的桌面壳协议（tauri://localhost）经 CorsFilter + DefaultCorsProcessor 全链路放行并安全反射 Origin
+        mockMvc.perform(get("/sample/web/security/cors/ping")
+                        .header("Origin", "tauri://localhost"))
+                .andExpect(status().isOk())
+                .andExpect(header().string("Access-Control-Allow-Origin", "tauri://localhost"))
+                .andExpect(header().string("Access-Control-Allow-Credentials", "true"));
+
+        // 未授权自定义协议与永久危险黑名单协议均返回 403 拦截
+        mockMvc.perform(get("/sample/web/security/cors/ping")
+                        .header("Origin", "capacitor://localhost"))
+                .andExpect(status().isForbidden());
+
+        mockMvc.perform(get("/sample/web/security/cors/ping")
+                        .header("Origin", "file://localhost"))
+                .andExpect(status().isForbidden());
 
         mockMvc.perform(get("/sample/web/security/cors/ping")
                         .header("Origin", "https://localhost.attacker.com"))

@@ -49,8 +49,8 @@ public class DynamicCorsConfigurationSource implements CorsConfigurationSource {
         }
 
         String trimmedOrigin = origin.trim();
-        // 双重 Fail-Closed 防卫：无论自定义 CorsOriginProvider 如何实现，拒绝非法格式/null/通配符源反射
-        if (DefaultCorsOriginProvider.parseStrictOrigin(trimmedOrigin) == null) {
+        // 双重 Fail-Closed 防卫：无论自定义 CorsOriginProvider 如何实现，拒绝非法格式/null/通配符/未授权协议/黑名单协议源反射
+        if (DefaultCorsOriginProvider.parseStrictOrigin(trimmedOrigin, properties.getAllowedCustomSchemes()) == null) {
             return DENY_CORS_CONFIGURATION;
         }
 

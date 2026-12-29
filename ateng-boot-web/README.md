@@ -13,7 +13,7 @@
 | **全局异常防御** | 全局统一异常拦截、结构化字段明细、跨进程 `traceId` 回填与生产脱敏 | `GlobalExceptionHandler`, `GlobalExceptionCustomizer`, `ErrorMessageResolver`, `FieldValidationError` | `ateng.boot.web.exception.use-http-status`, `include-validation-details` | 挂载 `GlobalExceptionCustomizer` SPI 链与 `ErrorMessageResolver` 国际化文案解析 SPI；放行 JVM 致命错误（`VirtualMachineError`/`LinkageError`）；原样放行 `ResponseStatusException`（先走 SPI，未接管则保留声明 HTTP 状态码不降级 500）；支持 `include-validation-details=true` 返回 `List<FieldValidationError>` 与 `use-http-status=true` 映射物理状态码；客户端断连降噪为 DEBUG；`BusinessException` 因果堆栈双模与跨进程 `traceId` 回填；`MultipartException` 三轨分级（413/400/500）及非 JSON Accept 直写兜底 | `GlobalExceptionHandlerTest.java`, `WebContractSampleControllerTest.java`, `WebExceptionSampleControllerTest.java`, `WebMultipartExceptionSampleTest.java`, `WebHardenedFeaturesSampleTest.java` |
 | **精度与时间规范** | 53 位雪花精度防截断、`BigDecimal` 平铺、ISO-8601 与强类型枚举模块 | `JacksonCustomizer`, `BaseEnumDeserializer` | `ateng.boot.web.long-to-string`, `jackson.write-big-decimal-as-plain` | `ORDER = -100` 优先级挂载 `Jackson2ObjectMapperBuilderCustomizer` 并通过 `postConfigurer` 注册 `AtengBaseEnumModule`（防止被 Spring Boot `ORDER = 0` 标准定制器覆盖）；委托 Core `ContextualLongToStringSerializer` 与 `@JsonFormat(shape = NUMBER)` 数值保真；`BigDecimal` 启用 `WRITE_BIGDECIMAL_AS_PLAIN`；支持 `yyyy-MM-dd HH:mm:ss` 与 ISO-8601 `T` 双格式反序列化、`Map<IBaseEnum, V>` 键反序列化、整型 32 位溢出守卫与自动退让用户自定义 `@JsonCreator` | `JacksonCustomizerTest.java`, `BaseEnumDeserializerTest.java`, `WebContractSampleControllerTest.java` |
 | **接口审计日志** | 声明式接口耗时审计、长度截断与安全防 OOM | `@WebLog`, `WebLogAspect`, `AuditParamSanitizer` | `ateng.boot.web.log.enabled`, `default-exclude-params`, `max-param-length`, `max-result-length` | `@WebLog(value, printParams, printResult, printCostTime, excludeParams)`（默认关闭按需开启），合并全局 14 项默认敏感基线递归掩码为 `[EXCLUDED]`，入出参分别按 `max-param-length`/`max-result-length`（默认 `4096`）截断，大文件 `MultipartFile` 自动占位防 OOM | `WebLogAspectTest.java`, `WebObservabilityAndAuditControllerTest.java` |
-| **动态 CORS 跨域** | 精确 URI 跨域来源校验与凭证安全反射 | `CorsOriginProvider`, `DefaultCorsOriginProvider`, `DynamicCorsConfigurationSource` | `ateng.boot.web.cors.enabled`, `allowed-origins`, `allowed-methods`, `allowed-headers`, `allow-credentials`, `allow-localhost`, `exposed-headers`, `max-age` | 基于严格 `scheme + host + port` 解析校验 Origin（彻底拦截 `https://localhost.attacker.com`、`userinfo@trusted.com` 与 `null`），`allow-credentials=true` 启动期禁配 `*`/`null`；按名称 `@ConditionalOnMissingBean(name = "corsConfigurationSource")` 防 `mvcHandlerMappingIntrospector` 遮蔽；支持 `CorsOriginProvider.isAllowed(origin)` SPI 接管 | `DynamicCorsTest.java`, `WebSecurityAdversarialHardeningTest.java`, `WebSecurityAndSignControllerTest.java`, `WebHardenedFeaturesSampleTest.java` |
+| **动态 CORS 跨域** | 精确 URI 跨域来源校验与凭证安全反射 | `CorsOriginProvider`, `DefaultCorsOriginProvider`, `DynamicCorsConfigurationSource` | `ateng.boot.web.cors.enabled`, `allowed-origins`, `allowed-custom-schemes`, `allowed-methods`, `allowed-headers`, `allow-credentials`, `allow-localhost`, `exposed-headers`, `max-age` | 基于严格 `scheme + host + port` 解析校验 Origin（彻底拦截 `https://localhost.attacker.com`、`userinfo@trusted.com` 与 `null`），`allow-credentials=true` 启动期禁配 `*`/`null`；支持 Opt-in `allowed-custom-schemes`（默认空集合 Fail-Closed，启动期与运行期双层拦截 21 项永久危险协议黑名单，自定义协议须显式声明 `scheme://` 且不受 `allow-localhost` / `*` 隐式放行、无默认 `80` 端口）；按名称 `@ConditionalOnMissingBean(name = "corsConfigurationSource")` 防 `mvcHandlerMappingIntrospector` 遮蔽；支持 `CorsOriginProvider.isAllowed(origin)` SPI 接管 | `DynamicCorsTest.java`, `WebPropertiesValidationTest.java`, `WebSecurityAdversarialHardeningTest.java`, `WebSecurityAndSignControllerTest.java`, `WebHardenedFeaturesSampleTest.java` |
 | **自适应限流防刷** | 三级自适应多规则令牌桶与原子配额响应头 | `@RateLimiter`, `@RateLimiters`, `LimitType`, `RateLimitResult`, `RateLimiterStore`, `InMemoryRateLimiterStore`, `RedisRateLimiterStore`, `RedissonRateLimiterStore`, `RateLimiterProperties` | `ateng.boot.web.ratelimit.enabled`, `key-prefix`, `fail-open`, `include-headers`, `use-http-status`, `idle-ttl`, `min-idle-ttl`, `in-memory.max-capacity`, `in-memory.clean-interval` | `@RateLimiter(count, time, timeUnit, limitType, headerName, key, prefix, message, globalScope)` 支持 `@Repeatable` / `@RateLimiters` 多规则叠加（同维度重复基础键自动附加规则槽位后缀防桶覆盖）；`RateLimiterStore` 新增单次原子 `tryAcquireWithResult(...)` 返回 `RateLimitResult`（精确 `remaining`/`retryAfterMillis`）与对称 `getAvailablePermits`/`reset`；默认键纳入 HTTP Method（`rate_limit:<type>:<METHOD>:<pattern>`，可设 `globalScope=true` 跨路由共享）；SpEL `#header`/`#headers` 强制过滤 `Authorization`/`Cookie`；支持 `use-http-status=true` 物理 429；单机存储采用 `System.nanoTime()`、`ReentrantLock` 与 `AtomicBoolean` 单并发淘汰门闩 | `RateLimiterAspectTest.java`, `AtengRateLimiterAutoConfigurationTest.java`, `InMemoryRateLimiterStoreTest.java`, `RedisRateLimiterStoreTest.java`, `RedissonRateLimiterStoreTest.java`, `WebVirtualThreadConcurrencyTest.java`, `WebTrafficGovernanceControllerTest.java`, `WebTenantRateLimiterSampleTest.java`, `WebHardenedFeaturesSampleTest.java` |
 | **自适应防重幂等** | 三级自适应防重幂等、`ownerToken` 原子释锁与 `Idempotency-Key` | `@Idempotent`, `IdempotentKeyStore`, `InMemoryIdempotentKeyStore`, `RedisIdempotentKeyStore`, `RedissonIdempotentKeyStore`, `IdempotentProperties` | `ateng.boot.web.idempotent.enabled`, `key-prefix`, `fail-open`, `max-multipart-fingerprint-size`, `in-memory.max-capacity`, `in-memory.clean-interval` | `@Idempotent(key, header, headerRequired, prefix, timeout, timeUnit, message, delKeyOnException, delKeyOnSuccess)` 支持标准 `Idempotency-Key` 请求头与成功即释互斥模式；`IdempotentKeyStore` 新增 `supportsOwnerToken()` / `tryLock(key, ownerToken, ...)` / `unlock(key, ownerToken)` 持有者原子释锁（防超时后跨请求误删新锁）；SpEL 收敛 Core `SpelUtil` 只读沙箱；自动指纹克隆非脱敏 `ObjectMapper`（显式 `StringSerializer` 阻断 `@FieldSensitive` 脱敏碰撞）并支持 `MultipartFile`/`MultipartFile[]`/`List<MultipartFile>` 有界流式 SHA-256 内容摘要与超限元数据降级；单机存储基于 `System.nanoTime()` + `ReentrantLock` | `IdempotentAspectTest.java`, `AtengIdempotentAutoConfigurationTest.java`, `InMemoryIdempotentKeyStoreTest.java`, `WebVirtualThreadConcurrencyTest.java`, `WebTrafficGovernanceControllerTest.java`, `WebHardenedFeaturesSampleTest.java` |
 | **纯 JDK 图形验证码** | 零字体依赖仿射抖动 SVG/PNG、场景/租户隔离与受限重试 | `CaptchaTemplate`, `CaptchaResult`, `CaptchaType`, `CaptchaCharType`, `CaptchaRendererType`, `CaptchaStore`, `InMemoryCaptchaStore`, `RedisCaptchaStore`, `RedissonCaptchaStore`, `CaptchaRenderer`, `SvgCaptchaRenderer`, `PngCaptchaRenderer`, `CaptchaProperties`, `AtengCaptchaAutoConfiguration` | `ateng.boot.web.captcha.enabled`, `key-prefix`, `renderer`, `type`, `char-type`, `length`, `math-operators`, `width`, `height`, `expire`, `ignore-case`, `tenant-isolated`, `max-attempts`, `noise-line-count`, `noise-dot-count`, `fail-open`, `in-memory.max-capacity`, `in-memory.clean-interval` | `CaptchaTemplate.generate([type], [scene])`, `verify([scene], key, code)`, `verifyOrThrow([scene], key, code)`, `invalidate([scene], key)`；CSPRNG Key + 业务 `scene` 与 `tenant-isolated` 键空间隔离 + `max-attempts`（1~10）受限重试；`SvgCaptchaRenderer` 对字符轮廓叠加随机仿射缩放/旋转/微位移抖动防模板匹配且不含 `<text>`；`InMemoryCaptchaStore` 迁至 Core `ConcurrentLruCache`（O(1) LRU + 单调时钟 + `ReentrantLock` 零 Pinning）；Redisson/Redis/InMemory 三级自适应 | `CaptchaTemplateTest.java`, `AtengCaptchaAutoConfigurationTest.java`, `InMemoryCaptchaStoreTest.java`, `RedisCaptchaStoreTest.java`, `RedissonCaptchaStoreTest.java`, `SvgCaptchaRendererTest.java`, `PngCaptchaRendererTest.java`, `WebVirtualThreadConcurrencyTest.java`, `WebCaptchaControllerTest.java`, `WebCaptchaPngSampleTest.java`, `WebHardenedFeaturesSampleTest.java` |
@@ -2393,9 +2393,14 @@ ateng:
         # 是否启用安全动态跨域过滤器（默认 false）
         enabled: true
         # 允许跨域的白名单来源列表（支持精确域名、通配符 *.example.com 与 *，默认 ["*"]）
+        # 使用非 HTTP 桌面/混合壳来源时须显式声明对应协议前缀并同步配置 allowed-custom-schemes
         allowed-origins:
-          - "https://atengk.github.io"
+          - "https://partner-portal.example.com"
           - "https://*.example.com"
+          - "tauri://localhost"
+        # Opt-in 非 HTTP/HTTPS 自定义协议白名单（默认空集合 Fail-Closed，严禁配置 javascript/file/data 等永久黑名单协议）
+        allowed-custom-schemes:
+          - "tauri"
         # 允许的 HTTP 方法列表（默认 GET, POST, PUT, DELETE, OPTIONS, PATCH）
         allowed-methods:
           - "GET"
@@ -2428,8 +2433,9 @@ ateng:
 
 #### 核心机制与不变量
 - **精确 URI 解析与抗绕过防线**：`DefaultCorsOriginProvider` 基于严格 `scheme + host + port` 解析 Origin，彻底拒绝 `https://localhost.attacker.com`、`https://evil@trusted.com` 与 `Origin: null`；启动期 `WebProperties` 校验器强阻断 `allow-credentials=true` 同时配置 `*` 或 `null`；
-- **安全动态反射与防 Bean 遮蔽**：仅当请求 `Origin` 匹配白名单或 localhost 环回时才反射当前源，非法来源直接返回 `null` 拒绝；自动装配采用 `@ConditionalOnMissingBean(name = "corsConfigurationSource")` 彻底规避被 Spring MVC 内置 `mvcHandlerMappingIntrospector` 遮蔽；
-- **`CorsOriginProvider` SPI 扩展点**：支持实现 `CorsOriginProvider` 并在 Spring 容器注册 Bean，动态接管多租户域名合法性校验。
+- **Opt-in 自定义协议白名单与不可绕过永久黑名单**：通过 `ateng.boot.web.cors.allowed-custom-schemes`（默认空集合 Fail-Closed）按需放行桌面/混合壳与浏览器扩展协议（如 `tauri`、`capacitor`、`app`）；启动期 `WebProperties` 校验器与运行期 `parseStrictOrigin` 双层拒绝非法 RFC 3986 协议名及 21 项永久危险协议黑名单（`javascript`/`data`/`file`/`blob`/`vbscript`/`about`/`mailto`/`tel`/`sms`/`filesystem`/`ftp`/`ftps`/`ws`/`wss`/`jar`/`jndi`/`ldap`/`ldaps`/`rmi`/`gopher`/`dict`，冗余填写 `http`/`https` 静默兼容）；`allow-localhost=true` 严格限定仅作用于 `http`/`https`，自定义协议必须由显式声明对应 `scheme://` 前缀的规则匹配（不被 `*`/`*://...`/无协议规则隐式吸收）且无默认端口 `80`；
+- **安全动态反射与防 Bean 遮蔽**：仅当请求 `Origin` 经 `DynamicCorsConfigurationSource` 前置门禁与 `CorsOriginProvider` 校验合法时才动态反射当前源，非法来源返回空 `CorsConfiguration` 触发 403 阻断；自动装配采用 `@ConditionalOnMissingBean(name = "corsConfigurationSource")` 彻底规避被 Spring MVC 内置 `mvcHandlerMappingIntrospector` 遮蔽；
+- **`CorsOriginProvider` SPI 扩展点**：支持实现 `CorsOriginProvider` 并在 Spring 容器注册 Bean，动态接管多租户域名与已授权自定义协议来源校验。
 
 #### 1:1 实测业务代码范式
 ```java
@@ -2439,11 +2445,11 @@ public Result<String> testCorsPing() {
     return Result.success("CORS 动态跨域凭证校验成功");
 }
 
-// 2. 可选 SPI 扩展：注册自定义 CorsOriginProvider Bean 动态校验租户来源
+// 2. 可选 SPI 扩展：注册自定义 CorsOriginProvider Bean 动态校验租户域名与授权桌面壳 Origin（摘自 WebHardenedFeaturesSampleTest）
 @Bean
-public CorsOriginProvider customCorsOriginProvider() {
-    Set<String> trustedTenants = Set.of("https://portal.ateng.com", "https://admin.ateng.com");
-    return origin -> origin != null && trustedTenants.contains(origin);
+public CorsOriginProvider sampleDynamicCorsOriginProvider() {
+    return origin -> "https://partner-portal.example.com".equals(origin)
+            || "tauri://localhost".equals(origin);
 }
 ```
 
@@ -3281,6 +3287,8 @@ ateng:
         # 允许跨域请求的源域名模式列表（支持精确域名、*.domain.com 通配与 *；allow-credentials=true 时严禁 * 与 null）
         allowed-origins:
           - "*"
+        # Opt-in 非 HTTP/HTTPS 自定义协议白名单（默认空集合 Fail-Closed，支持 tauri/capacitor/app 等桌面混合壳协议；永久阻断 javascript/file/data 等 21 项高危协议）
+        allowed-custom-schemes: []
         # 允许的 HTTP 方法列表（默认 GET, POST, PUT, DELETE, OPTIONS, PATCH）
         allowed-methods:
           - "GET"

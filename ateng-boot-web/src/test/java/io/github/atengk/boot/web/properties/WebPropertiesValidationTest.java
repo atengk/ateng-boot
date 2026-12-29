@@ -103,6 +103,25 @@ class WebPropertiesValidationTest {
         nullOriginProps.getCors().setAllowCredentials(true);
         nullOriginProps.getCors().setAllowedOrigins(List.of("null"));
         assertThat(validate(nullOriginProps).hasFieldErrors("cors.allowedOrigins")).isTrue();
+
+        // CORS allowedCustomSchemes 合法桌面/扩展协议与冗余 http/https 应零错误放行
+        WebProperties validCustomSchemeProps = new WebProperties();
+        validCustomSchemeProps.getCors().setEnabled(true);
+        validCustomSchemeProps.getCors().setAllowedCustomSchemes(
+                List.of("tauri", "Capacitor", "chrome-extension", "my.app+v2", "http", "https"));
+        assertValid(validCustomSchemeProps);
+
+        // CORS allowedCustomSchemes 阻断永久危险黑名单、非法 RFC 3986 语法及空白项
+        for (String badScheme : List.of(
+                "javascript", "FILE", "data", "blob", "vbscript", "about", "mailto",
+                "ftp", "ws", "wss", "jndi", "ldap", "tauri://", "tauri:", "*", "1abc", "bad scheme", "   ")) {
+            WebProperties badSchemeProps = new WebProperties();
+            badSchemeProps.getCors().setEnabled(true);
+            badSchemeProps.getCors().setAllowedCustomSchemes(List.of(badScheme));
+            assertThat(validate(badSchemeProps).hasFieldErrors("cors.allowedCustomSchemes"))
+                    .as("期望拒绝非法或黑名单协议: %s", badScheme)
+                    .isTrue();
+        }
     }
 
     @Test

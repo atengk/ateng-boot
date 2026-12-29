@@ -29,7 +29,7 @@ Web 运行时增强模块主配置属性类（前缀 `ateng.boot.web`），实�
 _Avoid_: WebConfigProperties, AtengWebProperties
 
 **CorsProperties**:
-定义于 `WebProperties.CorsProperties`（前缀 `ateng.boot.web.cors`）的跨域策略强类型配置属性组，纳管开关、允许源模式、方法、请求头、暴露头、凭据与本地调试放行策略；启动期与运行期双层 Fail-Closed 禁止 `allow-credentials=true` 与 `"*"`/`"null"` 组合。
+定义于 `WebProperties.CorsProperties`（前缀 `ateng.boot.web.cors`）的跨域策略强类型配置属性组，纳管开关、允许源模式、Opt-in 自定义协议白名单（`allowed-custom-schemes`，默认空集合保持 Fail-Closed，支持合法桌面/混合壳及扩展协议如 `tauri`/`capacitor`/`app`）、方法、请求头、暴露头、凭据与本地调试放行策略；启动期与运行期双层 Fail-Closed 禁止 `allow-credentials=true` 与 `"*"`/`"null"` 组合，并永久拦截高危/非网络语义协议黑名单与非法 RFC 3986 协议名。
 _Avoid_: CrossFilter, WebCorsConfig, CorsConfiguration
 
 **TraceUtil**:
@@ -377,11 +377,11 @@ _Avoid_: StartupCardListener, BannerPrinter, ReadyListener
 _Avoid_: SecuritySanityChecker, ProductionGuard, StartupChecker
 
 **DynamicCorsConfigurationSource**:
-基于属性配置与 CorsOriginProvider 的动态安全跨域配置源，实施请求时动态来源判定与凭据安全反射。
+基于属性配置与 `CorsOriginProvider` 的动态安全跨域配置源，在委托 `CorsOriginProvider` 前统一结合 `CorsProperties.allowedCustomSchemes` 执行严格 Origin 语法、永久危险协议黑名单与防绕过校验，并实施请求时动态来源判定与凭据安全反射。
 _Avoid_: DynamicCorsSource, CustomCorsConfigurationSource, WebCorsSource
 
 **DefaultCorsOriginProvider**:
-基于 `CorsProperties` 配置白名单的结构化跨域来源校验提供者，采用严格 `URI` 解析校验精确来源、`scheme + *.subdomain + port` 子域通配及精确 `localhost`/`127.0.0.1`/`[::1]` 本地开发放行，并拒绝 `"null"` 与控制字符。
+基于 `CorsProperties` 配置白名单的结构化跨域来源校验提供者，采用严格 `URI` 解析校验精确来源、`scheme + *.subdomain + port` 子域通配、仅限 `http`/`https` 的精确 `localhost`/`127.0.0.1`/`[::1]` 本地开发放行，以及经 `allowedCustomSchemes` Opt-in 授权且不在永久危险协议黑名单内的自定义协议显式白名单匹配（要求显式声明协议前缀、不套用默认端口 `80`、不被无协议或通配协议规则隐式吸收），并拒绝 `"null"` 与控制字符。
 _Avoid_: SimpleCorsOriginProvider, ConfigCorsOriginProvider
 
 **CachedBodyHttpServletRequest**:
