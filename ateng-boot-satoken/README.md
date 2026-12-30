@@ -61,7 +61,7 @@
 
 #### 模式二：独立直接引入（显式指定版本号）
 
-若工程未导入 `ateng-boot-bom`，需显式指定当前基线版本号 `<version>1.2.2</version>`：
+若工程未导入 `ateng-boot-bom`，需显式指定当前基线版本号：
 
 ```xml
 <dependency>
