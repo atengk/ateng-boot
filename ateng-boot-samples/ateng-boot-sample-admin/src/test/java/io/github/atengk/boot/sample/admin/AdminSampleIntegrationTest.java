@@ -302,7 +302,7 @@ class AdminSampleIntegrationTest {
                         .managementUrl(healthyProbeStub.managementUrl())
                         .build())
                 .withStatusInfo(StatusInfo.ofUp());
-        instanceRepository.save(testInstance).block();
+        SampleAdminTestSupport.saveAndAwaitSnapshot(instanceRepository, testInstance);
 
         // 1. 触发注销事件 -> 验证记录入静默缓存
         InstanceDeregisteredEvent deregisteredEvent = new InstanceDeregisteredEvent(testInstanceId, 1L);
@@ -322,7 +322,7 @@ class AdminSampleIntegrationTest {
                         .managementUrl(healthyProbeStub.managementUrl())
                         .build())
                 .withStatusInfo(StatusInfo.ofUp());
-        instanceRepository.save(faultInstance).block();
+        SampleAdminTestSupport.saveAndAwaitSnapshot(instanceRepository, faultInstance);
         InstanceStatusChangedEvent downEvent = new InstanceStatusChangedEvent(faultInstanceId, 2L, StatusInfo.ofDown());
         notificationNotifier.notify(downEvent).block();
         assertThat(notificationNotifier.getPendingTasks()).containsKey(faultInstanceId);
@@ -522,7 +522,7 @@ class AdminSampleIntegrationTest {
         String instIdStr = objectMapper.readTree(postResult.getResponse().getContentAsString()).path("id").asText();
         InstanceId instanceId = InstanceId.of(instIdStr);
 
-        Instance instance = instanceRepository.find(instanceId).block();
+        Instance instance = SampleAdminTestSupport.awaitRegisteredSnapshot(instanceRepository, instanceId, 0L);
         assertThat(instance).isNotNull();
         assertThat(instance.isRegistered()).isTrue();
 
@@ -549,7 +549,7 @@ class AdminSampleIntegrationTest {
                         .managementUrl(healthyProbeStub.managementUrl())
                         .build())
                 .withStatusInfo(StatusInfo.ofUp());
-        instanceRepository.save(silentInstance).block();
+        SampleAdminTestSupport.saveAndAwaitSnapshot(instanceRepository, silentInstance);
 
         notificationNotifier.notify(new InstanceStatusChangedEvent(silentId, 1L, StatusInfo.ofDown())).block();
         assertThat(notificationNotifier.getPendingTasks()).doesNotContainKey(silentId);
@@ -565,7 +565,7 @@ class AdminSampleIntegrationTest {
                         .managementUrl(healthyProbeStub.managementUrl())
                         .build())
                 .withStatusInfo(StatusInfo.ofUp());
-        instanceRepository.save(otherInstance).block();
+        SampleAdminTestSupport.saveAndAwaitSnapshot(instanceRepository, otherInstance);
 
         notificationNotifier.notify(new InstanceStatusChangedEvent(otherId, 1L, StatusInfo.ofDown())).block();
         assertThat(notificationNotifier.getPendingTasks()).doesNotContainKey(otherId);
@@ -580,7 +580,7 @@ class AdminSampleIntegrationTest {
                         .managementUrl(healthyProbeStub.managementUrl())
                         .build())
                 .withStatusInfo(StatusInfo.ofUp());
-        instanceRepository.save(coreOfflineInstance).block();
+        SampleAdminTestSupport.saveAndAwaitSnapshot(instanceRepository, coreOfflineInstance);
 
         notificationNotifier.notify(new InstanceStatusChangedEvent(coreOfflineId, 1L, StatusInfo.ofOffline())).block();
         assertThat(notificationNotifier.getPendingTasks()).doesNotContainKey(coreOfflineId);
@@ -603,10 +603,9 @@ class AdminSampleIntegrationTest {
                 .metadata("user.password", "TOP_SECRET_PASSWORD")
                 .metadata("bearer-token", "RAW_ACCESS_TOKEN")
                 .build();
-        instanceRepository.save(Instance.create(coreAlertId)
+        SampleAdminTestSupport.saveAndAwaitSnapshot(instanceRepository, Instance.create(coreAlertId)
                 .register(enrichedReg)
-                .withStatusInfo(StatusInfo.ofUp()))
-                .block();
+                .withStatusInfo(StatusInfo.ofUp()));
 
         Map<String, Object> probeDetails = Map.of(
                 "diskSpace", Map.of("status", "DOWN", "error", "Free disk space is below threshold"),
@@ -790,7 +789,7 @@ class AdminSampleIntegrationTest {
                             .managementUrl(healthyProbeStub.managementUrl())
                             .build())
                     .withStatusInfo(StatusInfo.ofUp());
-            instanceRepository.save(inst).block();
+            SampleAdminTestSupport.saveAndAwaitSnapshot(instanceRepository, inst);
 
             notificationNotifier.notify(new InstanceStatusChangedEvent(instId, 2L, StatusInfo.ofDown())).block();
             assertThat(notificationNotifier.getPendingTasks()).doesNotContainKey(instId);
