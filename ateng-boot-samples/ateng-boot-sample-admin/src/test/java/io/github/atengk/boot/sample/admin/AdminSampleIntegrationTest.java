@@ -249,7 +249,11 @@ class AdminSampleIntegrationTest {
                         "actuator-token": "DEMO_ACTUATOR_TOKEN_999"
                     }
                 }
-                """.formatted(healthyProbeStub.baseUrl(), healthyProbeStub.managementUrl(), healthyProbeStub.healthUrl());
+                """.formatted(
+                healthyProbeStub.baseUrl("register-token"),
+                healthyProbeStub.managementUrl("register-token"),
+                healthyProbeStub.healthUrl("register-token")
+        );
 
         MvcResult asyncResult = mockMvc.perform(post("/admin/instances")
                         .contentType(MediaType.APPLICATION_JSON)
@@ -266,7 +270,7 @@ class AdminSampleIntegrationTest {
         String instanceIdStr = responseNode.path("id").asText();
         assertThat(instanceIdStr).isNotBlank();
 
-        Instance instance = instanceRepository.find(InstanceId.of(instanceIdStr)).block();
+        Instance instance = SampleAdminTestSupport.awaitRegisteredSnapshot(instanceRepository, InstanceId.of(instanceIdStr), 0L);
         assertThat(instance).isNotNull();
         assertThat(instance.isRegistered()).isTrue();
         assertThat(instance.getRegistration().getName()).isEqualTo("order-core-service");
@@ -383,12 +387,23 @@ class AdminSampleIntegrationTest {
                     "managementUrl": "%s",
                     "healthUrl": "%s"
                 }
-                """.formatted(healthyProbeStub.baseUrl(), healthyProbeStub.managementUrl(), healthyProbeStub.healthUrl());
-        mockMvc.perform(post("/admin/instances")
+                """.formatted(
+                healthyProbeStub.baseUrl("write-guard"),
+                healthyProbeStub.managementUrl("write-guard"),
+                healthyProbeStub.healthUrl("write-guard")
+        );
+        MvcResult registerAsync = mockMvc.perform(post("/admin/instances")
                         .contentType(MediaType.APPLICATION_JSON)
                         .header(AdminSsrfGuardFilter.CLIENT_SECRET_HEADER, CLIENT_SECRET)
                         .content(validPayload))
-                .andExpect(request().asyncStarted());
+                .andExpect(request().asyncStarted())
+                .andReturn();
+        MvcResult registerResult = mockMvc.perform(asyncDispatch(registerAsync))
+                .andExpect(status().is2xxSuccessful())
+                .andReturn();
+        String registeredId = objectMapper.readTree(registerResult.getResponse().getContentAsString()).path("id").asText();
+        assertThat(registeredId).isNotBlank();
+        SampleAdminTestSupport.awaitRegisteredSnapshot(instanceRepository, InstanceId.of(registeredId), 0L);
     }
 
     @Test
@@ -401,7 +416,11 @@ class AdminSampleIntegrationTest {
                     "managementUrl": "%s",
                     "healthUrl": "%s"
                 }
-                """.formatted(healthyProbeStub.baseUrl(), healthyProbeStub.managementUrl(), healthyProbeStub.healthUrl());
+                """.formatted(
+                healthyProbeStub.baseUrl("admission-forbidden"),
+                healthyProbeStub.managementUrl("admission-forbidden"),
+                healthyProbeStub.healthUrl("admission-forbidden")
+        );
         mockMvc.perform(post("/admin/instances")
                         .contentType(MediaType.APPLICATION_JSON)
                         .header(AdminSsrfGuardFilter.CLIENT_SECRET_HEADER, CLIENT_SECRET)
@@ -417,12 +436,23 @@ class AdminSampleIntegrationTest {
                     "managementUrl": "%s",
                     "healthUrl": "%s"
                 }
-                """.formatted(healthyProbeStub.baseUrl(), healthyProbeStub.managementUrl(), healthyProbeStub.healthUrl());
-        mockMvc.perform(post("/admin/instances")
+                """.formatted(
+                healthyProbeStub.baseUrl("admission-compliant"),
+                healthyProbeStub.managementUrl("admission-compliant"),
+                healthyProbeStub.healthUrl("admission-compliant")
+        );
+        MvcResult compliantAsync = mockMvc.perform(post("/admin/instances")
                         .contentType(MediaType.APPLICATION_JSON)
                         .header(AdminSsrfGuardFilter.CLIENT_SECRET_HEADER, CLIENT_SECRET)
                         .content(compliantPayload))
-                .andExpect(request().asyncStarted());
+                .andExpect(request().asyncStarted())
+                .andReturn();
+        MvcResult compliantResult = mockMvc.perform(asyncDispatch(compliantAsync))
+                .andExpect(status().is2xxSuccessful())
+                .andReturn();
+        String compliantId = objectMapper.readTree(compliantResult.getResponse().getContentAsString()).path("id").asText();
+        assertThat(compliantId).isNotBlank();
+        SampleAdminTestSupport.awaitRegisteredSnapshot(instanceRepository, InstanceId.of(compliantId), 0L);
     }
 
     @Test
@@ -439,7 +469,11 @@ class AdminSampleIntegrationTest {
                         "user.password": "ops-pass-999"
                     }
                 }
-                """.formatted(healthyProbeStub.baseUrl(), healthyProbeStub.managementUrl(), healthyProbeStub.healthUrl());
+                """.formatted(
+                healthyProbeStub.baseUrl("auth-basic"),
+                healthyProbeStub.managementUrl("auth-basic"),
+                healthyProbeStub.healthUrl("auth-basic")
+        );
         MvcResult basicAsync = mockMvc.perform(post("/admin/instances")
                         .contentType(MediaType.APPLICATION_JSON)
                         .header(AdminSsrfGuardFilter.CLIENT_SECRET_HEADER, CLIENT_SECRET)
@@ -451,7 +485,7 @@ class AdminSampleIntegrationTest {
                 .andReturn();
 
         String basicInstId = objectMapper.readTree(basicResult.getResponse().getContentAsString()).path("id").asText();
-        Instance basicInstance = instanceRepository.find(InstanceId.of(basicInstId)).block();
+        Instance basicInstance = SampleAdminTestSupport.awaitRegisteredSnapshot(instanceRepository, InstanceId.of(basicInstId), 0L);
         assertThat(basicInstance).isNotNull();
 
         HttpHeaders basicHeaders = httpHeadersProvider.getHeaders(basicInstance);
@@ -469,7 +503,11 @@ class AdminSampleIntegrationTest {
                         "bearer-token": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.sample-token-content"
                     }
                 }
-                """.formatted(healthyProbeStub.baseUrl(), healthyProbeStub.managementUrl(), healthyProbeStub.healthUrl());
+                """.formatted(
+                healthyProbeStub.baseUrl("auth-bearer"),
+                healthyProbeStub.managementUrl("auth-bearer"),
+                healthyProbeStub.healthUrl("auth-bearer")
+        );
         MvcResult bearerAsync = mockMvc.perform(post("/admin/instances")
                         .contentType(MediaType.APPLICATION_JSON)
                         .header(AdminSsrfGuardFilter.CLIENT_SECRET_HEADER, CLIENT_SECRET)
@@ -481,7 +519,7 @@ class AdminSampleIntegrationTest {
                 .andReturn();
 
         String bearerInstId = objectMapper.readTree(bearerResult.getResponse().getContentAsString()).path("id").asText();
-        Instance bearerInstance = instanceRepository.find(InstanceId.of(bearerInstId)).block();
+        Instance bearerInstance = SampleAdminTestSupport.awaitRegisteredSnapshot(instanceRepository, InstanceId.of(bearerInstId), 0L);
         assertThat(bearerInstance).isNotNull();
 
         HttpHeaders bearerHeaders = httpHeadersProvider.getHeaders(bearerInstance);
@@ -533,7 +571,7 @@ class AdminSampleIntegrationTest {
         int evicted = zombieCleanupScheduler.cleanZombies();
         assertThat(evicted).isGreaterThanOrEqualTo(1);
 
-        Instance evictedInstance = instanceRepository.find(instanceId).block();
+        Instance evictedInstance = SampleAdminTestSupport.awaitDeregisteredSnapshot(instanceRepository, instanceId);
         assertThat(evictedInstance).isNotNull();
         assertThat(evictedInstance.isRegistered()).isFalse();
     }
@@ -748,12 +786,13 @@ class AdminSampleIntegrationTest {
         // 5. 服务发现来源 instanceRegistry 注册经由 AdminAdmissionInstanceFilter：免 HTTP 密钥直接准入安全节点，阻断高危地址
         de.codecentric.boot.admin.server.services.InstanceRegistry registry =
                 applicationContext.getBean(de.codecentric.boot.admin.server.services.InstanceRegistry.class);
-        InstanceId discOkId = registry.register(Registration.create("discovery-safe-svc", healthyProbeStub.healthUrl())
-                .serviceUrl(healthyProbeStub.baseUrl())
-                .managementUrl(healthyProbeStub.managementUrl())
+        InstanceId discOkId = registry.register(Registration.create("discovery-safe-svc", healthyProbeStub.healthUrl("discovery-safe"))
+                .serviceUrl(healthyProbeStub.baseUrl("discovery-safe"))
+                .managementUrl(healthyProbeStub.managementUrl("discovery-safe"))
                 .source("discovery")
                 .build()).block();
         assertThat(discOkId).isNotNull();
+        SampleAdminTestSupport.awaitRegisteredSnapshot(instanceRepository, discOkId, 0L);
         assertThat(registry.getInstance(discOkId).block()).isNotNull();
 
         InstanceId discBlockedId = registry.register(Registration.create("discovery-cgnat-evil", "http://100.100.100.200/latest/meta-data/")

@@ -419,10 +419,12 @@ public class ScheduledJobTask implements Runnable {
                 return;
             }
         }
+        ExecutionHandle preRegisteredHandle = new ExecutionHandle();
+        activeHandles.add(preRegisteredHandle);
         activeExecutions.incrementAndGet();
         Runnable rawWorkerTask = () -> {
             try {
-                executeInternal(triggerType, Collections.emptyMap(), false, true);
+                executeInternal(triggerType, Collections.emptyMap(), false, true, preRegisteredHandle);
             } catch (JobTimeoutException ex) {
                 log.warn("Job [{}] scheduled execution timed out: {}", definition.getJobName(), ex.getMessage());
             } catch (Throwable ex) {
@@ -442,6 +444,8 @@ public class ScheduledJobTask implements Runnable {
             if (claimedPending) {
                 pendingDiscardDispatch.set(false);
             }
+            preRegisteredHandle.markFinished();
+            activeHandles.remove(preRegisteredHandle);
             activeExecutions.decrementAndGet();
             log.error("Failed to dispatch scheduled job [{}] onto workerExecutor (pool saturated): {}",
                     definition.getJobName(), submitEx.getMessage(), submitEx);
@@ -558,10 +562,13 @@ public class ScheduledJobTask implements Runnable {
             }
         }
         CompletableFuture<JobResult> future = new CompletableFuture<>();
+        // 先于 activeExecutions 递增预注册 ExecutionHandle，保证任何观测到 isExecuting()==true 的调用方都能确定性命中 interrupt()
+        ExecutionHandle preRegisteredHandle = new ExecutionHandle();
+        activeHandles.add(preRegisteredHandle);
         activeExecutions.incrementAndGet();
         Runnable rawWorkerTask = () -> {
             try {
-                JobResult result = executeInternal(TriggerType.MANUAL, safeParams, false, true);
+                JobResult result = executeInternal(TriggerType.MANUAL, safeParams, false, true, preRegisteredHandle);
                 future.complete(result);
             } catch (Throwable ex) {
                 rethrowIfFatalError(ex);
@@ -571,6 +578,8 @@ public class ScheduledJobTask implements Runnable {
         try {
             workerExecutor.execute(AsyncContext.wrap(rawWorkerTask));
         } catch (Throwable submitEx) {
+            preRegisteredHandle.markFinished();
+            activeHandles.remove(preRegisteredHandle);
             activeExecutions.decrementAndGet();
             throw submitEx;
         }
@@ -581,63 +590,72 @@ public class ScheduledJobTask implements Runnable {
      * 执行任务核心管道（集成四阶并发重叠策略、MDC 链路追踪与全上下文透传防御）
      */
     protected JobResult executeInternal(TriggerType triggerType, Map<String, Object> runtimeParams) {
-        return executeInternal(triggerType, runtimeParams, true, false);
+        return executeInternal(triggerType, runtimeParams, true, false, null);
     }
 
     protected JobResult executeInternal(TriggerType triggerType, Map<String, Object> runtimeParams,
                                         boolean allowNestedWorker, boolean alreadyCounted) {
-        OverlappingStrategy strategy = definition.getStrategy() != null ? definition.getStrategy() : OverlappingStrategy.DISCARD;
-        String jobName = definition.getJobName();
-        Map<String, Object> params = resolveEffectiveParams(runtimeParams);
+        return executeInternal(triggerType, runtimeParams, allowNestedWorker, alreadyCounted, null);
+    }
+
+    private JobResult executeInternal(TriggerType triggerType, Map<String, Object> runtimeParams,
+                                      boolean allowNestedWorker, boolean alreadyCounted,
+                                      ExecutionHandle preRegisteredHandle) {
+        ExecutionHandle currentHandle = preRegisteredHandle != null ? preRegisteredHandle : new ExecutionHandle();
+        if (preRegisteredHandle == null) {
+            activeHandles.add(currentHandle);
+        }
+        if (!alreadyCounted) {
+            activeExecutions.incrementAndGet();
+        }
 
         // 1. 抓取调用方当前线程上下文现场
         String previousTraceId = MDC.get("traceId");
         String previousUser = UserContextHolder.getExplicit();
         TenantContextHolder.TenantSnapshot previousTenant = TenantContextHolder.capturePrevious();
 
-        // 2. 生成无锁 32 位 UUID 注入 MDC，按安全开关受控挂载用户与租户上下文（彻底拦截 null/空白注入）
-        boolean allowOverride = properties != null && properties.isAllowContextOverrideFromParams();
-        String traceId = allowOverride ? extractNonBlankParam(params, "traceId") : null;
-        if (traceId == null) {
-            traceId = IdUtil.fastSimpleUUID();
-        }
-        MDC.put("traceId", traceId);
+        try {
+            OverlappingStrategy strategy = definition.getStrategy() != null ? definition.getStrategy() : OverlappingStrategy.DISCARD;
+            String jobName = definition.getJobName();
+            Map<String, Object> params = resolveEffectiveParams(runtimeParams);
 
-        String paramUserId = allowOverride ? extractNonBlankParam(params, "userId") : null;
-        if (paramUserId != null) {
-            UserContextHolder.set(paramUserId);
-        } else {
-            String currentUser = UserContextHolder.get();
-            if (currentUser == null || currentUser.isBlank()) {
-                UserContextHolder.set("SYSTEM");
+            // 2. 生成无锁 32 位 UUID 注入 MDC，按安全开关受控挂载用户与租户上下文（彻底拦截 null/空白注入）
+            boolean allowOverride = properties != null && properties.isAllowContextOverrideFromParams();
+            String traceId = allowOverride ? extractNonBlankParam(params, "traceId") : null;
+            if (traceId == null) {
+                traceId = IdUtil.fastSimpleUUID();
             }
-        }
+            MDC.put("traceId", traceId);
 
-        if (definition.getTenantMode() == JobTenantMode.IGNORE) {
-            TenantContextHolder.setIgnoreTenant(true);
-        } else {
-            String paramTenantId = extractNonBlankParam(params, "tenantId");
-            if (paramTenantId != null) {
-                if (definition.getTenantMode() == JobTenantMode.PARAM) {
-                    String currentTenant = TenantContextHolder.getTenantId();
-                    if (allowOverride || currentTenant == null || currentTenant.isBlank()) {
-                        TenantContextHolder.setTenantId(paramTenantId);
-                    }
-                } else if (allowOverride) {
-                    TenantContextHolder.setTenantId(paramTenantId);
+            String paramUserId = allowOverride ? extractNonBlankParam(params, "userId") : null;
+            if (paramUserId != null) {
+                UserContextHolder.set(paramUserId);
+            } else {
+                String currentUser = UserContextHolder.get();
+                if (currentUser == null || currentUser.isBlank()) {
+                    UserContextHolder.set("SYSTEM");
                 }
             }
-        }
 
-        publishEvent(new JobStartingEvent(this, jobName, triggerType, traceId, params));
+            if (definition.getTenantMode() == JobTenantMode.IGNORE) {
+                TenantContextHolder.setIgnoreTenant(true);
+            } else {
+                String paramTenantId = extractNonBlankParam(params, "tenantId");
+                if (paramTenantId != null) {
+                    if (definition.getTenantMode() == JobTenantMode.PARAM) {
+                        String currentTenant = TenantContextHolder.getTenantId();
+                        if (allowOverride || currentTenant == null || currentTenant.isBlank()) {
+                            TenantContextHolder.setTenantId(paramTenantId);
+                        }
+                    } else if (allowOverride) {
+                        TenantContextHolder.setTenantId(paramTenantId);
+                    }
+                }
+            }
 
-        if (!alreadyCounted) {
-            activeExecutions.incrementAndGet();
-        }
-        ExecutionHandle currentHandle = new ExecutionHandle();
-        activeHandles.add(currentHandle);
-        currentHandle.attachThread(Thread.currentThread());
-        try {
+            publishEvent(new JobStartingEvent(this, jobName, triggerType, traceId, params));
+
+            currentHandle.attachThread(Thread.currentThread());
             switch (strategy) {
                 case DISCARD:
                     if (!lock.tryLock()) {
@@ -658,6 +676,12 @@ public class ScheduledJobTask implements Runnable {
                         lock.lockInterruptibly();
                     } catch (InterruptedException e) {
                         Thread.currentThread().interrupt();
+                        if (currentHandle.isManualInterrupt()) {
+                            String cancelMsg = "Job execution cancelled by manual interrupt";
+                            this.lastStatus = "CANCELLED";
+                            this.lastResultMsg = cancelMsg;
+                            return JobResult.failure(cancelMsg);
+                        }
                         log.warn("Job [{}] interrupted while waiting for lock in QUEUE policy", jobName);
                         return JobResult.failure("Interrupted while waiting in QUEUE policy");
                     }
@@ -676,6 +700,12 @@ public class ScheduledJobTask implements Runnable {
                         lock.lockInterruptibly();
                     } catch (InterruptedException e) {
                         Thread.currentThread().interrupt();
+                        if (currentHandle.isManualInterrupt()) {
+                            String cancelMsg = "Job execution cancelled by manual interrupt";
+                            this.lastStatus = "CANCELLED";
+                            this.lastResultMsg = cancelMsg;
+                            return JobResult.failure(cancelMsg);
+                        }
                         log.warn("Job [{}] interrupted while waiting for lock in INTERRUPT policy", jobName);
                         return JobResult.failure("Interrupted while waiting in INTERRUPT policy");
                     }

@@ -115,6 +115,32 @@ final class SampleAdminTestSupport {
         return latest != null ? latest : instanceRepository.find(instanceId).block();
     }
 
+    /**
+     * 等待 SnapshottingInstanceRepository 快照视图收敛至已注销状态（!isRegistered）。
+     * <p>
+     * 必须在驱逐 EventStore 历史前确保快照已完成注销状态收敛，否则相同 InstanceId 再次注册时
+     * SBA 会基于残留 registered=true 快照仅追加 InstanceRegistrationUpdatedEvent，一旦触发乐观锁重放
+     * 就会从 Instance.create() 还原出 registered=false 的损坏快照。
+     */
+    static Instance awaitDeregisteredSnapshot(InstanceRepository instanceRepository,
+                                              InstanceId instanceId) {
+        long deadline = System.nanoTime() + Duration.ofSeconds(5).toNanos();
+        Instance latest = null;
+        while (System.nanoTime() < deadline) {
+            latest = instanceRepository.find(instanceId).block();
+            if (latest == null || !latest.isRegistered()) {
+                return latest;
+            }
+            try {
+                Thread.sleep(10);
+            } catch (InterruptedException ex) {
+                Thread.currentThread().interrupt();
+                break;
+            }
+        }
+        return latest != null ? latest : instanceRepository.find(instanceId).block();
+    }
+
     static void resetSandboxState(InstanceRepository instanceRepository,
                                   AtengAdminNotificationNotifier notificationNotifier,
                                   AtengAdminServerProperties properties,
@@ -132,25 +158,33 @@ final class SampleAdminTestSupport {
         if (logger != null) {
             logger.setLevel(Level.INFO);
         }
+        // 先暂停通知器再执行注销清理，避免清理期 InstanceDeregisteredEvent 污染 60s 发版静默窗
+        if (notificationNotifier != null) {
+            notificationNotifier.stop();
+        }
         List<Instance> instances = instanceRepository.findAll().collectList().block();
         if (instances != null) {
             for (Instance instance : instances) {
-                if (eventStore != null) {
-                    eventStore.evict(instance.getId());
-                } else if (instance.isRegistered()) {
+                if (instance.isRegistered()) {
                     instanceRepository.computeIfPresent(
                             instance.getId(),
-                            (id, curr) -> Mono.just(curr.deregister())
+                            (id, curr) -> curr.isRegistered() ? Mono.just(curr.deregister()) : Mono.empty()
                     ).block();
+                    awaitDeregisteredSnapshot(instanceRepository, instance.getId());
+                }
+                if (eventStore != null) {
+                    eventStore.evict(instance.getId());
                 }
                 if (notificationNotifier != null) {
                     notificationNotifier.purgeInstanceState(instance.getId());
                 }
             }
         }
-        // 通过 stop + start 清空待决任务、已告警集合与静默缓存，同时保持外部调度器可用且避免写入 60s 发版静默窗
-        notificationNotifier.stop();
-        notificationNotifier.start();
+        // 再次 stop + start 清空潜在并发事件残留并恢复调度器可用状态
+        if (notificationNotifier != null) {
+            notificationNotifier.stop();
+            notificationNotifier.start();
+        }
         if (recordingNotificationTemplate != null) {
             recordingNotificationTemplate.clear();
         }
@@ -205,8 +239,16 @@ final class SampleAdminTestSupport {
             return localManagementUrl(port);
         }
 
+        String managementUrl(String tag) {
+            return "http://127.0.0.1:" + port + "/" + tag + "/actuator";
+        }
+
         String healthUrl() {
             return localHealthUrl(port);
+        }
+
+        String healthUrl(String tag) {
+            return "http://127.0.0.1:" + port + "/" + tag + "/actuator/health";
         }
 
         void prepareProbeLatch(String tag) {
