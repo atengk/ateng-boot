@@ -48,6 +48,7 @@ import org.springframework.core.env.Environment;
 import org.springframework.http.MediaType;
 import org.springframework.test.web.servlet.MockMvc;
 
+import java.time.Duration;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
@@ -177,6 +178,16 @@ class SampleJobLocalIntegrationTest {
         long deadline = System.currentTimeMillis() + 1500;
         while (localJobTemplate.isClusterLocked("clusterDeduplicationJob") && System.currentTimeMillis() < deadline) {
             Thread.sleep(50);
+        }
+        // 等待可能仍在后台运行的周期任务排空，避免跨用例触发 DISCARD 重叠竞争
+        waitUntilJobIdle("orderTimeoutCancelJob", 2000);
+        waitUntilJobIdle("systemMetricsSamplingJob", 2000);
+    }
+
+    private void waitUntilJobIdle(String jobName, long timeoutMs) throws InterruptedException {
+        long deadline = System.currentTimeMillis() + timeoutMs;
+        while (localJobTemplate.isExecuting(jobName) && System.currentTimeMillis() < deadline) {
+            Thread.sleep(20);
         }
     }
 
@@ -573,20 +584,32 @@ class SampleJobLocalIntegrationTest {
         assertThat(localJobTemplate.getJob(targetJob).getCron()).isEqualTo("0 0 5 * * ?");
 
         // 4. POST /sample/job-local/manage/update/rate 动态修改 FixedRate
+        // 先暂停周期调度再热更新，避免 updateFixedRate 取消 initialDelay=1h 后在后台立即触发并与后续用例竞争
+        localJobTemplate.pause("systemMetricsSamplingJob");
+        waitUntilJobIdle("systemMetricsSamplingJob", 2000);
         mockMvc.perform(post("/sample/job-local/manage/update/rate")
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("{\"jobName\":\"systemMetricsSamplingJob\",\"fixedRate\":\"10s\"}"))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.code").value(200))
                 .andExpect(jsonPath("$.data").value(true));
+        assertThat(localJobTemplate.getJob("systemMetricsSamplingJob").getFixedRate()).isEqualTo(Duration.ofSeconds(10));
 
         // 5. POST /sample/job-local/manage/update/delay 动态修改 FixedDelay
-        mockMvc.perform(post("/sample/job-local/manage/update/delay")
-                        .contentType(MediaType.APPLICATION_JSON)
-                        .content("{\"jobName\":\"orderTimeoutCancelJob\",\"fixedDelay\":\"15s\"}"))
-                .andExpect(status().isOk())
-                .andExpect(jsonPath("$.code").value(200))
-                .andExpect(jsonPath("$.data").value(true));
+        // 先暂停周期调度再热更新，验证后恢复调度（resume 会重新套用 initialDelay=1h，防止后台即时触发抢占 DISCARD 锁）
+        localJobTemplate.pause("orderTimeoutCancelJob");
+        waitUntilJobIdle("orderTimeoutCancelJob", 2000);
+        try {
+            mockMvc.perform(post("/sample/job-local/manage/update/delay")
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content("{\"jobName\":\"orderTimeoutCancelJob\",\"fixedDelay\":\"15s\"}"))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.code").value(200))
+                    .andExpect(jsonPath("$.data").value(true));
+            assertThat(localJobTemplate.getJob("orderTimeoutCancelJob").getFixedDelay()).isEqualTo(Duration.ofSeconds(15));
+        } finally {
+            localJobTemplate.resume("orderTimeoutCancelJob");
+        }
 
         // 6. POST /sample/job-local/manage/dynamic/register 动态注册新任务
         String dynamicJob = "dynamicControllerJob";
@@ -891,17 +914,28 @@ class SampleJobLocalIntegrationTest {
                 .andExpect(jsonPath("$.action").value("updateCron"));
         assertThat(localJobTemplate.getJob("dailyReconciliationJob").getCron()).isEqualTo("0 15 3 * * ?");
 
+        // 先暂停周期调度再通过 Actuator 热更新周期，防止立即触发后台执行与下方手动超时触发及后续用例产生 DISCARD 竞态
+        localJobTemplate.pause("systemMetricsSamplingJob");
+        waitUntilJobIdle("systemMetricsSamplingJob", 2000);
         mockMvc.perform(post("/actuator/localjobs/systemMetricsSamplingJob")
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("{\"action\":\"updateFixedRate\",\"fixedRate\":\"12s\"}"))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.success").value(true));
+        assertThat(localJobTemplate.getJob("systemMetricsSamplingJob").getFixedRate()).isEqualTo(Duration.ofSeconds(12));
 
-        mockMvc.perform(post("/actuator/localjobs/orderTimeoutCancelJob")
-                        .contentType(MediaType.APPLICATION_JSON)
-                        .content("{\"action\":\"updateFixedDelay\",\"fixedDelay\":\"20s\"}"))
-                .andExpect(status().isOk())
-                .andExpect(jsonPath("$.success").value(true));
+        localJobTemplate.pause("orderTimeoutCancelJob");
+        waitUntilJobIdle("orderTimeoutCancelJob", 2000);
+        try {
+            mockMvc.perform(post("/actuator/localjobs/orderTimeoutCancelJob")
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content("{\"action\":\"updateFixedDelay\",\"fixedDelay\":\"20s\"}"))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.success").value(true));
+            assertThat(localJobTemplate.getJob("orderTimeoutCancelJob").getFixedDelay()).isEqualTo(Duration.ofSeconds(20));
+        } finally {
+            localJobTemplate.resume("orderTimeoutCancelJob");
+        }
 
         mockMvc.perform(post("/actuator/localjobs/batchSettlementSlowCancelJob")
                         .contentType(MediaType.APPLICATION_JSON)
