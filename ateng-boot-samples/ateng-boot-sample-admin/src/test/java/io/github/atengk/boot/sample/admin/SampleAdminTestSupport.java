@@ -5,6 +5,7 @@ import ch.qos.logback.classic.LoggerContext;
 import com.sun.net.httpserver.HttpServer;
 import de.codecentric.boot.admin.server.domain.entities.Instance;
 import de.codecentric.boot.admin.server.domain.entities.InstanceRepository;
+import de.codecentric.boot.admin.server.domain.values.InstanceId;
 import io.github.atengk.boot.admin.eventstore.AtengInMemoryEventStore;
 import io.github.atengk.boot.admin.notifier.AtengAdminNotificationNotifier;
 import io.github.atengk.boot.admin.properties.AtengAdminServerProperties;
@@ -79,6 +80,39 @@ final class SampleAdminTestSupport {
         } catch (IOException ex) {
             throw new IllegalStateException("无法启动本地健康探针 HTTP 桩服务", ex);
         }
+    }
+
+    /**
+     * 保存实例并等待 SnapshottingInstanceRepository 快照视图追平至最新版本号。
+     * <p>
+     * SBA 的 InstanceEventPublisher 基于 Reactor FluxPublish 多播事件流，当后台 StatusUpdater/EndpointDetector
+     * 线程正持有 drain 循环时，主线程 save() 发布的事件可能仅入队而尚未同步刷新到 snapshots 映射表；
+     * 立即执行 repository.find() 或 notifier.notify() 会读到空快照并静默跳过通知。
+     */
+    static Instance saveAndAwaitSnapshot(InstanceRepository instanceRepository, Instance instance) {
+        Instance saved = instanceRepository.save(instance).block();
+        long expectedVersion = saved != null ? saved.getVersion() : instance.getVersion();
+        return awaitRegisteredSnapshot(instanceRepository, instance.getId(), expectedVersion);
+    }
+
+    static Instance awaitRegisteredSnapshot(InstanceRepository instanceRepository,
+                                            InstanceId instanceId,
+                                            long minVersion) {
+        long deadline = System.nanoTime() + Duration.ofSeconds(5).toNanos();
+        Instance latest = null;
+        while (System.nanoTime() < deadline) {
+            latest = instanceRepository.find(instanceId).block();
+            if (latest != null && latest.isRegistered() && latest.getVersion() >= minVersion) {
+                return latest;
+            }
+            try {
+                Thread.sleep(10);
+            } catch (InterruptedException ex) {
+                Thread.currentThread().interrupt();
+                break;
+            }
+        }
+        return latest != null ? latest : instanceRepository.find(instanceId).block();
     }
 
     static void resetSandboxState(InstanceRepository instanceRepository,
