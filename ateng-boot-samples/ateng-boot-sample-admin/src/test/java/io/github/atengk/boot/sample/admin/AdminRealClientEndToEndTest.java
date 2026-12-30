@@ -142,9 +142,11 @@ class AdminRealClientEndToEndTest {
         assertThat(activeRegistrator.getRegisteredId()).isNotBlank();
         String registeredId = activeRegistrator.getRegisteredId();
 
-        Instance registeredInstance = instanceRepository.find(
-                de.codecentric.boot.admin.server.domain.values.InstanceId.of(registeredId)
-        ).block(Duration.ofSeconds(3));
+        Instance registeredInstance = SampleAdminTestSupport.awaitRegisteredSnapshot(
+                instanceRepository,
+                de.codecentric.boot.admin.server.domain.values.InstanceId.of(registeredId),
+                0L
+        );
         assertThat(registeredInstance).isNotNull();
         assertThat(registeredInstance.isRegistered()).isTrue();
         assertThat(registeredInstance.getRegistration().getMetadata())

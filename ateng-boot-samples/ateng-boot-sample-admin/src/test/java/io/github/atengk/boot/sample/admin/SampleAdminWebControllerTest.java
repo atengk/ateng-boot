@@ -495,6 +495,12 @@ class SampleAdminWebControllerTest {
         tearDown();
 
         org.assertj.core.api.Assertions.assertThat(notificationNotifier.getDeregisteredInstances()).isEmpty();
+        de.codecentric.boot.admin.server.domain.values.InstanceId reusedInstanceId =
+                de.codecentric.boot.admin.server.domain.values.InstanceId.of(reusedId);
+        de.codecentric.boot.admin.server.domain.entities.Instance resetSnapshot =
+                instanceRepository.find(reusedInstanceId).block();
+        org.assertj.core.api.Assertions.assertThat(resetSnapshot).isNotNull();
+        org.assertj.core.api.Assertions.assertThat(resetSnapshot.isRegistered()).isFalse();
 
         healthyProbeStub.prepareProbeLatch("reused-2");
         mockMvc.perform(post("/sample/admin/lifecycle/instances/mock")
@@ -502,6 +508,10 @@ class SampleAdminWebControllerTest {
                         .content("{\"instanceId\":\"" + reusedId + "\",\"serviceName\":\"payment-core-service\",\"serviceUrl\":\"" + healthyProbeStub.baseUrl("reused-2") + "\",\"status\":\"UP\"}"))
                 .andExpect(status().isOk());
         healthyProbeStub.awaitProbe("reused-2", Duration.ofSeconds(2));
+        if (eventStore != null) {
+            org.assertj.core.api.Assertions.assertThat(eventStore.find(reusedInstanceId).collectList().block())
+                    .anyMatch(de.codecentric.boot.admin.server.domain.events.InstanceRegisteredEvent.class::isInstance);
+        }
 
         mockMvc.perform(post("/sample/admin/alert/status-transition")
                         .contentType(MediaType.APPLICATION_JSON)
