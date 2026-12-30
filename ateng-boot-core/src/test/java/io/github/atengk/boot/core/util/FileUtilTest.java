@@ -143,22 +143,31 @@ class FileUtilTest {
 
     @Test
     @DisplayName("getAppTempDirectory: 应用隔离受管临时目录获取与安全清洗")
-    void shouldGetAppTempDirectorySafely() {
-        java.nio.file.Path appTempDir = FileUtil.getAppTempDirectory("order-service");
-        assertNotNull(appTempDir);
-        assertTrue(java.nio.file.Files.exists(appTempDir));
-        assertTrue(appTempDir.toString().contains("order-service"));
+    void shouldGetAppTempDirectorySafely() throws java.io.IOException {
+        String uniqueOrder = "order-service-" + java.util.UUID.randomUUID();
+        String uniqueEvil = "../evil-service-" + java.util.UUID.randomUUID();
+        java.nio.file.Path appTempDir = FileUtil.getAppTempDirectory(uniqueOrder);
+        java.nio.file.Path cleanTempDir = FileUtil.getAppTempDirectory(uniqueEvil);
+        try {
+            assertNotNull(appTempDir);
+            assertTrue(java.nio.file.Files.exists(appTempDir));
+            assertTrue(appTempDir.toString().contains(uniqueOrder));
 
-        // 包含恶意路径时被清洗
-        java.nio.file.Path cleanTempDir = FileUtil.getAppTempDirectory("../evil-service");
-        assertNotNull(cleanTempDir);
-        assertTrue(java.nio.file.Files.exists(cleanTempDir));
-        assertFalse(cleanTempDir.toString().contains(".."));
+            // 包含恶意路径时被清洗
+            assertNotNull(cleanTempDir);
+            assertTrue(java.nio.file.Files.exists(cleanTempDir));
+            assertFalse(cleanTempDir.toString().contains(".."));
 
-        // 默认重载
-        java.nio.file.Path defaultTempDir = FileUtil.getAppTempDirectory();
-        assertNotNull(defaultTempDir);
-        assertTrue(java.nio.file.Files.exists(defaultTempDir));
+            // 默认重载
+            java.nio.file.Path defaultTempDir = FileUtil.getAppTempDirectory();
+            assertNotNull(defaultTempDir);
+            assertTrue(java.nio.file.Files.exists(defaultTempDir));
+        } finally {
+            FileUtil.cleanDirectorySafely(appTempDir);
+            java.nio.file.Files.deleteIfExists(appTempDir);
+            FileUtil.cleanDirectorySafely(cleanTempDir);
+            java.nio.file.Files.deleteIfExists(cleanTempDir);
+        }
     }
 
     @Test

@@ -238,3 +238,5 @@ flowchart TD
 - 需要对 `ateng-boot-mybatis-plus` 与 `ateng-boot-excel` 中原脱敏和租户引用直接进行全局包路径重构；
 - `ateng-boot-core` 的 `pom.xml` 正式吸纳 `jackson-databind`（编译期）与 `spring-context`（可选依赖），但鉴于二者本就是 Spring Boot 的核心构件，实际无任何额外打包负荷。
 
+> **后续演进注记**：关于 `MessageContextPropagator` 入站 `X-Ignore-Tenant` 默认 Fail-Closed 策略、`ConcurrentLruCache` Single-Flight 与锁外 `EvictionListener`、`SpelUtil.EvaluationOptions` 反 DoS、`CoreProperties`/`AsyncProperties` Spring 原生校验、RFC 9562 `UUIDv7` 与分级 SSRF 判定等核心底座全面加固决策，请参阅 [ADR-0122](./0122-core-security-concurrency-and-reliability-hardening-architecture.md)。
+

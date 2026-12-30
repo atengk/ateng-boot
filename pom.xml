@@ -79,6 +79,7 @@
         <module>ateng-boot-audit-diff</module>
         <module>ateng-boot-oauth2-server</module>
         <module>ateng-boot-i18n</module>
+        <module>ateng-boot-wechat-mp</module>
     </modules>
 
     <properties>
@@ -485,6 +486,11 @@
             <dependency>
                 <groupId>io.github.atengk</groupId>
                 <artifactId>ateng-boot-i18n</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>io.github.atengk</groupId>
+                <artifactId>ateng-boot-wechat-mp</artifactId>
                 <version>${project.version}</version>
             </dependency>
             <!-- Milvus 官方原生 Java SDK -->

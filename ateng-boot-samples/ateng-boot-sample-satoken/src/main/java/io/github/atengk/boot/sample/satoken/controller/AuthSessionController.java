@@ -1,5 +1,6 @@
 package io.github.atengk.boot.sample.satoken.controller;
 
+import cn.dev33.satoken.annotation.SaCheckLogin;
 import cn.dev33.satoken.config.SaTokenConfig;
 import cn.dev33.satoken.stp.StpLogic;
 import cn.dev33.satoken.stp.StpUtil;
@@ -83,6 +84,18 @@ public class AuthSessionController {
     @Anonymous
     public Result<String> getPublicArticle(@PathVariable("articleId") String articleId) {
         return Result.success("公开文章详情: " + articleId);
+    }
+
+    /**
+     * 同路径写/删保护端点（未标注 @Anonymous，验证 HTTP Method 感知白名单下 GET 放行绝不放行 DELETE）
+     *
+     * @param articleId 文章标识
+     * @return 删除结果
+     */
+    @DeleteMapping("/public/article/{articleId}")
+    @SaCheckLogin
+    public Result<String> deletePublicArticle(@PathVariable("articleId") String articleId) {
+        return Result.success("已鉴权删除文章: " + articleId);
     }
 
     /**
@@ -234,6 +247,18 @@ public class AuthSessionController {
         LoginHelper.checkLogin();
         LoginHelper.renewTimeout(timeout);
         return Result.success(LoginHelper.getTokenTimeout());
+    }
+
+    /**
+     * 主动刷新当前会话最后活跃时间（Sa-Token 1.46.0 活跃超时心跳续签）
+     *
+     * @return 刷新后的剩余活跃超时秒数
+     */
+    @PostMapping("/heartbeat")
+    public Result<Long> heartbeat() {
+        LoginHelper.checkLogin();
+        LoginHelper.updateLastActiveToNow();
+        return Result.success(LoginHelper.getTokenActiveTimeout());
     }
 
     /**
@@ -450,5 +475,20 @@ public class AuthSessionController {
                 .targetId(consumed.payload().getTargetId())
                 .metadata(consumed.metadata())
                 .build());
+    }
+
+    /**
+     * 原子延长有效挑战令牌剩余 TTL（适用于多步扫码确认/MFA 二次挑战延长等待窗口）
+     *
+     * @param token          挑战令牌
+     * @param timeoutSeconds 延长后的新 TTL（秒）
+     * @return true 表示续期成功，false 表示令牌不存在或已失效
+     */
+    @PostMapping("/challenge-token/extend")
+    @Anonymous
+    public Result<Boolean> extendChallengeToken(
+            @NotBlank(message = "挑战令牌不能为空") @RequestParam("token") String token,
+            @Positive(message = "续期秒数必须大于 0") @RequestParam(value = "timeoutSeconds", defaultValue = "600") long timeoutSeconds) {
+        return Result.success(challengeTokenHelper.extendTtl(token, Duration.ofSeconds(timeoutSeconds)));
     }
 }

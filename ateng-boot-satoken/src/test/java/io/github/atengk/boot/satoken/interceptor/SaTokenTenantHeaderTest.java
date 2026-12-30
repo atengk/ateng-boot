@@ -26,6 +26,7 @@ import java.util.Set;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockStatic;
@@ -294,6 +295,124 @@ class SaTokenTenantHeaderTest {
             assertThat(UserContextHolder.get()).isNull();
             assertThat(TenantContextHolder.getTenantId()).isNull();
             interceptor.afterCompletion(request, response, new Object(), null);
+        }
+    }
+
+    @Test
+    @DisplayName("7. allowAnonymousHeaderPaths 对抗边界：模式归一化、check-login=false 非白名单对称生效、正交不跳过 check-login 与缺失头静默")
+    void shouldHandlePathNormalizationSymmetricAnonymousBranchAndOrthogonalCheckLogin() throws Exception {
+        SaTokenProperties props = new SaTokenProperties();
+        props.getTenant().setAllowAnonymousHeader(false);
+        java.util.List<String> patterns = new java.util.ArrayList<>();
+        patterns.add(null);
+        patterns.add("   ");
+        patterns.add(" app/catalog/** ");
+        patterns.add("public/store/*");
+        props.getTenant().setAllowAnonymousHeaderPaths(patterns);
+        props.getInterceptor().setCheckLogin(false);
+
+        TenantHeaderSwitchValidator validator = mock(TenantHeaderSwitchValidator.class);
+        when(validator.validate("tenant-c", null, null, true)).thenReturn(true);
+
+        AtengSaTokenInterceptor interceptor = new AtengSaTokenInterceptor(props);
+        interceptor.isAnnotation(false);
+        interceptor.setTenantHeaderSwitchValidator(validator);
+
+        assertThat(interceptor.isAllowAnonymousHeaderPath("/app/catalog/items")).isTrue();
+        assertThat(interceptor.isAllowAnonymousHeaderPath("/public/store/1001")).isTrue();
+        assertThat(interceptor.isAllowAnonymousHeaderPath("/app/v1.0/catalog")).isFalse();
+        assertThat(interceptor.isAllowAnonymousHeaderPath("/admin/login")).isFalse();
+        assertThat(interceptor.isAllowAnonymousHeaderPath("")).isFalse();
+        assertThat(interceptor.isAllowAnonymousHeaderPath(null)).isFalse();
+
+        // 7.1 check-login=false 非白名单匿名分支对称生效（未在 whitelist 中，但命中 allowAnonymousHeaderPaths）
+        when(request.getRequestURI()).thenReturn("/app/catalog/items");
+        when(request.getHeader("X-Tenant-Id")).thenReturn("tenant-c");
+        try (MockedStatic<LoginHelper> helperMock = mockStatic(LoginHelper.class)) {
+            helperMock.when(LoginHelper::isLogin).thenReturn(false);
+
+            assertThat(interceptor.preHandle(request, response, new Object())).isTrue();
+            verify(validator).validate("tenant-c", null, null, true);
+            assertThat(TenantContextHolder.getTenantId()).isEqualTo("tenant-c");
+            interceptor.afterCompletion(request, response, new Object(), null);
+            assertThat(TenantContextHolder.getTenantId()).isNull();
+        }
+
+        // 7.2 命中路径但未携带 X-Tenant-Id（空白）-> 静默放行且不调用校验器
+        when(request.getHeader("X-Tenant-Id")).thenReturn("   ");
+        try (MockedStatic<LoginHelper> helperMock = mockStatic(LoginHelper.class)) {
+            helperMock.when(LoginHelper::isLogin).thenReturn(false);
+
+            assertThat(interceptor.preHandle(request, response, new Object())).isTrue();
+            assertThat(TenantContextHolder.getTenantId()).isNull();
+            interceptor.afterCompletion(request, response, new Object(), null);
+        }
+
+        // 7.3 正交红线：check-login=true 且未入免登录白名单，即使命中 allowAnonymousHeaderPaths 仍强制拦截 401
+        props.getInterceptor().setCheckLogin(true);
+        when(request.getHeader("X-Tenant-Id")).thenReturn("tenant-c");
+        try (MockedStatic<LoginHelper> helperMock = mockStatic(LoginHelper.class)) {
+            helperMock.when(() -> LoginHelper.checkLogin("login"))
+                    .thenThrow(new cn.dev33.satoken.exception.NotLoginException("未登录", "login", "-1"));
+
+            assertThatThrownBy(() -> interceptor.preHandle(request, response, new Object()))
+                    .isInstanceOf(cn.dev33.satoken.exception.NotLoginException.class);
+            assertThat(TenantContextHolder.getTenantId()).isNull();
+        }
+    }
+
+    @Test
+    @DisplayName("8. allowAnonymousHeaderPaths 路径遍历纵深防卫：拦截 rawUri 与 lookupPath 各类遍历绕过且不误伤含点号正常路径")
+    void shouldBlockPathTraversalAttemptsForAllowAnonymousHeaderPaths() throws Exception {
+        SaTokenProperties props = new SaTokenProperties();
+        props.getTenant().setAllowAnonymousHeader(false);
+        props.getTenant().setAllowAnonymousHeaderPaths(List.of("/app/**"));
+
+        TenantHeaderSwitchValidator validator = mock(TenantHeaderSwitchValidator.class);
+        when(validator.validate("tenant-safe", null, null, true)).thenReturn(true);
+
+        AtengSaTokenInterceptor interceptor = new AtengSaTokenInterceptor(props);
+        interceptor.isAnnotation(false);
+        interceptor.setTenantHeaderSwitchValidator(validator);
+        interceptor.setWhitelist(List.of("/**"));
+
+        List<String> maliciousUris = List.of(
+                "/app/../admin/login",
+                "/admin/../app/catalog",
+                "/app/%2e%2e/admin/login",
+                "/app/%2E./admin/login",
+                "/app/.%2e/admin/login",
+                "/app/..;/admin/login",
+                "/app\\..\\admin/login",
+                "/app/%2e%2e%2fadmin/login",
+                "/app/%2e%2e%5cadmin/login"
+        );
+
+        try (MockedStatic<LoginHelper> helperMock = mockStatic(LoginHelper.class)) {
+            helperMock.when(LoginHelper::isLogin).thenReturn(false);
+
+            for (String maliciousUri : maliciousUris) {
+                org.springframework.mock.web.MockHttpServletRequest mockReq =
+                        new org.springframework.mock.web.MockHttpServletRequest("GET", maliciousUri);
+                mockReq.addHeader("X-Tenant-Id", "tenant-safe");
+
+                assertThat(interceptor.preHandle(mockReq, response, new Object())).isTrue();
+                assertThat(TenantContextHolder.getTenantId())
+                        .as("含路径遍历风险的 URI [%s] 必须 Fail-Closed 忽略匿名租户头", maliciousUri)
+                        .isNull();
+                interceptor.afterCompletion(mockReq, response, new Object(), null);
+            }
+            verify(validator, never()).validate(any(), any(), any(), anyBoolean());
+
+            // 合法含点号版本号路径不受误伤，正常解析
+            org.springframework.mock.web.MockHttpServletRequest safeReq =
+                    new org.springframework.mock.web.MockHttpServletRequest("GET", "/app/v1.0/catalog/sku-2.1");
+            safeReq.addHeader("X-Tenant-Id", "tenant-safe");
+            assertThat(interceptor.preHandle(safeReq, response, new Object())).isTrue();
+            assertThat(TenantContextHolder.getTenantId()).isEqualTo("tenant-safe");
+            verify(validator).validate("tenant-safe", null, null, true);
+            interceptor.afterCompletion(safeReq, response, new Object(), null);
+            assertThat(TenantContextHolder.getTenantId()).isNull();
         }
     }
 }

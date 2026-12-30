@@ -3,6 +3,7 @@ package io.github.atengk.boot.mybatisplus.dynamicquery;
 import io.github.atengk.boot.core.model.SortItem;
 import lombok.extern.slf4j.Slf4j;
 
+import java.lang.reflect.Array;
 import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
@@ -11,6 +12,7 @@ import java.util.Collection;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -125,7 +127,7 @@ public final class DynamicQueryParser {
             List<String> values = entry.getValue();
             String firstVal = (values != null && !values.isEmpty()) ? values.get(0) : "";
 
-            String lowerKey = rawKey.toLowerCase();
+            String lowerKey = rawKey.toLowerCase(Locale.ROOT);
 
             // 1. 优先提取分页参数
             if (PAGE_NUM_PARAMS.contains(lowerKey)) {
@@ -311,7 +313,7 @@ public final class DynamicQueryParser {
     }
 
     /**
-     * 将对象安全转为字符串列表
+     * 将对象安全转为字符串列表（兼容对象数组、原始类型数组与集合）
      */
     private static List<String> extractStringList(Object rawVal) {
         if (rawVal == null) {
@@ -320,8 +322,19 @@ public final class DynamicQueryParser {
         if (rawVal instanceof String[] arr) {
             return Arrays.asList(arr);
         }
+        if (rawVal.getClass().isArray()) {
+            int length = Array.getLength(rawVal);
+            List<String> list = new ArrayList<>(length);
+            for (int i = 0; i < length; i++) {
+                Object elem = Array.get(rawVal, i);
+                if (elem != null) {
+                    list.add(elem.toString());
+                }
+            }
+            return list;
+        }
         if (rawVal instanceof Collection<?> col) {
-            List<String> list = new ArrayList<>();
+            List<String> list = new ArrayList<>(col.size());
             for (Object o : col) {
                 if (o != null) {
                     list.add(o.toString());

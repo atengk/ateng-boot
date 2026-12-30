@@ -37,7 +37,23 @@ public final class ExcelFeedbackUtil {
     public static void renderErrorFeedback(InputStream originalExcelStream,
                                           OutputStream outputStream,
                                           List<ExcelErrorRow> errorRows) throws IOException {
-        renderErrorFeedback(originalExcelStream, outputStream, 0, errorRows);
+        renderErrorFeedback(originalExcelStream, outputStream, 0, null, errorRows);
+    }
+
+    /**
+     * 将错误信息标红并生成带批注的反馈 Excel 文件（支持受密码保护的原始工作簿，反馈文件保持同密码 AES-256 加密）
+     *
+     * @param originalExcelStream 原始上传的 Excel 输入流（不可为空）
+     * @param outputStream        标注后的反馈 Excel 输出流（不可为空）
+     * @param password            工作簿访问密码（为空或 null 时按明文处理）
+     * @param errorRows           校验错误行列表（为空时原样复制输出）
+     * @throws IOException IO 读写异常
+     */
+    public static void renderErrorFeedback(InputStream originalExcelStream,
+                                          OutputStream outputStream,
+                                          String password,
+                                          List<ExcelErrorRow> errorRows) throws IOException {
+        renderErrorFeedback(originalExcelStream, outputStream, 0, password, errorRows);
     }
 
     /**
@@ -54,17 +70,63 @@ public final class ExcelFeedbackUtil {
                                           OutputStream outputStream,
                                           int sheetIndex,
                                           List<ExcelErrorRow> errorRows) throws IOException {
+        renderErrorFeedback(originalExcelStream, outputStream, sheetIndex, null, errorRows);
+    }
+
+    /**
+     * 将错误信息标红并生成带批注的反馈 Excel 文件（支持指定工作表索引与受密码保护的原始工作簿）
+     *
+     * @param originalExcelStream 原始上传的 Excel 输入流（不可为空）
+     * @param outputStream        标注后的反馈 Excel 输出流（不可为空）
+     * @param sheetIndex          目标工作表索引（从 0 开始）
+     * @param password            工作簿访问密码（为空或 null 时按明文处理）
+     * @param errorRows           校验错误行列表（为空时原样复制输出）
+     * @throws IOException              IO 读写异常
+     * @throws IllegalArgumentException 当 {@code sheetIndex} 小于 0 或超出工作簿总表数时抛出
+     */
+    public static void renderErrorFeedback(InputStream originalExcelStream,
+                                          OutputStream outputStream,
+                                          int sheetIndex,
+                                          String password,
+                                          List<ExcelErrorRow> errorRows) throws IOException {
         Assert.notNull(originalExcelStream, "原始 Excel 输入流不可为空");
         Assert.notNull(outputStream, "输出流不可为空");
         Assert.isTrue(sheetIndex >= 0, "sheetIndex 不能为负数: " + sheetIndex);
 
-        try (Workbook workbook = WorkbookFactory.create(originalExcelStream)) {
+        List<AutoCloseable> cleanups = new ArrayList<>(2);
+        try {
+            InputStream effectiveIn = ExcelSecurityUtil.decryptIfEncrypted(originalExcelStream, password, cleanups::add);
+            if (password != null && !password.isBlank()) {
+                try (ExcelSecurityUtil.TempPlainBuffer buffer = ExcelSecurityUtil.openTempPlainBuffer(
+                        outputStream, password, "ateng-excel-feedback-")) {
+                    doRenderErrorFeedback(effectiveIn, buffer.targetOutputStream(), sheetIndex, errorRows);
+                    buffer.encryptToTarget();
+                }
+            } else {
+                doRenderErrorFeedback(effectiveIn, outputStream, sheetIndex, errorRows);
+            }
+        } finally {
+            for (AutoCloseable res : cleanups) {
+                try {
+                    res.close();
+                } catch (Exception ignored) {
+                }
+            }
+        }
+    }
+
+    private static void doRenderErrorFeedback(InputStream plainExcelStream,
+                                              OutputStream targetOut,
+                                              int sheetIndex,
+                                              List<ExcelErrorRow> errorRows) throws IOException {
+        try (Workbook workbook = WorkbookFactory.create(plainExcelStream)) {
             int totalSheets = workbook.getNumberOfSheets();
+            ExcelSecurityUtil.validateSheetCount(totalSheets);
             if (sheetIndex >= totalSheets) {
                 throw new IllegalArgumentException("sheetIndex 超出工作簿范围: sheetIndex=" + sheetIndex + ", totalSheets=" + totalSheets);
             }
             if (errorRows == null || errorRows.isEmpty()) {
-                workbook.write(outputStream);
+                workbook.write(targetOut);
                 return;
             }
 
@@ -126,7 +188,7 @@ public final class ExcelFeedbackUtil {
             }
 
             // 5. 写出结果到目标流
-            workbook.write(outputStream);
+            workbook.write(targetOut);
         }
     }
 

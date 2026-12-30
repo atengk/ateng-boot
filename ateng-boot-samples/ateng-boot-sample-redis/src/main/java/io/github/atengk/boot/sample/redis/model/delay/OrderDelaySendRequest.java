@@ -41,4 +41,9 @@ public class OrderDelaySendRequest implements Serializable {
      * 超时取消原因
      */
     private String reason;
+
+    /**
+     * 可选任务唯一标识（传入后支持 O(1) 墓碑撤单 cancelByTaskId）
+     */
+    private String taskId;
 }

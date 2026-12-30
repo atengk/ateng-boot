@@ -39,7 +39,7 @@ class CoreResilienceScenarioServiceTest {
     void testRetrySuccess() {
         // 模拟前 1 次失败，第 2 次重试成功
         String result = resilienceScenarioService.executeWithRetryAndFallback(1);
-        assertThat(result).isEqualTo("SUCCESS_AT_2");
+        assertThat(result).isEqualTo("GATEWAY_QUOTED_ATTEMPT_2");
     }
 
     @Test
@@ -47,7 +47,7 @@ class CoreResilienceScenarioServiceTest {
     void testRetryExhaustedFallback() {
         // 模拟连续失败 5 次，超出 maxAttempts(3)
         String result = resilienceScenarioService.executeWithRetryAndFallback(5);
-        assertThat(result).isEqualTo("FALLBACK_VALUE");
+        assertThat(result).isEqualTo("LOCAL_CACHE_FALLBACK");
     }
 
     @Test
@@ -55,7 +55,7 @@ class CoreResilienceScenarioServiceTest {
     void testLinearRetrySuccess() {
         // 模拟前 1 次失败，第 2 次线性重试成功
         String result = resilienceScenarioService.executeWithLinearRetry(1);
-        assertThat(result).isEqualTo("LINEAR_SUCCESS_AT_2");
+        assertThat(result).isEqualTo("GATEWAY_LINEAR_ATTEMPT_2");
 
         // 模拟连续失败 3 次耗尽重试抛出异常
         assertThatThrownBy(() -> resilienceScenarioService.executeWithLinearRetry(3))
@@ -134,7 +134,7 @@ class CoreResilienceScenarioServiceTest {
         assertThat(model.getOperateType()).isEqualTo(OperateTypeEnum.INSERT);
         assertThat(model.getExtra())
                 .containsEntry("env", "dev")
-                .containsEntry("client", "JUnit5");
+                .containsEntry("client", "AtengOpsConsole/2.0");
     }
 
     @Test

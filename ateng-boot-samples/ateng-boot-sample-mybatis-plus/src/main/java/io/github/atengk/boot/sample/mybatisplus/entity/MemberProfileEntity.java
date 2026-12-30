@@ -41,19 +41,19 @@ public class MemberProfileEntity extends BaseEntity {
     private String memberName;
 
     /**
-     * 兴趣标签列表（数据库 NULL 时保底返回不可变空 List）
+     * 兴趣标签列表（数据库 NULL 时保底返回可变空 List）
      */
     @TableField(typeHandler = AtengJacksonTypeHandler.class)
     private List<String> tags;
 
     /**
-     * 会员权益角色集合（数据库 NULL 时保底返回不可变空 Set）
+     * 会员权益角色集合（数据库 NULL 时保底返回可变空 Set）
      */
     @TableField(typeHandler = AtengJacksonTypeHandler.class)
     private Set<String> roles;
 
     /**
-     * 扩展偏好字典（数据库 NULL 时保底返回不可变空 Map）
+     * 扩展偏好字典（数据库 NULL 时保底返回可变空 Map）
      */
     @TableField(typeHandler = AtengJacksonTypeHandler.class)
     private Map<String, Object> extraInfo;

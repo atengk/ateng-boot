@@ -105,13 +105,6 @@ final class StreamingWriteSupport {
     }
 
     static void registerEnumConverters(AbstractParameterBuilder<?, ?> builder, Class<?> targetClass) {
-        if (builder == null || targetClass == null) {
-            return;
-        }
-        Set<Class<?>> enumClasses = EnumMappingCache.getEntityEnumClasses(targetClass);
-        for (Class<?> enumClass : enumClasses) {
-            builder.registerConverter(new ExcelEnumConverter(enumClass, null, null));
-            builder.registerConverter(new ExcelEnumConverter(enumClass, null, CellDataTypeEnum.STRING));
-        }
+        ExcelUtil.registerEnumConverters(builder, targetClass);
     }
 }

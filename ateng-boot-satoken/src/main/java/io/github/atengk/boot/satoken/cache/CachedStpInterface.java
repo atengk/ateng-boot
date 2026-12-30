@@ -1,12 +1,13 @@
 package io.github.atengk.boot.satoken.cache;
 
+import cn.dev33.satoken.model.wrapperInfo.SaDisableWrapperInfo;
 import cn.dev33.satoken.stp.StpInterface;
 import io.github.atengk.boot.core.context.TenantContextHolder;
 import io.github.atengk.boot.core.util.JsonUtil;
+import io.github.atengk.boot.satoken.metrics.SaTokenMetricsRecorder;
 import io.github.atengk.boot.satoken.model.ParsedLoginId;
 import io.github.atengk.boot.satoken.properties.SaTokenProperties;
 import io.github.atengk.boot.satoken.util.LoginHelper;
-import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 
 import java.util.ArrayList;
@@ -14,19 +15,28 @@ import java.util.Collections;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.function.Supplier;
 
 /**
  * Sa-Token 两级高并发权限与角色缓存数据源适配器
- * 实现 [用户ID -> 角色编码集] 与 [角色编码 -> 权限码集] 两级缓存切片；
- * 配套空哨兵短 TTL 防穿透机制与 Jitter 随机抖动防雪崩机制，杜绝鉴权对底层数据库的周期性风暴冲击
+ * <p>
+ * 实现 [用户ID -> 角色编码集] 与 [角色编码 -> 权限码集] 两级缓存切片，并增强以下工业级防线：
+ * <ul>
+ *     <li><b>按 Key 单飞防击穿（Single-Flight）</b>：缓存冷启动或热刷新瞬间，同一 Key 的高并发请求合并为单次回源 DB；</li>
+ *     <li><b>空哨兵零永久键防线</b>：当 {@code empty-ttl <= 0} 时跳过空哨兵写入，彻底杜绝 Redis 写入永不过期 {@code __EMPTY__} 键；</li>
+ *     <li><b>零双重 Jitter</b>：检测到已委派 {@code TwoLevelCache} 时将防雪崩 Jitter 全权交给两级缓存，避免双重叠乘拉长 TTL；</li>
+ *     <li><b>Sa-Token 1.46.0 封禁回源适配</b>：覆写 {@link #isDisabled}，自动在主体归属租户上下文内回源 {@link UserRolePermissionLoader#isDisabled}。</li>
+ * </ul>
+ * </p>
  *
  * @author Ateng
  * @since 2026-10-17
  */
 @Slf4j
-@RequiredArgsConstructor
 public class CachedStpInterface implements StpInterface {
 
     /**
@@ -37,6 +47,28 @@ public class CachedStpInterface implements StpInterface {
     private final UserRolePermissionLoader loader;
     private final PermissionCacheService cacheService;
     private final SaTokenProperties properties;
+    private final SaTokenMetricsRecorder metricsRecorder;
+
+    /**
+     * 按缓存 Key 单飞合并表，防止冷启动或缓存刚刷新时并发线程同时击穿数据库
+     */
+    private final ConcurrentHashMap<String, InFlightLoad> inFlightLoads = new ConcurrentHashMap<>();
+
+    public CachedStpInterface(UserRolePermissionLoader loader,
+                              PermissionCacheService cacheService,
+                              SaTokenProperties properties) {
+        this(loader, cacheService, properties, SaTokenMetricsRecorder.NOOP);
+    }
+
+    public CachedStpInterface(UserRolePermissionLoader loader,
+                              PermissionCacheService cacheService,
+                              SaTokenProperties properties,
+                              SaTokenMetricsRecorder metricsRecorder) {
+        this.loader = loader;
+        this.cacheService = cacheService;
+        this.properties = properties;
+        this.metricsRecorder = metricsRecorder != null ? metricsRecorder : SaTokenMetricsRecorder.NOOP;
+    }
 
     @Override
     public List<String> getRoleList(Object loginId, String loginType) {
@@ -90,6 +122,28 @@ public class CachedStpInterface implements StpInterface {
         permissionSet.addAll(getDirectPermissions(parsed, loginType, ownerTenantId));
 
         return new ArrayList<>(permissionSet);
+    }
+
+    @Override
+    public SaDisableWrapperInfo isDisabled(Object loginId, String service, String loginType) {
+        if (loginId == null || loader == null) {
+            return SaDisableWrapperInfo.createNotDisabled();
+        }
+        ParsedLoginId parsed = LoginHelper.parseCompositeLoginId(loginId, loginType);
+        String userId = parsed != null ? parsed.userId() : null;
+        if (userId == null || userId.isBlank()) {
+            return SaDisableWrapperInfo.createNotDisabled();
+        }
+        String ownerTenantId = resolveOwnerTenantId(parsed, loginType);
+        boolean disabled = runInTenantScope(ownerTenantId,
+                () -> loader.isDisabled(userId, service, loginType, ownerTenantId));
+        if (!disabled) {
+            return SaDisableWrapperInfo.createNotDisabled();
+        }
+        long cacheSeconds = resolveSeconds(properties != null && properties.getPermissionCache() != null
+                ? properties.getPermissionCache().getTimeout() : null);
+        long effectiveTtl = cacheSeconds > 0L ? cacheSeconds : 300L;
+        return SaDisableWrapperInfo.createDisabled(effectiveTtl, 1);
     }
 
     /**
@@ -211,36 +265,108 @@ public class CachedStpInterface implements StpInterface {
     }
 
     private List<String> getOrLoadCachedList(String cacheKey, Supplier<List<String>> sourceSupplier) {
-        // 1. 查询缓存
+        // 1. 快路径：查询缓存
         String cachedVal = cacheService.get(cacheKey);
         if (cachedVal != null) {
             if (EMPTY_SENTINEL.equals(cachedVal)) {
+                metricsRecorder.recordPermissionCache("cache", "empty_hit");
                 return Collections.emptyList();
             }
+            metricsRecorder.recordPermissionCache("cache", "hit");
             return deserializeList(cachedVal);
         }
 
-        // 2. 缓存未命中，回源业务加载器
+        // 2. 按 Key 单飞合并：同 Key 高并发冷启动仅放行 1 个线程回源数据库，其余线程复用结果
+        Thread currentThread = Thread.currentThread();
+        InFlightLoad created = new InFlightLoad(currentThread);
+        InFlightLoad existing = inFlightLoads.putIfAbsent(cacheKey, created);
+        if (existing != null) {
+            if (existing.ownerThread == currentThread) {
+                // 同线程递归调用安全直通，避免自死锁
+                return loadAndPopulateCache(cacheKey, sourceSupplier);
+            }
+            return awaitInFlightLoad(existing);
+        }
+
+        try {
+            // 二次检查缓存，消除前序单飞刚写回的微小竞态窗口
+            String rechecked = cacheService.get(cacheKey);
+            if (rechecked != null) {
+                List<String> recheckedList;
+                if (EMPTY_SENTINEL.equals(rechecked)) {
+                    metricsRecorder.recordPermissionCache("cache", "empty_hit");
+                    recheckedList = Collections.emptyList();
+                } else {
+                    metricsRecorder.recordPermissionCache("cache", "hit");
+                    recheckedList = deserializeList(rechecked);
+                }
+                created.future.complete(recheckedList);
+                return recheckedList;
+            }
+
+            List<String> loaded = loadAndPopulateCache(cacheKey, sourceSupplier);
+            created.future.complete(loaded);
+            return loaded;
+        } catch (Throwable ex) {
+            created.future.completeExceptionally(ex);
+            rethrowUnchecked(ex);
+            return Collections.emptyList();
+        } finally {
+            inFlightLoads.remove(cacheKey, created);
+        }
+    }
+
+    private List<String> loadAndPopulateCache(String cacheKey, Supplier<List<String>> sourceSupplier) {
+        metricsRecorder.recordPermissionCache("loader", "miss");
         List<String> loaded = sourceSupplier.get();
-        long emptyTtlSeconds = resolveSeconds(properties.getPermissionCache().getEmptyTtl());
+        long emptyTtlSeconds = resolveSeconds(properties != null && properties.getPermissionCache() != null
+                ? properties.getPermissionCache().getEmptyTtl() : null);
         if (loaded == null || loaded.isEmpty()) {
-            cacheService.set(cacheKey, EMPTY_SENTINEL, emptyTtlSeconds);
+            // 仅当 emptyTtl > 0 时才写入空哨兵；<= 0 表示禁用空哨兵缓存，严禁写入永不过期 __EMPTY__ 键
+            if (emptyTtlSeconds > 0L) {
+                cacheService.set(cacheKey, EMPTY_SENTINEL, emptyTtlSeconds);
+            }
             return Collections.emptyList();
         }
 
-        // 3. 过滤清洗并写入缓存（带 Jitter 随机抖动防雪崩）
         List<String> cleanList = loaded.stream()
                 .filter(item -> item != null && !item.isBlank())
                 .distinct()
                 .toList();
         if (cleanList.isEmpty()) {
-            cacheService.set(cacheKey, EMPTY_SENTINEL, emptyTtlSeconds);
+            if (emptyTtlSeconds > 0L) {
+                cacheService.set(cacheKey, EMPTY_SENTINEL, emptyTtlSeconds);
+            }
             return Collections.emptyList();
         }
-        long ttl = calculateTtlWithJitter(resolveSeconds(properties.getPermissionCache().getTimeout()));
-        cacheService.set(cacheKey, serializeList(cleanList), ttl);
 
+        long baseTimeoutSeconds = resolveSeconds(properties != null && properties.getPermissionCache() != null
+                ? properties.getPermissionCache().getTimeout() : null);
+        long effectiveBase = baseTimeoutSeconds > 0L ? baseTimeoutSeconds : 300L;
+        // 当底层已启用 TwoLevelCache 时由其内部统一执行防雪崩 Jitter，避免外层叠加双重 Jitter
+        long ttl = cacheService.isTwoLevelAdapterActive()
+                ? effectiveBase
+                : calculateTtlWithJitter(effectiveBase);
+        cacheService.set(cacheKey, serializeList(cleanList), ttl);
         return cleanList;
+    }
+
+    private List<String> awaitInFlightLoad(InFlightLoad flight) {
+        try {
+            return flight.future.get();
+        } catch (InterruptedException ie) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException("等待并发权限回源加载被中断", ie);
+        } catch (ExecutionException ee) {
+            Throwable cause = ee.getCause() != null ? ee.getCause() : ee;
+            rethrowUnchecked(cause);
+            return Collections.emptyList();
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private static <E extends Throwable> void rethrowUnchecked(Throwable ex) throws E {
+        throw (E) ex;
     }
 
     private static long resolveSeconds(java.time.Duration duration) {
@@ -284,6 +410,15 @@ public class CachedStpInterface implements StpInterface {
         } catch (Exception e) {
             log.warn("反序列化权限列表异常: json={}", json, e);
             return Collections.emptyList();
+        }
+    }
+
+    private static final class InFlightLoad {
+        private final Thread ownerThread;
+        private final CompletableFuture<List<String>> future = new CompletableFuture<>();
+
+        private InFlightLoad(Thread ownerThread) {
+            this.ownerThread = ownerThread;
         }
     }
 }

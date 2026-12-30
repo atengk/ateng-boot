@@ -3,18 +3,21 @@ package io.github.atengk.boot.web.ratelimit.properties;
 import lombok.Data;
 import org.springframework.boot.context.properties.ConfigurationProperties;
 import org.springframework.boot.context.properties.NestedConfigurationProperty;
+import org.springframework.validation.Errors;
+import org.springframework.validation.Validator;
 
 import java.time.Duration;
 
 /**
  * 接口限流防刷运行时配置属性
+ * 实现 Spring 原生 {@link Validator}，在启动期校验内存容量、清理周期与键前缀合法性
  *
  * @author Ateng
  * @since 2026-10-16
  */
 @Data
 @ConfigurationProperties(prefix = "ateng.boot.web.ratelimit")
-public class RateLimiterProperties {
+public class RateLimiterProperties implements Validator {
 
     /**
      * 是否启用接口限流防刷切面与存储引擎
@@ -37,7 +40,12 @@ public class RateLimiterProperties {
     private boolean includeHeaders = true;
 
     /**
-     * 分布式限流键（Redisson）显式固定空闲过期时长；
+     * 触发限流拦截时是否返回物理 HTTP 429 Too Many Requests 状态码（默认 false 遵守 ADR-0004 返回 HTTP 200 + Result.fail(429)）
+     */
+    private boolean useHttpStatus = false;
+
+    /**
+     * 分布式限流键显式固定空闲过期时长；
      * 默认 null 表示启用自适应策略 {@code max(window * 2, minIdleTtl)}；
      * 设为 {@code 0s}（{@link Duration#ZERO}）或负值表示关闭自动过期（保持 {@code ttl = -1}）
      */
@@ -54,6 +62,31 @@ public class RateLimiterProperties {
      */
     @NestedConfigurationProperty
     private InMemory inMemory = new InMemory();
+
+    @Override
+    public boolean supports(Class<?> clazz) {
+        return RateLimiterProperties.class.isAssignableFrom(clazz);
+    }
+
+    @Override
+    public void validate(Object target, Errors errors) {
+        RateLimiterProperties props = (RateLimiterProperties) target;
+        if (props.keyPrefix != null && (props.keyPrefix.indexOf('\r') >= 0 || props.keyPrefix.indexOf('\n') >= 0)) {
+            errors.rejectValue("keyPrefix", "invalid.keyPrefix",
+                    "ateng.boot.web.ratelimit.key-prefix 不允许包含换行符");
+        }
+        if (props.inMemory != null) {
+            if (props.inMemory.getMaxCapacity() < 1) {
+                errors.rejectValue("inMemory.maxCapacity", "invalid.inMemory.maxCapacity",
+                        "ateng.boot.web.ratelimit.in-memory.max-capacity 必须 >= 1");
+            }
+            Duration interval = props.inMemory.getCleanInterval();
+            if (interval == null || interval.isZero() || interval.isNegative()) {
+                errors.rejectValue("inMemory.cleanInterval", "invalid.inMemory.cleanInterval",
+                        "ateng.boot.web.ratelimit.in-memory.clean-interval 必须大于 0");
+            }
+        }
+    }
 
     /**
      * 单机内存存储配置参数

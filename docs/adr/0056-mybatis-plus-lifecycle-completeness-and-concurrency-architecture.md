@@ -1,6 +1,6 @@
 # 56. 持久层全生命周期闭环、高阶并发加固与全场景样例实装架构决策 (MyBatis-Plus Lifecycle Completeness, Concurrency Hardening & Full-Scenario Sandbox Architecture)
 
-> **演进注记 (Superseding Note)**：本文中涉及“实体五级阶梯链”及 `BaseDeleteIdEntity` 命名的局部表述，已由 [ADR-0109](./0109-mybatis-plus-orthogonal-contracts-and-dual-entity-ladder-architecture.md) 正式演进为正交能力接口与“泛型内核 + 64 位雪花”双实体阶梯体系（原 `BaseDeleteIdEntity` 已由不含乐观锁的 `BaseLogicEntity` 与含乐观锁的 `BaseFullEntity` 替代）。
+> **演进注记 (Superseding Note)**：本文中涉及“实体五级阶梯链”及 `BaseDeleteIdEntity` 命名的局部表述，已由 [ADR-0109](./0109-mybatis-plus-orthogonal-contracts-and-dual-entity-ladder-architecture.md) 正式演进为正交能力接口与“泛型内核 + 64 位雪花”双实体阶梯体系（原 `BaseDeleteIdEntity` 已由不含乐观锁的 `BaseLogicEntity` 与含乐观锁的 `BaseFullEntity` 替代）；逻辑删除穿透适配 JSqlParser 5.4 `ParenthesedExpressionList`/UNION/CTE、`PersistenceJsonSupport` 独立明文 `ObjectMapper` 与 PG `jsonb`/可变空容器保底、以及 `PessimisticLockUtil` 版本方言精准防呆，详见 [ADR-0124](./0124-mybatis-plus-security-concurrency-dialect-and-governance-hardening-architecture.md)。
 
 ## 背景与痛点
 

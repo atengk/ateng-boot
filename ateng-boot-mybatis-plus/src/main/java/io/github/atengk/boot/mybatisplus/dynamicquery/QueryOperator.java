@@ -2,7 +2,7 @@ package io.github.atengk.boot.mybatisplus.dynamicquery;
 
 /**
  * 动态查询受控安全操作符枚举
- * 严格收敛 13 种标准比较与模式匹配操作符，杜绝非法 SQL 运算符注入
+ * 严格收敛 14 种标准比较与模式匹配操作符，杜绝非法 SQL 运算符注入
  *
  * @author Ateng
  * @since 2026-10-19
@@ -103,7 +103,7 @@ public enum QueryOperator {
                 return operator;
             }
         }
-        throw new IllegalArgumentException("未受控的动态查询操作符: " + value + "，仅支持 13 种受控白名单操作符");
+        throw new IllegalArgumentException("未受控的动态查询操作符: " + value + "，仅支持 14 种受控白名单操作符");
     }
 
     /**

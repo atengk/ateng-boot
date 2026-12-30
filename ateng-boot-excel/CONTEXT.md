@@ -5,11 +5,11 @@
 ## Language
 
 **ExcelUtil**:
-开箱即用的静态统一门面，封装基于 Apache Fesod 的极简操作接口，支持同步集合流式读取、行级校验监听导入（含 `readBatchRowsWithValidation` 携带 1-based 物理行号流式回调、进度与取消探针）、普通列表/VO 导出、无实体动态导出（`exportDynamic`）、复杂报表模板填充（`fill`）、防呆模板下载（`exportTemplate`）、流式差错隔离写入（`streamingFailedRows`）与错误标红批注反馈文件生成（`exportErrorFeedback`）。
+开箱即用的静态统一门面，封装基于 Apache Fesod 的极简操作接口，支持流式有界同步读取（超过 `maxSyncRows` 实时中断）、行级校验监听导入（含 `readBatchRowsWithValidation` 携带 1-based 物理行号流式回调、进度与取消探针）、普通列表/VO 导出、无实体动态导出（`exportDynamic`）、复杂报表模板填充（`fill` / 多命名列表 `fillMulti` / 横向 `fillHorizontal`，均默认启用公式防注入、脱敏与强制公式重算）、防呆模板下载（`exportTemplate`）、流式差错隔离写入（`streamingFailedRows`）、错误标红批注反馈文件生成（`exportErrorFeedback`，支持加密文件）及一等公民流式 CSV 读写（`openCsvWriter`/`exportCsv`/`exportDynamicCsv`/`readCsv*`）。
 _Avoid_: FesodUtil, EasyExcelUtil, ExcelHelper, OfficeManager
 
 **ExcelBuilder**:
-Fluent 链式多 Sheet 流式构建器，允许通过极简链式 API 在单次写入会话中为同一个工作簿编排多个工作表（Sheet），独立指定不同的数据源、表头模型、表头样式及写入拦截器，支持整工作簿 AES-256 密码加密（`.encrypt(password)`）并安全收敛底层流与受管临时文件生命周期。
+Fluent 链式多 Sheet 流式构建器，允许通过极简链式 API 在单次写入会话中为同一个工作簿编排多个工作表（Sheet），独立指定不同的数据源、表头模型、表头样式、自定义倾角暗水印（`watermarkAngle`）、首行/指定行列冻结（`freezePane`）、自动筛选（`autoFilter`）、动态页脚汇总行公式（`summaryLabel`/`summaryFormula`/`summaryValue`）及写入拦截器，支持整工作簿 AES-256 密码加密（`.encrypt(password)`）并安全收敛底层流与受管临时文件生命周期。
 _Avoid_: MultiSheetHelper, WorkbookBuilder, ExcelSession
 
 **SensitiveCellWriteHandler**:
@@ -17,7 +17,7 @@ _Avoid_: MultiSheetHelper, WorkbookBuilder, ExcelSession
 _Avoid_: DesensitizeInterceptor, MaskCellHandler, ExcelMaskProcessor
 
 **BatchValidationListener**:
-行级 JSR-303 数据校验读取监听器，继承 Fesod 原生 `AnalysisEventListener`，提供 Fluent 构建器 `BatchValidationListener.builder(Class<T>)`，基于 Fesod 原生 0-based `readRowHolder().getRowIndex() + 1` 直接对齐真实 1-based Excel 物理行号（天然兼容跳过空行与多级表头），支持同步聚合模式及大数据集流式分批回调（含纯实体消费 `dataConsumer` 与无侵入 1-based 物理行号视图消费 `rowDataConsumer`）、`O(batchSize)` 流式错误消费（`streamingErrorConsumer`，未显式设限时默认不限错误行数）、`ExcelReadProgress` 节流进度回调与外部取消探针/线程中断即时终止（抛出 `ExcelCancelledException`），同时支持快速失败（`ExcelValidationException`）、全量错误聚合（`ExcelReadResult`）、`ExcelRowAware` 回填与同步行数安全上限（`maxSyncRows`）前置熔断防卫。
+行级 JSR-303 与业务规则数据校验读取监听器，继承 Fesod 原生 `AnalysisEventListener` 并复用 Core `ValidatorUtil.getValidator()`，提供 Fluent 构建器 `BatchValidationListener.builder(Class<T>)`，基于 Fesod 原生 0-based `readRowHolder().getRowIndex() + 1` 直接对齐真实 1-based Excel 物理行号，支持 `onException` 自动捕获 `ExcelDataConvertException` 转为结构化 `ExcelErrorRow`、`validationGroups` 分组校验、自定义 `RowValidator<T>` 跨列校验、同步有界模式专属的合并单元格向下自动回填（`autoFillMergedRegion`）、同步聚合与流式分批回调（`dataConsumer` / `rowDataConsumer`）、`O(batchSize)` 流式错误消费（`streamingErrorConsumer`）、`ExcelReadProgress` 节流进度与外部取消探针/线程中断即时终止（抛出 `ExcelCancelledException`）。
 _Avoid_: ValidateListener, ExcelImportListener, ValidationProcessor
 
 **ExcelFeedbackUtil**:
@@ -57,11 +57,11 @@ _Avoid_: StyleTheme, ColorScheme, ExcelSkin
 _Avoid_: AutoWidthHandler, ColumnResizeListener, BestFitWidthStrategy
 
 **ExcelThemeWriteHandler**:
-企业级主题与行级斑马纹样式写入拦截器，基于 Apache Fesod 原生 `HorizontalCellStyleStrategy` 构建，统一挂载现代字体、细灰色网格边框与居中对齐，并支持正文奇偶行浅底纹交替渲染。
+企业级主题与无损行级斑马纹样式写入拦截器，基于 `(Workbook, baseStyleIndex)` 克隆缓存构建奇偶行样式，在渲染现代字体、细灰色网格边框与交替底纹的同时 100% 保留 `@NumberFormat`、`@DateTimeFormat` 与单元格原有对齐配置，并实现 `NotRepeatExecutor` 防重复挂载。
 _Avoid_: ThemeStyleStrategy, ZebraWriteHandler, SheetColorizer
 
 **AsyncExportTaskService**:
-异步海量导出任务中心服务 SPI，定义大报表后台受管异步排队、生成、实时进度百分比上报（`updateProgress`）、轮询查询与过期清理契约，默认提供并发内存实现 `InMemoryAsyncExportTaskService`（支持四维上下文 `AsyncContext` 全链路透传、有界队列快速失败防爆与受管定时调度文件回收），并允许上层微服务无缝桥接分布式 Redis 或文件中心。
+异步海量导出任务中心服务 SPI，定义大报表后台受管异步排队、上下文感知提交（`submit(taskName, ContextualExportTaskExecutor)` 注入 `ExportTaskContext`）、实时进度百分比上报（`updateProgress`）、轮询查询、原子取消与过期清理契约；单机实现 `InMemoryAsyncExportTaskService` 依托 Core `AsyncExecutorFactory`（平台/虚拟线程自适应 + 四维上下文透传）与有界 `ConcurrentLruCache`（淘汰自动删盘），分布式实现 `RedisAsyncExportTaskService` 采用全状态机原子 Lua CAS、跨节点取消心跳传播与分批 `UNLINK` 清理，均强制支持 `AsyncOwnerIsolation` 属主隔离。
 _Avoid_: ExportTaskManager, AsyncTaskQueue, BackgroundExcelWorker
 
 **FailSplitFeedback**:
@@ -73,15 +73,15 @@ _Avoid_: ErrorSplitter, FailedRowDumper, ErrorSubsetExporter
 _Avoid_: ErrorRowHighlighter, FailedRowStyler
 
 **SmartImageConverter**:
-多媒体图片智能自适应转换器，配合属性级注解 `@ExcelImage`，零配置自动识别并加载网络 HTTP(S) 图片 URL、Base64 编码、本地绝对文件路径及原始字节流，内置内网/环回地址 SSRF 拦截、网络读取超时（`Duration`）、单图流式体积上限（`DataSize`）与本地路径穿越清洗防护，并与 `ImageRowHeightWriteHandler` 联动自动撑高所在行，杜绝 Fesod 图片压扁变形问题。
+多媒体图片智能自适应转换器，配合属性级注解 `@ExcelImage`，零配置自动识别并加载网络 HTTP(S) 图片 URL、Base64 编码（纯 Base64 优先于本地文件开关）、本地路径及原始字节流；复用 Core `NetUtil.isInternalOrReservedAddress` 阻断私网/环回/云元数据 SSRF，通过 IP Pinning（HTTP `Host` 头与 HTTPS `PinnedAddressSslSocketFactory` 保留 SNI）根治 DNS Rebinding TOCTOU，支持域名白名单、图片魔数校验、`Proxy.NO_PROXY`、超时/容量上限及 `failOnImageError` 严格失败开关。
 _Avoid_: UrlPictureConverter, UniversalImageLoader, PhotoCellAdapter
 
 **ExcelWatermarkUtil**:
-工作表水印与安全锁定生成工具，基于 Java 2D 动态绘制半透明防伪文字切片（默认 -30° 倾角，支持自定义角度与字体样式），并注入为 Excel 工作表背景图层。
+工作表水印图像生成工具，基于 Java 2D 与跨 OS CJK 字体自动探测动态绘制半透明防伪文字切片（默认 -30° 倾角，支持自定义角度与尺寸边界 Fail-Fast 校验），供 `WatermarkSheetWriteHandler` 注入背景图层。
 _Avoid_: WatermarkHelper, SheetStampUtil
 
 **WatermarkSheetWriteHandler**:
-工作表透明防拍照暗水印写入拦截器，在工作表创建时通过 `ExcelWatermarkUtil` 动态生成半透明旋转工号防伪切片并注入为工作表底层背景（Background Picture），在屏幕浏览和纸质打印时呈现全屏 -30° 倾斜暗水印（可通过重载自定义倾角），且 100% 不妨碍单元格点击与公式输入；协同提供只读防篡改密码锁定。
+工作表透明防拍照暗水印写入拦截器，通过读取 `XSSFWorkbook#getAllPictures()` 真实 `PackagePartName` 将防伪切片注入工作表底层背景图（彻底避免与 `@ExcelImage` 混用时的图片路径错位），零点击遮挡；支持自定义旋转角度与工作表只读密码保护。
 _Avoid_: BackgroundWatermarkHelper, ExcelWatermarkFilter, AntiphotoStamp
 
 **StreamingPageExportTemplate**:
@@ -181,5 +181,33 @@ _Avoid_: ColumnFilter, FieldSelector, DynamicColumnFilter, ColumnPruner
 _Avoid_: ExcelCryptor, PoiEncryptor, FilePasswordProtector, SheetEncryption
 
 **ExcelWebUtil**:
-Web HTTP 文件导出专职门面工具，封装符合 RFC 5987 / RFC 6266 标准的 UTF-8 中文文件名响应头、标准 XLSX MIME 配置与现代 Spring `ResponseEntity<StreamingResponseBody>` 强类型响应对象封装，并提供自适应客户端中断（`ClientAbortException`）异常拦截与磁盘受管临时文件确定性安全清理。
+Web HTTP 文件导出专职门面工具，复用 Core `FileUtil.cleanFilename` 净化危险文件名并封装符合 RFC 5987 / RFC 6266 标准的 UTF-8 中文下载头，统一覆盖 XLSX 与 CSV（`toCsvResponseEntity` / `exportCsv` / `exportDynamicCsv`）及多列表填充（`toResponseEntityFillMulti` / `fillMulti`）的一等公民 `ResponseEntity<StreamingResponseBody>` 与 `HttpServletResponse` 门面；内置带环引用与深度护栏的客户端中断（`ClientAbortException`）抑制，且严格透传 `java.lang.Error`。
 _Avoid_: ExcelHttpUtil, WebExportHelper, DownloadUtil, ServletExcelWriter
+
+**ExcelCsvEngine**:
+基于 Apache Commons CSV（随 Fesod 传递引入，零新依赖）的一等公民 CSV 流式安全读写引擎，100% 复用 `ateng-boot-excel` 既有注解体系（`@ExcelProperty`、`@ExcelSensitive`、`IBaseEnum`/`@ExcelEnum`/`@ExcelDict`、`{i18n:...}`、`@DateTimeFormat`/`@NumberFormat` 与 `BatchValidationListener`），默认 UTF-8 + BOM 防乱码、支持自定义字符集/分隔符与分批流式 `CsvStreamWriter`，并内置 CWE-1236 公式防注入与读取对称反转译。
+_Avoid_: CsvHelper, CsvParserUtil, PlainCsvWriter
+
+**ExportTaskContext**:
+上下文感知异步导出任务运行时句柄（配合 `ContextualExportTaskExecutor` 注入），直接提供 `getTaskId()`、`updateProgress(int)`、`isCancelled()`/`checkCancelled()` 及提交期属主/追踪元数据，彻底消除手工 `AtomicReference + Thread.sleep` 忙等模式。
+_Avoid_: AsyncJobContext, ExportRunContext
+
+**AsyncOwnerIsolation**:
+异步导出任务查询与取消的属主隔离策略枚举，提供 `NONE`（默认兼容）、`TENANT`（同租户隔离）与 `USER_AND_TENANT`（同租户且同操作人隔离），越权或匿名访问执行 Fail-Closed `403 FORBIDDEN` 阻断并记录安全指标。
+_Avoid_: TaskAccessMode, ExportScopePolicy
+
+**RowValidator**:
+导入行级自定义业务规则校验函数式接口（`validate(ExcelRowData<T>, Consumer<ExcelErrorRow>)`），与 JSR-303 注解校验互补，用于承载跨字段关联与文件内去重等业务规则并将错误统一汇入聚合、流式消费、熔断与可视化反馈闭环。
+_Avoid_: CustomRowChecker, BizLineValidator
+
+**SummaryRowWriteHandler**:
+工作表页脚动态汇总行写入拦截器（配套 `SummaryAggregationType`：`SUM`/`AVERAGE`/`COUNT`/`MAX`/`MIN`，以及同组报表增强拦截器 `FreezePaneSheetWriteHandler`、`AutoFilterSheetWriteHandler`、`ForceFormulaRecalcWorkbookWriteHandler`），在数据区末尾自动追加原生 Excel 公式或服务端静态合计值并强制工作簿打开即重算。
+_Avoid_: FooterTotalHandler, SheetFooterWriter
+
+**AutoEnumDictDelegatingConverter**:
+零样板标量字段自动双向委托转换器，当实体类存在标注 `@ExcelEnum` 或 `@ExcelDict` 的 `String`/`Integer`/`Long`/`Short`/`Byte` 字段时按需自动注册，免去手工编写 `@ExcelProperty(converter = ...)`，未标注同类字段透明回退至 Fesod 原生默认转换器。
+_Avoid_: SmartScalarConverter, AutoDictAdapter
+
+**ExcelMetricsRecorder**:
+Excel 低基数可观测性指标 SPI（默认 `NOOP`，存在 Micrometer 时由 `ExcelMetricsConfiguration` 条件装配 `ExcelMetrics` 上报操作耗时、读写行数、校验事件、安全阻断与异步任务状态 5 项低基数指标，并由 `ExcelStaticFacadesLifecycle` 随容器生命周期归属权复位）。
+_Avoid_: ExcelTelemetry, ExcelMonitorBridge

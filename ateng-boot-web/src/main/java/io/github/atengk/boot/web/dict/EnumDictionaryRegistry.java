@@ -1,6 +1,7 @@
 package io.github.atengk.boot.web.dict;
 
 import io.github.atengk.boot.core.annotation.EnumAlias;
+import io.github.atengk.boot.core.concurrent.ConcurrentLruCache;
 import io.github.atengk.boot.core.enums.IBaseEnum;
 import io.github.atengk.boot.core.model.OptionItem;
 import io.github.atengk.boot.core.util.EnumUtil;
@@ -34,12 +35,16 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
-import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.ReentrantLock;
 
 /**
  * 枚举字典启动期扫描注册中心
- * 负责扫描指定包路径下实现 IBaseEnum 的枚举，执行别名冲突校验并预编译构建只读不可变选项缓存
+ * <p>
+ * 负责扫描指定包路径下实现 {@link IBaseEnum} 的枚举，执行别名冲突与保留路径防卫，构建原子不可变快照
+ * 并依托 Core 原生 {@link ConcurrentLruCache} 实现零 Carrier Pinning、抗 {@code Accept-Language} 缓存投毒、
+ * 带版本号原子一致性的多语言选项缓存，对外派发 {@link OptionItem#copy()} 防御副本杜绝调用方污染共享缓存。
+ * </p>
  *
  * @author Ateng
  * @since 2026-10-28
@@ -48,19 +53,27 @@ public class EnumDictionaryRegistry implements InitializingBean, BeanClassLoader
 
     private static final Logger log = LoggerFactory.getLogger(EnumDictionaryRegistry.class);
     private static final int MAX_LOCALIZED_CACHE_SIZE = 64;
+    private static final String RESERVED_BATCH_ALIAS = "batch";
 
     private final EnumDictionaryProperties properties;
     private final ReentrantLock lock = new ReentrantLock();
+    private final AtomicLong versionGenerator = new AtomicLong(0L);
     private ClassLoader classLoader;
     private ResourceLoader resourceLoader;
-    private MessageSource messageSource;
+    private volatile MessageSource messageSource;
 
-    private volatile Map<String, List<OptionItem<Object>>> dictMap = Collections.emptyMap();
-    private volatile Map<String, Class<?>> aliasToClassMap = Collections.emptyMap();
+    /**
+     * 原子不可变字典注册快照（保证 dictMap / aliasToClassMap / version 三者永远一致）
+     */
+    private volatile RegistrySnapshot snapshot = RegistrySnapshot.EMPTY;
+
     private final Set<Class<?>> manualEnumClasses = new LinkedHashSet<>();
 
-    // 多语言选项模型本地化缓存，按 Locale 隔离
-    private final Map<Locale, Map<String, List<OptionItem<Object>>>> localizedDictCache = new ConcurrentHashMap<>(8);
+    /**
+     * 多语言选项模型 LRU 本地化缓存（按 Locale 隔离，Single-Flight 锁外计算无 Pinning，自动 LRU 淘汰防投毒）
+     */
+    private final ConcurrentLruCache<Locale, VersionedLocalizedDict> localizedDictCache =
+            new ConcurrentLruCache<>(MAX_LOCALIZED_CACHE_SIZE);
 
     public EnumDictionaryRegistry(EnumDictionaryProperties properties) {
         this(properties, null);
@@ -128,10 +141,20 @@ public class EnumDictionaryRegistry implements InitializingBean, BeanClassLoader
             clearLocalizedCache(refreshEvent.getLocale());
             return;
         }
-        Object payload = (event instanceof PayloadApplicationEvent<?> payloadEvent) ? payloadEvent.getPayload() : event;
-        if (payload instanceof EnumDictionaryRefreshEvent refreshEvent) {
-            clearLocalizedCache(refreshEvent.getLocale());
-            return;
+        Object payload;
+        if (event instanceof PayloadApplicationEvent<?> payloadEvent) {
+            payload = payloadEvent.getPayload();
+            if (payload instanceof EnumDictionaryRefreshEvent refreshEvent) {
+                clearLocalizedCache(refreshEvent.getLocale());
+                return;
+            }
+        } else {
+            // 快路径跳过标准 Spring 框架内部事件，避免无意义反射探测
+            String eventClassName = event.getClass().getName();
+            if (eventClassName.startsWith("org.springframework.")) {
+                return;
+            }
+            payload = event;
         }
         if (isDecoupledI18nRefreshEvent(payload)) {
             clearLocalizedCache(extractOptionalLocale(payload));
@@ -168,8 +191,8 @@ public class EnumDictionaryRegistry implements InitializingBean, BeanClassLoader
             List<String> scanPackages = properties.getScanPackages();
             if ((scanPackages == null || scanPackages.isEmpty()) && manualEnumClasses.isEmpty()) {
                 log.info("ateng-boot: 未配置枚举扫描包路径 [ateng.boot.web.enum.scan-packages]，枚举字典注册表保持为空");
-                this.dictMap = Collections.emptyMap();
-                this.aliasToClassMap = Collections.emptyMap();
+                this.snapshot = new RegistrySnapshot(Collections.emptyMap(), Collections.emptyMap(), versionGenerator.incrementAndGet());
+                this.localizedDictCache.clear();
                 return;
             }
 
@@ -205,10 +228,15 @@ public class EnumDictionaryRegistry implements InitializingBean, BeanClassLoader
                 registerEnum(manualClass, strategy, tempAliasMap, tempDictMap);
             }
 
-            this.aliasToClassMap = Collections.unmodifiableMap(tempAliasMap);
-            this.dictMap = Collections.unmodifiableMap(tempDictMap);
+            RegistrySnapshot nextSnapshot = new RegistrySnapshot(
+                    Collections.unmodifiableMap(tempDictMap),
+                    Collections.unmodifiableMap(tempAliasMap),
+                    versionGenerator.incrementAndGet()
+            );
+            this.snapshot = nextSnapshot;
             this.localizedDictCache.clear();
-            log.info("ateng-boot: 成功完成枚举字典扫描与预编译，共注册 {} 个枚举字典: {}", dictMap.size(), dictMap.keySet());
+            log.info("ateng-boot: 成功完成枚举字典扫描与预编译，共注册 {} 个枚举字典: {}",
+                    nextSnapshot.dictMap().size(), nextSnapshot.dictMap().keySet());
         } finally {
             if (lock.isHeldByCurrentThread()) {
                 lock.unlock();
@@ -217,22 +245,33 @@ public class EnumDictionaryRegistry implements InitializingBean, BeanClassLoader
     }
 
     /**
-     * 手动注册单个枚举类（支持编程动态扩展与单元测试）
+     * 手动注册单个枚举类（支持编程动态扩展与单元测试；冲突时事务性回滚不污染手动注册集）
      *
      * @param clazz 待注册的枚举类
      */
     public void register(Class<?> clazz) {
+        if (clazz == null) {
+            return;
+        }
         lock.lock();
         try {
             EnumNamingStrategy strategy = properties.getNamingStrategy() != null
                     ? properties.getNamingStrategy()
                     : EnumNamingStrategy.LOWER_CAMEL_CASE;
-            Map<String, Class<?>> tempAliasMap = new LinkedHashMap<>(this.aliasToClassMap);
-            Map<String, List<OptionItem<Object>>> tempDictMap = new LinkedHashMap<>(this.dictMap);
+            RegistrySnapshot current = this.snapshot;
+            Map<String, Class<?>> tempAliasMap = new LinkedHashMap<>(current.aliasToClassMap());
+            Map<String, List<OptionItem<Object>>> tempDictMap = new LinkedHashMap<>(current.dictMap());
+            // 先校验并注册，成功后再写入 manualEnumClasses，避免别名冲突异常污染历史集合
+            boolean registered = registerEnum(clazz, strategy, tempAliasMap, tempDictMap);
+            if (!registered) {
+                return;
+            }
             manualEnumClasses.add(clazz);
-            registerEnum(clazz, strategy, tempAliasMap, tempDictMap);
-            this.aliasToClassMap = Collections.unmodifiableMap(tempAliasMap);
-            this.dictMap = Collections.unmodifiableMap(tempDictMap);
+            this.snapshot = new RegistrySnapshot(
+                    Collections.unmodifiableMap(tempDictMap),
+                    Collections.unmodifiableMap(tempAliasMap),
+                    versionGenerator.incrementAndGet()
+            );
             this.localizedDictCache.clear();
         } finally {
             if (lock.isHeldByCurrentThread()) {
@@ -241,13 +280,19 @@ public class EnumDictionaryRegistry implements InitializingBean, BeanClassLoader
         }
     }
 
-    private void registerEnum(Class<?> clazz, EnumNamingStrategy strategy,
-                              Map<String, Class<?>> aliasMap, Map<String, List<OptionItem<Object>>> dict) {
-        if (!clazz.isEnum() || !IBaseEnum.class.isAssignableFrom(clazz)) {
-            return;
+    private boolean registerEnum(Class<?> clazz, EnumNamingStrategy strategy,
+                                 Map<String, Class<?>> aliasMap, Map<String, List<OptionItem<Object>>> dict) {
+        if (clazz == null || !clazz.isEnum() || !IBaseEnum.class.isAssignableFrom(clazz)) {
+            return false;
         }
 
         String alias = resolveAlias(clazz, strategy);
+        if (RESERVED_BATCH_ALIAS.equalsIgnoreCase(alias)) {
+            throw new IllegalStateException(String.format(
+                    "ateng-boot: 枚举类 [%s] 解析出的别名 [%s] 与批量接口保留路径 '/batch' 冲突，请通过 @EnumAlias 显式指定其他别名！",
+                    clazz.getName(), alias
+            ));
+        }
 
         // 冲突防卫：启动期 Fail-Fast
         Class<?> existing = aliasMap.get(alias);
@@ -261,6 +306,7 @@ public class EnumDictionaryRegistry implements InitializingBean, BeanClassLoader
         aliasMap.put(alias, clazz);
         List<OptionItem<Object>> options = EnumUtil.toOptionsUntyped(clazz);
         dict.put(alias, options);
+        return true;
     }
 
     private String resolveAlias(Class<?> clazz, EnumNamingStrategy strategy) {
@@ -287,31 +333,32 @@ public class EnumDictionaryRegistry implements InitializingBean, BeanClassLoader
     }
 
     /**
-     * 根据别名获取单个枚举字典选项列表（自动感知当前请求上下文多语言）
+     * 根据别名获取单个枚举字典选项列表（自动感知当前请求上下文多语言，返回防御性副本）
      *
      * @param name 枚举别名
-     * @return 选项列表，未找到返回 null
+     * @return 选项列表副本，未找到返回 null
      */
     public List<OptionItem<Object>> getOptions(String name) {
         return getOptions(name, null);
     }
 
     /**
-     * 根据别名与指定区域设置获取单个枚举字典选项列表
+     * 根据别名与指定区域设置获取单个枚举字典选项列表（返回防御性副本）
      *
      * @param name   枚举别名
      * @param locale 区域设置
-     * @return 选项列表，未找到返回 null
+     * @return 选项列表副本，未找到返回 null
      */
     public List<OptionItem<Object>> getOptions(String name, Locale locale) {
         if (name == null) {
             return null;
         }
-        return getOrComputeLocalizedDict(locale).get(name);
+        List<OptionItem<Object>> cached = getOrComputeLocalizedDict(locale).get(name);
+        return copyOptions(cached);
     }
 
     /**
-     * 批量获取指定别名集合的枚举字典映射（自动感知当前请求上下文多语言）
+     * 批量获取指定别名集合的枚举字典映射（自动感知当前请求上下文多语言，返回防御性副本）
      *
      * @param names 枚举别名列表
      * @return 匹配的字典映射（过滤未找到的名称）
@@ -321,7 +368,7 @@ public class EnumDictionaryRegistry implements InitializingBean, BeanClassLoader
     }
 
     /**
-     * 批量获取指定别名集合与区域设置的枚举字典映射
+     * 批量获取指定别名集合与区域设置的枚举字典映射（返回防御性副本）
      *
      * @param names  枚举别名列表
      * @param locale 区域设置
@@ -335,7 +382,7 @@ public class EnumDictionaryRegistry implements InitializingBean, BeanClassLoader
     }
 
     /**
-     * 获取全量已开放的枚举字典映射（自动感知当前请求上下文多语言）
+     * 获取全量已开放的枚举字典映射（自动感知当前请求上下文多语言，返回防御性副本）
      *
      * @return 全量不可变字典映射
      */
@@ -344,28 +391,48 @@ public class EnumDictionaryRegistry implements InitializingBean, BeanClassLoader
     }
 
     /**
-     * 获取全量已开放的指定区域设置枚举字典映射
+     * 获取全量已开放的指定区域设置枚举字典映射（返回防御性副本）
      *
      * @param locale 区域设置
      * @return 全量不可变字典映射
      */
     public Map<String, List<OptionItem<Object>>> getAllOptions(Locale locale) {
-        return getOrComputeLocalizedDict(locale);
+        Map<String, List<OptionItem<Object>>> source = getOrComputeLocalizedDict(locale);
+        if (source.isEmpty()) {
+            return Collections.emptyMap();
+        }
+        Map<String, List<OptionItem<Object>>> copied = new LinkedHashMap<>(source.size());
+        for (Map.Entry<String, List<OptionItem<Object>>> entry : source.entrySet()) {
+            copied.put(entry.getKey(), copyOptions(entry.getValue()));
+        }
+        return Collections.unmodifiableMap(copied);
     }
 
     private Map<String, List<OptionItem<Object>>> getOrComputeLocalizedDict(Locale locale) {
-        if (this.messageSource == null || this.dictMap.isEmpty()) {
-            return this.dictMap;
+        RegistrySnapshot current = this.snapshot;
+        MessageSource ms = this.messageSource;
+        if (ms == null || current.dictMap().isEmpty()) {
+            return current.dictMap();
         }
         Locale targetLocale = locale != null ? locale : resolveCurrentLocale();
-        Map<String, List<OptionItem<Object>>> cached = localizedDictCache.get(targetLocale);
-        if (cached != null) {
-            return cached;
+        VersionedLocalizedDict cached = localizedDictCache.get(targetLocale);
+        if (cached != null && cached.version() == current.version()) {
+            return cached.dict();
         }
-        if (localizedDictCache.size() >= MAX_LOCALIZED_CACHE_SIZE) {
-            return buildLocalizedDict(targetLocale);
+        // 使用 ConcurrentLruCache 单飞计算（锁外执行 MessageSource，避免虚拟线程 Carrier Pinning）
+        VersionedLocalizedDict computed = localizedDictCache.computeIfAbsent(
+                targetLocale,
+                key -> new VersionedLocalizedDict(current.version(), buildLocalizedDict(current, ms, key))
+        );
+        if (computed != null && computed.version() == current.version()) {
+            return computed.dict();
         }
-        return localizedDictCache.computeIfAbsent(targetLocale, this::buildLocalizedDict);
+        // 发生并发注册版本号推进时，针对最新快照重算并在版本一致时更新 LRU 槽位
+        Map<String, List<OptionItem<Object>>> fresh = buildLocalizedDict(current, ms, targetLocale);
+        if (this.snapshot.version() == current.version()) {
+            localizedDictCache.put(targetLocale, new VersionedLocalizedDict(current.version(), fresh));
+        }
+        return fresh;
     }
 
     private Map<String, List<OptionItem<Object>>> filterBatch(Map<String, List<OptionItem<Object>>> source, Collection<String> names) {
@@ -374,20 +441,36 @@ public class EnumDictionaryRegistry implements InitializingBean, BeanClassLoader
             if (name != null) {
                 List<OptionItem<Object>> options = source.get(name);
                 if (options != null) {
-                    result.put(name, options);
+                    result.put(name, copyOptions(options));
                 }
             }
         }
         return Collections.unmodifiableMap(result);
     }
 
-    private Map<String, List<OptionItem<Object>>> buildLocalizedDict(Locale locale) {
-        if (this.dictMap.isEmpty() || this.messageSource == null) {
-            return this.dictMap;
+    private static List<OptionItem<Object>> copyOptions(List<OptionItem<Object>> options) {
+        if (options == null) {
+            return null;
+        }
+        if (options.isEmpty()) {
+            return Collections.emptyList();
+        }
+        List<OptionItem<Object>> copies = new ArrayList<>(options.size());
+        for (OptionItem<Object> item : options) {
+            copies.add(item != null ? item.copy() : null);
+        }
+        return Collections.unmodifiableList(copies);
+    }
+
+    private Map<String, List<OptionItem<Object>>> buildLocalizedDict(RegistrySnapshot current,
+                                                                     MessageSource ms,
+                                                                     Locale locale) {
+        if (current.dictMap().isEmpty() || ms == null) {
+            return current.dictMap();
         }
 
-        Map<String, List<OptionItem<Object>>> result = new LinkedHashMap<>(this.aliasToClassMap.size());
-        for (Map.Entry<String, Class<?>> entry : this.aliasToClassMap.entrySet()) {
+        Map<String, List<OptionItem<Object>>> result = new LinkedHashMap<>(current.aliasToClassMap().size());
+        for (Map.Entry<String, Class<?>> entry : current.aliasToClassMap().entrySet()) {
             String alias = entry.getKey();
             Class<?> clazz = entry.getValue();
             Object[] constants = clazz.getEnumConstants();
@@ -400,13 +483,8 @@ public class EnumDictionaryRegistry implements InitializingBean, BeanClassLoader
             for (Object constant : constants) {
                 if (constant instanceof IBaseEnum<?> baseEnum) {
                     String defaultLabel = baseEnum.getLabel();
-                    String codeKey = "enum." + clazz.getSimpleName() + "." + ((Enum<?>) constant).name();
-                    String label;
-                    try {
-                        label = messageSource.getMessage(codeKey, null, defaultLabel, locale);
-                    } catch (Exception ignored) {
-                        label = defaultLabel;
-                    }
+                    String enumName = ((Enum<?>) constant).name();
+                    String label = resolveLocalizedLabel(ms, alias, clazz.getSimpleName(), enumName, defaultLabel, locale);
                     options.add(OptionItem.of(baseEnum.getCode(), label, baseEnum.getDisabled(), baseEnum.getExtra()));
                 }
             }
@@ -415,11 +493,39 @@ public class EnumDictionaryRegistry implements InitializingBean, BeanClassLoader
         return Collections.unmodifiableMap(result);
     }
 
+    /**
+     * 按别名优先策略解析枚举国际化文案：
+     * 1. {@code enum.<alias>.<CONSTANT>}（支持多模块同名枚举通过 @EnumAlias 区分词条）；
+     * 2. 回退 {@code enum.<SimpleName>.<CONSTANT>}（向后兼容既有词条规范）；
+     * 3. 兜底返回枚举默认 {@code label}。
+     */
+    private static String resolveLocalizedLabel(MessageSource ms,
+                                                String alias,
+                                                String simpleName,
+                                                String enumName,
+                                                String defaultLabel,
+                                                Locale locale) {
+        String aliasKey = "enum." + alias + "." + enumName;
+        String simpleKey = "enum." + simpleName + "." + enumName;
+        try {
+            if (!aliasKey.equals(simpleKey)) {
+                String aliasTranslated = ms.getMessage(aliasKey, null, null, locale);
+                if (aliasTranslated != null) {
+                    return aliasTranslated;
+                }
+            }
+            String simpleTranslated = ms.getMessage(simpleKey, null, defaultLabel, locale);
+            return simpleTranslated != null ? simpleTranslated : defaultLabel;
+        } catch (Exception ignored) {
+            return defaultLabel;
+        }
+    }
+
     private Locale resolveCurrentLocale() {
         try {
             Locale locale = LocaleContextHolder.getLocale();
             return locale != null ? locale : Locale.getDefault();
-        } catch (Throwable ignored) {
+        } catch (Exception ignored) {
             return Locale.getDefault();
         }
     }
@@ -431,7 +537,7 @@ public class EnumDictionaryRegistry implements InitializingBean, BeanClassLoader
      * @return 是否包含
      */
     public boolean contains(String name) {
-        return name != null && dictMap.containsKey(name);
+        return name != null && snapshot.dictMap().containsKey(name);
     }
 
     /**
@@ -441,7 +547,7 @@ public class EnumDictionaryRegistry implements InitializingBean, BeanClassLoader
      * @return 枚举 Class，未找到返回 null
      */
     public Class<?> getEnumClass(String name) {
-        return name != null ? aliasToClassMap.get(name) : null;
+        return name != null ? snapshot.aliasToClassMap().get(name) : null;
     }
 
     /**
@@ -450,6 +556,21 @@ public class EnumDictionaryRegistry implements InitializingBean, BeanClassLoader
      * @return 别名 Set
      */
     public Set<String> getAliases() {
-        return dictMap.keySet();
+        return snapshot.dictMap().keySet();
+    }
+
+    private record RegistrySnapshot(
+            Map<String, List<OptionItem<Object>>> dictMap,
+            Map<String, Class<?>> aliasToClassMap,
+            long version
+    ) {
+        private static final RegistrySnapshot EMPTY =
+                new RegistrySnapshot(Collections.emptyMap(), Collections.emptyMap(), 0L);
+    }
+
+    private record VersionedLocalizedDict(
+            long version,
+            Map<String, List<OptionItem<Object>>> dict
+    ) {
     }
 }

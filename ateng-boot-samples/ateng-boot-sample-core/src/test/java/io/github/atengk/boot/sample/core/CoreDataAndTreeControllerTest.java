@@ -120,10 +120,13 @@ class CoreDataAndTreeControllerTest {
                 .andExpect(jsonPath("$.data.cacheStatus.activeTenant.tenantId", is("tenant-standard-001")))
                 .andExpect(jsonPath("$.data.cacheStatus.evictedTenantId", is("tenant-enterprise-002")))
                 .andExpect(jsonPath("$.data.cacheStatus.evicted", is(true)))
+                .andExpect(jsonPath("$.data.cacheStatus.evictionEventRecorded", is(true)))
+                .andExpect(jsonPath("$.data.cacheStatus.singleFlightLoadedOnce", is(true)))
                 .andExpect(jsonPath("$.data.cacheStatus.computedTenant.tenantId", is("tenant-computed-004")))
-                // 核心不变量：内存真明文深度克隆断言
+                // 核心不变量：内存真明文深度克隆断言与 mapSlice 批次汇总
                 .andExpect(jsonPath("$.data.clonedPlaintextPhone", is("13812345678")))
-                .andExpect(jsonPath("$.data.clonedPlaintextIdCard", is("110101199003072345")));
+                .andExpect(jsonPath("$.data.clonedPlaintextIdCard", is("110101199003072345")))
+                .andExpect(jsonPath("$.data.mappedSliceSummaries", hasSize(3)));
     }
 
     @Test
@@ -184,9 +187,12 @@ class CoreDataAndTreeControllerTest {
                 .andExpect(jsonPath("$.data.mergedUser.name", is("诸*亮")))
                 .andExpect(jsonPath("$.data.mergedUser.status", is(1)))
                 .andExpect(jsonPath("$.data.mergedUser.id", is("10086"))) // Long 序列化为 String
-                // DateTimeUtil 工作日推演
+                // DateTimeUtil 工作日推演与 MySQL 安全截止边界/季度边界
                 .andExpect(jsonPath("$.data.workdayResult.workday", is(true)))
                 .andExpect(jsonPath("$.data.workdayResult.betweenDays", is("3"))) // Long 序列化为 String
+                .andExpect(jsonPath("$.data.workdayResult.endOfDayMillis", containsString("23:59:59.999")))
+                .andExpect(jsonPath("$.data.workdayResult.endOfDaySeconds", containsString("23:59:59")))
+                .andExpect(jsonPath("$.data.workdayResult.quarterRange", is("2026-10-01 ~ 2026-12-31")))
                 // StringUtil 算法变换
                 .andExpect(jsonPath("$.data.stringTransformResult.camelCase", is("orderDeliveryAddress")))
                 .andExpect(jsonPath("$.data.stringTransformResult.underlineCase", is("order_delivery_address")))
@@ -198,7 +204,8 @@ class CoreDataAndTreeControllerTest {
                 // 元组展示
                 .andExpect(jsonPath("$.data.tupleDemo", notNullValue()))
                 .andExpect(jsonPath("$.data.spelCacheSize", notNullValue()))
-                .andExpect(jsonPath("$.data.lambdaCacheSize", notNullValue()));
+                .andExpect(jsonPath("$.data.lambdaCacheSize", notNullValue()))
+                .andExpect(jsonPath("$.data.dosGuardBlocked", is(true)));
     }
 
     @Test

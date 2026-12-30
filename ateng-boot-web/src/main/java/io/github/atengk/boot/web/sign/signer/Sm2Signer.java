@@ -1,21 +1,27 @@
 package io.github.atengk.boot.web.sign.signer;
 
+import io.github.atengk.boot.core.concurrent.ConcurrentLruCache;
 import io.github.atengk.boot.core.util.Sm2Util;
 import io.github.atengk.boot.web.sign.spi.ApiSigner;
 import org.springframework.util.StringUtils;
 
 import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
+import java.util.Base64;
+import java.util.HexFormat;
 import java.util.Objects;
 
 /**
  * 基于纯 JDK 17 原生数学库的国密 SM2 (GB/T 32918.2-2016) / SM3 非对称数字签名器
- * 底层曲线计算、密钥解析与 SM2/SM3 签验原语统一委托至 {@link Sm2Util}，对外保持完整既有公共 API 兼容，零 Bouncy Castle 外部依赖
+ * 底层曲线计算、密钥解析与 SM2/SM3 签验原语统一委托至 {@link Sm2Util}，对外保持完整既有公共 API 兼容，
+ * 并通过有界 {@link ConcurrentLruCache} 缓存已解析密钥对象以降低高并发验签解码成本
  *
  * @author Ateng
  * @since 2026-10-27
  */
 public class Sm2Signer implements ApiSigner {
+
+    private static final int KEY_CACHE_CAPACITY = 256;
 
     /**
      * SM2 推荐椭圆曲线参数 (GB/T 32918.5-2017)
@@ -38,6 +44,8 @@ public class Sm2Signer implements ApiSigner {
     public static final byte[] DEFAULT_USER_ID = Sm2Util.defaultUserId();
 
     private final byte[] userId;
+    private final ConcurrentLruCache<String, BigInteger> privateKeyCache = new ConcurrentLruCache<>(KEY_CACHE_CAPACITY);
+    private final ConcurrentLruCache<String, Sm2Util.Sm2Point> publicKeyCache = new ConcurrentLruCache<>(KEY_CACHE_CAPACITY);
 
     /**
      * 默认构造函数，使用标准用户标识 "1234567812345678"
@@ -70,7 +78,9 @@ public class Sm2Signer implements ApiSigner {
             throw new IllegalArgumentException("待签名数据与 SM2 私钥不能为空");
         }
         try {
-            return Sm2Util.signBase64(data, privateKeyPem, this.userId);
+            BigInteger privateKey = privateKeyCache.computeIfAbsent(privateKeyPem, Sm2Util::parsePrivateKey);
+            byte[] der = Sm2Util.sign(data.getBytes(StandardCharsets.UTF_8), privateKey, this.userId);
+            return Base64.getEncoder().encodeToString(der);
         } catch (IllegalArgumentException e) {
             throw e;
         } catch (Exception e) {
@@ -83,7 +93,46 @@ public class Sm2Signer implements ApiSigner {
         if (!StringUtils.hasText(data) || !StringUtils.hasText(signature) || !StringUtils.hasText(publicKeyPem)) {
             return false;
         }
-        return Sm2Util.verifyBase64(data, signature, publicKeyPem, this.userId);
+        try {
+            Sm2Util.Sm2Point publicKey = publicKeyCache.computeIfAbsent(publicKeyPem, Sm2Util::parsePublicKey);
+            byte[] sigBytes = decodeSignatureString(signature);
+            return Sm2Util.verify(data.getBytes(StandardCharsets.UTF_8), sigBytes, publicKey, this.userId);
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    private static byte[] decodeSignatureString(String signature) {
+        String clean = signature.replaceAll("\\s+", "");
+        if ((clean.length() & 1) == 0 && isHex(clean)) {
+            if (clean.length() == 128) {
+                return HexFormat.of().parseHex(clean);
+            }
+            if (clean.length() >= 16 && clean.startsWith("30")) {
+                byte[] hexCandidate = HexFormat.of().parseHex(clean);
+                try {
+                    Sm2Util.derSignatureToRaw(hexCandidate);
+                    return hexCandidate;
+                } catch (IllegalArgumentException ignored) {
+                    // Base64 恰好由纯十六进制字符组成且以 30 开头时回退 Base64 解码
+                }
+            }
+        }
+        return Base64.getDecoder().decode(clean);
+    }
+
+    private static boolean isHex(String s) {
+        if (s.isEmpty()) {
+            return false;
+        }
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            boolean hex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+            if (!hex) {
+                return false;
+            }
+        }
+        return true;
     }
 
     /**

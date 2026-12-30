@@ -27,7 +27,7 @@ public class SlowAlertProperties {
     private Duration defaultThreshold = Duration.ofMillis(500);
 
     /**
-     * 告警日志中是否记录方法入参快照（默认 true）
+     * 告警日志中是否记录方法入参快照（全局总闸，默认 true；设为 false 时硬性覆盖单方法注解）
      */
     private boolean includeArgs = true;
 

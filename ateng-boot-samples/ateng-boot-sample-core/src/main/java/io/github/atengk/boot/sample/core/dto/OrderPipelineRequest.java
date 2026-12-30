@@ -63,4 +63,9 @@ public class OrderPipelineRequest implements Serializable {
      */
     @NotNull(message = "当前库存数不能为空")
     private Integer availableStock;
+
+    /**
+     * 是否在营销计算阶段模拟外部定价服务运行时异常，以验证 PipelineErrorHandler 异常回调
+     */
+    private boolean simulatePricingError;
 }

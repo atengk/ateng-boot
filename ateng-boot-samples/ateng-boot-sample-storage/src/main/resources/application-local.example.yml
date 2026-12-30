@@ -12,12 +12,22 @@ ateng:
             bucket: YOUR_S3_BUCKET
             access-key: YOUR_S3_ACCESS_KEY
             secret-key: YOUR_S3_SECRET_KEY
+            # session-token: YOUR_STS_SESSION_TOKEN  # 可选：STS 临时安全令牌
             region: us-east-1
             path-style: true
             connect-timeout: 10s
             socket-timeout: 30s
             api-call-timeout: 60s
             max-connections: 50
+            connection-max-idle-time: 60s
+            connection-time-to-live: 5m
+            tcp-keep-alive: true
+            multipart-part-size: 5MB
+            multipart-copy-threshold: 5GB
+            multipart-copy-part-size: 100MB
+            # chunked-encoding-enabled: false        # 可选：兼容阿里云 OSS / 腾讯云 COS 时按需关闭
+            # checksum-validation-enabled: false     # 可选：适配老版本 S3 网关时按需关闭
             auto-create-bucket: false
             default-storage-class: STANDARD
             # default-server-side-encryption: AES256 # 仅当 S3/RustFS/MinIO 服务端已配置 KMS 或主密钥时开启
+            # kms-key-id: YOUR_KMS_KEY_ID            # 可选：使用 aws:kms 加密时的主密钥 ARN/ID

@@ -2,6 +2,7 @@ package io.github.atengk.boot.web.crypto.cipher;
 
 import io.github.atengk.boot.core.code.CommonResultCode;
 import io.github.atengk.boot.core.exception.BusinessException;
+import io.github.atengk.boot.core.util.Sm2Util;
 import io.github.atengk.boot.web.crypto.enums.CryptoAlgorithm;
 import io.github.atengk.boot.web.crypto.model.ApiCipherInput;
 import io.github.atengk.boot.web.crypto.model.ApiCipherResult;
@@ -147,8 +148,8 @@ class Sm2Sm4GcmApiCipherTest {
         }
 
         // 非法 SM4 密钥长度拦截
-        byte[] invalidWrapped = io.github.atengk.boot.web.crypto.cipher.Sm2KeyCipher.encrypt(
-                new byte[24], io.github.atengk.boot.web.crypto.cipher.Sm2KeyCipher.parsePublicKey(SM2_KEY_PAIR.publicKeyHex()));
+        byte[] invalidWrapped = Sm2Util.encrypt(
+                new byte[24], Sm2Util.parsePublicKey(SM2_KEY_PAIR.publicKeyHex()));
         assertThatThrownBy(() -> cipher.unwrapSessionKey(Base64.getEncoder().encodeToString(invalidWrapped),
                 new ApiCryptoContext(CryptoAlgorithm.SM2_SM4_GCM, "gm-spa", "v1", SM2_KEY_PAIR.privateKeyHex(), null)))
                 .isInstanceOf(BusinessException.class)

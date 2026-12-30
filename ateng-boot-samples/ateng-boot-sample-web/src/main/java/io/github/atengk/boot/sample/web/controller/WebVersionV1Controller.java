@@ -32,4 +32,19 @@ public class WebVersionV1Controller {
                 .contract("standard_v1")
                 .build());
     }
+
+    /**
+     * 即将下线的 V1 旧版摘要接口（演示 RFC 8594 Deprecation 与 Sunset 响应头自动注入）
+     *
+     * @return 旧版会员摘要
+     */
+    @GetMapping("/legacy-summary")
+    @ApiVersion(value = "1", deprecated = true, sunset = "Wed, 31 Dec 2026 23:59:59 GMT")
+    public Result<UserVersionInfoVO> getLegacySummary() {
+        return Result.success(UserVersionInfoVO.builder()
+                .version("1")
+                .name("张三")
+                .contract("deprecated_v1")
+                .build());
+    }
 }

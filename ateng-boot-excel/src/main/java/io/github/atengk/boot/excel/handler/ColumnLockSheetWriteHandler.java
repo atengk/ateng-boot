@@ -2,10 +2,13 @@ package io.github.atengk.boot.excel.handler;
 
 import io.github.atengk.boot.excel.annotation.ExcelColumnLock;
 import io.github.atengk.boot.excel.util.ExcelColumnMetadataResolver;
+import org.apache.fesod.sheet.event.NotRepeatExecutor;
+import org.apache.fesod.sheet.metadata.Head;
 import org.apache.fesod.sheet.write.handler.CellWriteHandler;
 import org.apache.fesod.sheet.write.handler.SheetWriteHandler;
 import org.apache.fesod.sheet.write.handler.context.CellWriteHandlerContext;
 import org.apache.fesod.sheet.write.handler.context.SheetWriteHandlerContext;
+import org.apache.fesod.sheet.write.metadata.holder.WriteSheetHolder;
 import org.apache.poi.ss.usermodel.Cell;
 import org.apache.poi.ss.usermodel.CellStyle;
 import org.apache.poi.ss.usermodel.Sheet;
@@ -18,22 +21,26 @@ import java.util.concurrent.ConcurrentHashMap;
 /**
  * Excel 列级防呆只读锁定与工作表保护写入拦截处理器
  * <p>
- * 拦截工作表创建（{@link #afterSheetCreate}）与单元格写出（{@link #afterCellDispose}）事件，
- * 根据实体类或字段上的 {@link ExcelColumnLock} 注解或编程式配置：
+ * 拦截工作表创建（{@link #afterSheetCreate}）与单元格写出（{@link #afterCellDispose}）事件：
  * <ol>
- *     <li>对锁定列单元格显式设置锁定样式（{@code CellStyle.setLocked(true)}）；</li>
- *     <li>对允许编辑的非锁定列单元格显式解除锁定（{@code CellStyle.setLocked(false)}），并设置列默认解锁样式；</li>
- *     <li>自动激活工作表保护（{@code sheet.protectSheet(password)}），实现模板防呆输入与数据防篡改保护。</li>
+ *     <li>动态感知运行期列投影（{@code includeColumns} / {@code excludeColumns}），按字段名精准对齐投影后列索引；</li>
+ *     <li>对锁定列单元格显式设置锁定样式，对允许编辑的非锁定列单元格显式解除锁定并设置默认列样式；</li>
+ *     <li>自动激活工作表保护且严防空密码覆写已由 {@link WatermarkSheetWriteHandler} 设置的非空保护密码。</li>
  * </ol>
- * 内部基于工作簿级别的 {@link CellStyle} 映射缓存，严防突破 POI 64,000 样式上限。
+ * 基于 {@link ClassValue} 缓存实体锁定元数据，并基于工作簿级 {@link CellStyle} 克隆缓存防突破 POI 64,000 样式上限。
  * </p>
  *
  * @author Ateng
  * @since 2026-10-20
  */
-public class ColumnLockSheetWriteHandler implements SheetWriteHandler, CellWriteHandler {
+public class ColumnLockSheetWriteHandler implements SheetWriteHandler, CellWriteHandler, NotRepeatExecutor {
 
-    private static final Map<Class<?>, Optional<ColumnLockMeta>> CLASS_META_CACHE = new ConcurrentHashMap<>();
+    private static final ClassValue<Optional<ColumnLockMeta>> CLASS_META_CACHE = new ClassValue<>() {
+        @Override
+        protected Optional<ColumnLockMeta> computeValue(Class<?> type) {
+            return doResolveMeta(type);
+        }
+    };
 
     private final Class<?> targetClass;
     private final String overridePassword;
@@ -41,10 +48,11 @@ public class ColumnLockSheetWriteHandler implements SheetWriteHandler, CellWrite
     private final Set<Integer> explicitUnlockedColumns;
 
     /**
-     * 工作簿级样式缓存 (Workbook -> (OriginalStyle -> ModifiedStyle))
+     * 工作簿级样式弱引用缓存 (Workbook -> (OriginalStyleIndex -> ModifiedStyle))，避免复用 Handler 时持留已关闭 Workbook
      */
-    private final Map<Workbook, Map<CellStyle, CellStyle>> unlockedStyleCache = new ConcurrentHashMap<>();
-    private final Map<Workbook, Map<CellStyle, CellStyle>> lockedStyleCache = new ConcurrentHashMap<>();
+    private final java.util.concurrent.locks.ReentrantLock styleCacheLock = new java.util.concurrent.locks.ReentrantLock();
+    private final Map<Workbook, Map<Short, CellStyle>> unlockedStyleCache = new java.util.WeakHashMap<>();
+    private final Map<Workbook, Map<Short, CellStyle>> lockedStyleCache = new java.util.WeakHashMap<>();
 
     public ColumnLockSheetWriteHandler(Class<?> targetClass) {
         this(targetClass, null);
@@ -66,6 +74,14 @@ public class ColumnLockSheetWriteHandler implements SheetWriteHandler, CellWrite
         this.overridePassword = password;
         this.explicitLockedColumns = (lockedColumns != null) ? new HashSet<>(lockedColumns) : Collections.emptySet();
         this.explicitUnlockedColumns = (unlockedColumns != null) ? new HashSet<>(unlockedColumns) : Collections.emptySet();
+    }
+
+    @Override
+    public String uniqueValue() {
+        if (explicitLockedColumns != null) {
+            return "AtengColumnLockSheetWriteHandler:explicit:" + explicitLockedColumns + ":" + explicitUnlockedColumns;
+        }
+        return "AtengColumnLockSheetWriteHandler:class:" + (targetClass != null ? targetClass.getName() : "null");
     }
 
     /**
@@ -93,7 +109,8 @@ public class ColumnLockSheetWriteHandler implements SheetWriteHandler, CellWrite
             return;
         }
 
-        Sheet sheet = context.getWriteSheetHolder().getSheet();
+        WriteSheetHolder sheetHolder = context.getWriteSheetHolder();
+        Sheet sheet = sheetHolder.getSheet();
         Workbook workbook = context.getWriteWorkbookHolder().getWorkbook();
         if (sheet == null || workbook == null) {
             return;
@@ -104,15 +121,20 @@ public class ColumnLockSheetWriteHandler implements SheetWriteHandler, CellWrite
             return;
         }
 
-        // 1. 开启工作表保护
-        String pwd = (overridePassword != null) ? overridePassword : meta.password();
-        sheet.protectSheet(pwd != null ? pwd : "");
+        // 1. 开启工作表保护（若已由水印等处理器带密码开启保护且当前未显式指定非空密码，则保留既有密码严防覆盖）
+        String pwd = (overridePassword != null && !overridePassword.isEmpty()) ? overridePassword : meta.password();
+        if (!sheet.getProtect() || (pwd != null && !pwd.isEmpty())) {
+            sheet.protectSheet(pwd != null ? pwd : "");
+        }
 
-        // 2. 为非锁定列注册默认列样式（解除锁定），便于用户在模板后续行输入
-        CellStyle defaultUnlockedStyle = workbook.createCellStyle();
-        defaultUnlockedStyle.setLocked(false);
-        for (Integer unlockedCol : meta.unlockedColumns()) {
-            sheet.setDefaultColumnStyle(unlockedCol, defaultUnlockedStyle);
+        // 2. 为运行期非锁定列注册默认解锁列样式，便于用户在模板后续行输入（自动适配动态列投影）
+        Set<Integer> effectiveUnlockedCols = resolveRuntimeUnlockedColumns(sheetHolder, meta);
+        if (!effectiveUnlockedCols.isEmpty()) {
+            CellStyle defaultUnlockedStyle = workbook.createCellStyle();
+            defaultUnlockedStyle.setLocked(false);
+            for (Integer unlockedCol : effectiveUnlockedCols) {
+                sheet.setDefaultColumnStyle(unlockedCol, defaultUnlockedStyle);
+            }
         }
     }
 
@@ -130,9 +152,10 @@ public class ColumnLockSheetWriteHandler implements SheetWriteHandler, CellWrite
 
         Cell cell = context.getCell();
         Workbook workbook = cell.getSheet().getWorkbook();
-        int columnIndex = context.getColumnIndex();
+        int columnIndex = context.getColumnIndex() != null ? context.getColumnIndex() : cell.getColumnIndex();
+        String fieldName = (context.getHeadData() != null) ? context.getHeadData().getFieldName() : null;
 
-        boolean shouldLock = meta.isLocked(columnIndex);
+        boolean shouldLock = meta.isLocked(columnIndex, fieldName);
         CellStyle originalStyle = cell.getCellStyle();
 
         if (shouldLock) {
@@ -142,29 +165,65 @@ public class ColumnLockSheetWriteHandler implements SheetWriteHandler, CellWrite
         }
     }
 
+    private Set<Integer> resolveRuntimeUnlockedColumns(WriteSheetHolder sheetHolder, ColumnLockMeta meta) {
+        if (explicitLockedColumns != null || sheetHolder.getExcelWriteHeadProperty() == null
+                || sheetHolder.getExcelWriteHeadProperty().getHeadMap() == null
+                || sheetHolder.getExcelWriteHeadProperty().getHeadMap().isEmpty()) {
+            return meta.unlockedColumns();
+        }
+        Set<Integer> result = new HashSet<>();
+        for (Map.Entry<Integer, Head> entry : sheetHolder.getExcelWriteHeadProperty().getHeadMap().entrySet()) {
+            Head head = entry.getValue();
+            String fieldName = head != null ? head.getFieldName() : null;
+            if (!meta.isLocked(entry.getKey(), fieldName)) {
+                result.add(entry.getKey());
+            }
+        }
+        return result;
+    }
+
     private CellStyle getOrCreateUnlockedStyle(Workbook workbook, CellStyle originalStyle) {
-        Map<CellStyle, CellStyle> map = unlockedStyleCache.computeIfAbsent(workbook, wb -> new ConcurrentHashMap<>());
-        return map.computeIfAbsent(originalStyle, orig -> {
-            CellStyle clone = workbook.createCellStyle();
-            clone.cloneStyleFrom(orig);
-            clone.setLocked(false);
-            return clone;
-        });
+        return getOrCreateStyle(unlockedStyleCache, workbook, originalStyle, false);
     }
 
     private CellStyle getOrCreateLockedStyle(Workbook workbook, CellStyle originalStyle) {
-        Map<CellStyle, CellStyle> map = lockedStyleCache.computeIfAbsent(workbook, wb -> new ConcurrentHashMap<>());
-        return map.computeIfAbsent(originalStyle, orig -> {
+        return getOrCreateStyle(lockedStyleCache, workbook, originalStyle, true);
+    }
+
+    private CellStyle getOrCreateStyle(Map<Workbook, Map<Short, CellStyle>> cache,
+                                       Workbook workbook,
+                                       CellStyle originalStyle,
+                                       boolean locked) {
+        Map<Short, CellStyle> map;
+        styleCacheLock.lock();
+        try {
+            map = cache.computeIfAbsent(workbook, wb -> new ConcurrentHashMap<>());
+        } finally {
+            if (styleCacheLock.isHeldByCurrentThread()) {
+                styleCacheLock.unlock();
+            }
+        }
+        short key = originalStyle != null ? originalStyle.getIndex() : (short) -1;
+        return map.computeIfAbsent(key, k -> {
             CellStyle clone = workbook.createCellStyle();
-            clone.cloneStyleFrom(orig);
-            clone.setLocked(true);
+            if (originalStyle != null) {
+                clone.cloneStyleFrom(originalStyle);
+            }
+            clone.setLocked(locked);
             return clone;
         });
     }
 
     private ColumnLockMeta resolveCurrentMeta() {
         if (explicitLockedColumns != null) {
-            return new ColumnLockMeta(overridePassword != null ? overridePassword : "", explicitLockedColumns, explicitUnlockedColumns, !explicitLockedColumns.isEmpty());
+            return new ColumnLockMeta(
+                    overridePassword != null ? overridePassword : "",
+                    explicitLockedColumns,
+                    explicitUnlockedColumns,
+                    Collections.emptySet(),
+                    Collections.emptySet(),
+                    !explicitLockedColumns.isEmpty()
+            );
         }
         if (targetClass != null) {
             return resolveMeta(targetClass).orElse(null);
@@ -173,7 +232,7 @@ public class ColumnLockSheetWriteHandler implements SheetWriteHandler, CellWrite
     }
 
     private static Optional<ColumnLockMeta> resolveMeta(Class<?> clazz) {
-        return CLASS_META_CACHE.computeIfAbsent(clazz, ColumnLockSheetWriteHandler::doResolveMeta);
+        return CLASS_META_CACHE.get(clazz);
     }
 
     private static Optional<ColumnLockMeta> doResolveMeta(Class<?> clazz) {
@@ -189,24 +248,28 @@ public class ColumnLockSheetWriteHandler implements SheetWriteHandler, CellWrite
         boolean hasFieldAnnotations = columns.stream().anyMatch(col -> col.field().isAnnotationPresent(ExcelColumnLock.class));
         Set<Integer> lockedColumns = new HashSet<>();
         Set<Integer> unlockedColumns = new HashSet<>();
+        Set<String> lockedFields = new HashSet<>();
+        Set<String> unlockedFields = new HashSet<>();
 
         for (ExcelColumnMetadataResolver.ColumnMetadata col : columns) {
             int columnIndex = col.columnIndex();
             Field field = col.field();
             ExcelColumnLock fieldLock = field.getAnnotation(ExcelColumnLock.class);
+            boolean locked;
             if (fieldLock != null) {
                 if (password.isEmpty() && !fieldLock.password().isEmpty()) {
                     password = fieldLock.password();
                 }
-                if (fieldLock.locked()) {
-                    lockedColumns.add(columnIndex);
-                } else {
-                    unlockedColumns.add(columnIndex);
-                }
-            } else if (!hasFieldAnnotations && classDefaultLocked) {
+                locked = fieldLock.locked();
+            } else {
+                locked = !hasFieldAnnotations && classDefaultLocked;
+            }
+            if (locked) {
                 lockedColumns.add(columnIndex);
+                lockedFields.add(col.fieldName());
             } else {
                 unlockedColumns.add(columnIndex);
+                unlockedFields.add(col.fieldName());
             }
         }
 
@@ -215,7 +278,14 @@ public class ColumnLockSheetWriteHandler implements SheetWriteHandler, CellWrite
             return Optional.empty();
         }
 
-        return Optional.of(new ColumnLockMeta(password, lockedColumns, unlockedColumns, true));
+        return Optional.of(new ColumnLockMeta(
+                password,
+                Collections.unmodifiableSet(lockedColumns),
+                Collections.unmodifiableSet(unlockedColumns),
+                Collections.unmodifiableSet(lockedFields),
+                Collections.unmodifiableSet(unlockedFields),
+                true
+        ));
     }
 
     /**
@@ -225,16 +295,24 @@ public class ColumnLockSheetWriteHandler implements SheetWriteHandler, CellWrite
             String password,
             Set<Integer> lockedColumns,
             Set<Integer> unlockedColumns,
+            Set<String> lockedFields,
+            Set<String> unlockedFields,
             boolean hasAnyLock
     ) {
         public boolean isLocked(int columnIndex) {
-            if (lockedColumns.contains(columnIndex)) {
-                return true;
+            return lockedColumns.contains(columnIndex);
+        }
+
+        public boolean isLocked(int columnIndex, String fieldName) {
+            if (fieldName != null && (!lockedFields.isEmpty() || !unlockedFields.isEmpty())) {
+                if (lockedFields.contains(fieldName)) {
+                    return true;
+                }
+                if (unlockedFields.contains(fieldName)) {
+                    return false;
+                }
             }
-            if (unlockedColumns.contains(columnIndex)) {
-                return false;
-            }
-            return false;
+            return isLocked(columnIndex);
         }
     }
 }

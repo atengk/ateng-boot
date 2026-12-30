@@ -205,6 +205,9 @@ public class StreamingPageExportTemplate<T> implements AutoCloseable, Closeable 
      * @return 当前模板实例
      */
     public StreamingPageExportTemplate<T> autoColumnWidth(int minWidth, int maxWidth) {
+        Assert.isTrue(minWidth >= 1 && minWidth <= 255, "minWidth 必须位于 [1, 255] 区间");
+        Assert.isTrue(maxWidth >= 1 && maxWidth <= 255, "maxWidth 必须位于 [1, 255] 区间");
+        Assert.isTrue(minWidth <= maxWidth, "minWidth 不能大于 maxWidth");
         this.autoColumnWidth = true;
         this.minColumnWidth = minWidth;
         this.maxColumnWidth = maxWidth;
@@ -457,8 +460,12 @@ public class StreamingPageExportTemplate<T> implements AutoCloseable, Closeable 
                 List<T> records = pageResult.getRecords();
                 writeBatch(records);
 
-                // 若本页记录数小于页大小，或者已达到总数统计，则代表全部数据已读取完毕
-                if (records.size() < pageResult.getSize() || (pageResult.getTotal() > 0 && totalExportedCount >= pageResult.getTotal())) {
+                // 若本页记录数小于页大小、页大小非正且未告知更大总数、或已达到总数统计，则代表全部数据已读取完毕
+                if (pageResult.getSize() <= 0) {
+                    if (pageResult.getTotal() <= 0 || totalExportedCount >= pageResult.getTotal()) {
+                        break;
+                    }
+                } else if (records.size() < pageResult.getSize() || (pageResult.getTotal() > 0 && totalExportedCount >= pageResult.getTotal())) {
                     break;
                 }
                 currentPage++;
@@ -470,6 +477,16 @@ public class StreamingPageExportTemplate<T> implements AutoCloseable, Closeable 
             this.hasWriteFailure = true;
             finish();
             throw ex;
+        } catch (Throwable ex) {
+            this.hasWriteFailure = true;
+            finish();
+            if (ex instanceof Error err) {
+                throw err;
+            }
+            if (ex instanceof RuntimeException re) {
+                throw re;
+            }
+            throw ExcelSecurityUtil.translateWriteException(ex, "流式分页导出执行失败");
         }
     }
 
@@ -508,6 +525,16 @@ public class StreamingPageExportTemplate<T> implements AutoCloseable, Closeable 
             this.hasWriteFailure = true;
             finish();
             throw ex;
+        } catch (Throwable ex) {
+            this.hasWriteFailure = true;
+            finish();
+            if (ex instanceof Error err) {
+                throw err;
+            }
+            if (ex instanceof RuntimeException re) {
+                throw re;
+            }
+            throw ExcelSecurityUtil.translateWriteException(ex, "流式固定步长分页导出执行失败");
         }
     }
 
@@ -544,11 +571,15 @@ public class StreamingPageExportTemplate<T> implements AutoCloseable, Closeable 
                 writeBatch(records);
 
                 T lastRecord = records.get(records.size() - 1);
-                currentCursor = cursorExtractor.apply(lastRecord);
+                K nextCursor = cursorExtractor.apply(lastRecord);
 
                 if (records.size() < pageSize) {
                     break;
                 }
+                if (java.util.Objects.equals(nextCursor, currentCursor)) {
+                    throw new IllegalStateException("流式游标导出检测到停滞游标 [" + nextCursor + "]，已阻断潜在无限循环");
+                }
+                currentCursor = nextCursor;
             }
             finish();
             return totalExportedCount;
@@ -557,6 +588,16 @@ public class StreamingPageExportTemplate<T> implements AutoCloseable, Closeable 
             this.hasWriteFailure = true;
             finish();
             throw ex;
+        } catch (Throwable ex) {
+            this.hasWriteFailure = true;
+            finish();
+            if (ex instanceof Error err) {
+                throw err;
+            }
+            if (ex instanceof RuntimeException re) {
+                throw re;
+            }
+            throw ExcelSecurityUtil.translateWriteException(ex, "流式游标分页导出执行失败");
         }
     }
 
@@ -637,10 +678,10 @@ public class StreamingPageExportTemplate<T> implements AutoCloseable, Closeable 
 
                 this.excelWriter = writerBuilder.build();
 
-                // 2. 初始化首个 Sheet
+                // 2. 初始化首个 Sheet（清洗并强制 31 字符上限防表名崩溃）
                 this.currentSheetIndex = 0;
                 this.currentSheetRowCount = 0;
-                String sheetName = sheetNameFormatter.format(baseSheetName, 0);
+                String sheetName = SheetNameFormatter.sanitize(sheetNameFormatter.format(baseSheetName, 0));
 
                 ExcelWriterSheetBuilder sheetBuilder = FesodSheet.writerSheet(0, sheetName).head(headClass);
                 applySheetConfigurations(sheetBuilder);
@@ -736,7 +777,7 @@ public class StreamingPageExportTemplate<T> implements AutoCloseable, Closeable 
     private void openNextSheet() {
         currentSheetIndex++;
         currentSheetRowCount = 0;
-        String nextSheetName = sheetNameFormatter.format(baseSheetName, currentSheetIndex);
+        String nextSheetName = SheetNameFormatter.sanitize(sheetNameFormatter.format(baseSheetName, currentSheetIndex));
         log.info("流式导出数据达到单表上限，自动开启新工作表 [{}] (序号: {})", nextSheetName, currentSheetIndex);
 
         ExcelWriterSheetBuilder sheetBuilder = FesodSheet.writerSheet(currentSheetIndex, nextSheetName).head(headClass);
@@ -748,14 +789,17 @@ public class StreamingPageExportTemplate<T> implements AutoCloseable, Closeable 
     }
 
     private void applySheetConfigurations(ExcelWriterSheetBuilder sheetBuilder) {
+        if ((this.watermarkText != null && !this.watermarkText.isBlank()) || (this.protectionPassword != null && !this.protectionPassword.isBlank())) {
+            sheetBuilder.registerWriteHandler(new WatermarkSheetWriteHandler(this.watermarkText, this.protectionPassword));
+        }
+        if (ColumnLockSheetWriteHandler.hasColumnLock(headClass)) {
+            sheetBuilder.registerWriteHandler(new ColumnLockSheetWriteHandler(headClass, this.protectionPassword));
+        }
         if (sheetConfigurator != null) {
             sheetConfigurator.accept(sheetBuilder, headClass);
         }
-        sheetBuilder.registerWriteHandler(new DropdownSheetWriteHandler(headClass));
-        StreamingWriteSupport.registerEnumConverters(sheetBuilder, headClass);
-
-        if ((this.watermarkText != null && !this.watermarkText.isBlank()) || (this.protectionPassword != null && !this.protectionPassword.isBlank())) {
-            sheetBuilder.registerWriteHandler(new WatermarkSheetWriteHandler(this.watermarkText, this.protectionPassword));
+        if (DropdownSheetWriteHandler.hasDropdown(headClass)) {
+            sheetBuilder.registerWriteHandler(new DropdownSheetWriteHandler(headClass));
         }
 
         StreamingWriteSupport.applyStyle(
@@ -769,9 +813,6 @@ public class StreamingPageExportTemplate<T> implements AutoCloseable, Closeable 
                         minColumnWidth,
                         maxColumnWidth,
                         fontName));
-        if (ColumnLockSheetWriteHandler.hasColumnLock(headClass)) {
-            sheetBuilder.registerWriteHandler(new ColumnLockSheetWriteHandler(headClass, this.protectionPassword));
-        }
     }
 
     // ==================== 状态访问器 ====================

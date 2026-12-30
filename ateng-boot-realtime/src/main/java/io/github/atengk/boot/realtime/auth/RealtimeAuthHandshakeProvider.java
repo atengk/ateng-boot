@@ -1,5 +1,6 @@
 package io.github.atengk.boot.realtime.auth;
 
+import org.springframework.core.Ordered;
 import org.springframework.http.server.ServerHttpRequest;
 
 import java.util.Map;
@@ -7,22 +8,23 @@ import java.util.Map;
 /**
  * 实时通信握手身份认证与凭据解析 SPI 扩展点
  * <p>
- * 接收自适应提取出的凭据 Token，支持通过 {@link #getOrder()} 与 {@link #supports(RealtimeHandshakeContext, String)}
- * 组成有序复合握手鉴权链；返回 {@code null} 允许链式回落至下一提供者，抛出 {@link RealtimeAuthRejectedException}
- * 则立即阻断连接并返回对应错误状态码。
+ * 继承 Spring {@link Ordered}，接收自适应提取出的凭据 Token，支持通过 {@link #getOrder()}、{@code @Order}
+ * 与 {@link #supports(RealtimeHandshakeContext, String)} 组成有序复合握手鉴权链；返回 {@code null} 允许链式回落至下一提供者，
+ * 抛出 {@link RealtimeAuthRejectedException} 则立即阻断连接并返回对应错误状态码。
  * </p>
  *
  * @author Ateng
  * @since 2026-10-21
  */
 @FunctionalInterface
-public interface RealtimeAuthHandshakeProvider {
+public interface RealtimeAuthHandshakeProvider extends Ordered {
 
     /**
      * 获取当前鉴权提供者在复合鉴权链中的执行顺序（数值越小优先级越高，默认 0）
      *
      * @return 排序优先级
      */
+    @Override
     default int getOrder() {
         return 0;
     }

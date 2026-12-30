@@ -590,6 +590,7 @@ class ExcelHardeningSlice2Test {
             }).when(valueOps).set(anyString(), anyString(), any(Duration.class));
 
             when(template.delete(anyString())).thenAnswer(inv -> kvStore.remove(inv.getArgument(0, String.class)) != null);
+            when(template.unlink(anyString())).thenAnswer(inv -> kvStore.remove(inv.getArgument(0, String.class)) != null);
 
             when(zsetOps.add(anyString(), anyString(), anyDouble())).thenAnswer(inv -> {
                 lastZSetKey = inv.getArgument(0, String.class);
@@ -611,6 +612,27 @@ class ExcelHardeningSlice2Test {
                 return matched;
             });
 
+            when(zsetOps.rangeByScore(anyString(), anyDouble(), anyDouble(), org.mockito.ArgumentMatchers.anyLong(), org.mockito.ArgumentMatchers.anyLong())).thenAnswer(inv -> {
+                double min = inv.getArgument(1, Double.class);
+                double max = inv.getArgument(2, Double.class);
+                long offset = inv.getArgument(3, Long.class);
+                long count = inv.getArgument(4, Long.class);
+                Set<String> matched = new LinkedHashSet<>();
+                long skipped = 0;
+                for (Map.Entry<String, Double> entry : zsetStore.entrySet()) {
+                    if (entry.getValue() >= min && entry.getValue() <= max) {
+                        if (skipped++ < offset) {
+                            continue;
+                        }
+                        matched.add(entry.getKey());
+                        if (matched.size() >= count) {
+                            break;
+                        }
+                    }
+                }
+                return matched;
+            });
+
             when(zsetOps.remove(anyString(), any(Object[].class))).thenAnswer(inv -> {
                 long count = 0;
                 for (int i = 1; i < inv.getArguments().length; i++) {
@@ -626,14 +648,23 @@ class ExcelHardeningSlice2Test {
                     org.mockito.ArgumentMatchers.<org.springframework.data.redis.core.script.RedisScript<Long>>any(),
                     org.mockito.ArgumentMatchers.anyList(),
                     any(),
+                    any(),
                     any())).thenAnswer(inv -> {
                 List<String> keys = inv.getArgument(1);
                 String newJson = inv.getArgument(2);
+                String ttlSec = String.valueOf(inv.getArgument(3));
+                String allowedStatuses = String.valueOf(inv.getArgument(4));
                 String key = keys.get(0);
                 String current = kvStore.get(key);
-                if (current != null && current.contains("\"PROCESSING\"")) {
-                    kvStore.put(key, newJson);
-                    return 1L;
+                if (current != null && allowedStatuses != null) {
+                    for (String expected : allowedStatuses.split(",")) {
+                        if (current.contains("\"status\":\"" + expected + "\"")
+                                || current.contains("\"status\": \"" + expected + "\"")) {
+                            kvStore.put(key, newJson);
+                            ttlStore.put(key, Duration.ofSeconds(Long.parseLong(ttlSec)));
+                            return 1L;
+                        }
+                    }
                 }
                 return 0L;
             });

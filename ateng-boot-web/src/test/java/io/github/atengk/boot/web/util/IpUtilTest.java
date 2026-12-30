@@ -63,7 +63,7 @@ class IpUtilTest {
     }
 
     @Test
-    @DisplayName("从 X-Real-IP 或 Proxy-Client-IP 顺序回退提取")
+    @DisplayName("默认信任 X-Real-IP；Proxy-Client-IP 等非标准头不再默认信任以防反代穿透伪造，需显式配置 trustedHeaders 启用")
     void shouldFallbackToXRealIpAndProxyHeaders() {
         MockHttpServletRequest request = new MockHttpServletRequest();
         request.addHeader("X-Real-IP", "198.51.100.3");
@@ -71,9 +71,14 @@ class IpUtilTest {
 
         assertThat(IpUtil.getClientIp(request)).isEqualTo("198.51.100.3");
 
+        // 默认不信任 Proxy-Client-IP -> Fail-Closed 返回直连 remoteAddr
         MockHttpServletRequest proxyRequest = new MockHttpServletRequest();
         proxyRequest.addHeader("Proxy-Client-IP", "203.0.113.1");
-        assertThat(IpUtil.getClientIp(proxyRequest)).isEqualTo("203.0.113.1");
+        assertThat(IpUtil.getClientIp(proxyRequest)).isEqualTo("127.0.0.1");
+
+        // 显式通过 trustedHeaders 放开 Proxy-Client-IP 时正常提取
+        assertThat(IpUtil.getClientIp(proxyRequest, java.util.List.of("127.0.0.1"), java.util.List.of("Proxy-Client-IP"), false))
+                .isEqualTo("203.0.113.1");
     }
 
     @Test
@@ -292,14 +297,15 @@ class IpUtilTest {
     }
 
     @Test
-    @DisplayName("授信反向代理防伪造：当 trustedProxies 为空时保持 100% 既有提取行为向前兼容")
+    @DisplayName("授信反向代理防伪造：当 trustedProxies 为空时严格 Fail-Closed 返回直连 remoteAddr，无校验遗留行为收敛至 getClientIpUnchecked")
     void shouldBackwardCompatibleWhenTrustedProxiesEmpty() {
         MockHttpServletRequest request = new MockHttpServletRequest();
         request.setRemoteAddr("203.0.113.50");
         request.addHeader("X-Forwarded-For", "192.0.2.1, 10.0.0.1");
 
-        assertThat(IpUtil.getClientIp(request, null)).isEqualTo("192.0.2.1");
-        assertThat(IpUtil.getClientIp(request, java.util.Collections.emptyList())).isEqualTo("192.0.2.1");
+        assertThat(IpUtil.getClientIp(request, null)).isEqualTo("203.0.113.50");
+        assertThat(IpUtil.getClientIp(request, java.util.Collections.emptyList())).isEqualTo("203.0.113.50");
+        assertThat(IpUtil.getClientIpUnchecked(request)).isEqualTo("192.0.2.1");
     }
 
     @Test

@@ -1,6 +1,6 @@
 # ateng-boot
 
-> 面向生产就绪的 Spring Boot 3（3.3.13）企业级基础设施与全能中间件 Starter 套件，坚持纯原生、零臃肿依赖与显式强类型契约设计；包含 1 个 BOM、1 个核心聚合全家桶、42 个按需解耦的业务 Starter 与 43 个离线可运行的示例工程。
+> 面向生产就绪的 Spring Boot 3（3.3.13）企业级基础设施与全能中间件 Starter 套件，坚持纯原生、零臃肿依赖与显式强类型契约设计；包含 1 个 BOM、1 个核心聚合全家桶、43 个按需解耦的业务 Starter 与 44 个离线可运行的示例工程。
 
 ## 外部应用集成核心约定 (Consumer Integration Guidelines)
 
@@ -19,7 +19,7 @@
 
 - [ateng-boot-bom](./ateng-boot-bom/README.md): Maven BOM 依赖物料清单、按需组合配方、版本覆盖与冲突排查指南
 - [ateng-boot-all](./ateng-boot-all/README.md) | [全家桶冒烟示例](./ateng-boot-samples/ateng-boot-sample-smoke-test/README.md): 一键聚合 `core` / `web` / `mybatis-plus` / `redis` / `excel` / `satoken` 六大核心底座
-- [ateng-boot-samples](./ateng-boot-samples/README.md): 43 个可独立运行的 Web 示例工程总览（默认离线可跑，支持 `-Dspring-boot.run.profiles=local` 联调真实中间件）
+- [ateng-boot-samples](./ateng-boot-samples/README.md): 44 个可独立运行的 Web 示例工程总览（默认离线可跑，支持 `-Dspring-boot.run.profiles=local` 联调真实中间件）
 
 ## 核心与 Web 运行时底座
 
@@ -75,6 +75,7 @@
 ## 商业交易、多端通知、AI 与运维观测
 
 - [ateng-boot-pay](./ateng-boot-pay/README.md) | [示例](./ateng-boot-samples/ateng-boot-sample-pay/README.md): 微信支付 v3 与支付宝官方 SDK 统一收单、多商户切源、Webhook 验签防重、分账开关与全域 `BigDecimal` 契约
+- [ateng-boot-wechat-mp](./ateng-boot-wechat-mp/README.md) | [示例](./ateng-boot-samples/ateng-boot-sample-wechat-mp/README.md): 微信小程序轻量协议底座（`WechatMpTemplate`）、`code2Session` / `getPhoneNumber` 水印强校验、无限制小程序码防 OOM 双嗅探、订阅消息、`stable_token` 双层缓存 CAS 重试、受管逃生舱与动静隔离多租户热驱逐
 - [ateng-boot-sms](./ateng-boot-sms/README.md) | [示例](./ateng-boot-samples/ateng-boot-sample-sms/README.md): 零 SDK 多渠道短信（阿里/腾讯/华为/天翼/云片等）、加权熔断、单日预算硬切断与验证码防暴破
 - [ateng-boot-mail](./ateng-boot-mail/README.md) | [示例](./ateng-boot-samples/ateng-boot-sample-mail/README.md): SMTP 多账号路由、国际化模板 SPI、并发批量合并、测试沙箱拦截、合规归档与事务后发送
 - [ateng-boot-notification](./ateng-boot-notification/README.md) | [示例](./ateng-boot-samples/ateng-boot-sample-notification/README.md): 企微/钉钉/飞书 Webhook 群机器人推送、`@NotifyAlert` 三阶防风暴聚合与备用通道容灾切换

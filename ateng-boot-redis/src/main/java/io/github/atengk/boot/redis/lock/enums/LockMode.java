@@ -26,5 +26,15 @@ public enum LockMode {
     /**
      * 读写锁之写锁（排他写锁，写写互斥，读写互斥）
      */
-    WRITE
+    WRITE,
+
+    /**
+     * 栅栏锁（Redisson RFencedLock，每次成功加锁分配全局单调递增 Fencing Token，防御 GC 停顿引发的脑裂覆盖写）
+     */
+    FENCED,
+
+    /**
+     * 自旋锁（Redisson RSpinLock，基于轻量指数退避短自旋避免 Pub/Sub 通道开销，适用于微秒/毫秒级极短临界区）
+     */
+    SPIN
 }

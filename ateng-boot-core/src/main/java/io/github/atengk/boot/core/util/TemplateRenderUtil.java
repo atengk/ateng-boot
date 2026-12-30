@@ -19,7 +19,12 @@ import java.util.regex.Pattern;
 public final class TemplateRenderUtil {
 
     private static final Pattern MARKDOWN_DANGEROUS_PROTOCOL_PATTERN = Pattern.compile(
-            "(?i)(?<![a-zA-Z0-9+.-])(javascript|vbscript|data|file)[\\t ]*:"
+            "(?i)(?<![a-zA-Z0-9+.-])("
+                    + "j[\\t\\r\\n]*a[\\t\\r\\n]*v[\\t\\r\\n]*a[\\t\\r\\n]*s[\\t\\r\\n]*c[\\t\\r\\n]*r[\\t\\r\\n]*i[\\t\\r\\n]*p[\\t\\r\\n]*t"
+                    + "|v[\\t\\r\\n]*b[\\t\\r\\n]*s[\\t\\r\\n]*c[\\t\\r\\n]*r[\\t\\r\\n]*i[\\t\\r\\n]*p[\\t\\r\\n]*t"
+                    + "|d[\\t\\r\\n]*a[\\t\\r\\n]*t[\\t\\r\\n]*a"
+                    + "|f[\\t\\r\\n]*i[\\t\\r\\n]*l[\\t\\r\\n]*e"
+                    + ")[\\t\\r\\n ]*:"
     );
 
     private static final Pattern MARKDOWN_MENTION_PATTERN = Pattern.compile(
@@ -358,39 +363,48 @@ public final class TemplateRenderUtil {
                                      Set<String> extractedVars) {
         int len = template.length();
         boolean renderMode = out != null;
+        boolean noMoreClosingBrace = false;
         int i = 0;
 
         while (i < len) {
             char c = template.charAt(i);
 
-            // 1. 转义符前缀处理：\${...} / \$!{...} 与 \\${...} / \\$!{...}
+            // 1. 连续反斜杠奇偶转义处理：\${...}、\\${...}、\\\${...} 等，仅转义占位符前缀，不跨段吞噬后续占位符
             if (c == '\\') {
-                if (i + 1 < len && template.charAt(i + 1) == '\\' && startsWithPlaceholderPrefix(template, i + 2)) {
+                int bsEnd = i;
+                while (bsEnd < len && template.charAt(bsEnd) == '\\') {
+                    bsEnd++;
+                }
+                int prefixLen = placeholderPrefixLength(template, bsEnd);
+                if (prefixLen > 0) {
+                    int bsCount = bsEnd - i;
+                    int literalBackslashes = bsCount / 2;
                     if (renderMode) {
-                        out.append('\\');
+                        for (int k = 0; k < literalBackslashes; k++) {
+                            out.append('\\');
+                        }
                     }
-                    i += 2;
+                    if ((bsCount & 1) == 1) {
+                        // 奇数个反斜杠：最后一个反斜杠转义紧随的 "${" 或 "$!{" 为字面量，不吞噬后续文本
+                        if (renderMode) {
+                            out.append(template, bsEnd, bsEnd + prefixLen);
+                        }
+                        i = bsEnd + prefixLen;
+                    } else {
+                        // 偶数个反斜杠：全部配对为字面反斜杠，保留紧随的占位符交由下一轮正常解析
+                        i = bsEnd;
+                    }
                     continue;
                 }
-                if (startsWithPlaceholderPrefix(template, i + 1)) {
-                    int closeIdx = template.indexOf('}', i + 2);
-                    if (closeIdx >= 0) {
-                        if (renderMode) {
-                            out.append(template, i + 1, closeIdx + 1);
-                        }
-                        i = closeIdx + 1;
-                        continue;
-                    }
-                }
                 if (renderMode) {
-                    out.append(c);
+                    out.append(template, i, bsEnd);
                 }
-                i++;
+                i = bsEnd;
                 continue;
             }
 
-            // 2. 占位符起点检测
-            if (c == '$') {
+            // 2. 占位符起点检测（noMoreClosingBrace 守卫确保未闭合 "${" 场景严格 O(N) 线性扫描，杜绝 O(N^2) DoS）
+            if (c == '$' && !noMoreClosingBrace) {
                 // 2.1 严格拦截 $!{...} 裸输出指令
                 if (i + 2 < len && template.charAt(i + 1) == '!' && template.charAt(i + 2) == '{') {
                     int closeIdx = template.indexOf('}', i + 3);
@@ -398,10 +412,11 @@ public final class TemplateRenderUtil {
                         throw new IllegalArgumentException(
                                 "禁止在模板中使用裸输出指令 '$!{...}'，请改用 '${var}' 配合通道转义模式");
                     }
+                    noMoreClosingBrace = true;
                 }
 
                 // 2.2 标准 ${var} 占位符解析
-                if (i + 1 < len && template.charAt(i + 1) == '{') {
+                if (!noMoreClosingBrace && i + 1 < len && template.charAt(i + 1) == '{') {
                     int closeIdx = template.indexOf('}', i + 2);
                     if (closeIdx >= 0) {
                         String varName = template.substring(i + 2, closeIdx).trim();
@@ -422,6 +437,7 @@ public final class TemplateRenderUtil {
                         i = closeIdx + 1;
                         continue;
                     }
+                    noMoreClosingBrace = true;
                 }
             }
 
@@ -432,16 +448,19 @@ public final class TemplateRenderUtil {
         }
     }
 
-    private static boolean startsWithPlaceholderPrefix(String template, int idx) {
+    private static int placeholderPrefixLength(String template, int idx) {
         int len = template.length();
         if (idx + 1 >= len || template.charAt(idx) != '$') {
-            return false;
+            return 0;
         }
         char next = template.charAt(idx + 1);
         if (next == '{') {
-            return true;
+            return 2;
         }
-        return next == '!' && idx + 2 < len && template.charAt(idx + 2) == '{';
+        if (next == '!' && idx + 2 < len && template.charAt(idx + 2) == '{') {
+            return 3;
+        }
+        return 0;
     }
 
     private static void validatePlaceholderName(String varName) {

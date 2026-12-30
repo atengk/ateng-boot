@@ -16,7 +16,13 @@ import org.springframework.expression.spel.ast.Assign;
 import org.springframework.expression.spel.ast.MethodReference;
 import org.springframework.expression.spel.ast.OpDec;
 import org.springframework.expression.spel.ast.OpInc;
+import org.springframework.expression.spel.ast.OpMultiply;
 import org.springframework.expression.spel.ast.OperatorMatches;
+import org.springframework.expression.spel.ast.OperatorPower;
+import org.springframework.expression.spel.ast.Projection;
+import org.springframework.expression.spel.ast.PropertyOrFieldReference;
+import org.springframework.expression.spel.ast.Selection;
+import org.springframework.expression.spel.ast.StringLiteral;
 import org.springframework.expression.spel.standard.SpelExpression;
 import org.springframework.expression.spel.standard.SpelExpressionParser;
 import org.springframework.expression.spel.support.DataBindingPropertyAccessor;
@@ -27,8 +33,10 @@ import java.lang.reflect.Method;
 import java.time.Duration;
 import java.util.ArrayDeque;
 import java.util.Deque;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.concurrent.locks.ReentrantLock;
 
 /**
@@ -45,13 +53,23 @@ public final class SpelUtil {
     public static final int DEFAULT_MAX_EXPRESSION_LENGTH = 512;
     public static final int DEFAULT_MAX_AST_DEPTH = 32;
     public static final int DEFAULT_MAX_AST_NODES = 128;
+    public static final int DEFAULT_MAX_COLLECTION_TRANSFORM_DEPTH = 2;
 
     private static final int DEFAULT_CACHE_CAPACITY = 1024;
+    private static final Set<String> BLOCKED_REFLECTION_MEMBERS = Set.of(
+            "class", "getclass", "classloader", "getclassloader",
+            "protectiondomain", "getprotectiondomain",
+            "declaredmethods", "getdeclaredmethods",
+            "declaredfields", "getdeclaredfields",
+            "declaredconstructors", "getdeclaredconstructors",
+            "forname"
+    );
     private static final SpelExpressionParser PARSER = new SpelExpressionParser();
     private static final ParameterNameDiscoverer PARAMETER_NAME_DISCOVERER = new DefaultParameterNameDiscoverer();
     private static final MapAccessor READ_ONLY_MAP_ACCESSOR = new ReadOnlyMapAccessor();
     private static final ReentrantLock CACHE_CONFIG_LOCK = new ReentrantLock();
     private static volatile ConcurrentLruCache<String, Expression> expressionCache = new ConcurrentLruCache<>(DEFAULT_CACHE_CAPACITY);
+    private static volatile ConcurrentLruCache<String, Expression> trustedExpressionCache = new ConcurrentLruCache<>(DEFAULT_CACHE_CAPACITY);
 
     private SpelUtil() {
     }
@@ -74,6 +92,7 @@ public final class SpelUtil {
         CACHE_CONFIG_LOCK.lock();
         try {
             expressionCache = new ConcurrentLruCache<>(maxCapacity, ttl);
+            trustedExpressionCache = new ConcurrentLruCache<>(maxCapacity, ttl);
         } finally {
             if (CACHE_CONFIG_LOCK.isHeldByCurrentThread()) {
                 CACHE_CONFIG_LOCK.unlock();
@@ -82,7 +101,7 @@ public final class SpelUtil {
     }
 
     /**
-     * 解析 SpEL 表达式字符串并缓存 AST 解析结果
+     * 解析 SpEL 表达式字符串并缓存 AST 解析结果（解析动作置于缓存锁外执行，防慢编译阻塞并发读取）
      *
      * @param expression 待解析的 SpEL 表达式字符串（非空且非空白串）
      * @return 编译解析后的 Expression 实例
@@ -92,13 +111,32 @@ public final class SpelUtil {
         if (expression == null || expression.isBlank()) {
             throw new BusinessException(CommonResultCode.BAD_REQUEST, "SpEL 表达式不能为空或空白串");
         }
-        return expressionCache.computeIfAbsent(expression, expr -> {
-            try {
-                return PARSER.parseExpression(expr);
-            } catch (ParseException e) {
-                throw new BusinessException(CommonResultCode.BAD_REQUEST, "SpEL 表达式解析失败: " + expr, e);
-            }
-        });
+        Expression cached = expressionCache.get(expression);
+        if (cached != null) {
+            return cached;
+        }
+        Expression parsed = compileExpression(expression);
+        return expressionCache.computeIfAbsent(expression, key -> parsed);
+    }
+
+    private static Expression parseTrustedExpression(String expression) {
+        if (expression == null || expression.isBlank()) {
+            throw new BusinessException(CommonResultCode.BAD_REQUEST, "SpEL 表达式不能为空或空白串");
+        }
+        Expression cached = trustedExpressionCache.get(expression);
+        if (cached != null) {
+            return cached;
+        }
+        Expression parsed = compileExpression(expression);
+        return trustedExpressionCache.computeIfAbsent(expression, key -> parsed);
+    }
+
+    private static Expression compileExpression(String expression) {
+        try {
+            return PARSER.parseExpression(expression);
+        } catch (ParseException e) {
+            throw new BusinessException(CommonResultCode.BAD_REQUEST, "SpEL 表达式解析失败: " + expression, e);
+        }
     }
 
     /**
@@ -341,12 +379,49 @@ public final class SpelUtil {
      */
     public static <T> T evaluateMethod(Object rootObject, Method method, Object[] args, String expression,
                                        Class<T> returnType, EvaluationOptions options) {
+        return evaluateMethod(rootObject, method, args, null, expression, returnType, options);
+    }
+
+    /**
+     * 针对目标根对象、方法调用参数与附加变量（如 {@code #result}、{@code #tenantId}）在安全只读模式下求值表达式
+     *
+     * @param rootObject     根对象（可为 null）
+     * @param method         当前调用的目标方法（非空）
+     * @param args           方法入参数组（可为 null 或空）
+     * @param extraVariables 附加变量映射（可为 null，同名键可覆盖方法形参变量）
+     * @param expression     SpEL 表达式
+     * @param returnType     期望的返回值类型
+     * @param <T>            目标类型
+     * @return 求值结果
+     */
+    public static <T> T evaluateMethod(Object rootObject, Method method, Object[] args,
+                                       Map<String, Object> extraVariables, String expression, Class<T> returnType) {
+        return evaluateMethod(rootObject, method, args, extraVariables, expression, returnType, EvaluationOptions.defaults());
+    }
+
+    /**
+     * 针对目标根对象、方法调用参数、附加变量与自定义安全求值选项在只读模式下求值表达式
+     *
+     * @param rootObject     根对象（可为 null）
+     * @param method         当前调用的目标方法（非空）
+     * @param args           方法入参数组（可为 null 或空）
+     * @param extraVariables 附加变量映射（可为 null，同名键可覆盖方法形参变量）
+     * @param expression     SpEL 表达式
+     * @param returnType     期望的返回值类型
+     * @param options        安全求值选项（为 null 时使用 {@link EvaluationOptions#defaults()}）
+     * @param <T>            目标类型
+     * @return 求值结果
+     */
+    public static <T> T evaluateMethod(Object rootObject, Method method, Object[] args,
+                                       Map<String, Object> extraVariables, String expression,
+                                       Class<T> returnType, EvaluationOptions options) {
         Objects.requireNonNull(method, "method 不能为空");
         EvaluationOptions effectiveOptions = options != null ? options : EvaluationOptions.defaults();
         Expression parsedExpr = parseExpression(expression, effectiveOptions);
 
         SimpleEvaluationContext context = buildSimpleEvaluationContext(effectiveOptions);
         bindMethodParameters(context, method, args);
+        populateVariables(context, extraVariables);
 
         try {
             return parsedExpr.getValue(context, rootObject, returnType);
@@ -383,7 +458,7 @@ public final class SpelUtil {
      * @return 求值结果
      */
     public static <T> T evaluateTrusted(String expression, Object rootObject, Map<String, Object> variables, Class<T> returnType) {
-        Expression parsedExpr = parseExpression(expression);
+        Expression parsedExpr = parseTrustedExpression(expression);
         StandardEvaluationContext context = new StandardEvaluationContext(rootObject);
         populateVariables(context, variables);
         try {
@@ -394,7 +469,7 @@ public final class SpelUtil {
     }
 
     /**
-     * 获取当前 AST 编译表达式缓存条目数
+     * 获取当前安全模式 AST 编译表达式缓存条目数
      *
      * @return 缓存大小
      */
@@ -403,10 +478,11 @@ public final class SpelUtil {
     }
 
     /**
-     * 清空当前所有 AST 编译表达式缓存
+     * 清空当前所有（含安全模式与可信模式）AST 编译表达式缓存
      */
     public static void clearCache() {
         expressionCache.clear();
+        trustedExpressionCache.clear();
     }
 
     /**
@@ -429,7 +505,9 @@ public final class SpelUtil {
                     .withAssignmentDisabled()
                     .build();
         }
-        return SimpleEvaluationContext.forReadOnlyDataBinding().build();
+        return SimpleEvaluationContext.forReadOnlyDataBinding()
+                .withAssignmentDisabled()
+                .build();
     }
 
     private static void validateExpressionAst(Expression parsedExpr, EvaluationOptions options) {
@@ -440,16 +518,17 @@ public final class SpelUtil {
         if (root == null) {
             return;
         }
-        record AstFrame(SpelNode node, int depth) {
+        record AstFrame(SpelNode node, int depth, int collectionTransformDepth) {
         }
         Deque<AstFrame> stack = new ArrayDeque<>();
-        stack.push(new AstFrame(root, 1));
+        stack.push(new AstFrame(root, 1, 0));
         int nodeCount = 0;
 
         while (!stack.isEmpty()) {
             AstFrame frame = stack.pop();
             SpelNode node = frame.node();
             int depth = frame.depth();
+            int transformDepth = frame.collectionTransformDepth();
             nodeCount++;
 
             if (options.getMaxAstDepth() > 0 && depth > options.getMaxAstDepth()) {
@@ -475,15 +554,57 @@ public final class SpelUtil {
                 throw new BusinessException(CommonResultCode.BAD_REQUEST,
                         "安全只读模式下禁止属性或变量写入操作");
             }
+            if (options.isDisallowPower() && node instanceof OperatorPower) {
+                throw new BusinessException(CommonResultCode.BAD_REQUEST,
+                        "安全只读模式下禁止幂运算 (^) 以防 CPU/内存放大 DoS");
+            }
+            if (options.isDisallowStringRepeat() && node instanceof OpMultiply && containsStringOperand(node)) {
+                throw new BusinessException(CommonResultCode.BAD_REQUEST,
+                        "安全只读模式下禁止字符串重复乘法操作以防内存放大 DoS");
+            }
+            if (options.isDisallowReflectionAccess()) {
+                if (node instanceof PropertyOrFieldReference propRef && isBlockedReflectionMember(propRef.getName())) {
+                    throw new BusinessException(CommonResultCode.BAD_REQUEST,
+                            "安全只读模式下禁止访问反射元数据属性: " + propRef.getName());
+                }
+                if (node instanceof MethodReference methodRef && isBlockedReflectionMember(methodRef.getName())) {
+                    throw new BusinessException(CommonResultCode.BAD_REQUEST,
+                            "安全只读模式下禁止调用反射元数据方法: " + methodRef.getName());
+                }
+            }
+
+            int nextTransformDepth = (node instanceof Projection || node instanceof Selection)
+                    ? transformDepth + 1
+                    : transformDepth;
+            if (options.getMaxCollectionTransformDepth() > 0
+                    && nextTransformDepth > options.getMaxCollectionTransformDepth()) {
+                throw new BusinessException(CommonResultCode.BAD_REQUEST,
+                        "SpEL 集合投影/筛选嵌套深度超过允许上限 (" + options.getMaxCollectionTransformDepth() + ")");
+            }
 
             int childCount = node.getChildCount();
             for (int i = childCount - 1; i >= 0; i--) {
                 SpelNode child = node.getChild(i);
                 if (child != null) {
-                    stack.push(new AstFrame(child, depth + 1));
+                    stack.push(new AstFrame(child, depth + 1, nextTransformDepth));
                 }
             }
         }
+    }
+
+    private static boolean containsStringOperand(SpelNode multiplyNode) {
+        int childCount = multiplyNode.getChildCount();
+        for (int i = 0; i < childCount; i++) {
+            SpelNode child = multiplyNode.getChild(i);
+            if (child instanceof StringLiteral) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean isBlockedReflectionMember(String name) {
+        return name != null && BLOCKED_REFLECTION_MEMBERS.contains(name.toLowerCase(Locale.ROOT));
     }
 
     /**
@@ -516,6 +637,10 @@ public final class SpelUtil {
         private final int maxAstNodes;
         private final boolean disallowMatches;
         private final boolean disallowWrite;
+        private final boolean disallowPower;
+        private final boolean disallowStringRepeat;
+        private final boolean disallowReflectionAccess;
+        private final int maxCollectionTransformDepth;
 
         private EvaluationOptions(Builder builder) {
             this.allowMapPropertyAccess = builder.allowMapPropertyAccess;
@@ -524,6 +649,10 @@ public final class SpelUtil {
             this.maxAstNodes = builder.maxAstNodes;
             this.disallowMatches = builder.disallowMatches;
             this.disallowWrite = builder.disallowWrite;
+            this.disallowPower = builder.disallowPower;
+            this.disallowStringRepeat = builder.disallowStringRepeat;
+            this.disallowReflectionAccess = builder.disallowReflectionAccess;
+            this.maxCollectionTransformDepth = builder.maxCollectionTransformDepth;
         }
 
         /**
@@ -577,6 +706,22 @@ public final class SpelUtil {
             return disallowWrite;
         }
 
+        public boolean isDisallowPower() {
+            return disallowPower;
+        }
+
+        public boolean isDisallowStringRepeat() {
+            return disallowStringRepeat;
+        }
+
+        public boolean isDisallowReflectionAccess() {
+            return disallowReflectionAccess;
+        }
+
+        public int getMaxCollectionTransformDepth() {
+            return maxCollectionTransformDepth;
+        }
+
         /**
          * {@link EvaluationOptions} 链式构建器
          */
@@ -587,6 +732,10 @@ public final class SpelUtil {
             private int maxAstNodes = DEFAULT_MAX_AST_NODES;
             private boolean disallowMatches = true;
             private boolean disallowWrite = true;
+            private boolean disallowPower = true;
+            private boolean disallowStringRepeat = true;
+            private boolean disallowReflectionAccess = true;
+            private int maxCollectionTransformDepth = DEFAULT_MAX_COLLECTION_TRANSFORM_DEPTH;
 
             private Builder() {
             }
@@ -654,6 +803,50 @@ public final class SpelUtil {
              */
             public Builder disallowWrite(boolean disallowWrite) {
                 this.disallowWrite = disallowWrite;
+                return this;
+            }
+
+            /**
+             * 设置是否禁用幂运算（^），防止大指数 CPU/内存放大 DoS（默认 true）
+             *
+             * @param disallowPower true 禁用，false 放行
+             * @return this
+             */
+            public Builder disallowPower(boolean disallowPower) {
+                this.disallowPower = disallowPower;
+                return this;
+            }
+
+            /**
+             * 设置是否禁用字符串重复乘法（如 {@code 'a' * 1000000}），同时保持常规数值乘法可用（默认 true）
+             *
+             * @param disallowStringRepeat true 禁用，false 放行
+             * @return this
+             */
+            public Builder disallowStringRepeat(boolean disallowStringRepeat) {
+                this.disallowStringRepeat = disallowStringRepeat;
+                return this;
+            }
+
+            /**
+             * 设置是否禁用 {@code .class} / {@code .classLoader} / {@code .protectionDomain} 等反射元数据访问（默认 true）
+             *
+             * @param disallowReflectionAccess true 禁用，false 放行
+             * @return this
+             */
+            public Builder disallowReflectionAccess(boolean disallowReflectionAccess) {
+                this.disallowReflectionAccess = disallowReflectionAccess;
+                return this;
+            }
+
+            /**
+             * 设置集合投影（{@code .![...]}）与筛选（{@code .?[...]}）允许的最大嵌套深度（<= 0 表示不限制，默认 2）
+             *
+             * @param maxCollectionTransformDepth 最大嵌套深度
+             * @return this
+             */
+            public Builder maxCollectionTransformDepth(int maxCollectionTransformDepth) {
+                this.maxCollectionTransformDepth = maxCollectionTransformDepth;
                 return this;
             }
 

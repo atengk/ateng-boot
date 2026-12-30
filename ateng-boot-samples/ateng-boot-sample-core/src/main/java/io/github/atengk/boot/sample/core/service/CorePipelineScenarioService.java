@@ -44,6 +44,9 @@ public class CorePipelineScenarioService {
 
         private boolean interrupted;
         private String interruptReason;
+        private boolean simulatePricingError;
+        private boolean errorHandlerInvoked;
+        private String handledErrorMessage;
 
         @Builder.Default
         private List<String> auditTrail = new ArrayList<>();
@@ -122,12 +125,20 @@ public class CorePipelineScenarioService {
                 // 阶段四：营销优惠与满减计算
                 .addStage(PipelineStage.ofConsumer("营销优惠计算", ctx -> {
                     ctx.getAuditTrail().add("营销优惠计算");
+                    if (ctx.isSimulatePricingError()) {
+                        throw new IllegalStateException("营销定价引擎 RPC 超时");
+                    }
                     if (ctx.getOrderAmount().compareTo(BigDecimal.valueOf(100)) >= 0) {
                         ctx.setDiscountAmount(BigDecimal.valueOf(20));
                     } else {
                         ctx.setDiscountAmount(BigDecimal.ZERO);
                     }
                 }))
+                .setErrorHandler((stage, ctx, cause) -> {
+                    ctx.setErrorHandlerInvoked(true);
+                    ctx.setHandledErrorMessage(stage.getName() + ": " + cause.getMessage());
+                    log.warn("PipelineErrorHandler 捕获阶段 [{}] 异常: {}", stage.getName(), cause.getMessage());
+                })
                 .build();
     }
 

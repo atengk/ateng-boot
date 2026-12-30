@@ -1,19 +1,22 @@
 package io.github.atengk.boot.core.util;
 
+import io.github.atengk.boot.core.concurrent.ConcurrentLruCache;
 import io.github.atengk.boot.core.constant.DatePattern;
 
+import java.time.DayOfWeek;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.LocalTime;
+import java.time.Month;
 import java.time.Period;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
 import java.time.temporal.ChronoUnit;
 import java.time.temporal.Temporal;
+import java.time.temporal.TemporalAdjusters;
 import java.util.Date;
-import java.util.Objects;
 
 /**
  * 纯 JDK 17 原生日期时间互转与跨度计算门面
@@ -25,20 +28,31 @@ import java.util.Objects;
 public final class DateTimeUtil {
 
     /**
-     * 默认绑定的系统时区标识
+     * 毫秒精度天尾时间（23:59:59.999），避免 MySQL DATETIME(3)/TIMESTAMP 写入 999999999 纳秒时进位至次日 00:00:00
      */
-    private static final ZoneId DEFAULT_ZONE = ZoneId.systemDefault();
+    private static final LocalTime END_OF_DAY_MILLIS = LocalTime.of(23, 59, 59, 999_000_000);
+
+    /**
+     * 秒级精度天尾时间（23:59:59.000），避免 MySQL DATETIME(0) 写入微秒/纳秒时四舍五入进位至次日 00:00:00
+     */
+    private static final LocalTime END_OF_DAY_SECONDS = LocalTime.of(23, 59, 59, 0);
+
+    /**
+     * 自定义格式模式 DateTimeFormatter 有界缓存（避免热路径反复解析编译模式串）
+     */
+    private static final ConcurrentLruCache<String, DateTimeFormatter> FORMATTER_CACHE = new ConcurrentLruCache<>(128);
 
     private DateTimeUtil() {
     }
 
     /**
-     * 获取默认绑定的系统时区
+     * 动态获取当前 JVM 默认系统时区
+     * <p>不在类加载阶段静态冻结，确保运行时或测试通过 {@code TimeZone.setDefault} / 系统环境初始化调整时区后实时生效。</p>
      *
      * @return 当前 JVM 默认系统时区
      */
     public static ZoneId getDefaultZoneId() {
-        return DEFAULT_ZONE;
+        return ZoneId.systemDefault();
     }
 
     // ==================== 核心互转：Date / 时间戳 -> LocalDateTime / LocalDate ====================
@@ -50,7 +64,7 @@ public final class DateTimeUtil {
      * @return LocalDateTime 实例；入参为 null 时安全返回 null
      */
     public static LocalDateTime toLocalDateTime(Date date) {
-        return toLocalDateTime(date, DEFAULT_ZONE);
+        return toLocalDateTime(date, getDefaultZoneId());
     }
 
     /**
@@ -74,7 +88,7 @@ public final class DateTimeUtil {
      * @return LocalDateTime 实例；入参为 null 时安全返回 null
      */
     public static LocalDateTime toLocalDateTime(Long epochMilli) {
-        return toLocalDateTime(epochMilli, DEFAULT_ZONE);
+        return toLocalDateTime(epochMilli, getDefaultZoneId());
     }
 
     /**
@@ -98,7 +112,7 @@ public final class DateTimeUtil {
      * @return LocalDateTime 实例；入参为 null 时安全返回 null
      */
     public static LocalDateTime toLocalDateTime(Instant instant) {
-        return toLocalDateTime(instant, DEFAULT_ZONE);
+        return toLocalDateTime(instant, getDefaultZoneId());
     }
 
     /**
@@ -122,7 +136,7 @@ public final class DateTimeUtil {
      * @return LocalDate 实例；入参为 null 时安全返回 null
      */
     public static LocalDate toLocalDate(Date date) {
-        return toLocalDate(date, DEFAULT_ZONE);
+        return toLocalDate(date, getDefaultZoneId());
     }
 
     /**
@@ -146,7 +160,7 @@ public final class DateTimeUtil {
      * @return LocalDate 实例；入参为 null 时安全返回 null
      */
     public static LocalDate toLocalDate(Long epochMilli) {
-        return toLocalDate(epochMilli, DEFAULT_ZONE);
+        return toLocalDate(epochMilli, getDefaultZoneId());
     }
 
     /**
@@ -172,7 +186,7 @@ public final class DateTimeUtil {
      * @return Date 实例；入参为 null 时安全返回 null
      */
     public static Date toDate(LocalDateTime localDateTime) {
-        return toDate(localDateTime, DEFAULT_ZONE);
+        return toDate(localDateTime, getDefaultZoneId());
     }
 
     /**
@@ -196,7 +210,7 @@ public final class DateTimeUtil {
      * @return Date 实例；入参为 null 时安全返回 null
      */
     public static Date toDate(LocalDate localDate) {
-        return toDate(localDate, DEFAULT_ZONE);
+        return toDate(localDate, getDefaultZoneId());
     }
 
     /**
@@ -246,7 +260,7 @@ public final class DateTimeUtil {
      * @return 毫秒时间戳；入参为 null 时安全返回 null
      */
     public static Long toEpochMilli(LocalDateTime localDateTime) {
-        return toEpochMilli(localDateTime, DEFAULT_ZONE);
+        return toEpochMilli(localDateTime, getDefaultZoneId());
     }
 
     /**
@@ -270,7 +284,7 @@ public final class DateTimeUtil {
      * @return 毫秒时间戳；入参为 null 时安全返回 null
      */
     public static Long toEpochMilli(LocalDate localDate) {
-        return toEpochMilli(localDate, DEFAULT_ZONE);
+        return toEpochMilli(localDate, getDefaultZoneId());
     }
 
     /**
@@ -320,7 +334,7 @@ public final class DateTimeUtil {
      * @return Instant 实例；入参为 null 时安全返回 null
      */
     public static Instant toInstant(LocalDateTime localDateTime) {
-        return toInstant(localDateTime, DEFAULT_ZONE);
+        return toInstant(localDateTime, getDefaultZoneId());
     }
 
     /**
@@ -380,6 +394,8 @@ public final class DateTimeUtil {
 
     /**
      * 获取指定 LocalDateTime 所在天的结束时间（23:59:59.999999999）
+     * <p>注意：若用于 MySQL {@code DATETIME(0)} 或 {@code DATETIME(3)} 区间查询条件，请优先使用
+     * {@link #endOfDaySeconds(LocalDateTime)} 或 {@link #endOfDayMillis(LocalDateTime)} 避免数据库进位至次日 00:00:00。</p>
      *
      * @param dateTime 指定时间
      * @return 当天结束时间；入参为 null 时安全返回 null
@@ -389,6 +405,34 @@ public final class DateTimeUtil {
             return null;
         }
         return dateTime.with(LocalTime.MAX);
+    }
+
+    /**
+     * 获取指定 LocalDateTime 所在天的毫秒精度结束时间（23:59:59.999）
+     * <p>专用于 MySQL {@code DATETIME(3)}/{@code TIMESTAMP(3)} 等毫秒精度存储引擎，防止纳秒进位跨天。</p>
+     *
+     * @param dateTime 指定时间
+     * @return 当天毫秒精度结束时间；入参为 null 时安全返回 null
+     */
+    public static LocalDateTime endOfDayMillis(LocalDateTime dateTime) {
+        if (dateTime == null) {
+            return null;
+        }
+        return dateTime.with(END_OF_DAY_MILLIS);
+    }
+
+    /**
+     * 获取指定 LocalDateTime 所在天的秒级精度结束时间（23:59:59）
+     * <p>专用于 MySQL {@code DATETIME(0)}/{@code TIMESTAMP} 等秒精度存储引擎，防止四舍五入进位跨天。</p>
+     *
+     * @param dateTime 指定时间
+     * @return 当天秒级精度结束时间；入参为 null 时安全返回 null
+     */
+    public static LocalDateTime endOfDaySeconds(LocalDateTime dateTime) {
+        if (dateTime == null) {
+            return null;
+        }
+        return dateTime.with(END_OF_DAY_SECONDS);
     }
 
     /**
@@ -418,17 +462,55 @@ public final class DateTimeUtil {
     }
 
     /**
+     * 获取指定 LocalDate 所在天的毫秒精度结束时间（23:59:59.999）
+     *
+     * @param date 指定日期
+     * @return 当天毫秒精度结束时间；入参为 null 时安全返回 null
+     */
+    public static LocalDateTime endOfDayMillis(LocalDate date) {
+        if (date == null) {
+            return null;
+        }
+        return date.atTime(END_OF_DAY_MILLIS);
+    }
+
+    /**
+     * 获取指定 LocalDate 所在天的秒级精度结束时间（23:59:59）
+     *
+     * @param date 指定日期
+     * @return 当天秒级精度结束时间；入参为 null 时安全返回 null
+     */
+    public static LocalDateTime endOfDaySeconds(LocalDate date) {
+        if (date == null) {
+            return null;
+        }
+        return date.atTime(END_OF_DAY_SECONDS);
+    }
+
+    /**
      * 获取指定 Date 所在天的起始时间 Date（采用系统默认时区）
      *
      * @param date 指定日期
      * @return 当天起始 Date；入参为 null 时安全返回 null
      */
     public static Date beginOfDay(Date date) {
+        return beginOfDay(date, getDefaultZoneId());
+    }
+
+    /**
+     * 获取指定 Date 所在天的起始时间 Date（指定时区）
+     *
+     * @param date   指定日期
+     * @param zoneId 指定时区，为 null 时自动回退至系统默认时区
+     * @return 当天起始 Date；入参为 null 时安全返回 null
+     */
+    public static Date beginOfDay(Date date, ZoneId zoneId) {
         if (date == null) {
             return null;
         }
-        LocalDateTime start = toLocalDateTime(date).with(LocalTime.MIN);
-        return toDate(start);
+        ZoneId zone = obtainZoneId(zoneId);
+        LocalDateTime start = toLocalDateTime(date, zone).with(LocalTime.MIN);
+        return toDate(start, zone);
     }
 
     /**
@@ -438,29 +520,61 @@ public final class DateTimeUtil {
      * @return 当天结束 Date；入参为 null 时安全返回 null
      */
     public static Date endOfDay(Date date) {
-        if (date == null) {
-            return null;
-        }
-        LocalDateTime end = toLocalDateTime(date).with(LocalTime.MAX);
-        return toDate(end);
+        return endOfDay(date, getDefaultZoneId());
     }
 
     /**
-     * 获取今天起始时间（00:00:00）
+     * 获取指定 Date 所在天的结束时间 Date（指定时区）
+     *
+     * @param date   指定日期
+     * @param zoneId 指定时区，为 null 时自动回退至系统默认时区
+     * @return 当天结束 Date；入参为 null 时安全返回 null
+     */
+    public static Date endOfDay(Date date, ZoneId zoneId) {
+        if (date == null) {
+            return null;
+        }
+        ZoneId zone = obtainZoneId(zoneId);
+        LocalDateTime end = toLocalDateTime(date, zone).with(LocalTime.MAX);
+        return toDate(end, zone);
+    }
+
+    /**
+     * 获取今天起始时间（00:00:00，采用系统默认时区）
      *
      * @return 今天的起始 LocalDateTime
      */
     public static LocalDateTime beginOfToday() {
-        return LocalDate.now().atStartOfDay();
+        return beginOfToday(getDefaultZoneId());
     }
 
     /**
-     * 获取今天结束时间（23:59:59.999999999）
+     * 获取指定时区下今天的起始时间（00:00:00）
+     *
+     * @param zoneId 指定时区，为 null 时自动回退至系统默认时区
+     * @return 今天的起始 LocalDateTime
+     */
+    public static LocalDateTime beginOfToday(ZoneId zoneId) {
+        return LocalDate.now(obtainZoneId(zoneId)).atStartOfDay();
+    }
+
+    /**
+     * 获取今天结束时间（23:59:59.999999999，采用系统默认时区）
      *
      * @return 今天的结束 LocalDateTime
      */
     public static LocalDateTime endOfToday() {
-        return LocalDate.now().atTime(LocalTime.MAX);
+        return endOfToday(getDefaultZoneId());
+    }
+
+    /**
+     * 获取指定时区下今天的结束时间（23:59:59.999999999）
+     *
+     * @param zoneId 指定时区，为 null 时自动回退至系统默认时区
+     * @return 今天的结束 LocalDateTime
+     */
+    public static LocalDateTime endOfToday(ZoneId zoneId) {
+        return LocalDate.now(obtainZoneId(zoneId)).atTime(LocalTime.MAX);
     }
 
     /**
@@ -469,7 +583,8 @@ public final class DateTimeUtil {
      * @return 今天的起始 Date
      */
     public static Date beginOfTodayDate() {
-        return toDate(beginOfToday());
+        ZoneId zone = getDefaultZoneId();
+        return toDate(beginOfToday(zone), zone);
     }
 
     /**
@@ -478,7 +593,178 @@ public final class DateTimeUtil {
      * @return 今天的结束 Date
      */
     public static Date endOfTodayDate() {
-        return toDate(endOfToday());
+        ZoneId zone = getDefaultZoneId();
+        return toDate(endOfToday(zone), zone);
+    }
+
+    // ==================== 周/月/季/年 起止边界 ====================
+
+    /**
+     * 获取指定日期所在自然周的起始日期（周一）
+     *
+     * @param date 指定日期
+     * @return 所在周周一；入参为 null 时安全返回 null
+     */
+    public static LocalDate beginOfWeek(LocalDate date) {
+        return date == null ? null : date.with(TemporalAdjusters.previousOrSame(DayOfWeek.MONDAY));
+    }
+
+    /**
+     * 获取指定日期所在自然周的结束日期（周日）
+     *
+     * @param date 指定日期
+     * @return 所在周周日；入参为 null 时安全返回 null
+     */
+    public static LocalDate endOfWeek(LocalDate date) {
+        return date == null ? null : date.with(TemporalAdjusters.nextOrSame(DayOfWeek.SUNDAY));
+    }
+
+    /**
+     * 获取指定时间所在自然周的起始时间（周一 00:00:00）
+     *
+     * @param dateTime 指定时间
+     * @return 所在周起始时间；入参为 null 时安全返回 null
+     */
+    public static LocalDateTime beginOfWeek(LocalDateTime dateTime) {
+        return dateTime == null ? null : dateTime.with(TemporalAdjusters.previousOrSame(DayOfWeek.MONDAY)).with(LocalTime.MIN);
+    }
+
+    /**
+     * 获取指定时间所在自然周的结束时间（周日 23:59:59.999999999）
+     *
+     * @param dateTime 指定时间
+     * @return 所在周结束时间；入参为 null 时安全返回 null
+     */
+    public static LocalDateTime endOfWeek(LocalDateTime dateTime) {
+        return dateTime == null ? null : dateTime.with(TemporalAdjusters.nextOrSame(DayOfWeek.SUNDAY)).with(LocalTime.MAX);
+    }
+
+    /**
+     * 获取指定日期所在月份的首日
+     *
+     * @param date 指定日期
+     * @return 当月 1 日；入参为 null 时安全返回 null
+     */
+    public static LocalDate beginOfMonth(LocalDate date) {
+        return date == null ? null : date.with(TemporalAdjusters.firstDayOfMonth());
+    }
+
+    /**
+     * 获取指定日期所在月份的末日
+     *
+     * @param date 指定日期
+     * @return 当月最后一日；入参为 null 时安全返回 null
+     */
+    public static LocalDate endOfMonth(LocalDate date) {
+        return date == null ? null : date.with(TemporalAdjusters.lastDayOfMonth());
+    }
+
+    /**
+     * 获取指定时间所在月份的起始时间（当月 1 日 00:00:00）
+     *
+     * @param dateTime 指定时间
+     * @return 当月起始时间；入参为 null 时安全返回 null
+     */
+    public static LocalDateTime beginOfMonth(LocalDateTime dateTime) {
+        return dateTime == null ? null : dateTime.with(TemporalAdjusters.firstDayOfMonth()).with(LocalTime.MIN);
+    }
+
+    /**
+     * 获取指定时间所在月份的结束时间（当月末日 23:59:59.999999999）
+     *
+     * @param dateTime 指定时间
+     * @return 当月结束时间；入参为 null 时安全返回 null
+     */
+    public static LocalDateTime endOfMonth(LocalDateTime dateTime) {
+        return dateTime == null ? null : dateTime.with(TemporalAdjusters.lastDayOfMonth()).with(LocalTime.MAX);
+    }
+
+    /**
+     * 获取指定日期所在季度的首日
+     *
+     * @param date 指定日期
+     * @return 所在季度第一天；入参为 null 时安全返回 null
+     */
+    public static LocalDate beginOfQuarter(LocalDate date) {
+        if (date == null) {
+            return null;
+        }
+        Month firstMonth = date.getMonth().firstMonthOfQuarter();
+        return LocalDate.of(date.getYear(), firstMonth, 1);
+    }
+
+    /**
+     * 获取指定日期所在季度的末日
+     *
+     * @param date 指定日期
+     * @return 所在季度最后一天；入参为 null 时安全返回 null
+     */
+    public static LocalDate endOfQuarter(LocalDate date) {
+        if (date == null) {
+            return null;
+        }
+        Month lastMonth = date.getMonth().firstMonthOfQuarter().plus(2);
+        return LocalDate.of(date.getYear(), lastMonth, 1).with(TemporalAdjusters.lastDayOfMonth());
+    }
+
+    /**
+     * 获取指定时间所在季度的起始时间（季度首日 00:00:00）
+     *
+     * @param dateTime 指定时间
+     * @return 所在季度起始时间；入参为 null 时安全返回 null
+     */
+    public static LocalDateTime beginOfQuarter(LocalDateTime dateTime) {
+        return dateTime == null ? null : beginOfQuarter(dateTime.toLocalDate()).atStartOfDay();
+    }
+
+    /**
+     * 获取指定时间所在季度的结束时间（季度末日 23:59:59.999999999）
+     *
+     * @param dateTime 指定时间
+     * @return 所在季度结束时间；入参为 null 时安全返回 null
+     */
+    public static LocalDateTime endOfQuarter(LocalDateTime dateTime) {
+        return dateTime == null ? null : endOfQuarter(dateTime.toLocalDate()).atTime(LocalTime.MAX);
+    }
+
+    /**
+     * 获取指定日期所在年份的首日（1 月 1 日）
+     *
+     * @param date 指定日期
+     * @return 当年 1 月 1 日；入参为 null 时安全返回 null
+     */
+    public static LocalDate beginOfYear(LocalDate date) {
+        return date == null ? null : date.with(TemporalAdjusters.firstDayOfYear());
+    }
+
+    /**
+     * 获取指定日期所在年份的末日（12 月 31 日）
+     *
+     * @param date 指定日期
+     * @return 当年 12 月 31 日；入参为 null 时安全返回 null
+     */
+    public static LocalDate endOfYear(LocalDate date) {
+        return date == null ? null : date.with(TemporalAdjusters.lastDayOfYear());
+    }
+
+    /**
+     * 获取指定时间所在年份的起始时间（当年 1 月 1 日 00:00:00）
+     *
+     * @param dateTime 指定时间
+     * @return 当年起始时间；入参为 null 时安全返回 null
+     */
+    public static LocalDateTime beginOfYear(LocalDateTime dateTime) {
+        return dateTime == null ? null : dateTime.with(TemporalAdjusters.firstDayOfYear()).with(LocalTime.MIN);
+    }
+
+    /**
+     * 获取指定时间所在年份的结束时间（当年 12 月 31 日 23:59:59.999999999）
+     *
+     * @param dateTime 指定时间
+     * @return 当年结束时间；入参为 null 时安全返回 null
+     */
+    public static LocalDateTime endOfYear(LocalDateTime dateTime) {
+        return dateTime == null ? null : dateTime.with(TemporalAdjusters.lastDayOfYear()).with(LocalTime.MAX);
     }
 
     // ==================== 格式化与解析 ====================
@@ -507,7 +793,7 @@ public final class DateTimeUtil {
         if (dateTime == null || pattern == null || pattern.isEmpty()) {
             return null;
         }
-        return DateTimeFormatter.ofPattern(pattern).format(dateTime);
+        return getFormatter(pattern).format(dateTime);
     }
 
     /**
@@ -548,7 +834,7 @@ public final class DateTimeUtil {
         if (date == null || pattern == null || pattern.isEmpty()) {
             return null;
         }
-        return DateTimeFormatter.ofPattern(pattern).format(date);
+        return getFormatter(pattern).format(date);
     }
 
     /**
@@ -558,10 +844,21 @@ public final class DateTimeUtil {
      * @return 格式化后的字符串；入参为 null 时安全返回 null
      */
     public static String format(Date date) {
+        return format(date, getDefaultZoneId());
+    }
+
+    /**
+     * 使用标准格式 (yyyy-MM-dd HH:mm:ss) 格式化 Date（指定时区）
+     *
+     * @param date   待格式化 Date
+     * @param zoneId 指定时区，为 null 时自动回退至系统默认时区
+     * @return 格式化后的字符串；入参为 null 时安全返回 null
+     */
+    public static String format(Date date, ZoneId zoneId) {
         if (date == null) {
             return null;
         }
-        return format(toLocalDateTime(date));
+        return format(toLocalDateTime(date, zoneId));
     }
 
     /**
@@ -572,10 +869,22 @@ public final class DateTimeUtil {
      * @return 格式化后的字符串；入参为 null 时安全返回 null
      */
     public static String format(Date date, String pattern) {
+        return format(date, pattern, getDefaultZoneId());
+    }
+
+    /**
+     * 使用指定格式模式格式化 Date（指定时区）
+     *
+     * @param date    待格式化 Date
+     * @param pattern 格式化模式
+     * @param zoneId  指定时区，为 null 时自动回退至系统默认时区
+     * @return 格式化后的字符串；入参为 null 时安全返回 null
+     */
+    public static String format(Date date, String pattern, ZoneId zoneId) {
         if (date == null || pattern == null || pattern.isEmpty()) {
             return null;
         }
-        return format(toLocalDateTime(date), pattern);
+        return format(toLocalDateTime(date, zoneId), pattern);
     }
 
     /**
@@ -602,7 +911,7 @@ public final class DateTimeUtil {
         if (text == null || text.trim().isEmpty() || pattern == null || pattern.isEmpty()) {
             return null;
         }
-        return LocalDateTime.parse(text.trim(), DateTimeFormatter.ofPattern(pattern));
+        return LocalDateTime.parse(text.trim(), getFormatter(pattern));
     }
 
     /**
@@ -643,7 +952,7 @@ public final class DateTimeUtil {
         if (text == null || text.trim().isEmpty() || pattern == null || pattern.isEmpty()) {
             return null;
         }
-        return LocalDate.parse(text.trim(), DateTimeFormatter.ofPattern(pattern));
+        return LocalDate.parse(text.trim(), getFormatter(pattern));
     }
 
     // ==================== 时间跨度与间隔计算 ====================
@@ -756,12 +1065,13 @@ public final class DateTimeUtil {
         if (date == null) {
             return false;
         }
-        java.time.DayOfWeek dow = date.getDayOfWeek();
-        return dow != java.time.DayOfWeek.SATURDAY && dow != java.time.DayOfWeek.SUNDAY;
+        DayOfWeek dow = date.getDayOfWeek();
+        return dow != DayOfWeek.SATURDAY && dow != DayOfWeek.SUNDAY;
     }
 
     /**
      * 在指定日期基础上增加（或扣减）指定工作日天数（自动跳过周六周日）
+     * <p>采用 O(1) 整数周数数学折算，支持任意大跨度及 {@link Integer#MIN_VALUE} 安全无溢出计算。</p>
      *
      * @param date     基准日期
      * @param workdays 工作日天数（支持正负数）
@@ -772,19 +1082,49 @@ public final class DateTimeUtil {
             return date;
         }
         LocalDate current = date;
-        int step = workdays > 0 ? 1 : -1;
-        int remaining = Math.abs(workdays);
-        while (remaining > 0) {
-            current = current.plusDays(step);
-            if (isWorkday(current)) {
+        if (workdays > 0) {
+            long remaining = workdays;
+            DayOfWeek dow = current.getDayOfWeek();
+            if (dow == DayOfWeek.SATURDAY) {
+                current = current.plusDays(2);
+                remaining--;
+            } else if (dow == DayOfWeek.SUNDAY) {
+                current = current.plusDays(1);
                 remaining--;
             }
+            if (remaining == 0L) {
+                return current;
+            }
+            long fullWeeks = remaining / 5L;
+            int rem = (int) (remaining % 5L);
+            int curDow = current.getDayOfWeek().getValue();
+            long extraDays = (curDow + rem > 5) ? (rem + 2L) : rem;
+            return current.plusDays(Math.addExact(Math.multiplyExact(fullWeeks, 7L), extraDays));
         }
-        return current;
+
+        // 转为 long 再取反，避免 Math.abs(Integer.MIN_VALUE) 符号溢出
+        long absRemaining = -(long) workdays;
+        DayOfWeek dow = current.getDayOfWeek();
+        if (dow == DayOfWeek.SUNDAY) {
+            current = current.minusDays(2);
+            absRemaining--;
+        } else if (dow == DayOfWeek.SATURDAY) {
+            current = current.minusDays(1);
+            absRemaining--;
+        }
+        if (absRemaining == 0L) {
+            return current;
+        }
+        long fullWeeks = absRemaining / 5L;
+        int rem = (int) (absRemaining % 5L);
+        int curDow = current.getDayOfWeek().getValue();
+        long extraDays = (curDow - rem < 1) ? (rem + 2L) : rem;
+        return current.minusDays(Math.addExact(Math.multiplyExact(fullWeeks, 7L), extraDays));
     }
 
     /**
      * 计算两个日期之间的工作日天数（开闭区间：[startDateInclusive, endDateExclusive)）
+     * <p>采用 O(1) 数学折算实现，跨千年区间亦可瞬时返回。</p>
      *
      * @param startInclusive 起始日期（包含）
      * @param endExclusive   结束日期（不包含）
@@ -797,13 +1137,16 @@ public final class DateTimeUtil {
         boolean negative = startInclusive.isAfter(endExclusive);
         LocalDate start = negative ? endExclusive : startInclusive;
         LocalDate end = negative ? startInclusive : endExclusive;
-        long count = 0;
-        LocalDate current = start;
-        while (current.isBefore(end)) {
-            if (isWorkday(current)) {
+        long totalDays = ChronoUnit.DAYS.between(start, end);
+        long fullWeeks = totalDays / 7L;
+        long count = fullWeeks * 5L;
+        int remainder = (int) (totalDays % 7L);
+        int startDow = start.getDayOfWeek().getValue();
+        for (int i = 0; i < remainder; i++) {
+            int dow = ((startDow - 1 + i) % 7) + 1;
+            if (dow <= 5) {
                 count++;
             }
-            current = current.plusDays(1);
         }
         return negative ? -count : count;
     }
@@ -855,7 +1198,11 @@ public final class DateTimeUtil {
         return !target.isBefore(startInclusive) && !target.isAfter(endInclusive);
     }
 
+    private static DateTimeFormatter getFormatter(String pattern) {
+        return FORMATTER_CACHE.computeIfAbsent(pattern, DateTimeFormatter::ofPattern);
+    }
+
     private static ZoneId obtainZoneId(ZoneId zoneId) {
-        return zoneId != null ? zoneId : DEFAULT_ZONE;
+        return zoneId != null ? zoneId : getDefaultZoneId();
     }
 }

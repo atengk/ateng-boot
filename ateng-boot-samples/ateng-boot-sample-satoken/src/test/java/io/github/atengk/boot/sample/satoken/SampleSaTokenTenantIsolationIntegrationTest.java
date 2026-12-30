@@ -527,6 +527,100 @@ class SampleSaTokenTenantIsolationIntegrationTest {
         }
     }
 
+    @Test
+    @DisplayName("6. 在线会话端点增量暴露 deviceId 回显与精确筛选（区分大小写且不混入 keyword）")
+    void shouldExposeAndFilterOnlineUserDeviceIdViaEndpoint() throws Exception {
+        String desktopToken = null;
+        String appToken = null;
+        String webToken = null;
+        try {
+            desktopToken = loginAdminWithDevice("dev-adm-1", "dev_ops_desktop", "tenant-dev-e2e", "DESKTOP", "desktop-mac-A01");
+            appToken = loginAdminWithDevice("dev-adm-2", "dev_ops_mobile", "tenant-dev-e2e", "APP", "mobile-ios-b02");
+            webToken = loginAdminWithDevice("dev-adm-3", "dev_ops_web", "tenant-dev-e2e", "WEB", null);
+
+            // 1. /token-info 准确回显 deviceId，未设置时返回 null
+            mockMvc.perform(get("/sample/satoken/online/token-info")
+                            .param("loginType", "admin")
+                            .param("tokenValue", desktopToken))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.code").value(200))
+                    .andExpect(jsonPath("$.data.loginDevice").value("DESKTOP"))
+                    .andExpect(jsonPath("$.data.deviceId").value("desktop-mac-A01"));
+
+            mockMvc.perform(get("/sample/satoken/online/token-info")
+                            .param("loginType", "admin")
+                            .param("tokenValue", webToken))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.code").value(200))
+                    .andExpect(jsonPath("$.data.loginDevice").value("WEB"))
+                    .andExpect(jsonPath("$.data.deviceId").value(org.hamcrest.Matchers.nullValue()));
+
+            // 2. /page 按 deviceId 精确过滤仅命中目标桌面终端会话
+            mockMvc.perform(get("/sample/satoken/online/page")
+                            .param("loginType", "admin")
+                            .param("tenantId", "tenant-dev-e2e")
+                            .param("deviceId", "desktop-mac-A01")
+                            .param("page", "1")
+                            .param("size", "10"))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.code").value(200))
+                    .andExpect(jsonPath("$.data.total").value(1))
+                    .andExpect(jsonPath("$.data.records[0].tokenValue").value(desktopToken))
+                    .andExpect(jsonPath("$.data.records[0].deviceId").value("desktop-mac-A01"));
+
+            // 3. deviceId 大小写不匹配与 keyword 模糊检索均不误命中
+            mockMvc.perform(get("/sample/satoken/online/page")
+                            .param("loginType", "admin")
+                            .param("tenantId", "tenant-dev-e2e")
+                            .param("deviceId", "desktop-mac-a01")
+                            .param("page", "1")
+                            .param("size", "10"))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.code").value(200))
+                    .andExpect(jsonPath("$.data.total").value(0));
+
+            mockMvc.perform(get("/sample/satoken/online/page")
+                            .param("loginType", "admin")
+                            .param("tenantId", "tenant-dev-e2e")
+                            .param("keyword", "desktop-mac-A01")
+                            .param("page", "1")
+                            .param("size", "10"))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.code").value(200))
+                    .andExpect(jsonPath("$.data.total").value(0));
+        } finally {
+            for (String tk : List.of(
+                    desktopToken != null ? desktopToken : "",
+                    appToken != null ? appToken : "",
+                    webToken != null ? webToken : "")) {
+                if (!tk.isEmpty()) {
+                    LoginHelper.logoutByTokenValue("admin", tk);
+                }
+            }
+        }
+    }
+
+    private String loginAdminWithDevice(String userId, String username, String tenantId,
+                                        String deviceType, String deviceId) throws Exception {
+        String token = extractToken(mockMvc.perform(post("/sample/satoken/multi-account/admin/login")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"userId\":\"" + userId + "\",\"username\":\"" + username + "\",\"tenantId\":\"" + tenantId + "\"}"))
+                .andExpect(status().isOk())
+                .andReturn());
+        cn.dev33.satoken.stp.StpLogic adminLogic = LoginHelper.getStpLogic("admin");
+        Object loginId = adminLogic.getLoginIdByToken(token);
+        cn.dev33.satoken.session.SaSession session = loginId != null ? adminLogic.getSessionByLoginId(loginId, false) : null;
+        if (session != null) {
+            cn.dev33.satoken.session.SaTerminalInfo term = session.getTerminal(token);
+            if (term != null) {
+                term.setDeviceType(deviceType);
+                term.setDeviceId(deviceId);
+            }
+            session.update();
+        }
+        return token;
+    }
+
     private String loginAdminForOnlineSort(String userId, String username, String tenantId, long createTime) throws Exception {
         String token = extractToken(mockMvc.perform(post("/sample/satoken/multi-account/admin/login")
                         .contentType(MediaType.APPLICATION_JSON)

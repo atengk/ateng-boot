@@ -1,7 +1,13 @@
 package io.github.atengk.boot.sample.realtime;
 
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import io.github.atengk.boot.realtime.constant.RealtimeCloseStatus;
 import io.github.atengk.boot.realtime.model.RealtimeMessage;
+import io.github.atengk.boot.realtime.session.RealtimeSession;
+import io.github.atengk.boot.realtime.session.RealtimeSessionManager;
 import io.github.atengk.boot.realtime.template.RealtimeTemplate;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -20,7 +26,7 @@ import java.util.concurrent.*;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
- * 场景 2：SSE 客户端订阅与打字机流式推流实测
+ * 场景 2：SSE 客户端实名认证订阅、防反代缓冲响应头与打字机流式推流实测
  *
  * @author Ateng
  * @since 2026-10-21
@@ -35,23 +41,59 @@ class SseSubscriptionScenarioTest {
     @Autowired
     private RealtimeTemplate realtimeTemplate;
 
+    @Autowired
+    private RealtimeSessionManager sessionManager;
+
+    @Autowired
+    private ObjectMapper objectMapper;
+
+    private final HttpClient httpClient = HttpClient.newHttpClient();
+
+    @AfterEach
+    void tearDown() {
+        if (sessionManager != null) {
+            for (RealtimeSession s : sessionManager.getAllSessions()) {
+                sessionManager.removeAndClose(s.getSessionKey(), RealtimeCloseStatus.NORMAL);
+            }
+        }
+        if (realtimeTemplate != null) {
+            realtimeTemplate.clearOfflineMessages("sse-user-01");
+            realtimeTemplate.clearOfflineMessages("sse-resuming-user");
+        }
+    }
+
+    private String login(String userId) throws Exception {
+        HttpRequest req = HttpRequest.newBuilder()
+                .uri(URI.create("http://127.0.0.1:" + port + "/sample/realtime/auth/login?userId=" + userId))
+                .POST(HttpRequest.BodyPublishers.noBody())
+                .build();
+        HttpResponse<String> resp = httpClient.send(req, HttpResponse.BodyHandlers.ofString());
+        assertThat(resp.statusCode()).isEqualTo(200);
+        JsonNode node = objectMapper.readTree(resp.body());
+        return node.get("data").asText();
+    }
+
     @Test
-    @DisplayName("端到端验证: SSE 客户端建立长连接并成功接收 RealtimeTemplate.sendToUser 下发消息")
+    @DisplayName("端到端验证: 实名 SSE 客户端建立长连接（含防反代缓冲头）并接收 RealtimeTemplate.sendToUser 下发消息")
     void testSseSubscribeAndReceivePush() throws Exception {
-        HttpClient client = HttpClient.newHttpClient();
-        String sseUrl = "http://127.0.0.1:" + port + "/sse/realtime?userId=sse-user-01&clientId=sse-sub-01";
+        String token = login("sse-user-01");
+        String sseUrl = "http://127.0.0.1:" + port + "/sse/realtime?clientId=sse-sub-01";
 
         HttpRequest request = HttpRequest.newBuilder()
                 .uri(URI.create(sseUrl))
                 .header("Accept", "text/event-stream")
+                .header("Authorization", "Bearer " + token)
                 .GET()
                 .build();
 
         CompletableFuture<HttpResponse<java.io.InputStream>> future =
-                client.sendAsync(request, HttpResponse.BodyHandlers.ofInputStream());
+                httpClient.sendAsync(request, HttpResponse.BodyHandlers.ofInputStream());
 
         HttpResponse<java.io.InputStream> response = future.get(5, TimeUnit.SECONDS);
         assertThat(response.statusCode()).isEqualTo(200);
+        // 验证 AtengSseEmitter 自动注入 Nginx 防缓冲与禁转换响应头
+        assertThat(response.headers().firstValue("X-Accel-Buffering")).contains("no");
+        assertThat(response.headers().firstValue("Cache-Control").orElse("")).contains("no-cache");
 
         BufferedReader reader = new BufferedReader(new InputStreamReader(response.body(), StandardCharsets.UTF_8));
         BlockingQueue<String> lines = new LinkedBlockingQueue<>();
@@ -67,7 +109,6 @@ class SseSubscriptionScenarioTest {
             }
         });
 
-        // 异步通过 RealtimeTemplate 向该用户下发消息
         CompletableFuture.runAsync(() -> {
             try {
                 Thread.sleep(300);
@@ -76,7 +117,6 @@ class SseSubscriptionScenarioTest {
             }
         });
 
-        // 验证读取到包含 notice:sse 的事件行或数据行
         boolean received = false;
         long deadline = System.currentTimeMillis() + 5000;
         while (System.currentTimeMillis() < deadline) {
@@ -93,7 +133,6 @@ class SseSubscriptionScenarioTest {
     @Test
     @DisplayName("端到端验证: 消费 SseStreamHelper 打字机流式推流并成功接收 Chunk")
     void testStreamLlmChunks() throws Exception {
-        HttpClient client = HttpClient.newHttpClient();
         String streamUrl = "http://127.0.0.1:" + port + "/sample/realtime/sse/stream-llm";
 
         HttpRequest request = HttpRequest.newBuilder()
@@ -102,8 +141,9 @@ class SseSubscriptionScenarioTest {
                 .GET()
                 .build();
 
-        HttpResponse<java.io.InputStream> response = client.send(request, HttpResponse.BodyHandlers.ofInputStream());
+        HttpResponse<java.io.InputStream> response = httpClient.send(request, HttpResponse.BodyHandlers.ofInputStream());
         assertThat(response.statusCode()).isEqualTo(200);
+        assertThat(response.headers().firstValue("X-Accel-Buffering")).contains("no");
 
         BufferedReader reader = new BufferedReader(new InputStreamReader(response.body(), StandardCharsets.UTF_8));
         StringBuilder receivedData = new StringBuilder();
@@ -115,13 +155,12 @@ class SseSubscriptionScenarioTest {
         }
         response.body().close();
 
-        // 断言已完整接收到拼装的打字机流文本
         assertThat(receivedData.toString()).contains("Hello");
         assertThat(receivedData.toString()).contains("ateng-boot-realtime");
     }
 
     @Test
-    @DisplayName("端到端验证: SSE 客户端携带 Last-Event-ID 重连，自动触发离线消息只读断点重放")
+    @DisplayName("端到端验证: 实名 SSE 客户端携带 Last-Event-ID 重连触发离线只读重放，匿名客户端严禁重放他人离线箱")
     void testSseLastEventIdResumption() throws Exception {
         String testUserId = "sse-resuming-user";
         realtimeTemplate.clearOfflineMessages(testUserId);
@@ -139,26 +178,25 @@ class SseSubscriptionScenarioTest {
         msg3.setPersistent(true);
         realtimeTemplate.sendToUser(testUserId, msg3);
 
-        // 验证当前离线消息总数为 3
         assertThat(realtimeTemplate.getOfflineMessageCount(testUserId)).isEqualTo(3);
 
-        // 2. 客户端发起连接，携带 Last-Event-ID: evt-01
-        HttpClient client = HttpClient.newHttpClient();
-        String sseUrl = "http://127.0.0.1:" + port + "/sse/realtime?userId=" + testUserId + "&clientId=sse-resume-01";
+        // 2. 实名认证客户端发起连接，携带 Last-Event-ID: evt-01
+        String token = login(testUserId);
+        String sseUrl = "http://127.0.0.1:" + port + "/sse/realtime?clientId=sse-resume-01";
 
         HttpRequest request = HttpRequest.newBuilder()
                 .uri(URI.create(sseUrl))
                 .header("Accept", "text/event-stream")
+                .header("Authorization", "Bearer " + token)
                 .header("Last-Event-ID", "evt-01")
                 .GET()
                 .build();
 
-        HttpResponse<java.io.InputStream> response = client.send(request, HttpResponse.BodyHandlers.ofInputStream());
+        HttpResponse<java.io.InputStream> response = httpClient.send(request, HttpResponse.BodyHandlers.ofInputStream());
         assertThat(response.statusCode()).isEqualTo(200);
 
         BufferedReader reader = new BufferedReader(new InputStreamReader(response.body(), StandardCharsets.UTF_8));
         BlockingQueue<String> eventIds = new LinkedBlockingQueue<>();
-        BlockingQueue<String> dataLines = new LinkedBlockingQueue<>();
 
         CompletableFuture.runAsync(() -> {
             try {
@@ -166,8 +204,6 @@ class SseSubscriptionScenarioTest {
                 while ((line = reader.readLine()) != null) {
                     if (line.startsWith("id:")) {
                         eventIds.offer(line.substring(3).trim());
-                    } else if (line.startsWith("data:")) {
-                        dataLines.offer(line.substring(5).trim());
                     }
                 }
             } catch (Exception ignored) {
@@ -185,6 +221,5 @@ class SseSubscriptionScenarioTest {
         assertThat(realtimeTemplate.getOfflineMessageCount(testUserId)).isEqualTo(3);
 
         response.body().close();
-        realtimeTemplate.clearOfflineMessages(testUserId);
     }
 }

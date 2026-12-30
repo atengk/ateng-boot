@@ -1,7 +1,6 @@
 package io.github.atengk.boot.core.pipeline;
 
 import java.util.ArrayList;
-import java.util.Collections;
 import java.util.List;
 import java.util.Objects;
 import java.util.function.Consumer;
@@ -94,7 +93,19 @@ public final class Pipeline<C> {
      * @return 管道执行结果
      */
     public PipelineResult execute(C context, PipelineErrorHandler<C> errorHandler) {
-        return executeInternal(context, errorHandler != null ? errorHandler : this.defaultErrorHandler, null);
+        return execute(context, errorHandler, null);
+    }
+
+    /**
+     * 执行管道并同时支持临时自定义错误处理器与终态结果回调
+     *
+     * @param context      管道上下文对象
+     * @param errorHandler 临时错误处理器（为 null 时回退管道默认处理器）
+     * @param callback     结果回调函数（可选）
+     * @return 管道执行结果
+     */
+    public PipelineResult execute(C context, PipelineErrorHandler<C> errorHandler, Consumer<PipelineResult> callback) {
+        return executeInternal(context, errorHandler != null ? errorHandler : this.defaultErrorHandler, callback);
     }
 
     private PipelineResult executeInternal(C context, PipelineErrorHandler<C> errorHandler, Consumer<PipelineResult> callback) {
@@ -109,28 +120,34 @@ public final class Pipeline<C> {
     }
 
     private PipelineResult runStages(C context, PipelineErrorHandler<C> errorHandler) {
-        for (PipelineStage<C> stage : stages) {
-            // 1. 前置检查上下文是否已被显式触发中断
-            if (isContextInterrupted(context)) {
-                return PipelineResult.terminated(stage.getName(), getContextInterruptReason(context));
-            }
+        // 进入管道前若上下文已处于中断态，立即短路并归因预中断（防止空管道误判成功或错怪第 1 阶段）
+        if (isContextInterrupted(context)) {
+            return PipelineResult.terminated("PRE_INTERRUPTED", getContextInterruptReason(context));
+        }
 
-            // 2. 执行当前阶段业务逻辑
+        for (PipelineStage<C> stage : stages) {
+            // 1. 执行当前阶段业务逻辑
             boolean proceed;
             try {
                 proceed = stage.process(context);
             } catch (Throwable cause) {
+                if (cause instanceof VirtualMachineError) {
+                    throw (Error) cause;
+                }
                 if (errorHandler != null) {
                     try {
                         errorHandler.handleError(stage, context, cause);
                     } catch (Throwable handlerEx) {
+                        if (handlerEx instanceof VirtualMachineError) {
+                            throw (Error) handlerEx;
+                        }
                         cause.addSuppressed(handlerEx);
                     }
                 }
                 return PipelineResult.failure(stage.getName(), cause);
             }
 
-            // 3. 检查阶段返回值是否指示短路或上下文触发了中断
+            // 2. 检查阶段返回值是否指示短路或上下文触发了中断
             if (!proceed || isContextInterrupted(context)) {
                 return PipelineResult.terminated(stage.getName(), getContextInterruptReason(context));
             }

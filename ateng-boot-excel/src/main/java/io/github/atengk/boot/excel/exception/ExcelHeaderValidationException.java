@@ -1,7 +1,5 @@
 package io.github.atengk.boot.excel.exception;
 
-import io.github.atengk.boot.core.code.CommonResultCode;
-import io.github.atengk.boot.core.exception.BusinessException;
 import io.github.atengk.boot.excel.enums.HeaderValidationStrategy;
 import lombok.Getter;
 
@@ -11,14 +9,15 @@ import java.util.List;
 /**
  * Excel 导入表头契约校验异常
  * <p>
- * 当上传的 Excel 表头列名、排列顺序或必要列缺失，未满足指定的表头契约策略时抛出。
+ * 继承自 {@link ExcelValidationException}（同属 {@code BusinessException} 体系），
+ * 当上传的 Excel 表头列名、排列顺序、重复表头或必要列缺失，未满足指定的表头契约策略时抛出。
  * </p>
  *
  * @author Ateng
  * @since 2026-10-20
  */
 @Getter
-public class ExcelHeaderValidationException extends BusinessException {
+public class ExcelHeaderValidationException extends ExcelValidationException {
 
     private final HeaderValidationStrategy strategy;
     private final List<String> expectedHeaders;
@@ -30,7 +29,7 @@ public class ExcelHeaderValidationException extends BusinessException {
                                           List<String> expectedHeaders,
                                           List<String> actualHeaders,
                                           List<String> missingHeaders) {
-        super(CommonResultCode.BAD_REQUEST.getCode(), message);
+        super(message, Collections.emptyList());
         this.strategy = strategy;
         this.expectedHeaders = (expectedHeaders != null) ? Collections.unmodifiableList(expectedHeaders) : Collections.emptyList();
         this.actualHeaders = (actualHeaders != null) ? Collections.unmodifiableList(actualHeaders) : Collections.emptyList();

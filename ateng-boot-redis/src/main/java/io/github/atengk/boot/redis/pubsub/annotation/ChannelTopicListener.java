@@ -63,4 +63,20 @@ public @interface ChannelTopicListener {
      * @return 并发处理线程数
      */
     int concurrency() default 1;
+
+    /**
+     * 是否跳过全局 {@code ateng.boot.redis.key-prefix} 自动拼接，直接监听原始裸频道名（默认 false；
+     * 当跨异构系统订阅固定裸频道时可设为 true 逐点豁免）
+     *
+     * @return true 表示使用原始频道名，false 表示遵循全局 pub-sub.apply-key-prefix 规则
+     */
+    boolean rawTopic() default false;
+
+    /**
+     * 是否忽略当前应用实例自身通过 {@code publishWithEnvelope} 发出的回环广播（默认 false；
+     * 若全局配置 {@code ateng.boot.redis.pub-sub.ignore-self=true} 亦会自动启用）
+     *
+     * @return true 表示忽略本节点回环消息
+     */
+    boolean ignoreSelf() default false;
 }

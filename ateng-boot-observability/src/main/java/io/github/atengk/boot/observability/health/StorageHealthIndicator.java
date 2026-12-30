@@ -26,7 +26,17 @@ import java.util.regex.Pattern;
 @Slf4j
 public class StorageHealthIndicator extends AbstractSafeHealthIndicator {
 
-    private static final Pattern SENSITIVE_PATTERN = Pattern.compile("(?i)(accessKey|secretKey|password|token|secret)[=:][^,&\\s]+");
+    private static final Pattern SENSITIVE_KV_PATTERN = Pattern.compile(
+            "(?i)(accessKey|secretKey|sessionToken|password|token|secret|X-Amz-Signature|X-Amz-Credential|X-Amz-Security-Token|Signature|Credential)\\s*[=:]\\s*[^,&\\s\"']+"
+    );
+
+    private static final Pattern AUTHORIZATION_PATTERN = Pattern.compile(
+            "(?i)(Authorization)\\s*[=:]\\s*[^\\r\\n;]+"
+    );
+
+    private static final Pattern URL_CREDENTIAL_PATTERN = Pattern.compile(
+            "(?i)(https?://)[^/\\s@:]+:[^/\\s@]+@"
+    );
 
     private final ObjectProvider<StorageDriverFactory> driverFactoryProvider;
     private final ObjectProvider<StorageDriver> defaultDriverProvider;
@@ -130,6 +140,9 @@ public class StorageHealthIndicator extends AbstractSafeHealthIndicator {
             driver.ping();
             details.put("status", "UP");
         } catch (Throwable t) {
+            if (t instanceof VirtualMachineError err) {
+                throw err;
+            }
             details.put("status", "DOWN");
             details.put("error", sanitizeMessage(t.getMessage()));
         }
@@ -137,12 +150,15 @@ public class StorageHealthIndicator extends AbstractSafeHealthIndicator {
     }
 
     /**
-     * 脱敏异常信息中的敏感凭据
+     * 脱敏异常信息中的敏感凭据、URL 内嵌账密、Authorization 头与 SigV4 签名参数
      */
     private String sanitizeMessage(String message) {
         if (message == null || message.isBlank()) {
             return "存储驱动探测异常";
         }
-        return SENSITIVE_PATTERN.matcher(message).replaceAll("$1=******");
+        String masked = URL_CREDENTIAL_PATTERN.matcher(message).replaceAll("$1****:****@");
+        masked = AUTHORIZATION_PATTERN.matcher(masked).replaceAll("$1=******");
+        masked = SENSITIVE_KV_PATTERN.matcher(masked).replaceAll("$1=******");
+        return masked;
     }
 }

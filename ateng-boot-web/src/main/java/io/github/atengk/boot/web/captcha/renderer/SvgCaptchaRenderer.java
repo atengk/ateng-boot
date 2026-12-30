@@ -3,17 +3,24 @@ package io.github.atengk.boot.web.captcha.renderer;
 import io.github.atengk.boot.web.captcha.properties.CaptchaProperties;
 
 import java.nio.charset.StandardCharsets;
-import java.security.SecureRandom;
+import java.util.ArrayList;
 import java.util.Base64;
+import java.util.Collections;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
+import java.util.concurrent.ThreadLocalRandom;
 
 /**
- * 零系统字体依赖的纯 JDK 矢量 SVG 图形验证码渲染器
- * 基于内置字符矢量轮廓 {@code <path>} 表叠加随机旋转缩放、贝塞尔干扰线与随机噪点输出图像，
- * 全程不输出明文 {@code <text>} 标签，彻底防御正则直读并杜绝精简容器缺字体异常
+ * 零系统字体依赖的纯 JDK 抗正则/查表动态扰动矢量 SVG 图形验证码渲染器
+ * <p>
+ * 安全加固：
+ * 1. 对每个字符的矢量轮廓路径点施加局部受控随机坐标抖动，使每次渲染输出的 {@code <path d="...">} 唯一不可查表反推；
+ * 2. 将所有字符节点与混淆干扰路径打乱 DOM 输出顺序（同时保持人眼左至右视觉排列），彻底阻断顺序正则提取；
+ * 3. 采用无锁 {@link ThreadLocalRandom} 消除高并发下的共享 {@code SecureRandom} 锁竞争。
+ * </p>
  *
  * @author Ateng
  * @since 2026-11-17
@@ -25,8 +32,6 @@ public class SvgCaptchaRenderer implements CaptchaRenderer {
             "#1e3a8a", "#7c2d12", "#065f46", "#581c87", "#9f1239", "#0f766e", "#334155"
     };
     private static final Map<Character, String> GLYPH_PATHS = buildGlyphPaths();
-
-    private final SecureRandom random = new SecureRandom();
 
     @Override
     public String render(String displayText, CaptchaProperties properties) {
@@ -44,14 +49,14 @@ public class SvgCaptchaRenderer implements CaptchaRenderer {
         int lineCount = Math.max(0, properties.getNoiseLineCount());
         int dotCount = Math.max(0, properties.getNoiseDotCount());
 
-        StringBuilder svg = new StringBuilder(1024);
+        StringBuilder svg = new StringBuilder(1536);
         svg.append("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"").append(width)
                 .append("\" height=\"").append(height)
                 .append("\" viewBox=\"0 0 ").append(width).append(' ').append(height).append("\">");
         svg.append("<rect width=\"100%\" height=\"100%\" rx=\"4\" fill=\"#f8fafc\"/>");
 
         appendNoiseLines(svg, width, height, lineCount);
-        appendGlyphs(svg, displayText, width, height);
+        appendShuffledGlyphsAndDecoys(svg, displayText, width, height);
         appendNoiseDots(svg, width, height, dotCount);
 
         svg.append("</svg>");
@@ -60,6 +65,7 @@ public class SvgCaptchaRenderer implements CaptchaRenderer {
     }
 
     private void appendNoiseLines(StringBuilder svg, int width, int height, int lineCount) {
+        ThreadLocalRandom random = ThreadLocalRandom.current();
         for (int i = 0; i < lineCount; i++) {
             int x1 = random.nextInt(Math.max(1, width / 4));
             int y1 = random.nextInt(height);
@@ -74,7 +80,8 @@ public class SvgCaptchaRenderer implements CaptchaRenderer {
         }
     }
 
-    private void appendGlyphs(StringBuilder svg, String displayText, int width, int height) {
+    private void appendShuffledGlyphsAndDecoys(StringBuilder svg, String displayText, int width, int height) {
+        ThreadLocalRandom random = ThreadLocalRandom.current();
         int count = displayText.length();
         double paddingX = Math.max(6.0, width * 0.08);
         double usableWidth = Math.max(12.0, width - paddingX * 2);
@@ -84,30 +91,85 @@ public class SvgCaptchaRenderer implements CaptchaRenderer {
         double scaleBase = Math.min(cellWidth / 12.0, (height * 0.68) / 16.0);
         double safeScale = Math.max(0.6, scaleBase);
 
+        List<String> elements = new ArrayList<>(count + 3);
+
         for (int i = 0; i < count; i++) {
             char ch = displayText.charAt(i);
-            String path = GLYPH_PATHS.get(ch);
-            if (path == null) {
+            String rawPath = GLYPH_PATHS.get(ch);
+            if (rawPath == null) {
                 throw new IllegalArgumentException("Unsupported captcha character: " + ch);
             }
-            double scaleX = safeScale * (0.92 + random.nextDouble() * 0.16);
-            double scaleY = safeScale * (0.92 + random.nextDouble() * 0.16);
+            // 对原始轮廓点逐一施加微小受控随机坐标抖动，彻底阻断基于静态 path 表的一行正则逆向破解
+            String jitteredPath = jitterPath(rawPath, random);
+
+            double scaleX = safeScale * (0.90 + random.nextDouble() * 0.20);
+            double scaleY = safeScale * (0.90 + random.nextDouble() * 0.20);
             double glyphW = 10.0 * scaleX;
             double glyphH = 16.0 * scaleY;
             double x = paddingX + i * cellWidth + (cellWidth - glyphW) / 2.0 + (random.nextDouble() - 0.5) * 3.0;
             double y = (height - glyphH) / 2.0 + (random.nextDouble() - 0.5) * 4.0;
             double angle = (random.nextDouble() - 0.5) * 34.0;
+            double skewX = (random.nextDouble() - 0.5) * 10.0;
+            double strokeWidth = 1.75 + random.nextDouble() * 0.35;
             String color = PALETTE[random.nextInt(PALETTE.length)];
 
-            svg.append(String.format(Locale.ROOT,
-                    "<g transform=\"translate(%.2f,%.2f) rotate(%.1f,%.2f,%.2f) scale(%.3f,%.3f)\">"
-                            + "<path d=\"%s\" stroke=\"%s\" stroke-width=\"1.9\" stroke-linecap=\"round\" stroke-linejoin=\"round\" fill=\"none\"/>"
+            elements.add(String.format(Locale.ROOT,
+                    "<g transform=\"translate(%.2f,%.2f) rotate(%.1f,%.2f,%.2f) skewX(%.1f) scale(%.3f,%.3f)\">"
+                            + "<path d=\"%s\" stroke=\"%s\" stroke-width=\"%.2f\" stroke-linecap=\"round\" stroke-linejoin=\"round\" fill=\"none\"/>"
                             + "</g>",
-                    x, y, angle, glyphW / 2.0, glyphH / 2.0, scaleX, scaleY, path, color));
+                    x, y, angle, glyphW / 2.0, glyphH / 2.0, skewX, scaleX, scaleY, jitteredPath, color, strokeWidth));
+        }
+
+        // 注入 2 条同结构低透明度混淆诱饵路径，干扰自动化 SVG 节点计数与特征提取
+        for (int i = 0; i < 2; i++) {
+            double dx = random.nextDouble() * width * 0.7;
+            double dy = random.nextDouble() * height * 0.5;
+            String color = PALETTE[random.nextInt(PALETTE.length)];
+            String decoyPath = String.format(Locale.ROOT,
+                    "M %.2f,%.2f C %.2f,%.2f %.2f,%.2f %.2f,%.2f",
+                    random.nextDouble() * 4.0, random.nextDouble() * 14.0,
+                    2.0 + random.nextDouble() * 6.0, random.nextDouble() * 14.0,
+                    2.0 + random.nextDouble() * 6.0, random.nextDouble() * 14.0,
+                    6.0 + random.nextDouble() * 4.0, random.nextDouble() * 14.0);
+            elements.add(String.format(Locale.ROOT,
+                    "<g transform=\"translate(%.2f,%.2f) scale(%.3f,%.3f)\">"
+                            + "<path d=\"%s\" stroke=\"%s\" stroke-opacity=\"0.16\" stroke-width=\"1.1\" fill=\"none\"/>"
+                            + "</g>",
+                    dx, dy, safeScale, safeScale, decoyPath, color));
+        }
+
+        // 乱序输出 DOM 节点（视觉坐标保持左至右不变，但文本流中字符顺序不可预测）
+        Collections.shuffle(elements, random);
+        for (String elem : elements) {
+            svg.append(elem);
         }
     }
 
+    /**
+     * 对 SVG 路径字符串中的所有坐标对 (x,y) 施加 ±0.42 像素局部随机扰动，在保证人眼清晰可读的同时消灭静态路径指纹
+     */
+    private static String jitterPath(String rawPath, ThreadLocalRandom random) {
+        String[] tokens = rawPath.split(" ");
+        StringBuilder out = new StringBuilder(rawPath.length() + 32);
+        for (int i = 0; i < tokens.length; i++) {
+            if (i > 0) {
+                out.append(' ');
+            }
+            String token = tokens[i];
+            int commaIdx = token.indexOf(',');
+            if (commaIdx > 0 && commaIdx < token.length() - 1) {
+                double x = Double.parseDouble(token.substring(0, commaIdx)) + (random.nextDouble() - 0.5) * 0.84;
+                double y = Double.parseDouble(token.substring(commaIdx + 1)) + (random.nextDouble() - 0.5) * 0.84;
+                out.append(String.format(Locale.ROOT, "%.2f,%.2f", x, y));
+            } else {
+                out.append(token);
+            }
+        }
+        return out.toString();
+    }
+
     private void appendNoiseDots(StringBuilder svg, int width, int height, int dotCount) {
+        ThreadLocalRandom random = ThreadLocalRandom.current();
         for (int i = 0; i < dotCount; i++) {
             int cx = random.nextInt(width);
             int cy = random.nextInt(height);

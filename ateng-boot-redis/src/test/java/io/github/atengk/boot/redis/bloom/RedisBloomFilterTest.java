@@ -152,9 +152,7 @@ class RedisBloomFilterTest {
     @SuppressWarnings("unchecked")
     void testBatchOperations() {
         List<String> items = Arrays.asList("a", "b", "c", null);
-        when(bloomFilterMock.add("a")).thenReturn(true);
-        when(bloomFilterMock.add("b")).thenReturn(true);
-        when(bloomFilterMock.add("c")).thenReturn(false); // 已存在
+        when(bloomFilterMock.add(Arrays.asList("a", "b", "c"))).thenReturn(2L);
 
         long addedCount = redisBloomFilter.addAll("batch_filter", items);
         assertThat(addedCount).isEqualTo(2L);
@@ -262,5 +260,68 @@ class RedisBloomFilterTest {
         } finally {
             new RedisBloomFilter(redissonClient, redisProperties);
         }
+    }
+
+    @Test
+    @DisplayName("11. 加固验证：句柄缓存减少重复 getBloomFilter、采样防 BITCOUNT 雪崩、expire、rebuild 与 thresholdRate 校验")
+    @SuppressWarnings("unchecked")
+    void testHandleCachingSamplingRebuildExpireAndValidation() {
+        // 1. 句柄缓存：同一过滤器多次调用仅触发 1 次 redissonClient.getBloomFilter
+        when(bloomFilterMock.add(anyString())).thenReturn(true);
+        for (int i = 0; i < 10; i++) {
+            redisBloomFilter.add("cached-filter", "item-" + i);
+        }
+        verify(redissonClient, times(1)).getBloomFilter("test:bloom:cached-filter");
+        // 默认 warnCheckIntervalOps=1000，仅写入 10 次绝不触发 O(N) BITCOUNT(count())
+        verify(bloomFilterMock, never()).count();
+
+        // 2. 配置采样步长=2 与冷却窗，第 2 次写入采样命中 count() 一次
+        redisProperties.getBloom().setWarnCheckIntervalOps(2);
+        redisProperties.getBloom().setWarnCooldown(java.time.Duration.ofMinutes(5));
+        when(bloomFilterMock.getExpectedInsertions()).thenReturn(100L);
+        when(bloomFilterMock.count()).thenReturn(90L);
+        redisBloomFilter.add("sampled-filter", "a");
+        redisBloomFilter.add("sampled-filter", "b");
+        redisBloomFilter.add("sampled-filter", "c");
+        redisBloomFilter.add("sampled-filter", "d");
+        verify(bloomFilterMock, times(1)).count();
+
+        // 3. expire 与 rebuild（临时键初始化 -> 批量写入 -> rename 切换）
+        when(bloomFilterMock.expire(java.time.Duration.ofHours(1))).thenReturn(true);
+        assertThat(redisBloomFilter.expire("sampled-filter", java.time.Duration.ofHours(1))).isTrue();
+
+        RBloomFilter<Object> tempMock = org.mockito.Mockito.mock(RBloomFilter.class);
+        when(redissonClient.getBloomFilter(org.mockito.ArgumentMatchers.startsWith("test:bloom:rb-filter:rebuild:")))
+                .thenReturn(tempMock);
+        when(tempMock.add(org.mockito.ArgumentMatchers.anyCollection())).thenReturn(2L);
+        long rebuilt = redisBloomFilter.rebuild("rb-filter", 200_000L, 0.005, List.of("x", "y"));
+        assertThat(rebuilt).isEqualTo(2L);
+        verify(tempMock).tryInit(200_000L, 0.005);
+        verify(tempMock).rename("test:bloom:rb-filter");
+
+        // 4. thresholdRate 非法越界快速失败
+        assertThatThrownBy(() -> redisBloomFilter.isOverCapacity("sampled-filter", 0.0))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> redisBloomFilter.isOverCapacity("sampled-filter", 1.5))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
+    @DisplayName("12. 加固验证：集群他节点 rebuild 触发 Bloom filter config has been changed 时自动驱逐陈旧句柄透明自愈")
+    @SuppressWarnings("unchecked")
+    void testAutoReloadHandleOnRemoteConfigChanged() {
+        RBloomFilter<Object> staleHandle = org.mockito.Mockito.mock(RBloomFilter.class);
+        RBloomFilter<Object> freshHandle = org.mockito.Mockito.mock(RBloomFilter.class);
+        when(redissonClient.getBloomFilter("test:bloom:reload-filter"))
+                .thenReturn(staleHandle)
+                .thenReturn(freshHandle);
+
+        when(staleHandle.add("u1")).thenThrow(new RuntimeException("ERR user_script:1: Bloom filter config has been changed"));
+        when(freshHandle.add("u1")).thenReturn(true);
+        when(freshHandle.contains("u1")).thenReturn(true);
+
+        assertThat(redisBloomFilter.add("reload-filter", "u1")).isTrue();
+        assertThat(redisBloomFilter.contains("reload-filter", "u1")).isTrue();
+        verify(redissonClient, times(2)).getBloomFilter("test:bloom:reload-filter");
     }
 }

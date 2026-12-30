@@ -85,19 +85,31 @@ _Avoid_: BlockAttackInterceptor, SafeDeleteInterceptor, TableAttackBlocker
 _Avoid_: OptimisticLockerInterceptor, VersionInterceptor, ConcurrencyInterceptor
 
 **FieldEncrypt**:
-声明在实体敏感属性上的持久化透明加密注解，在落盘写入数据库时自动加密为 AES 密文，在查询读取时自动解密为真实明文；支持 `deterministic` 确定性加密检索与 `failOnDecryptError` 严格报错语义，配合 `EncryptTypeHandler`、`DeterministicEncryptTypeHandler`、`StrictEncryptTypeHandler` 或 `StrictDeterministicEncryptTypeHandler` 使用。
+声明在实体敏感属性上的持久化透明加密注解，在落盘写入数据库时自动加密为版本化密文（默认 `v2:` AEAD），在查询读取时自动解密为真实明文；支持 `deterministic` 确定性等值检索与 `failOnDecryptError` 列级严格报错语义，配合 `EncryptTypeHandler`、`DeterministicEncryptTypeHandler`、`StrictEncryptTypeHandler` 或 `StrictDeterministicEncryptTypeHandler` 使用，并由 `CryptoEntityStartupValidator` 在启动期强制校验一致性。
 _Avoid_: SecretField, CryptoField, EncryptField
 
+**CryptoAlgorithm**:
+持久层透明加解密新写入采用的对称 AEAD 算法枚举（实现 `IBaseEnum<String>`），包含 `AES_GCM`（默认 AES-256-GCM）与国密 `SM4_GCM`（SM4-128-GCM），对应确定性检索模式为真验签 `AES_SIV` / `SM4_SIV`。
+_Avoid_: EncryptType, CipherAlgorithm, CryptoMode
+
+**CryptoWriteVersion**:
+持久层透明加解密新写入密文的协议版本枚举（实现 `IBaseEnum<String>`），包含 `V2`（默认带完整性认证与 `keyId` 标记的 `v2:<ALG>:<keyId>:<payload>`）与 `V1`（历史 AES-CBC 兼容灰度回滚版本）；读取解密始终全版本自动兼容。
+_Avoid_: CipherVersion, EncryptProtocolVersion
+
+**CryptoEntityStartupValidator**:
+透明加密启动期实体配置体检与缺密钥 Fail-Fast 守卫组件，扫描容器已注册实体 `TableInfo`，阻断“存在加密字段却未配置密钥”、“标注 `@FieldEncrypt` 漏配加密 TypeHandler”、“挂载加密 TypeHandler 漏开 `autoResultMap = true`”及“确定性注解与概率型 Handler 冲突”四类隐患。
+_Avoid_: EncryptConfigChecker, CryptoStartupGuard
+
 **EncryptTypeHandler**:
-继承 MyBatis `BaseTypeHandler<String>` 的概率性透明加解密类型处理器，采用 AES-CBC 对称算法，前置 16 字节随机 IV 并进行 Base64 组合编码，支持全局 `ateng.boot.mybatis-plus.crypto.fail-on-decrypt-error` 与构造期列级严格开关，对带 `v1:` 前缀且密钥不匹配或损坏的密文按开关执行历史兼容回退或抛出 `IllegalStateException` 快速失败，并始终保持无前缀历史明文平滑兼容。
+继承 MyBatis `BaseTypeHandler<String>` 的概率性透明加解密类型处理器，默认写入 `v2:` AEAD（AES-256-GCM / 国密 SM4-GCM，带 AAD 域绑定）并支持多 `keyId` 密钥环无停机轮换；读取兼容 `v2:`、`v1:` 及无前缀历史明文，支持全局与列级 `failOnDecryptError` 严格失败语义。
 _Avoid_: AesTypeHandler, SecretHandler, CryptoHandler
 
 **DeterministicEncryptTypeHandler**:
-继承 `EncryptTypeHandler` 的确定性透明加解密类型处理器，采用基于 HMAC-SHA256 合成初始化向量（SIV）的 AES-CBC 对称算法，保障相同明文生成恒定密文以支持数据库等值（`=` / `IN`）精确检索，并与 `EncryptTypeHandler` 双向解密兼容、同步遵循 `failOnDecryptError` 策略。
+继承 `EncryptTypeHandler` 的确定性透明加解密类型处理器，默认写入基于 HKDF 独立子密钥的真验签合成 IV 协议（`AES_SIV` / `SM4_SIV`），保障相同明文生成恒定密文以支持数据库等值（`=` / `IN`）精确检索，解密强制恒定时间验签并向下兼容历史 `v1:` 与 `EncryptTypeHandler` 双向互解。
 _Avoid_: SearchableEncryptHandler, FixedIvTypeHandler, HashEncryptHandler
 
 **StrictEncryptTypeHandler**:
-继承 `EncryptTypeHandler` 的列级严格模式加解密类型处理器，在全局 `fail-on-decrypt-error=false` 时对特定高敏列强制开启解密失败快速报错（检测到 `v1:` 密文损坏或密钥错配立即抛出 `IllegalStateException`）。
+继承 `EncryptTypeHandler` 的列级严格模式加解密类型处理器，在全局 `fail-on-decrypt-error=false` 时对特定高敏列强制开启解密失败快速报错（检测到 `v1:` / `v2:` 密文损坏、篡改或密钥错配立即抛出异常）。
 _Avoid_: FailFastEncryptTypeHandler, HardEncryptTypeHandler
 
 **StrictDeterministicEncryptTypeHandler**:
@@ -133,8 +145,48 @@ _Avoid_: TenantHandler, TenantFilter
 _Avoid_: SkipTenant, NoTenant, DisableTenant
 
 **DataScope**:
-声明在 Mapper 接口或方法上的数据权限控制注解，声明目标数据表别名、部门与人员归属字段。
+声明在 Mapper 接口或方法上的可重复数据权限控制注解（支持 `@Repeatable(DataScopes.class)`），声明目标表名（`table`）、表别名（`alias`）、部门与人员归属字段；外部动态 SQL 亦可通过 XML `dataScope*` 属性等价声明。
 _Avoid_: DataFilter, PermissionScope, DataAuth
+
+**DataScopes**:
+`@DataScope` 的可重复注解容器，允许在同一 Mapper 方法上针对多张关联表声明多组独立的数据权限规则。
+_Avoid_: DataScopeList, MultiDataScope
+
+**MissingTenantStrategy**:
+启用行级多租户但当前线程缺失有效租户上下文（且未忽略租户）时的安全兜底策略枚举（实现 `IBaseEnum<String>`），包含 `DENY_ALL`（默认：查询注入 `1 = 0`、写入抛 `BusinessException` 阻断）、`THROW`（读写均立即抛出异常）与 `ALLOW_NULL`（仅作历史过渡兼容）。
+_Avoid_: EmptyTenantMode, TenantFallbackPolicy
+
+**TenantIdType**:
+行级多租户标识 SQL 字面量类型策略枚举（实现 `IBaseEnum<String>`），包含 `AUTO`（仅无前导零纯 ASCII 数字转长整型）、`LONG`（强制 64 位长整型）与 `STRING`（强制字符串字面量，严防隐式类型转换跨租户串号）。
+_Avoid_: TenantColumnType, TenantValueMode
+
+**MysqlStreamingMode**:
+MySQL 受管游标流式拉取驱动策略枚举（实现 `IBaseEnum<String>`），包含 `AUTO`（默认：探测连接未开 `useCursorFetch=true` 时自动切换 `Integer.MIN_VALUE` 客户端真流式防 OOM）、`MIN_VALUE`（强制客户端真流式）与 `CURSOR_FETCH`（遵循正整数 `fetchSize` 服务端游标）。
+_Avoid_: StreamFetchMode, CursorStrategy
+
+**CompositeTableNameHandler**:
+组合动态表名处理器，按 Spring `@Order` 扁平链式合并多个 `TableNameHandler` Bean，并在每次改写后实施严格 SQL 标识符白名单防二阶注入校验与空值防呆。
+_Avoid_: MergedTableNameHandler, ChainedTableRouter
+
+**MybatisPlusInterceptorCustomizer**:
+MyBatis-Plus 内置插件链增量定制函数式 SPI，允许业务或下游生态模块在不覆盖默认 `MybatisPlusInterceptor` Bean 的前提下增量挂载自定义 `InnerInterceptor`，装配结束后由自动配置执行安全顺序审计。
+_Avoid_: InterceptorHook, MpPluginCustomizer
+
+**PersistenceJsonSupport**:
+持久层独立明文 `ObjectMapper` 托管基础设施，从 Spring 受管 `ObjectMapper` 派生独立副本（保留 `JavaTimeModule` 与日期格式，彻底剥离 `@FieldSensitive` 脱敏器与 Web `Long->String` 定制器），统一供 JSON TypeHandler 落盘与 `AtengBaseService` VO 投影复用，守卫“内存真明文”不变量。
+_Avoid_: PlainJsonMapper, DbObjectMapperHolder
+
+**EntityContractHelper**:
+基于 `ClassValue` 缓存的正交实体能力接口自愈与发号辅助原语，桥接 Spring 受管 `IdentifierGenerator` 与全局 `IdType`，为 `DefaultMetaObjectHandler` 与 `BatchUtil` 提供零 ClassLoader 泄漏的一致主键、审计、版本与租户填充能力。
+_Avoid_: EntityMetaHelper, BaseEntityUtil
+
+**MybatisPlusMetricsRecorder**:
+MyBatis-Plus 持久层低基数观测指标记录器抽象接口（内置 `NOOP` 空实现），隔离可选 `micrometer-core` 依赖。
+_Avoid_: MpMetricsSpi, SqlMetricsHook
+
+**MybatisPlusMetrics**:
+基于 Micrometer 的持久层低基数指标实现，上报 `ateng.mybatis.slow_sql.total` / `duration`、`ateng.mybatis.audit_change.total` 与 `ateng.mybatis.sql_log.total`，标签严格限定低基数枚举维度，杜绝高基数爆炸。
+_Avoid_: SqlPrometheusMetrics, MpMeterBinder
 
 **DataPermissionHandler**:
 数据权限规则 SPI 契约处理器，负责将业务 RBAC 权限范围转化为 JSqlParser 表达式树安全改写 SQL。
@@ -300,7 +352,7 @@ _Avoid_: LockType, LockOption, PagingLock
 _Avoid_: LockHelper, PessimisticHelper, ForUpdateHelper
 
 **AtengJacksonTypeHandler**:
-继承 MyBatis-Plus `JacksonTypeHandler` 的生产加固型 JSON 字段类型处理器，在 Spring 启动期无感绑定受管 `ObjectMapper`（严格集成 `JavaTimeModule` 与全局脱敏契约），彻底杜绝原生默认 `new ObjectMapper()` 导致的时间序列化崩溃与空值 NPE。
+继承 MyBatis-Plus `JacksonTypeHandler` 的生产加固型 JSON/JSONB 字段类型处理器，绑定 `PersistenceJsonSupport` 独立明文 `ObjectMapper`（绝不触发 `@FieldSensitive` 星号落盘），兼容 PostgreSQL `jsonb`（`Types.OTHER`），对 `List`/`Set`/`Map` 空值保底返回新建可变空容器，异常脱敏转译为 `BusinessException`。
 _Avoid_: FastjsonTypeHandler, JsonFieldHandler, GsonTypeHandler
 
 **LogicDeleteContextHolder**:
@@ -368,7 +420,7 @@ _Avoid_: AuditAction, DiffOperation
 _Avoid_: SearchFilter, ConditionItem
 
 **QueryOperator**:
-动态查询受控安全操作符枚举，严格收敛 13 种标准比较、区间与模式匹配操作符，杜绝非法 SQL 运算符注入。
+动态查询受控安全操作符枚举，严格收敛 14 种标准比较、区间、模式匹配与空值判等操作符（`EQ`/`NE`/`GT`/`GE`/`LT`/`LE`/`LIKE`/`LIKE_LEFT`/`LIKE_RIGHT`/`IN`/`NOT_IN`/`BETWEEN`/`IS_NULL`/`IS_NOT_NULL`），杜绝非法 SQL 运算符注入。
 _Avoid_: FilterOp, CompareType
 
 **DynamicMapperPageMethod**:

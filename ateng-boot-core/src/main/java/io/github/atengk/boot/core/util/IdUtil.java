@@ -3,33 +3,57 @@ package io.github.atengk.boot.core.util;
 import io.github.atengk.boot.core.id.Snowflake;
 import io.github.atengk.boot.core.id.SnowflakeIdInfo;
 
+import java.security.SecureRandom;
 import java.util.Arrays;
 import java.util.UUID;
 import java.util.concurrent.ThreadLocalRandom;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.locks.ReentrantLock;
 
 /**
  * 分布式与高性能唯一 ID 生成门面工具类
- * 基于 Zero-Bloat 原则提供高并发雪花算法发号器、高性能无锁 UUID 以及纯原生轻量短 ID (NanoId)
+ * 基于 Zero-Bloat 原则提供高并发雪花算法发号器、RFC 9562 时间有序 UUIDv7、高性能无锁 UUID、纯原生轻量短 ID (NanoId) 及 Base62 短码编解码
  *
  * @author Ateng
  * @since 2026-10-16
  */
 public final class IdUtil {
 
-    private static final Snowflake DEFAULT_SNOWFLAKE = new Snowflake();
+    /**
+     * 惰性持有默认自适应雪花发号器，避免仅调用 UUID / Base62 / NanoId 等纯工具方法时提前触发物理网卡扫描 I/O
+     */
+    private static final class DefaultSnowflakeHolder {
+        private static final Snowflake INSTANCE = new Snowflake();
+    }
 
     /**
-     * 容器受管或外部显式注入的活动雪花发号器实例（为 null 时平滑回退至 DEFAULT_SNOWFLAKE）
+     * 容器受管或外部显式注入的活动雪花发号器实例（为 null 时平滑回退至惰性默认实例）
      */
-    private static volatile Snowflake customSnowflake;
+    private static final AtomicReference<Snowflake> CUSTOM_SNOWFLAKE = new AtomicReference<>();
+
+    private static final SecureRandom SECURE_RANDOM = new SecureRandom();
+    private static final ReentrantLock UUID_V7_LOCK = new ReentrantLock();
+    private static long lastUuidV7Millis = -1L;
+    private static int lastUuidV7Seq = 0;
 
     private static final char[] HEX_DIGITS = "0123456789abcdef".toCharArray();
 
     /**
-     * 默认 NanoId 字符集（URL 安全字符：A-Za-z0-9_-）
+     * 内部不可变 NanoId 默认字符集（防外部篡改 {@link #DEFAULT_NANO_ID_ALPHABET} 污染全局行为）
      */
-    public static final char[] DEFAULT_NANO_ID_ALPHABET =
+    private static final char[] INTERNAL_NANO_ID_ALPHABET =
             "_-0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ".toCharArray();
+
+    /**
+     * 默认 NanoId 字符集字符串常量（URL 安全字符：A-Za-z0-9_-）
+     */
+    public static final String DEFAULT_NANO_ID_ALPHABET_STR =
+            "_-0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+
+    /**
+     * 默认 NanoId 字符集（向后兼容保留，内部方法不依赖该可变数组，建议使用 {@link #DEFAULT_NANO_ID_ALPHABET_STR}）
+     */
+    public static final char[] DEFAULT_NANO_ID_ALPHABET = INTERNAL_NANO_ID_ALPHABET.clone();
 
     /**
      * 默认 NanoId 长度（21 字符）
@@ -49,19 +73,29 @@ public final class IdUtil {
      */
     public static void setSnowflake(Snowflake snowflake) {
         BusinessAssert.notNull(snowflake, "Snowflake 实例不能为空");
-        customSnowflake = snowflake;
+        CUSTOM_SNOWFLAKE.set(snowflake);
     }
 
     /**
      * 重置全局活动雪花发号器，恢复为内建自适应默认实例（用于测试隔离或生命周期清理）
      */
     public static void resetSnowflake() {
-        customSnowflake = null;
+        CUSTOM_SNOWFLAKE.set(null);
+    }
+
+    /**
+     * 原子 CAS 条件解绑：仅当当前全局活动实例与预期引用完全相同时才重置为默认实例，杜绝多容器并发启停误解绑
+     *
+     * @param expected 期望解绑的 Snowflake 实例引用
+     * @return 若原子解绑成功返回 true，否则返回 false
+     */
+    public static boolean resetSnowflakeIfSame(Snowflake expected) {
+        return expected != null && CUSTOM_SNOWFLAKE.compareAndSet(expected, null);
     }
 
     private static Snowflake activeSnowflake() {
-        Snowflake current = customSnowflake;
-        return current != null ? current : DEFAULT_SNOWFLAKE;
+        Snowflake current = CUSTOM_SNOWFLAKE.get();
+        return current != null ? current : DefaultSnowflakeHolder.INSTANCE;
     }
 
     /**
@@ -152,8 +186,8 @@ public final class IdUtil {
      */
     public static String fastSimpleUUID() {
         ThreadLocalRandom random = ThreadLocalRandom.current();
-        long msb = random.nextLong();
-        long lsb = random.nextLong();
+        long msb = (random.nextLong() & ~0x000000000000F000L) | 0x0000000000004000L; // RFC 4122 Version 4
+        long lsb = (random.nextLong() & ~0xC000000000000000L) | 0x8000000000000000L; // IETF Variant
         return formatUuid(msb, lsb, false);
     }
 
@@ -165,13 +199,8 @@ public final class IdUtil {
      */
     public static String fastUUID() {
         ThreadLocalRandom random = ThreadLocalRandom.current();
-        long msb = random.nextLong();
-        long lsb = random.nextLong();
-        // 设置版本号与变体标识
-        msb &= ~0x000000000000F000L;
-        msb |= 0x0000000000004000L; // Version 4
-        lsb &= ~0xC000000000000000L;
-        lsb |= 0x8000000000000000L; // IETF Variant
+        long msb = (random.nextLong() & ~0x000000000000F000L) | 0x0000000000004000L; // Version 4
+        long lsb = (random.nextLong() & ~0xC000000000000000L) | 0x8000000000000000L; // IETF Variant
         return formatUuid(msb, lsb, true);
     }
 
@@ -185,12 +214,63 @@ public final class IdUtil {
     }
 
     /**
-     * 获取原生标准安全随机 32 位无横线 UUID（基于 SecureRandom）
+     * 获取原生标准安全随机 32 位无横线 UUID（基于 SecureRandom，零正则替换分配）
      *
      * @return 32 位无横线 UUID
      */
     public static String simpleUUID() {
-        return randomUUID().replace("-", "");
+        UUID uuid = UUID.randomUUID();
+        return formatUuid(uuid.getMostSignificantBits(), uuid.getLeastSignificantBits(), false);
+    }
+
+    /**
+     * 生成遵循 RFC 9562 规范的 36 位时间有序 UUIDv7（48-bit 毫秒时间戳 + 12-bit 同毫秒单调递增序列 + 62-bit 安全随机尾）
+     * 兼具全局唯一性、时间字典序单调递增性与 B+Tree 数据库主键聚簇索引友好性
+     *
+     * @return 36 位标准格式 UUIDv7 字符串（如 {@code 019b5342-9c10-7001-8abc-1234567890ef}）
+     */
+    public static String uuidV7() {
+        return generateUuidV7(true);
+    }
+
+    /**
+     * 生成遵循 RFC 9562 规范的 32 位无横线时间有序 UUIDv7
+     *
+     * @return 32 位小写十六进制 UUIDv7 字符串
+     */
+    public static String simpleUuidV7() {
+        return generateUuidV7(false);
+    }
+
+    private static String generateUuidV7(boolean hyphenated) {
+        long millis;
+        int seq;
+        UUID_V7_LOCK.lock();
+        try {
+            long now = System.currentTimeMillis();
+            if (now > lastUuidV7Millis) {
+                lastUuidV7Millis = now;
+                lastUuidV7Seq = SECURE_RANDOM.nextInt(1 << 11); // 留出高位避免单毫秒快速回绕
+            } else {
+                lastUuidV7Seq++;
+                if (lastUuidV7Seq > 0xFFF) {
+                    lastUuidV7Millis++;
+                    lastUuidV7Seq = 0;
+                }
+            }
+            millis = lastUuidV7Millis;
+            seq = lastUuidV7Seq;
+        } finally {
+            if (UUID_V7_LOCK.isHeldByCurrentThread()) {
+                UUID_V7_LOCK.unlock();
+            }
+        }
+        long randB = SECURE_RANDOM.nextLong();
+        long msb = ((millis & 0xFFFFFFFFFFFFL) << 16)
+                | 0x0000000000007000L // RFC 9562 Version 7
+                | (seq & 0x0FFFL);
+        long lsb = (randB & 0x3FFFFFFFFFFFFFFFL) | 0x8000000000000000L; // RFC 4122/9562 Variant 10
+        return formatUuid(msb, lsb, hyphenated);
     }
 
     /**
@@ -232,22 +312,63 @@ public final class IdUtil {
     // ==================== 纯原生轻量短 ID (NanoId) 门面 ====================
 
     /**
-     * 获取默认 21 位 URL 安全短 ID（NanoId）
+     * 获取默认 21 位 URL 安全短 ID（NanoId，基于 ThreadLocalRandom，适合普通展示短码；安全令牌/邀请码请使用 {@link #secureNanoId()}）
      *
      * @return 21 位短 ID 字符串
      */
     public static String nanoId() {
-        return nanoId(DEFAULT_NANO_ID_SIZE, DEFAULT_NANO_ID_ALPHABET);
+        return nanoId(DEFAULT_NANO_ID_SIZE, INTERNAL_NANO_ID_ALPHABET);
     }
 
     /**
-     * 获取指定长度的 URL 安全短 ID
+     * 获取指定长度的 URL 安全短 ID（基于 ThreadLocalRandom；安全凭据请使用 {@link #secureNanoId(int)}）
      *
      * @param size 期望长度
      * @return 指定长度的短 ID 字符串
      */
     public static String nanoId(int size) {
-        return nanoId(size, DEFAULT_NANO_ID_ALPHABET);
+        return nanoId(size, INTERNAL_NANO_ID_ALPHABET);
+    }
+
+    /**
+     * 获取密码学安全的默认 21 位 URL 安全短 ID（基于 {@link SecureRandom}，适合安全短链、邀请码与业务凭据）
+     *
+     * @return 21 位高熵安全 NanoId
+     */
+    public static String secureNanoId() {
+        return secureNanoId(DEFAULT_NANO_ID_SIZE, INTERNAL_NANO_ID_ALPHABET);
+    }
+
+    /**
+     * 获取密码学安全的指定长度 URL 安全短 ID（基于 {@link SecureRandom}）
+     *
+     * @param size 期望长度（必须大于 0）
+     * @return 高熵安全 NanoId
+     */
+    public static String secureNanoId(int size) {
+        return secureNanoId(size, INTERNAL_NANO_ID_ALPHABET);
+    }
+
+    /**
+     * 获取密码学安全的自定义长度与字符集短 ID（基于 {@link SecureRandom}）
+     *
+     * @param size     期望长度（必须大于 0）
+     * @param alphabet 候选字符集数组（不能为空）
+     * @return 高熵安全 NanoId
+     */
+    public static String secureNanoId(int size, char[] alphabet) {
+        if (size <= 0) {
+            throw new IllegalArgumentException("Size must be greater than 0, current: " + size);
+        }
+        if (alphabet == null || alphabet.length == 0) {
+            throw new IllegalArgumentException("Alphabet must not be null or empty");
+        }
+        char[] chars = new char[size];
+        int alphabetLen = alphabet.length;
+        for (int i = 0; i < size; i++) {
+            chars[i] = alphabet[SECURE_RANDOM.nextInt(alphabetLen)];
+        }
+        return new String(chars);
     }
 
     /**

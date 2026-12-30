@@ -28,7 +28,10 @@ public final class UserAgentUtil {
     private static final int MAX_VERSION_LENGTH = 32;
 
     private static final List<UaRule> BROWSER_RULES = List.of(
+            new UaRule("wxwork/", "WeCom", "wxwork/"),
             new UaRule("micromessenger/", "WeChat", "micromessenger/"),
+            new UaRule("lark/", "Lark", "lark/"),
+            new UaRule("feishu/", "Lark", "feishu/"),
             new UaRule("dingtalk/", "DingTalk", "dingtalk/"),
             new UaRule("edg/", "Edge", "edg/"),
             new UaRule("edga/", "Edge", "edga/"),
@@ -47,19 +50,29 @@ public final class UserAgentUtil {
             new UaRule("msie ", "IE", "msie "),
             new UaRule("trident/", "IE", "rv:"),
             new UaRule("curl/", "curl", "curl/"),
+            new UaRule("wget/", "wget", "wget/"),
+            new UaRule("httpie/", "HTTPie", "httpie/"),
             new UaRule("postmanruntime/", "Postman", "postmanruntime/"),
             new UaRule("okhttp/", "OkHttp", "okhttp/"),
             new UaRule("apache-httpclient/", "Apache-HttpClient", "apache-httpclient/"),
+            new UaRule("go-http-client/", "Go-HttpClient", "go-http-client/"),
+            new UaRule("node-fetch/", "Node-Fetch", "node-fetch/"),
+            new UaRule("axios/", "Axios", "axios/"),
+            new UaRule("undici", "Undici", "undici/"),
             new UaRule("java/", "Java", "java/"),
             new UaRule("python-requests/", "Python-Requests", "python-requests/")
     );
 
     private static final List<String> CLI_BROWSERS = List.of(
-            "curl", "Postman", "OkHttp", "Apache-HttpClient", "Java", "Python-Requests"
+            "curl", "wget", "HTTPie", "Postman", "OkHttp", "Apache-HttpClient",
+            "Go-HttpClient", "Node-Fetch", "Axios", "Undici", "Java", "Python-Requests"
     );
 
     private static final List<String> BOT_TOKENS = List.of(
-            "googlebot", "bingbot", "baiduspider", "bytespider", "crawler", "spider"
+            "googlebot", "bingbot", "baiduspider", "bytespider",
+            "gptbot", "claudebot", "oai-searchbot", "applebot", "yandexbot",
+            "duckduckbot", "petalbot", "semrushbot", "ahrefsbot",
+            "crawler", "spider"
     );
 
     private static final List<String> LINUX_TOKENS = List.of(
@@ -93,10 +106,12 @@ public final class UserAgentUtil {
             return "";
         }
         int len = userAgent.length();
+        // 限制最大原始扫描步数，防范全控制字符超长载荷导致 CPU 放大扫描
+        int scanLimit = Math.min(len, Math.max(MAX_PARSE_LENGTH * 2, (int) Math.min((long) maxLength * 4L, Integer.MAX_VALUE)));
         StringBuilder sb = new StringBuilder(Math.min(len, maxLength));
-        for (int i = 0; i < len && sb.length() < maxLength; i++) {
+        for (int i = 0; i < scanLimit && sb.length() < maxLength; i++) {
             char c = userAgent.charAt(i);
-            if (c < 0x20 || c == 0x7F) {
+            if (c < 0x20 || c == 0x7F || c == '\u0085' || c == '\u2028' || c == '\u2029') {
                 continue;
             }
             if (sb.isEmpty() && Character.isWhitespace(c)) {
@@ -205,7 +220,16 @@ public final class UserAgentUtil {
 
     private static NameVersion detectOs(String ua, String lower) {
         if (lower.contains("openharmony") || lower.contains("harmonyos")) {
-            String token = lower.contains("openharmony ") ? "openharmony " : "harmonyos ";
+            String token;
+            if (lower.contains("openharmony/")) {
+                token = "openharmony/";
+            } else if (lower.contains("openharmony ")) {
+                token = "openharmony ";
+            } else if (lower.contains("harmonyos/")) {
+                token = "harmonyos/";
+            } else {
+                token = "harmonyos ";
+            }
             return new NameVersion("HarmonyOS", extractVersion(ua, lower, token));
         }
         if (lower.contains("android")) {
@@ -237,6 +261,11 @@ public final class UserAgentUtil {
         }
         if (lower.contains("ipad") || lower.contains("tablet") || (lower.contains("android") && !lower.contains("mobile"))) {
             return UserAgentInfo.DEVICE_TABLET;
+        }
+        if ("HarmonyOS".equals(osName)
+                && (lower.contains("pc;") || lower.contains("(pc") || lower.contains(" pc ") || lower.contains("desktop"))
+                && !lower.contains("mobile") && !lower.contains("phone")) {
+            return UserAgentInfo.DEVICE_DESKTOP;
         }
         if (lower.contains("iphone") || lower.contains("ipod") || lower.contains("mobile")
                 || "Android".equals(osName) || "iOS".equals(osName) || "HarmonyOS".equals(osName)) {

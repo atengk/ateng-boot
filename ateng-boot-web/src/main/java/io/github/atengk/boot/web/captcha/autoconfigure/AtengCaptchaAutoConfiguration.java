@@ -34,7 +34,10 @@ import java.util.concurrent.Executor;
  */
 @AutoConfiguration(afterName = {
         "org.redisson.spring.starter.RedissonAutoConfiguration",
-        "org.springframework.boot.autoconfigure.data.redis.RedisAutoConfiguration"
+        "org.redisson.spring.starter.RedissonAutoConfigurationV2",
+        "org.springframework.boot.autoconfigure.data.redis.RedisAutoConfiguration",
+        "io.github.atengk.boot.redis.autoconfigure.AtengRedisAutoConfiguration",
+        "io.github.atengk.boot.core.autoconfigure.AtengAsyncAutoConfiguration"
 })
 @EnableConfigurationProperties(CaptchaProperties.class)
 @ConditionalOnProperty(prefix = "ateng.boot.web.captcha", name = "enabled", havingValue = "true", matchIfMissing = true)

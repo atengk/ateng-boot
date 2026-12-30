@@ -29,6 +29,9 @@ class AtengTenantLineInnerInterceptorTest {
     interface ClassLevelIgnoreMapper {
         void queryA();
         void queryB();
+
+        @IgnoreTenant(false)
+        void queryForceTenant();
     }
 
     interface MethodLevelIgnoreMapper {
@@ -122,5 +125,45 @@ class AtengTenantLineInnerInterceptorTest {
 
         MappedStatement msNormalAdaptive = createStatement(MethodLevelIgnoreMapper.class.getName() + ".queryWithoutIgnore$dynamicAdaptive");
         assertThat(interceptor.shouldIgnore(msNormalAdaptive)).isFalse();
+    }
+
+    @Test
+    @DisplayName("7. @IgnoreTenant(false) 覆写、缺失租户 DENY_ALL（读 1=0 / 写抛异常）与阻断 UPDATE SET tenant_id")
+    void shouldSupportIgnoreTenantFalseDenyAllAndBlockTenantColumnUpdate() {
+        // 7.1 方法级 @IgnoreTenant(false) 覆写类级 @IgnoreTenant
+        MappedStatement msForce = createStatement(ClassLevelIgnoreMapper.class.getName() + ".queryForceTenant");
+        assertThat(interceptor.shouldIgnore(msForce)).isFalse();
+
+        // 7.2 缺失租户 DENY_ALL：SELECT 注入 1 = 0，INSERT/UPDATE/DELETE 快速失败阻断
+        io.github.atengk.boot.mybatisplus.properties.MybatisPlusProperties.TenantProperties props =
+                new io.github.atengk.boot.mybatisplus.properties.MybatisPlusProperties.TenantProperties();
+        DefaultTenantLineHandler handler = new DefaultTenantLineHandler(props);
+        AtengTenantLineInnerInterceptor hardened = new AtengTenantLineInnerInterceptor(handler, props, true);
+
+        TenantContextHolder.clear();
+        String deniedSelect = hardened.parserSingle("SELECT id FROM biz_order WHERE status = 1", "test.select");
+        assertThat(deniedSelect).contains("1 = 0");
+
+        org.assertj.core.api.Assertions.assertThatThrownBy(() ->
+                hardened.parserMulti("UPDATE biz_order SET amount = 99 WHERE id = 1", "test.update"))
+                .isInstanceOf(io.github.atengk.boot.core.exception.BusinessException.class)
+                .hasMessageContaining("DENY_ALL");
+
+        org.assertj.core.api.Assertions.assertThatThrownBy(() ->
+                hardened.parserMulti("DELETE FROM biz_order WHERE id = 1", "test.delete"))
+                .isInstanceOf(io.github.atengk.boot.core.exception.BusinessException.class)
+                .hasMessageContaining("DENY_ALL");
+
+        org.assertj.core.api.Assertions.assertThatThrownBy(() ->
+                hardened.parserMulti("INSERT INTO biz_order (id, amount) VALUES (1, 99)", "test.insert"))
+                .isInstanceOf(io.github.atengk.boot.core.exception.BusinessException.class)
+                .hasMessageContaining("DENY_ALL");
+
+        // 7.3 存在租户上下文时：阻断 UPDATE SET tenant_id 跨租户数据劫持
+        TenantContextHolder.setTenantId("1001");
+        org.assertj.core.api.Assertions.assertThatThrownBy(() ->
+                hardened.parserMulti("UPDATE biz_order SET `tenant_id` = 2002, amount = 99 WHERE id = 1", "test.hijack"))
+                .isInstanceOf(io.github.atengk.boot.core.exception.BusinessException.class)
+                .hasMessageContaining("tenant_id");
     }
 }

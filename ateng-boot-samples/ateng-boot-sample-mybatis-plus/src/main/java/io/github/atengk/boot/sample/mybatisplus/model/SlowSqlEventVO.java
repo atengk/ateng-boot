@@ -62,6 +62,21 @@ public class SlowSqlEventVO implements Serializable {
      */
     private String callLocation;
 
+    /**
+     * 低基数 SQL 类型（SELECT / INSERT / UPDATE / DELETE）
+     */
+    private String sqlType;
+
+    /**
+     * 执行是否抛出异常
+     */
+    private Boolean failed;
+
+    /**
+     * 冷却窗口内被聚合抑制的次数
+     */
+    private Long suppressedCount;
+
     public static SlowSqlEventVO fromEvent(SlowSqlEvent event) {
         if (event == null) {
             return null;
@@ -75,6 +90,9 @@ public class SlowSqlEventVO implements Serializable {
         vo.setTriggerTime(event.getTriggerTime());
         vo.setThreadName(event.getThreadName());
         vo.setCallLocation(event.getCallLocation());
+        vo.setSqlType(event.getSqlType());
+        vo.setFailed(event.isFailed());
+        vo.setSuppressedCount(event.getSuppressedCount());
         return vo;
     }
 }

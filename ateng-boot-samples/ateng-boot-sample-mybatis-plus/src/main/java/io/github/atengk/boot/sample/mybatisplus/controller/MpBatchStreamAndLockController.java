@@ -2,6 +2,7 @@ package io.github.atengk.boot.sample.mybatisplus.controller;
 
 import com.baomidou.mybatisplus.core.toolkit.Wrappers;
 import io.github.atengk.boot.core.model.Result;
+import io.github.atengk.boot.core.validation.ValidList;
 import io.github.atengk.boot.sample.mybatisplus.entity.ProductSkuEntity;
 import io.github.atengk.boot.sample.mybatisplus.entity.TaskQueueEntity;
 import io.github.atengk.boot.sample.mybatisplus.model.BatchSkuDTO;
@@ -53,7 +54,7 @@ public class MpBatchStreamAndLockController {
      * @return 成功插入的商品 SKU 视图列表（零实体泄露）
      */
     @PostMapping("/batch/insert")
-    public Result<List<ProductSkuVO>> insertBatch(@Valid @RequestBody List<BatchSkuDTO> dtoList) {
+    public Result<List<ProductSkuVO>> insertBatch(@Valid @RequestBody ValidList<BatchSkuDTO> dtoList) {
         return Result.success(highPerfService.insertBatchSkus(dtoList));
     }
 
@@ -65,7 +66,7 @@ public class MpBatchStreamAndLockController {
      * @return 累计受影响总行数
      */
     @PostMapping("/batch/upsert")
-    public Result<Integer> upsertBatch(@Valid @RequestBody List<BatchSkuDTO> dtoList) {
+    public Result<Integer> upsertBatch(@Valid @RequestBody ValidList<BatchSkuDTO> dtoList) {
         return Result.success(highPerfService.upsertBatchSkus(dtoList));
     }
 
@@ -77,7 +78,7 @@ public class MpBatchStreamAndLockController {
      * @return 更新后的商品 SKU 视图列表
      */
     @PostMapping("/batch/update")
-    public Result<List<ProductSkuVO>> updateBatch(@RequestBody List<BatchSkuDTO> dtoList) {
+    public Result<List<ProductSkuVO>> updateBatch(@Valid @RequestBody ValidList<BatchSkuDTO> dtoList) {
         return Result.success(highPerfService.updateBatchSkus(dtoList));
     }
 

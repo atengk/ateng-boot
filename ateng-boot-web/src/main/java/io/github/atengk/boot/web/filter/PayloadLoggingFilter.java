@@ -1,8 +1,9 @@
 package io.github.atengk.boot.web.filter;
 
+import io.github.atengk.boot.core.exception.BusinessException;
 import io.github.atengk.boot.web.properties.WebProperties;
 import io.github.atengk.boot.web.trace.TraceFilter;
-import io.github.atengk.boot.web.trace.TraceUtil;
+import io.github.atengk.boot.web.util.ServletUtil;
 import jakarta.servlet.AsyncEvent;
 import jakarta.servlet.AsyncListener;
 import jakarta.servlet.FilterChain;
@@ -13,10 +14,10 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.core.Ordered;
 import org.springframework.http.MediaType;
-import org.springframework.util.AntPathMatcher;
 import org.springframework.util.unit.DataSize;
 import org.springframework.web.filter.OncePerRequestFilter;
 import org.springframework.web.util.ContentCachingResponseWrapper;
+import org.springframework.web.util.WebUtils;
 
 import java.io.IOException;
 import java.nio.ByteBuffer;
@@ -26,16 +27,24 @@ import java.nio.charset.CharsetDecoder;
 import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Collections;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.regex.Pattern;
 
 /**
  * HTTP Payload 双向安全采样打印与截断防 OOM 过滤器
- * 支持对请求体与响应体执行双向安全采样并在出口处输出单行聚合审计日志
- * 内建 MIME 过滤防卫（自动跳过大文件与二进制媒体流）、单次最大载荷截断防 OOM、敏感凭据正则掩码及状态码自适应提升
+ * <p>
+ * 采用直通透传 + 旁路有界捕获的 {@link BoundedPayloadCaptureResponseWrapper}，彻底根除传统无界响应缓存
+ * 引发的大文件下载 OOM 与 SSE 实时推送阻塞问题；内置 MIME 过滤防卫、可配扩展敏感字段与截断边界防泄露掩码、
+ * {@code System.nanoTime()} 单调计时、异步全链路耗时与 TraceId 保真、CRLF 日志清洗及状态码自适应提升。
+ * </p>
  *
  * @author Ateng
  * @since 2026-10-18
@@ -54,6 +63,16 @@ public class PayloadLoggingFilter extends OncePerRequestFilter implements Ordere
     public static final String TRUNCATED_SUFFIX = " ... [TRUNCATED]";
 
     /**
+     * 内置敏感字段基线（覆盖常见口令、密钥、令牌及授权字段）
+     */
+    private static final List<String> DEFAULT_SENSITIVE_FIELDS = List.of(
+            "password", "passwd", "pwd", "oldPassword", "newPassword", "confirmPassword",
+            "secret", "secretKey", "appSecret", "apiKey", "api_key", "privateKey", "private_key",
+            "token", "accessToken", "access_token", "refreshToken", "refresh_token",
+            "authorization", "auth"
+    );
+
+    /**
      * 常见文件下载与导出流媒体类型集合（归一化小写基础 MIME，不含参数后缀）
      */
     public static final Set<String> DOWNLOAD_EXPORT_CONTENT_TYPES = Set.of(
@@ -70,49 +89,53 @@ public class PayloadLoggingFilter extends OncePerRequestFilter implements Ordere
             "application/x-tar",
             "application/gzip",
             "application/x-gzip",
-            "application/x-7z-compressed"
+            "application/x-7z-compressed",
+            "application/x-ndjson",
+            "application/protobuf",
+            "application/grpc",
+            "application/wasm"
     );
 
-    // JSON 键值对掩码正则：匹配 "key": "value" 或 "key": value（支持嵌套转义双引号）
-    private static final Pattern JSON_SENSITIVE_PATTERN = Pattern.compile(
-            "(?i)(\"(?:password|passwd|pwd|secret|token|accessToken|access_token|refreshToken|refresh_token|authorization|auth)\"\\s*:\\s*)(?:\"(?:\\\\.|[^\"\\\\])*\"|[^,}\\]\\s]+)",
-            Pattern.CASE_INSENSITIVE
-    );
-
-    // 表单或 URL 参数键值对掩码正则：匹配 key=value
-    private static final Pattern FORM_SENSITIVE_PATTERN = Pattern.compile(
-            "(?i)(^|&)((?:password|passwd|pwd|secret|token|accessToken|access_token|refreshToken|refresh_token|authorization|auth)=)([^&]*)",
-            Pattern.CASE_INSENSITIVE
-    );
-
-    // XML 标签掩码正则：匹配 <key>value</key>
-    private static final Pattern XML_SENSITIVE_PATTERN = Pattern.compile(
-            "(?i)(<(?:password|passwd|pwd|secret|token|accessToken|access_token|refreshToken|refresh_token|authorization|auth)[^>]*>)[^<]*(</(?:password|passwd|pwd|secret|token|accessToken|access_token|refreshToken|refresh_token|authorization|auth)>)",
-            Pattern.CASE_INSENSITIVE
-    );
+    private static final SensitivePatterns DEFAULT_PATTERNS = compileSensitivePatterns(DEFAULT_SENSITIVE_FIELDS);
 
     private final DataSize maxPayloadSize;
     private final List<String> excludeUrls;
-    private final AntPathMatcher pathMatcher = new AntPathMatcher();
+    private final SensitivePatterns sensitivePatterns;
 
     public PayloadLoggingFilter() {
-        this(DEFAULT_MAX_PAYLOAD_SIZE, Collections.emptyList());
+        this(DEFAULT_MAX_PAYLOAD_SIZE, Collections.emptyList(), Collections.emptyList());
     }
 
     public PayloadLoggingFilter(DataSize maxPayloadSize) {
-        this(maxPayloadSize, Collections.emptyList());
+        this(maxPayloadSize, Collections.emptyList(), Collections.emptyList());
     }
 
     public PayloadLoggingFilter(WebProperties.PayloadLogProperties properties) {
         this(
                 properties != null && properties.getMaxPayloadSize() != null ? properties.getMaxPayloadSize() : DEFAULT_MAX_PAYLOAD_SIZE,
-                properties != null && properties.getExcludeUrls() != null ? properties.getExcludeUrls() : Collections.emptyList()
+                properties != null && properties.getExcludeUrls() != null ? properties.getExcludeUrls() : Collections.emptyList(),
+                properties != null && properties.getSensitiveFields() != null ? properties.getSensitiveFields() : Collections.emptyList()
         );
     }
 
     public PayloadLoggingFilter(DataSize maxPayloadSize, List<String> excludeUrls) {
+        this(maxPayloadSize, excludeUrls, Collections.emptyList());
+    }
+
+    public PayloadLoggingFilter(DataSize maxPayloadSize, List<String> excludeUrls, List<String> extraSensitiveFields) {
         this.maxPayloadSize = maxPayloadSize != null ? maxPayloadSize : DEFAULT_MAX_PAYLOAD_SIZE;
         this.excludeUrls = excludeUrls != null ? new ArrayList<>(excludeUrls) : new ArrayList<>();
+        if (extraSensitiveFields == null || extraSensitiveFields.isEmpty()) {
+            this.sensitivePatterns = DEFAULT_PATTERNS;
+        } else {
+            Set<String> merged = new LinkedHashSet<>(DEFAULT_SENSITIVE_FIELDS);
+            for (String field : extraSensitiveFields) {
+                if (field != null && !field.isBlank()) {
+                    merged.add(field.trim());
+                }
+            }
+            this.sensitivePatterns = compileSensitivePatterns(merged);
+        }
     }
 
     @Override
@@ -142,12 +165,20 @@ public class PayloadLoggingFilter extends OncePerRequestFilter implements Ordere
             return;
         }
 
-        HttpServletRequest requestToUse = wrapRequestIfNecessary(request);
-        ContentCachingResponseWrapper responseWrapper = (response instanceof ContentCachingResponseWrapper)
-                ? (ContentCachingResponseWrapper) response
-                : new ContentCachingResponseWrapper(response);
+        HttpServletRequest requestToUse;
+        try {
+            requestToUse = wrapRequestIfNecessary(request);
+        } catch (BusinessException e) {
+            ContentCachingFilter.writePayloadTooLargeFallback(request, response, e, false);
+            return;
+        }
 
-        long startTime = System.currentTimeMillis();
+        int captureLimit = resolveCaptureLimit();
+        BoundedPayloadCaptureResponseWrapper responseWrapper =
+                new BoundedPayloadCaptureResponseWrapper(response, captureLimit);
+
+        long startNanos = System.nanoTime();
+        String capturedTraceId = resolveSafeTraceId(requestToUse);
         Throwable error = null;
         try {
             filterChain.doFilter(requestToUse, responseWrapper);
@@ -155,65 +186,75 @@ public class PayloadLoggingFilter extends OncePerRequestFilter implements Ordere
             error = t;
             throw t;
         } finally {
-            long costTime = System.currentTimeMillis() - startTime;
-            if (request.isAsyncStarted()) {
+            if (requestToUse.isAsyncStarted()) {
                 final Throwable finalError = error;
-                request.getAsyncContext().addListener(new AsyncListener() {
-                    @Override
-                    public void onComplete(AsyncEvent event) throws IOException {
-                        try {
-                            logPayload(requestToUse, responseWrapper, costTime, finalError);
-                        } finally {
-                            responseWrapper.copyBodyToResponse();
-                        }
-                    }
-
-                    @Override
-                    public void onTimeout(AsyncEvent event) {
-                    }
-
-                    @Override
-                    public void onError(AsyncEvent event) {
-                    }
-
-                    @Override
-                    public void onStartAsync(AsyncEvent event) {
-                    }
-                });
-            } else {
+                AtomicBoolean logged = new AtomicBoolean(false);
                 try {
-                    logPayload(requestToUse, responseWrapper, costTime, error);
-                } finally {
-                    responseWrapper.copyBodyToResponse();
+                    requestToUse.getAsyncContext().addListener(new AsyncListener() {
+                        @Override
+                        public void onComplete(AsyncEvent event) {
+                            logOnceAsync(logged, requestToUse, responseWrapper, startNanos, capturedTraceId, finalError);
+                        }
+
+                        @Override
+                        public void onTimeout(AsyncEvent event) {
+                            logOnceAsync(logged, requestToUse, responseWrapper, startNanos, capturedTraceId,
+                                    event.getThrowable() != null ? event.getThrowable() : finalError);
+                        }
+
+                        @Override
+                        public void onError(AsyncEvent event) {
+                            logOnceAsync(logged, requestToUse, responseWrapper, startNanos, capturedTraceId,
+                                    event.getThrowable() != null ? event.getThrowable() : finalError);
+                        }
+
+                        @Override
+                        public void onStartAsync(AsyncEvent event) {
+                        }
+                    });
+                } catch (IllegalStateException ex) {
+                    long costMs = elapsedMillis(startNanos);
+                    logPayload(requestToUse, responseWrapper, costMs, capturedTraceId, error);
                 }
+            } else {
+                long costMs = elapsedMillis(startNanos);
+                logPayload(requestToUse, responseWrapper, costMs, capturedTraceId, error);
             }
         }
     }
 
+    private void logOnceAsync(AtomicBoolean logged,
+                              HttpServletRequest request,
+                              BoundedPayloadCaptureResponseWrapper responseWrapper,
+                              long startNanos,
+                              String capturedTraceId,
+                              Throwable error) {
+        if (logged.compareAndSet(false, true)) {
+            long costMs = elapsedMillis(startNanos);
+            logPayload(request, responseWrapper, costMs, capturedTraceId, error);
+        }
+    }
+
+    private int resolveCaptureLimit() {
+        long bytes = maxPayloadSize != null ? maxPayloadSize.toBytes() : DEFAULT_MAX_PAYLOAD_SIZE.toBytes();
+        if (bytes <= 0L) {
+            return 0;
+        }
+        return (int) Math.min(bytes, WebProperties.MAX_SAFE_BODY_CACHE_BYTES);
+    }
+
+    private static long elapsedMillis(long startNanos) {
+        return Math.max(0L, TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos));
+    }
+
     /**
-     * 判断当前请求是否命中排除白名单
+     * 判断当前请求是否命中排除白名单（复用统一防绕过路径规范化匹配）
      *
      * @param request HTTP 请求
      * @return true 表示需要排除
      */
     protected boolean isExcluded(HttpServletRequest request) {
-        if (excludeUrls.isEmpty()) {
-            return false;
-        }
-        String uri = request.getRequestURI();
-        String servletPath = request.getServletPath();
-        for (String pattern : excludeUrls) {
-            if (pattern == null || pattern.isBlank()) {
-                continue;
-            }
-            if (pathMatcher.match(pattern, uri)) {
-                return true;
-            }
-            if (servletPath != null && pathMatcher.match(pattern, servletPath)) {
-                return true;
-            }
-        }
-        return false;
+        return ServletUtil.matchesAnyPath(request, excludeUrls);
     }
 
     /**
@@ -224,50 +265,71 @@ public class PayloadLoggingFilter extends OncePerRequestFilter implements Ordere
      * @throws IOException IO 异常
      */
     protected HttpServletRequest wrapRequestIfNecessary(HttpServletRequest request) throws IOException {
-        String contentType = request.getContentType();
-        boolean isMultipart = contentType != null && contentType.toLowerCase().startsWith("multipart/");
-        boolean isForm = contentType != null && contentType.toLowerCase().startsWith("application/x-www-form-urlencoded");
-        String method = request.getMethod();
-        boolean isModifyingMethod = "POST".equalsIgnoreCase(method) || "PUT".equalsIgnoreCase(method) || "PATCH".equalsIgnoreCase(method);
-
-        if (!isMultipart && !isForm && isModifyingMethod && !(request instanceof CachedBodyHttpServletRequest)) {
-            int limit = (int) Math.max(maxPayloadSize.toBytes(), 2 * 1024 * 1024L);
+        if (ContentCachingFilter.shouldCacheRequest(request)
+                && WebUtils.getNativeRequest(request, CachedBodyHttpServletRequest.class) == null) {
+            long limit = Math.max(maxPayloadSize.toBytes(), 2L * 1024 * 1024);
             return new CachedBodyHttpServletRequest(request, limit);
         }
         return request;
     }
 
     /**
-     * 单行聚合输出 HTTP 采样日志
+     * 单行聚合输出 HTTP 采样日志（兼容旧签名保留委托入口）
      */
     protected void logPayload(HttpServletRequest request,
                               ContentCachingResponseWrapper response,
                               long costTime,
                               Throwable error) {
-        String traceId = TraceUtil.getTraceId();
-        if (traceId == null || traceId.isBlank()) {
-            traceId = request.getHeader("X-Trace-Id");
-        }
-        if (traceId == null || traceId.isBlank()) {
-            traceId = "-";
-        }
-
-        String method = request.getMethod() != null ? request.getMethod() : "UNKNOWN";
-        String uri = request.getRequestURI() != null ? request.getRequestURI() : "";
-        int status = (error != null && response.getStatus() < 400)
-                ? HttpServletResponse.SC_INTERNAL_SERVER_ERROR
-                : response.getStatus();
-
+        String traceId = resolveSafeTraceId(request);
         String reqBody = extractRequestBody(request);
         String respBody = extractResponseBody(response);
+        emitLog(request, response.getStatus(), costTime, traceId, reqBody, respBody, error);
+    }
+
+    /**
+     * 单行聚合输出 HTTP 采样日志（直通有界捕获路径）
+     */
+    protected void logPayload(HttpServletRequest request,
+                              BoundedPayloadCaptureResponseWrapper response,
+                              long costTime,
+                              String capturedTraceId,
+                              Throwable error) {
+        String traceId = (capturedTraceId != null && !capturedTraceId.isBlank())
+                ? capturedTraceId
+                : resolveSafeTraceId(request);
+        String reqBody = extractRequestBody(request);
+        String respBody = extractResponseBody(response);
+        emitLog(request, response.getStatus(), costTime, traceId, reqBody, respBody, error);
+    }
+
+    private void emitLog(HttpServletRequest request,
+                         int responseStatus,
+                         long costTime,
+                         String traceId,
+                         String reqBody,
+                         String respBody,
+                         Throwable error) {
+        String method = sanitizeSingleLine(request.getMethod() != null ? request.getMethod() : "UNKNOWN");
+        String uri = sanitizeSingleLine(request.getRequestURI() != null ? request.getRequestURI() : "");
+        String safeTraceId = sanitizeSingleLine(traceId);
+        String safeReqBody = sanitizeSingleLine(reqBody);
+        String safeRespBody = sanitizeSingleLine(respBody);
+        int status = (error != null && responseStatus < 400)
+                ? HttpServletResponse.SC_INTERNAL_SERVER_ERROR
+                : responseStatus;
 
         if (status >= 400) {
             log.warn("[HTTP_PAYLOAD] traceId=[{}], method=[{}], uri=[{}], status=[{}], cost=[{}ms], reqBody=[{}], respBody=[{}]",
-                    traceId, method, uri, status, costTime, reqBody, respBody);
+                    safeTraceId, method, uri, status, costTime, safeReqBody, safeRespBody);
         } else {
             log.info("[HTTP_PAYLOAD] traceId=[{}], method=[{}], uri=[{}], status=[{}], cost=[{}ms], reqBody=[{}], respBody=[{}]",
-                    traceId, method, uri, status, costTime, reqBody, respBody);
+                    safeTraceId, method, uri, status, costTime, safeReqBody, safeRespBody);
         }
+    }
+
+    private String resolveSafeTraceId(HttpServletRequest request) {
+        String traceId = TraceFilter.resolveTraceId(request);
+        return (traceId != null && !traceId.isBlank()) ? traceId : "-";
     }
 
     /**
@@ -280,23 +342,30 @@ public class PayloadLoggingFilter extends OncePerRequestFilter implements Ordere
         }
 
         byte[] bodyBytes = null;
-        if (request instanceof CachedBodyHttpServletRequest cachedReq) {
+        CachedBodyHttpServletRequest cachedReq = WebUtils.getNativeRequest(request, CachedBodyHttpServletRequest.class);
+        if (cachedReq != null) {
             bodyBytes = cachedReq.getCachedBody();
         }
 
         Charset charset = resolveCharset(contentType, request.getCharacterEncoding());
 
-        // 若请求体流未缓存但属于表单提交，从已解析的 parameterMap 提取键值对
+        // 若请求体流未缓存但属于表单提交，从已解析的 parameterMap 提取键值对（敏感键直接掩码防含 & 密码截断泄露）
         if ((bodyBytes == null || bodyBytes.length == 0) && isForm(contentType)) {
-            java.util.Map<String, String[]> parameterMap = request.getParameterMap();
+            Map<String, String[]> parameterMap = request.getParameterMap();
             if (parameterMap != null && !parameterMap.isEmpty()) {
                 StringBuilder sb = new StringBuilder();
-                for (java.util.Map.Entry<String, String[]> entry : parameterMap.entrySet()) {
-                    for (String val : entry.getValue()) {
+                for (Map.Entry<String, String[]> entry : parameterMap.entrySet()) {
+                    String key = entry.getKey();
+                    boolean sensitiveKey = sensitivePatterns.isSensitiveFieldName(key);
+                    String[] values = entry.getValue();
+                    if (values == null) {
+                        continue;
+                    }
+                    for (String val : values) {
                         if (sb.length() > 0) {
                             sb.append("&");
                         }
-                        sb.append(entry.getKey()).append("=").append(val);
+                        sb.append(key).append("=").append(sensitiveKey ? "***" : (val != null ? val : ""));
                     }
                 }
                 return formatPayload(sb.toString().getBytes(charset), charset);
@@ -315,7 +384,33 @@ public class PayloadLoggingFilter extends OncePerRequestFilter implements Ordere
     }
 
     /**
-     * 提取并安全清洗响应载荷
+     * 提取并安全清洗直通有界捕获响应载荷
+     */
+    protected String extractResponseBody(BoundedPayloadCaptureResponseWrapper response) {
+        String contentType = response.getContentType();
+        if (response.isCaptureAborted() || isBinaryOrMultipart(contentType)) {
+            return BINARY_STREAM_PLACEHOLDER;
+        }
+
+        byte[] bodyBytes = response.getCapturedBytes();
+        if (bodyBytes.length == 0) {
+            return "";
+        }
+
+        if (contentType != null && !isTextOrJson(contentType)) {
+            return BINARY_STREAM_PLACEHOLDER;
+        }
+
+        if (contentType == null && !isLikelyText(bodyBytes)) {
+            return BINARY_STREAM_PLACEHOLDER;
+        }
+
+        Charset charset = resolveCharset(contentType, response.getCharacterEncoding());
+        return formatCapturedPayload(bodyBytes, response.isTruncated(), charset);
+    }
+
+    /**
+     * 提取并安全清洗传统 ContentCachingResponseWrapper 响应载荷（向后兼容保留）
      */
     protected String extractResponseBody(ContentCachingResponseWrapper response) {
         String contentType = response.getContentType();
@@ -341,54 +436,134 @@ public class PayloadLoggingFilter extends OncePerRequestFilter implements Ordere
     }
 
     /**
-     * 格式化载荷字节，执行截断与凭据掩码
+     * 格式化载荷字节，执行安全截断与凭据掩码（包含截断边界未闭合敏感值尾部兜底掩码）
      */
     protected String formatPayload(byte[] bytes, Charset charset) {
         if (bytes == null || bytes.length == 0) {
             return "";
         }
-
-        int limit = (int) Math.max(0L, maxPayloadSize.toBytes());
+        int limit = resolveCaptureLimit();
         boolean truncated = bytes.length > limit;
         int lengthToDecode = truncated ? limit : bytes.length;
+        String content = decodeSafe(bytes, lengthToDecode, truncated, charset);
+        String masked = maskSensitiveData(content, this.sensitivePatterns, truncated);
+        return truncated ? masked + TRUNCATED_SUFFIX : masked;
+    }
 
-        String content;
+    private String formatCapturedPayload(byte[] capturedBytes, boolean truncated, Charset charset) {
+        if (capturedBytes == null || capturedBytes.length == 0) {
+            return truncated ? TRUNCATED_SUFFIX.trim() : "";
+        }
+        int limit = resolveCaptureLimit();
+        boolean effectiveTruncated = truncated || capturedBytes.length > limit;
+        int lengthToDecode = Math.min(capturedBytes.length, limit);
+        String content = decodeSafe(capturedBytes, lengthToDecode, effectiveTruncated, charset);
+        String masked = maskSensitiveData(content, this.sensitivePatterns, effectiveTruncated);
+        return effectiveTruncated ? masked + TRUNCATED_SUFFIX : masked;
+    }
+
+    private static String decodeSafe(byte[] bytes, int lengthToDecode, boolean truncated, Charset charset) {
+        if (lengthToDecode <= 0) {
+            return "";
+        }
         if (!truncated) {
-            content = new String(bytes, 0, lengthToDecode, charset);
-        } else if (lengthToDecode == 0) {
-            content = "";
-        } else {
-            CharsetDecoder decoder = charset.newDecoder()
-                    .onMalformedInput(CodingErrorAction.REPLACE)
-                    .onUnmappableCharacter(CodingErrorAction.REPLACE);
-            int maxChars = Math.max(1, (int) Math.ceil(lengthToDecode * (double) decoder.maxCharsPerByte()));
-            CharBuffer out = CharBuffer.allocate(maxChars);
-            decoder.decode(ByteBuffer.wrap(bytes, 0, lengthToDecode), out, false);
-            out.flip();
-            content = out.toString();
+            return new String(bytes, 0, lengthToDecode, charset);
         }
-        String masked = maskSensitiveData(content);
-
-        if (truncated) {
-            return masked + TRUNCATED_SUFFIX;
-        }
-        return masked;
+        CharsetDecoder decoder = charset.newDecoder()
+                .onMalformedInput(CodingErrorAction.REPLACE)
+                .onUnmappableCharacter(CodingErrorAction.REPLACE);
+        int maxChars = Math.max(1, (int) Math.ceil(lengthToDecode * (double) decoder.maxCharsPerByte()));
+        CharBuffer out = CharBuffer.allocate(maxChars);
+        decoder.decode(ByteBuffer.wrap(bytes, 0, lengthToDecode), out, false);
+        out.flip();
+        return out.toString();
     }
 
     /**
-     * 对 JSON、Form 与 XML 格式字符串中的敏感凭据执行正则掩码
+     * 对 JSON、Form 与 XML 格式字符串中的敏感凭据执行正则掩码（含 XML CDATA 与截断边界未闭合值防泄露）
      *
      * @param payload 原始载荷字符串
      * @return 掩码后的载荷字符串
      */
     public static String maskSensitiveData(String payload) {
+        return maskSensitiveData(payload, DEFAULT_PATTERNS, true);
+    }
+
+    private static String maskSensitiveData(String payload, SensitivePatterns patterns, boolean checkTruncatedTail) {
         if (payload == null || payload.isBlank()) {
             return payload;
         }
-        String masked = JSON_SENSITIVE_PATTERN.matcher(payload).replaceAll("$1\"***\"");
-        masked = FORM_SENSITIVE_PATTERN.matcher(masked).replaceAll("$1$2***");
-        masked = XML_SENSITIVE_PATTERN.matcher(masked).replaceAll("$1***$2");
+        String masked = patterns.jsonPattern().matcher(payload).replaceAll("$1\"***\"");
+        masked = patterns.formPattern().matcher(masked).replaceAll("$1$2***");
+        masked = patterns.xmlPattern().matcher(masked).replaceAll("$1***$3");
+        if (checkTruncatedTail) {
+            // 截断边界兜底：防止超长载荷刚好切在未闭合 JSON 字符串或未闭合 XML 标签内部导致凭据片段泄漏
+            masked = patterns.truncatedJsonPattern().matcher(masked).replaceAll("$1\"***\"");
+            masked = patterns.truncatedXmlPattern().matcher(masked).replaceAll("$1***");
+        }
         return masked;
+    }
+
+    private static SensitivePatterns compileSensitivePatterns(Collection<String> fieldNames) {
+        StringBuilder alt = new StringBuilder();
+        Set<String> normalizedNames = new LinkedHashSet<>();
+        for (String name : fieldNames) {
+            if (name == null || name.isBlank()) {
+                continue;
+            }
+            String trimmed = name.trim();
+            normalizedNames.add(trimmed.toLowerCase(Locale.ROOT));
+            if (alt.length() > 0) {
+                alt.append('|');
+            }
+            alt.append(Pattern.quote(trimmed));
+        }
+        String group = alt.toString();
+        Pattern jsonPattern = Pattern.compile(
+                "(?i)(\"(?:" + group + ")\"\\s*:\\s*)(?:\"(?:\\\\.|[^\"\\\\])*\"|[^,}\\]\\s]+)",
+                Pattern.CASE_INSENSITIVE
+        );
+        Pattern truncatedJsonPattern = Pattern.compile(
+                "(?i)(\"(?:" + group + ")\"\\s*:\\s*)\"(?:\\\\.|[^\"\\\\])*$",
+                Pattern.CASE_INSENSITIVE
+        );
+        Pattern formPattern = Pattern.compile(
+                "(?i)(^|&)((?:" + group + ")=)([^&]*)",
+                Pattern.CASE_INSENSITIVE
+        );
+        // 兼容普通文本及 <![CDATA[...]]> XML 标签
+        Pattern xmlPattern = Pattern.compile(
+                "(?i)(<(" + group + ")(?:\\s[^>]*)?>)(?:<!\\[CDATA\\[[\\s\\S]*?\\]\\]>|[^<]*)(</\\2>)",
+                Pattern.CASE_INSENSITIVE
+        );
+        Pattern truncatedXmlPattern = Pattern.compile(
+                "(?i)(<(?:" + group + ")(?:\\s[^>]*)?>)(?:<!\\[CDATA\\[[\\s\\S]*|[^<]*)$",
+                Pattern.CASE_INSENSITIVE
+        );
+        return new SensitivePatterns(normalizedNames, jsonPattern, truncatedJsonPattern, formPattern, xmlPattern, truncatedXmlPattern);
+    }
+
+    private static String sanitizeSingleLine(String text) {
+        if (text == null || text.isEmpty()) {
+            return "";
+        }
+        boolean needsSanitize = false;
+        for (int i = 0; i < text.length(); i++) {
+            char c = text.charAt(i);
+            if (c < 0x20 || c == 0x7F) {
+                needsSanitize = true;
+                break;
+            }
+        }
+        if (!needsSanitize) {
+            return text;
+        }
+        StringBuilder sb = new StringBuilder(text.length());
+        for (int i = 0; i < text.length(); i++) {
+            char c = text.charAt(i);
+            sb.append((c < 0x20 || c == 0x7F) ? ' ' : c);
+        }
+        return sb.toString();
     }
 
     /**
@@ -398,7 +573,7 @@ public class PayloadLoggingFilter extends OncePerRequestFilter implements Ordere
         if (contentType == null || contentType.isBlank()) {
             return false;
         }
-        String lower = contentType.toLowerCase();
+        String lower = contentType.toLowerCase(Locale.ROOT);
         return lower.contains("application/json")
                 || lower.contains("application/problem+json")
                 || lower.contains("application/xml")
@@ -415,7 +590,7 @@ public class PayloadLoggingFilter extends OncePerRequestFilter implements Ordere
      * 校验是否为表单提交
      */
     public static boolean isForm(String contentType) {
-        return contentType != null && contentType.toLowerCase().contains("application/x-www-form-urlencoded");
+        return contentType != null && contentType.toLowerCase(Locale.ROOT).contains("application/x-www-form-urlencoded");
     }
 
     /**
@@ -445,7 +620,7 @@ public class PayloadLoggingFilter extends OncePerRequestFilter implements Ordere
     }
 
     /**
-     * 校验是否为二进制流、大文件、导出文件或分块传输流
+     * 校验是否为二进制流、大文件、导出文件、字体或分块传输流
      */
     public static boolean isBinaryOrMultipart(String contentType) {
         String mediaType = normalizeMediaType(contentType);
@@ -456,6 +631,7 @@ public class PayloadLoggingFilter extends OncePerRequestFilter implements Ordere
                 || mediaType.startsWith("image/")
                 || mediaType.startsWith("audio/")
                 || mediaType.startsWith("video/")
+                || mediaType.startsWith("font/")
                 || "text/event-stream".equals(mediaType)
                 || isDownloadOrExportContentType(mediaType);
     }
@@ -478,7 +654,6 @@ public class PayloadLoggingFilter extends OncePerRequestFilter implements Ordere
             try {
                 Charset mediaCharset = MediaType.parseMediaType(contentType).getCharset();
                 if (mediaCharset != null) {
-                    // RFC 8259 规定 JSON 默认编码为 UTF-8，防止容器/包装器在 application/json 后追加默认 ISO-8859-1 导致中文乱码
                     if (StandardCharsets.ISO_8859_1.equals(mediaCharset) && isJsonMediaType(contentType)) {
                         return StandardCharsets.UTF_8;
                     }
@@ -490,7 +665,6 @@ public class PayloadLoggingFilter extends OncePerRequestFilter implements Ordere
         if (characterEncoding != null && !characterEncoding.isBlank()) {
             try {
                 Charset charset = Charset.forName(characterEncoding);
-                // Content-Type 未显式声明 charset 且容器返回默认 ISO-8859-1 时，回退为 UTF-8 避免 JSON 中文乱码
                 if (!StandardCharsets.ISO_8859_1.equals(charset)) {
                     return charset;
                 }
@@ -505,5 +679,18 @@ public class PayloadLoggingFilter extends OncePerRequestFilter implements Ordere
         return "application/json".equals(mediaType)
                 || "application/problem+json".equals(mediaType)
                 || mediaType.endsWith("+json");
+    }
+
+    private record SensitivePatterns(
+            Set<String> normalizedNames,
+            Pattern jsonPattern,
+            Pattern truncatedJsonPattern,
+            Pattern formPattern,
+            Pattern xmlPattern,
+            Pattern truncatedXmlPattern
+    ) {
+        boolean isSensitiveFieldName(String fieldName) {
+            return fieldName != null && normalizedNames.contains(fieldName.trim().toLowerCase(Locale.ROOT));
+        }
     }
 }

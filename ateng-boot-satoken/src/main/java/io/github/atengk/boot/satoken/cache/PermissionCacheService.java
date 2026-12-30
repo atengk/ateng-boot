@@ -1,27 +1,26 @@
 package io.github.atengk.boot.satoken.cache;
 
 import cn.dev33.satoken.stp.StpUtil;
+import io.github.atengk.boot.core.concurrent.ConcurrentLruCache;
 import io.github.atengk.boot.redis.cache.spi.TwoLevelCache;
 import io.github.atengk.boot.redis.cache.twolevel.TwoLevelCacheManager;
 import io.github.atengk.boot.redis.cache.twolevel.l1.L1MemoryCache;
 import io.github.atengk.boot.satoken.cluster.broadcaster.SaTokenClusterBroadcaster;
 import io.github.atengk.boot.satoken.cluster.enums.SaTokenClusterEventType;
-import io.github.atengk.boot.satoken.model.LoginUser;
 import io.github.atengk.boot.satoken.model.ParsedLoginId;
 import io.github.atengk.boot.satoken.util.LoginHelper;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.data.redis.connection.RedisClusterConnection;
+import org.springframework.data.redis.connection.RedisClusterNode;
 import org.springframework.data.redis.core.Cursor;
 import org.springframework.data.redis.core.RedisCallback;
 import org.springframework.data.redis.core.ScanOptions;
 import org.springframework.data.redis.core.StringRedisTemplate;
 
 import java.time.Duration;
-import java.util.Collections;
-import java.util.HashSet;
-import java.util.LinkedHashMap;
-import java.util.Map;
-import java.util.Set;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.ReentrantLock;
 
@@ -342,12 +341,9 @@ public class PermissionCacheService {
         broadcastRefresh(SaTokenClusterEventType.ROLE_PERMISSION_REFRESH, loginType, normalizedTenant, roleCode);
     }
 
-    private void broadcastRefresh(SaTokenClusterEventType eventType, String loginType, String targetKey) {
-        broadcastRefresh(eventType, loginType, null, targetKey);
-    }
-
     private void broadcastRefresh(SaTokenClusterEventType eventType, String loginType, String tenantId, String targetKey) {
-        if (broadcasterProvider == null) {
+        // TwoLevelCacheManager 底层 evict() 已自带跨节点 L1 Pub/Sub 失效广播，跳过二次重复广播
+        if (broadcasterProvider == null || isTwoLevelAdapterActive()) {
             return;
         }
         broadcasterProvider.ifAvailable(b -> {
@@ -369,7 +365,8 @@ public class PermissionCacheService {
         getAdapter().clearAll();
         log.info("全域两级权限缓存已全部清空");
 
-        if (broadcasterProvider != null) {
+        // TwoLevelCacheManager.clear() 已自带全网 L1 清空广播，非 TwoLevel 模式下由集群广播器兜底
+        if (broadcasterProvider != null && !isTwoLevelAdapterActive()) {
             broadcasterProvider.ifAvailable(b -> b.broadcast(SaTokenClusterEventType.ALL_CACHE_CLEAR, null));
         }
     }
@@ -569,6 +566,15 @@ public class PermissionCacheService {
     }
 
     /**
+     * 判断当前是否已激活 {@code ateng-boot-redis} 两级缓存适配器（供调用方避免叠加双重防雪崩 Jitter）
+     *
+     * @return true 表示底层正委派给 {@link TwoLevelPermissionCacheAdapter}
+     */
+    public boolean isTwoLevelAdapterActive() {
+        return getAdapter() instanceof TwoLevelPermissionCacheAdapter;
+    }
+
+    /**
      * 获取当前生效的权限缓存适配器（ReentrantLock 双重检查加锁单例懒加载，防虚拟线程 Pinning）
      */
     public PermissionCacheAdapter getAdapter() {
@@ -692,9 +698,13 @@ public class PermissionCacheService {
     }
 
     /**
-     * 基于 StringRedisTemplate 的常规单层分布式缓存适配器（带本地 L1 LRU 微缓存防穿透）
+     * 基于 StringRedisTemplate 的常规单层分布式缓存适配器（带本地 L1 单调 LRU 微缓存防穿透，支持 Cluster 分片安全清理）
      */
     public static class RedisPermissionCacheAdapter implements PermissionCacheAdapter {
+        private static final long MAX_L1_MICRO_TTL_MILLIS = 5_000L;
+        private static final int CLEAR_BATCH_SIZE = 500;
+        private static final int CLEAR_SCAN_MAX_KEYS = 50_000;
+
         private final StringRedisTemplate redisTemplate;
         private final InMemoryPermissionCacheAdapter localFallback = new InMemoryPermissionCacheAdapter();
 
@@ -715,25 +725,44 @@ public class PermissionCacheService {
             // 2. 本地未命中，穿透读取 L2 Redis
             String remoteVal = redisTemplate.opsForValue().get(key);
             if (remoteVal != null) {
-                // 回填本地 L1 微缓存（5 秒短 TTL）
-                localFallback.set(key, remoteVal, 5);
+                // 按 L2 实际剩余 PTTL 夹紧本地 L1 微缓存 TTL（最长 5 秒），防止远程即将过期键在本地延长存活
+                Duration localTtl = resolveClampedL1Ttl(key);
+                if (localTtl != null) {
+                    localFallback.set(key, remoteVal, localTtl);
+                }
             }
             return remoteVal;
         }
 
+        private Duration resolveClampedL1Ttl(String key) {
+            try {
+                Long pttlMs = redisTemplate.getExpire(key, TimeUnit.MILLISECONDS);
+                if (pttlMs != null && pttlMs == -2L) {
+                    return null;
+                }
+                if (pttlMs == null || pttlMs <= 0L) {
+                    return Duration.ofMillis(MAX_L1_MICRO_TTL_MILLIS);
+                }
+                return Duration.ofMillis(Math.min(MAX_L1_MICRO_TTL_MILLIS, pttlMs));
+            } catch (Exception ex) {
+                log.debug("读取 Redis 权限缓存 PTTL 失败，回退默认微缓存窗口: key={}, error={}", key, ex.getMessage());
+                return Duration.ofMillis(MAX_L1_MICRO_TTL_MILLIS);
+            }
+        }
+
         @Override
         public void set(String key, String value, long timeoutSeconds) {
-            if (key == null) {
+            if (key == null || timeoutSeconds == 0L) {
                 return;
             }
-            if (timeoutSeconds > 0) {
+            if (timeoutSeconds > 0L) {
                 redisTemplate.opsForValue().set(key, value, timeoutSeconds, TimeUnit.SECONDS);
             } else {
                 redisTemplate.opsForValue().set(key, value);
             }
             // 同步写入本地 L1 微缓存（最长 5 秒短 TTL 防脱靶）
-            long localTtl = timeoutSeconds > 0 ? Math.min(timeoutSeconds, 5) : 5;
-            localFallback.set(key, value, localTtl);
+            long localTtlSeconds = timeoutSeconds > 0L ? Math.min(timeoutSeconds, 5L) : 5L;
+            localFallback.set(key, value, Duration.ofSeconds(localTtlSeconds));
         }
 
         @Override
@@ -747,25 +776,72 @@ public class PermissionCacheService {
 
         @Override
         public void clearAll() {
-            ScanOptions scanOptions = ScanOptions.scanOptions().match(CACHE_PREFIX + "*").count(1000).build();
-            Set<String> keys = new HashSet<>();
+            ScanOptions scanOptions = ScanOptions.scanOptions().match(CACHE_PREFIX + "*").count(CLEAR_BATCH_SIZE).build();
+            List<String> batch = new ArrayList<>(CLEAR_BATCH_SIZE);
             redisTemplate.execute((RedisCallback<Void>) connection -> {
-                try (Cursor<byte[]> cursor = connection.keyCommands().scan(scanOptions)) {
-                    while (cursor.hasNext()) {
-                        String k = redisTemplate.getStringSerializer().deserialize(cursor.next());
-                        if (k != null && !k.isBlank()) {
-                            keys.add(k);
+                if (connection instanceof RedisClusterConnection clusterConnection) {
+                    int scanned = 0;
+                    Iterable<RedisClusterNode> nodes = clusterConnection.clusterGetNodes();
+                    if (nodes != null) {
+                        for (RedisClusterNode node : nodes) {
+                            if (node == null || !node.isMaster()) {
+                                continue;
+                            }
+                            try (Cursor<byte[]> cursor = clusterConnection.scan(node, scanOptions)) {
+                                scanned = drainAndUnlinkBatch(cursor, batch, scanned);
+                            } catch (Exception e) {
+                                log.warn("清理权限缓存 Cluster 分片游标扫描异常: node={}", node.asString(), e);
+                            }
+                            if (scanned >= CLEAR_SCAN_MAX_KEYS) {
+                                log.warn("清理权限缓存 Cluster 扫描触发单次最大键数上限 {}", CLEAR_SCAN_MAX_KEYS);
+                                break;
+                            }
                         }
                     }
-                } catch (Exception e) {
-                    log.warn("清理权限缓存游标扫描异常: ", e);
+                } else {
+                    try (Cursor<byte[]> cursor = connection.keyCommands().scan(scanOptions)) {
+                        int scanned = drainAndUnlinkBatch(cursor, batch, 0);
+                        if (scanned >= CLEAR_SCAN_MAX_KEYS) {
+                            log.warn("清理权限缓存游标扫描触发单次最大键数上限 {}", CLEAR_SCAN_MAX_KEYS);
+                        }
+                    } catch (Exception e) {
+                        log.warn("清理权限缓存游标扫描异常: ", e);
+                    }
                 }
                 return null;
             });
-            if (!keys.isEmpty()) {
-                redisTemplate.delete(keys);
+            if (!batch.isEmpty()) {
+                unlinkOrDelete(batch);
+                batch.clear();
             }
             localFallback.clearAll();
+        }
+
+        private int drainAndUnlinkBatch(Cursor<byte[]> cursor, List<String> batch, int scanned) {
+            if (cursor == null) {
+                return scanned;
+            }
+            while (cursor.hasNext() && scanned < CLEAR_SCAN_MAX_KEYS) {
+                String k = redisTemplate.getStringSerializer().deserialize(cursor.next());
+                if (k != null && !k.isBlank()) {
+                    batch.add(k);
+                    scanned++;
+                    if (batch.size() >= CLEAR_BATCH_SIZE) {
+                        unlinkOrDelete(batch);
+                        batch.clear();
+                    }
+                }
+            }
+            return scanned;
+        }
+
+        private void unlinkOrDelete(List<String> keys) {
+            try {
+                redisTemplate.unlink(keys);
+            } catch (Exception ex) {
+                log.debug("Redis UNLINK 不可用，降级为 DEL 清理权限缓存: {}", ex.getMessage());
+                redisTemplate.delete(keys);
+            }
         }
 
         @Override
@@ -785,49 +861,43 @@ public class PermissionCacheService {
     }
 
     /**
-     * 原生 JVM 有界 LRU 内存缓存适配器（无 Redis 单机/单测离线自洽模式）
+     * 原生 JVM 有界单调 LRU 内存缓存适配器（复用 {@code ateng-boot-core} {@link ConcurrentLruCache}，无 Redis 单机/单测 100% 离线自洽）
      */
     public static class InMemoryPermissionCacheAdapter implements PermissionCacheAdapter {
-        private static final int MAX_LOCAL_CACHE_SIZE = 10000;
-        private final ReentrantLock lock = new ReentrantLock();
-        private final Map<String, LocalCacheItem> localMap = new LinkedHashMap<>(128, 0.75f, true) {
-            @Override
-            protected boolean removeEldestEntry(Map.Entry<String, LocalCacheItem> eldest) {
-                return size() > MAX_LOCAL_CACHE_SIZE;
-            }
-        };
+        private static final int MAX_LOCAL_CACHE_SIZE = 10_000;
+        private final ConcurrentLruCache<String, String> lruCache = new ConcurrentLruCache<>(MAX_LOCAL_CACHE_SIZE);
 
         @Override
         public String get(String key) {
             if (key == null) {
                 return null;
             }
-            lock.lock();
-            try {
-                LocalCacheItem item = localMap.get(key);
-                if (item != null) {
-                    if (!item.isExpired()) {
-                        return item.getValue();
-                    }
-                    localMap.remove(key);
-                }
-                return null;
-            } finally {
-                lock.unlock();
-            }
+            return lruCache.get(key);
         }
 
         @Override
         public void set(String key, String value, long timeoutSeconds) {
-            if (key == null) {
+            if (key == null || value == null || timeoutSeconds == 0L) {
                 return;
             }
-            long expireAt = timeoutSeconds > 0 ? System.currentTimeMillis() + (timeoutSeconds * 1000) : -1;
-            lock.lock();
-            try {
-                localMap.put(key, new LocalCacheItem(value, expireAt));
-            } finally {
-                lock.unlock();
+            if (timeoutSeconds > 0L) {
+                lruCache.put(key, value, Duration.ofSeconds(timeoutSeconds));
+            } else {
+                lruCache.put(key, value);
+            }
+        }
+
+        /**
+         * 支持毫秒级精确 TTL 的本地缓存写入（供单层 Redis 适配器微缓存夹紧复用）
+         */
+        void set(String key, String value, Duration ttl) {
+            if (key == null || value == null) {
+                return;
+            }
+            if (ttl == null || ttl.isZero()) {
+                lruCache.put(key, value);
+            } else if (!ttl.isNegative()) {
+                lruCache.put(key, value, ttl);
             }
         }
 
@@ -836,22 +906,12 @@ public class PermissionCacheService {
             if (key == null) {
                 return;
             }
-            lock.lock();
-            try {
-                localMap.remove(key);
-            } finally {
-                lock.unlock();
-            }
+            lruCache.remove(key);
         }
 
         @Override
         public void clearAll() {
-            lock.lock();
-            try {
-                localMap.clear();
-            } finally {
-                lock.unlock();
-            }
+            lruCache.clear();
         }
 
         @Override
@@ -866,12 +926,7 @@ public class PermissionCacheService {
 
         @Override
         public int getLocalCacheSize() {
-            lock.lock();
-            try {
-                return localMap.size();
-            } finally {
-                lock.unlock();
-            }
+            return lruCache.size();
         }
     }
 

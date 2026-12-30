@@ -195,6 +195,8 @@ class SaCheckDataOwnerAspectTest {
                     .roles(Set.of("admin"))
                     .build();
             when(mockSession.get(SaTokenConstant.LOGIN_USER_KEY)).thenReturn(JsonUtil.toJsonString(adminUser));
+            stpUtilMock.when(StpUtil::getRoleList).thenReturn(java.util.List.of("admin"));
+            stpUtilMock.when(StpUtil::getPermissionList).thenReturn(java.util.List.of());
 
             TestOrderServiceImpl target = new TestOrderServiceImpl();
             AspectJProxyFactory factory = new AspectJProxyFactory(target);

@@ -31,6 +31,8 @@ public final class DigestUtil {
 
     /**
      * 计算数据的 SHA-1 摘要字节数组
+     * <p>
+     * <b>安全提示：</b>SHA-1 存在碰撞风险，仅用于兼容遗留协议或非安全指纹场景，安全防碰撞场景请选用 {@link #sha256} 或 {@link #sm3}。
      *
      * @param data 输入数据字节数组
      * @return 20 字节 SHA-1 摘要
@@ -191,6 +193,8 @@ public final class DigestUtil {
 
     /**
      * 计算数据的 MD5 摘要字节数组
+     * <p>
+     * <b>安全提示：</b>MD5 已被证实存在碰撞攻击，严禁用于防篡改校验或口令存储，请优先使用 {@link #sha256}、{@link #sm3} 或 {@link PasswordUtil}。
      *
      * @param data 输入数据字节数组
      * @return 16 字节 MD5 摘要
@@ -300,6 +304,9 @@ public final class DigestUtil {
             return state.doFinal();
         } catch (IOException e) {
             throw new UncheckedIOException("读取输入流计算 SM3 摘要失败", e);
+        } finally {
+            Arrays.fill(buffer, (byte) 0);
+            state.clear();
         }
     }
 
@@ -366,9 +373,9 @@ public final class DigestUtil {
         if (inputStream == null) {
             throw new IllegalArgumentException("输入流 inputStream 不能为 null");
         }
+        byte[] buffer = new byte[STREAM_BUFFER_SIZE];
         try {
             MessageDigest messageDigest = MessageDigest.getInstance(algorithm);
-            byte[] buffer = new byte[STREAM_BUFFER_SIZE];
             int bytesRead;
             while ((bytesRead = inputStream.read(buffer)) != -1) {
                 if (bytesRead > 0) {
@@ -380,6 +387,8 @@ public final class DigestUtil {
             throw new IllegalStateException("当前 JDK 环境不支持摘要算法", e);
         } catch (IOException e) {
             throw new UncheckedIOException("读取输入流计算摘要失败", e);
+        } finally {
+            Arrays.fill(buffer, (byte) 0);
         }
     }
 
@@ -447,10 +456,15 @@ public final class DigestUtil {
                 result[i * 4 + 2] = (byte) ((v[i] >>> 8) & 0xff);
                 result[i * 4 + 3] = (byte) (v[i] & 0xff);
             }
+            clear();
+            return result;
+        }
+
+        void clear() {
             Arrays.fill(block, (byte) 0);
+            Arrays.fill(v, 0);
             Arrays.fill(w, 0);
             Arrays.fill(wPrime, 0);
-            return result;
         }
 
         private void compressBlock(byte[] buf, int offset) {

@@ -15,6 +15,7 @@ import io.github.atengk.boot.sample.mybatisplus.mapper.UserMapper;
 import io.github.atengk.boot.sample.mybatisplus.model.DynamicSqlHotSwapDTO;
 import io.github.atengk.boot.sample.mybatisplus.model.UserDynamicVO;
 import io.github.atengk.boot.sample.mybatisplus.model.UserSearchDTO;
+import io.github.atengk.boot.sample.mybatisplus.permission.SampleSecurityContext;
 import io.github.atengk.boot.sample.mybatisplus.service.DynamicSqlScenarioService;
 import org.apache.ibatis.mapping.SqlCommandType;
 import org.springframework.stereotype.Service;
@@ -163,6 +164,19 @@ public class DynamicSqlScenarioServiceImpl implements DynamicSqlScenarioService 
         return extraParams != null
                 ? executor.existsDynamic("user.findUsersDynamic", searchDTO, extraParams)
                 : executor.existsDynamic("user.findUsersDynamic", searchDTO);
+    }
+
+    @Override
+    public List<UserDynamicVO> findUsersScopedByXmlDataScope(List<Long> deptIds, String selfOperator) {
+        ensureSeedUsersIfEmpty();
+        SampleSecurityContext.setAccessibleDeptIds(deptIds);
+        SampleSecurityContext.setSelfOperator(selfOperator);
+        try {
+            List<UserDynamicVO> list = executor.selectList("user.findUsersScoped", Collections.emptyMap(), UserDynamicVO.class);
+            return list != null ? list : Collections.emptyList();
+        } finally {
+            SampleSecurityContext.clear();
+        }
     }
 
     private void ensureSeedUsersIfEmpty() {

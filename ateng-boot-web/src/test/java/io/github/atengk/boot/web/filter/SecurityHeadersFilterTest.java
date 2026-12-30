@@ -32,7 +32,7 @@ class SecurityHeadersFilterTest {
 
         assertThat(response.getHeader(SecurityHeadersFilter.HEADER_X_CONTENT_TYPE_OPTIONS)).isEqualTo("nosniff");
         assertThat(response.getHeader(SecurityHeadersFilter.HEADER_X_FRAME_OPTIONS)).isEqualTo("SAMEORIGIN");
-        assertThat(response.getHeader(SecurityHeadersFilter.HEADER_X_XSS_PROTECTION)).isEqualTo("1; mode=block");
+        assertThat(response.getHeader(SecurityHeadersFilter.HEADER_X_XSS_PROTECTION)).isEqualTo("0");
         assertThat(response.getHeader(SecurityHeadersFilter.HEADER_REFERRER_POLICY)).isEqualTo("strict-origin-when-cross-origin");
         assertThat(response.getHeader(SecurityHeadersFilter.HEADER_CONTENT_SECURITY_POLICY)).isNull();
         assertThat(response.getHeader(SecurityHeadersFilter.HEADER_PERMISSIONS_POLICY)).isNull();

@@ -32,9 +32,14 @@ public enum SocialProviderType implements IBaseEnum<String> {
     FEISHU("FEISHU", "飞书"),
 
     /**
-     * 微信开放平台网站扫码
+     * 微信开放平台网站扫码与 App 原生直传换码
      */
     WECHAT_OPEN("WECHAT_OPEN", "微信开放平台"),
+
+    /**
+     * Sign in with Apple 原生登录与令牌吊销
+     */
+    APPLE("APPLE", "Apple"),
 
     /**
      * GitHub OAuth Apps

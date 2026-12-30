@@ -38,13 +38,18 @@ public class WebCaptchaController {
     }
 
     /**
-     * 获取图形验证码（默认按配置生成字符验证码，支持通过 type 参数切换 CHAR/MATH）
+     * 获取图形验证码（默认按配置生成字符验证码，支持通过 type 切换 CHAR/MATH 及通过 scene 隔离业务场景）
      *
-     * @param type 可选验证码类型
+     * @param type  可选验证码类型
+     * @param scene 可选业务场景标识（如 login、sms-send）
      * @return Base64 Data URL 图形验证码结果
      */
     @GetMapping("/image")
-    public Result<CaptchaResult> generateImage(@RequestParam(value = "type", required = false) CaptchaType type) {
+    public Result<CaptchaResult> generateImage(@RequestParam(value = "type", required = false) CaptchaType type,
+                                               @RequestParam(value = "scene", required = false) String scene) {
+        if (scene != null && !scene.isBlank()) {
+            return Result.success(captchaTemplate.generate(type, scene));
+        }
         CaptchaResult result = type == null ? captchaTemplate.generate() : captchaTemplate.generate(type);
         return Result.success(result);
     }
@@ -85,6 +90,19 @@ public class WebCaptchaController {
     @PostMapping("/verify")
     public Result<Boolean> verify(@Valid @RequestBody CaptchaVerifyDTO dto) {
         return Result.success(captchaTemplate.verify(dto.getCaptchaKey(), dto.getCaptchaCode()));
+    }
+
+    /**
+     * 按业务场景隔离核验图形验证码（跨场景验证码不可交叉通过）
+     *
+     * @param scene 业务场景标识
+     * @param dto   核验请求
+     * @return 校验是否通过
+     */
+    @PostMapping("/verify-scene")
+    public Result<Boolean> verifyByScene(@RequestParam("scene") String scene,
+                                         @Valid @RequestBody CaptchaVerifyDTO dto) {
+        return Result.success(captchaTemplate.verify(scene, dto.getCaptchaKey(), dto.getCaptchaCode()));
     }
 
     /**

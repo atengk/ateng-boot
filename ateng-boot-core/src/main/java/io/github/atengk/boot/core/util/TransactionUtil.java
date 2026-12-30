@@ -151,16 +151,10 @@ public final class TransactionUtil {
      */
     public static void executeAfterCommitAsync(Runnable task, Executor executor) {
         Objects.requireNonNull(task, "task 不能为空");
-        // 1. 在当前调用线程立刻抓取四维上下文快照并包装任务
-        Runnable decoratedTask = AsyncContext.wrap(task);
-        Runnable asyncAction = () -> {
-            Executor targetExecutor = (executor != null) ? executor : AsyncUtil.getExecutor();
-            try {
-                targetExecutor.execute(() -> safeRun(decoratedTask, "afterCommitAsync"));
-            } catch (Throwable ex) {
-                log.warn("事务提交后异步调度任务提交至线程池失败，已受控隔离: {}", ex.getMessage(), ex);
-            }
-        };
+        // 1. 先包装受控异常隔离，再由 AsyncContext.wrap 封装：
+        //    既保持 WrappedRunnable 幂等防卫避免双重上下文开销，又确保异常日志打印时仍处于原 traceId 上下文中
+        Runnable decoratedTask = AsyncContext.wrap(() -> safeRun(task, "afterCommitAsync"));
+        Runnable asyncAction = () -> dispatchAsync(decoratedTask, executor, "afterCommitAsync");
 
         // 2. 根据事务激活状态决定延迟调度或就地异步调度
         if (isSynchronizationActive()) {
@@ -168,6 +162,65 @@ public final class TransactionUtil {
         } else {
             log.debug("当前处于非事务上下文或未激活事务同步器，executeAfterCommitAsync 就地异步调度");
             asyncAction.run();
+        }
+    }
+
+    /**
+     * 在事务回滚后异步执行指定补偿清理任务（自动透传核心四维上下文快照；无活跃事务时安全跳过）
+     *
+     * @param task 待执行补偿任务，不可为 null
+     */
+    public static void executeAfterRollbackAsync(Runnable task) {
+        executeAfterRollbackAsync(task, null);
+    }
+
+    /**
+     * 在事务回滚后通过指定执行器异步执行补偿清理任务（自动透传核心四维上下文快照；无活跃事务时安全跳过）
+     *
+     * @param task     待执行补偿任务，不可为 null
+     * @param executor 自定义任务执行器，为 null 时委托 {@link AsyncUtil#getExecutor()}
+     */
+    public static void executeAfterRollbackAsync(Runnable task, Executor executor) {
+        Objects.requireNonNull(task, "task 不能为空");
+        if (!isSynchronizationActive()) {
+            log.debug("当前处于非事务上下文或未激活事务同步器，跳过 executeAfterRollbackAsync 补偿回调执行");
+            return;
+        }
+        Runnable decoratedTask = AsyncContext.wrap(() -> safeRun(task, "afterRollbackAsync"));
+        SpringTransactionProvider.registerAfterRollback(() -> dispatchAsync(decoratedTask, executor, "afterRollbackAsync"));
+    }
+
+    /**
+     * 在事务最终完成（提交或回滚）后异步执行终态清理回调（自动透传核心四维上下文快照）
+     *
+     * @param action 接收终态枚举的回调动作，不可为 null
+     */
+    public static void executeAfterCompletionAsync(Consumer<TransactionCompletionStatus> action) {
+        executeAfterCompletionAsync(action, null);
+    }
+
+    /**
+     * 在事务最终完成（提交或回滚）后通过指定执行器异步执行终态清理回调（自动透传核心四维上下文快照）
+     *
+     * @param action   接收终态枚举的回调动作，不可为 null
+     * @param executor 自定义任务执行器，为 null 时委托 {@link AsyncUtil#getExecutor()}
+     */
+    public static void executeAfterCompletionAsync(Consumer<TransactionCompletionStatus> action, Executor executor) {
+        Objects.requireNonNull(action, "action 不能为空");
+        AsyncContext.ContextSnapshot snapshot = AsyncContext.capture();
+        Consumer<TransactionCompletionStatus> asyncDispatcher = status -> {
+            Runnable decorated = (AsyncContext.WrappedRunnable) () -> {
+                try (AsyncContext.ContextScope ignored = snapshot.openScope()) {
+                    safeRun(() -> action.accept(status), "afterCompletionAsync");
+                }
+            };
+            dispatchAsync(decorated, executor, "afterCompletionAsync");
+        };
+        if (isSynchronizationActive()) {
+            SpringTransactionProvider.registerAfterCompletion(asyncDispatcher);
+        } else {
+            log.debug("当前处于非事务上下文或未激活事务同步器，executeAfterCompletionAsync 就地异步调度");
+            asyncDispatcher.accept(TransactionCompletionStatus.COMMITTED);
         }
     }
 
@@ -183,8 +236,20 @@ public final class TransactionUtil {
         executeAfterCommit(() -> SpringUtil.publishEvent(event));
     }
 
+    private static void dispatchAsync(Runnable decoratedTask, Executor executor, String actionName) {
+        Executor targetExecutor = (executor != null) ? executor : AsyncUtil.getExecutor();
+        try {
+            targetExecutor.execute(decoratedTask);
+        } catch (Throwable ex) {
+            if (ex instanceof VirtualMachineError) {
+                throw (Error) ex;
+            }
+            log.warn("事务生命周期异步调度 [{}] 提交至线程池失败，已受控隔离: {}", actionName, ex.getMessage(), ex);
+        }
+    }
+
     /**
-     * 安全执行目标回调任务，受控捕获并记录所有异常，杜绝任何次生异常逆向溢出
+     * 安全执行目标回调任务，受控捕获并记录普通异常（致命 JVM Error 直接重抛），杜绝次生异常逆向溢出
      *
      * @param task       待执行任务
      * @param actionName 回调动作语义标识（用于日志诊断）
@@ -193,6 +258,9 @@ public final class TransactionUtil {
         try {
             task.run();
         } catch (Throwable ex) {
+            if (ex instanceof VirtualMachineError) {
+                throw (Error) ex;
+            }
             log.warn("事务生命周期回调 [{}] 执行失败，已受控隔离杜绝影响主流程: {}", actionName, ex.getMessage(), ex);
         }
     }

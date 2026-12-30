@@ -1,12 +1,12 @@
 # ateng-boot
 
-> 生产就绪的 Spring Boot 3（3.3.13）全栈企业级基础设施与中间件 Starter 套件——零臃肿纯原生、强类型显式契约、41 个正交模块开箱协同，原生面向 AI 编程时代。
+> 生产就绪的 Spring Boot 3（3.3.13）全栈企业级基础设施与中间件 Starter 套件——零臃肿纯原生、强类型显式契约、43 个正交模块开箱协同，原生面向 AI 编程时代。
 
 [![CI](https://github.com/atengk/ateng-boot/actions/workflows/ci.yml/badge.svg)](https://github.com/atengk/ateng-boot/actions/workflows/ci.yml)
 [![Maven Central](https://img.shields.io/maven-central/v/io.github.atengk/ateng-boot.svg?style=flat-square&color=blue)](https://central.sonatype.com/artifact/io.github.atengk/ateng-boot)
 [![JDK](https://img.shields.io/badge/JDK-17%20~%2021+-orange.svg)](https://www.oracle.com/java/)
 [![Spring Boot](https://img.shields.io/badge/Spring%20Boot-3.3.13-brightgreen.svg)](https://spring.io/projects/spring-boot)
-[![Starters](https://img.shields.io/badge/Starters-41-blueviolet.svg)](#2-全栈能力版图)
+[![Starters](https://img.shields.io/badge/Starters-43-blueviolet.svg)](#2-全栈能力版图)
 [![AI-Ready](https://img.shields.io/badge/AI--Ready-llms.txt-00b4d8.svg)](./llms.txt)
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](./LICENSE)
 
@@ -14,7 +14,7 @@
 
 ## 为什么选择 `ateng-boot`
 
-Java 团队从零搭建 Spring Boot 3 项目，往往要花几周时间拼装响应封装、全局异常、链路追踪、多租户、脱敏加密、防重限流、对象存储、文档处理与大模型接入，还要反复解决依赖冲突。`ateng-boot` 把经过生产打磨的 **41 个企业级能力模块** 收敛为一套风格一致、可按需拼装的基础设施底座：
+Java 团队从零搭建 Spring Boot 3 项目，往往要花几周时间拼装响应封装、全局异常、链路追踪、多租户、脱敏加密、防重限流、对象存储、文档处理与大模型接入，还要反复解决依赖冲突。`ateng-boot` 把经过生产打磨的 **43 个企业级能力模块** 收敛为一套风格一致、可按需拼装的基础设施底座：
 
 | 常见研发痛点 | 传统裸搭 / 重型脚手架的困境 | `ateng-boot` 的开箱体验 |
 | :--- | :--- | :--- |
@@ -40,14 +40,14 @@ flowchart TB
         WEB["ateng-boot-web<br/>TraceId · 全局异常 · 幂等 · 限流 · 加签 · XSS/IP 防护"]
     end
 
-    subgraph CAPABILITIES["按需扩展企业能力域（41 Starters）"]
+    subgraph CAPABILITIES["按需扩展企业能力域（43 Starters）"]
         direction LR
         C1["数据与检索<br/>MP · 多源 · Flyway · Redis · ES · Milvus"]
         C2["安全与治理<br/>Sa-Token · 社会化登录 · MFA · OAuth2 Server · 配置加密"]
         C3["通信与消息<br/>HTTP · Webhook · WebSocket/SSE · TCP · MQTT · MQ"]
         C4["文件与文档<br/>S3/本地存储 · Excel · Word/PDF · FTP · SSH"]
         C5["调度与流程<br/>LocalJob · XXL-Job · SnailJob · 状态机 · LiteFlow · Workflow"]
-        C6["商业与 AI 运维<br/>微信/支付宝 · 短信 · 邮件 · 机器人 · AI · OpenAPI · 监控 · 变更审计"]
+        C6["商业与 AI 运维<br/>微信/支付宝 · 小程序 · 短信 · 邮件 · 机器人 · AI · OpenAPI · 监控 · 变更审计"]
     end
 
     APP --> ALL
@@ -225,7 +225,7 @@ mvn -pl ateng-boot-samples/ateng-boot-sample-ai spring-boot:run
 
 ## 2. 全栈能力版图
 
-`ateng-boot` 共包含 **1 个 BOM 清单**、**1 个核心全家桶** 与 **42 个独立功能 Starter**，全部 Starter 按能力域解耦且配有独立文档和可运行示例：
+`ateng-boot` 共包含 **1 个 BOM 清单**、**1 个核心全家桶** 与 **43 个独立功能 Starter**，全部 Starter 按能力域解耦且配有独立文档和可运行示例：
 
 | 能力域 | 一句话解决什么问题 | 核心代表模块 |
 | :--- | :--- | :--- |
@@ -235,10 +235,10 @@ mvn -pl ateng-boot-samples/ateng-boot-sample-ai spring-boot:run
 | **网络通信与消息队列** | 声明式 HTTP、安全出站 Webhook、WebSocket/SSE、Netty TCP、MQTT 物联网及三大主流 MQ 可靠投递 | [`http`](./ateng-boot-http/README.md) · [`webhook`](./ateng-boot-webhook/README.md) · [`realtime`](./ateng-boot-realtime/README.md) · [`tcp`](./ateng-boot-tcp/README.md) · [`mqtt`](./ateng-boot-mqtt/README.md) · [`rabbitmq`](./ateng-boot-rabbitmq/README.md) · [`kafka`](./ateng-boot-kafka/README.md) · [`rocketmq`](./ateng-boot-rocketmq/README.md) |
 | **文件存储与办公文档** | 本地/S3 断点续传、流式脱敏 Excel、Word 模板与 PDF 水印签章、FTP/SSH 传输 | [`storage`](./ateng-boot-storage/README.md) · [`excel`](./ateng-boot-excel/README.md) · [`document`](./ateng-boot-document/README.md) · [`ftp`](./ateng-boot-ftp/README.md) · [`ssh`](./ateng-boot-ssh/README.md) |
 | **任务调度与流程编排** | 单机定时、XXL-Job / SnailJob 分布式调度加固、无状态状态机、DAG 规则编排与审批工作流引擎 | [`job-local`](./ateng-boot-job-local/README.md) · [`job-xxl`](./ateng-boot-job-xxl/README.md) · [`job-snail`](./ateng-boot-job-snail/README.md) · [`statemachine`](./ateng-boot-statemachine/README.md) · [`liteflow`](./ateng-boot-liteflow/README.md) · [`workflow`](./ateng-boot-workflow/README.md) |
-| **商业交易、通知、AI 与运维** | 微信/支付宝收单分账、多渠道短信/邮件/机器人通知、大模型 Agent/RAG 与可观测运维 | [`pay`](./ateng-boot-pay/README.md) · [`sms`](./ateng-boot-sms/README.md) · [`mail`](./ateng-boot-mail/README.md) · [`notification`](./ateng-boot-notification/README.md) · [`ai`](./ateng-boot-ai/README.md) · [`openapi`](./ateng-boot-openapi/README.md) · [`observability`](./ateng-boot-observability/README.md) · [`admin`](./ateng-boot-admin/README.md) · [`audit-diff`](./ateng-boot-audit-diff/README.md) |
+| **商业交易、通知、AI 与运维** | 微信/支付宝收单分账、小程序轻量协议、多渠道短信/邮件/机器人通知、大模型 Agent/RAG 与可观测运维 | [`pay`](./ateng-boot-pay/README.md) · [`wechat-mp`](./ateng-boot-wechat-mp/README.md) · [`sms`](./ateng-boot-sms/README.md) · [`mail`](./ateng-boot-mail/README.md) · [`notification`](./ateng-boot-notification/README.md) · [`ai`](./ateng-boot-ai/README.md) · [`openapi`](./ateng-boot-openapi/README.md) · [`observability`](./ateng-boot-observability/README.md) · [`admin`](./ateng-boot-admin/README.md) · [`audit-diff`](./ateng-boot-audit-diff/README.md) |
 
 <details>
-<summary><strong>展开查看全部 42 个 Starter 与对应 Sample 示例索引</strong></summary>
+<summary><strong>展开查看全部 43 个 Starter 与对应 Sample 示例索引</strong></summary>
 
 #### 依赖治理与全局聚合
 
@@ -315,6 +315,7 @@ mvn -pl ateng-boot-samples/ateng-boot-sample-ai spring-boot:run
 | 模块坐标 (`ArtifactId`) | 核心能力定位 | 文档与示例 |
 | :--- | :--- | :--- |
 | `ateng-boot-pay` | 微信支付 v3 与支付宝官方 SDK 收单门面、多商户切源、Webhook 验签防重、分账与 `BigDecimal` 金额契约 | [文档](./ateng-boot-pay/README.md) · [示例](./ateng-boot-samples/ateng-boot-sample-pay/README.md) |
+| `ateng-boot-wechat-mp` | 微信小程序轻量协议底座（登录换码、手机号水印强校验、无限制小程序码、订阅消息、`stable_token` 双层缓存与多租户热驱逐） | [文档](./ateng-boot-wechat-mp/README.md) · [示例](./ateng-boot-samples/ateng-boot-sample-wechat-mp/README.md) |
 | `ateng-boot-sms` | 零 SDK 多渠道短信（15 种驱动）、加权熔断、单日预算硬切断与验证码防暴破 | [文档](./ateng-boot-sms/README.md) · [示例](./ateng-boot-samples/ateng-boot-sample-sms/README.md) |
 | `ateng-boot-mail` | SMTP 多账号路由、国际化模板、并发批量合并、测试沙箱拦截、合规归档与事务后补偿发送 | [文档](./ateng-boot-mail/README.md) · [示例](./ateng-boot-samples/ateng-boot-sample-mail/README.md) |
 | `ateng-boot-notification` | 企微/钉钉/飞书 Webhook 群机器人推送、`@NotifyAlert` 防风暴聚合与备用通道容灾切换 | [文档](./ateng-boot-notification/README.md) · [示例](./ateng-boot-samples/ateng-boot-sample-notification/README.md) |
@@ -334,7 +335,7 @@ mvn -pl ateng-boot-samples/ateng-boot-sample-ai spring-boot:run
 
 ### 3.1 把官方结构化索引直接喂给 AI
 
-仓库根目录维护遵循 [llmstxt.org](https://llmstxt.org/) 标准的机读索引 **[`llms.txt`](./llms.txt)**（按能力域收录 43 个模块的精确路径、核心用法约定与对应 Sample）：
+仓库根目录维护遵循 [llmstxt.org](https://llmstxt.org/) 标准的机读索引 **[`llms.txt`](./llms.txt)**（按能力域收录 45 个模块的精确路径、核心用法约定与对应 Sample）：
 
 - **方式一（在自己的业务项目中通过远程索引 / URL 抓取接入）**：
   在支持远程文档索引、URL 抓取或 MCP Fetch 的 AI 编程工具中，添加如下地址作为上下文源，或在提问时附带该地址并要求 AI *“先读取 `llms.txt` 定位所需 `ateng-boot-*` 模块，再读取对应模块的 `README.md` 第 0 节全景矩阵与配置示例”*：
@@ -361,6 +362,6 @@ mvn -pl ateng-boot-samples/ateng-boot-sample-ai spring-boot:run
 
 ## 4. 延伸阅读与参与贡献
 
-- **全部 42 个可运行示例工程**：[`ateng-boot-samples/README.md`](./ateng-boot-samples/README.md)
+- **全部 44 个可运行示例工程**：[`ateng-boot-samples/README.md`](./ateng-boot-samples/README.md)
 - **分支模型与提交贡献指南**：[`CONTRIBUTING.md`](./CONTRIBUTING.md)
 - **开源许可协议**：[Apache License 2.0](./LICENSE)

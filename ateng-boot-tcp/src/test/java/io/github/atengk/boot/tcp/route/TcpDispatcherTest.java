@@ -211,11 +211,11 @@ class TcpDispatcherTest {
             assertThat(UserContextHolder.get()).isEqualTo("io-orig-user");
             assertThat(TenantContextHolder.isIgnoreTenant()).isFalse();
 
-            // 业务线程准确接收到合并后的四维上下文（packet 优先，session 补充）
+            // 业务线程准确接收到合并后的四维上下文（packet 优先，session 补充；默认 Fail-Closed 拦截入站 X-Ignore-Tenant）
             assertThat(mockController.ctxTraceId.get()).isEqualTo("trace-pkt-777");
             assertThat(mockController.ctxTenantId.get()).isEqualTo("tenant-pkt-888");
             assertThat(mockController.ctxUserId.get()).isEqualTo("session-user-01");
-            assertThat(mockController.ctxIgnoreTenant.get()).isTrue();
+            assertThat(mockController.ctxIgnoreTenant.get()).isFalse();
 
             // 2. 验证工作线程精确恢复其原始现场（未残留 pkt 上下文），并在清空后再次派发也无残留
             AtomicReference<String> afterTraceOnWorker = new AtomicReference<>();

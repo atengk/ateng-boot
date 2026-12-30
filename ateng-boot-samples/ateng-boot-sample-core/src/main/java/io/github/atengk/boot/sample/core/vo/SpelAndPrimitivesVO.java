@@ -81,4 +81,9 @@ public class SpelAndPrimitivesVO implements Serializable {
      * LambdaUtil 实体属性方法引用缓存条目数
      */
     private Integer lambdaCacheSize;
+
+    /**
+     * SpelUtil.EvaluationOptions 反 DoS 护栏（长度/AST/ReDoS matches 拦截）是否生效
+     */
+    private boolean dosGuardBlocked;
 }

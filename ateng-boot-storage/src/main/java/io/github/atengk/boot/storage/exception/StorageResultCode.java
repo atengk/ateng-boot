@@ -107,7 +107,12 @@ public enum StorageResultCode implements IResultCode {
     /**
      * 目标存储对象已存在，禁止覆盖写入
      */
-    STORAGE_OBJECT_ALREADY_EXISTS(40024, "目标存储对象已存在，禁止覆盖写入");
+    STORAGE_OBJECT_ALREADY_EXISTS(40024, "目标存储对象已存在，禁止覆盖写入"),
+
+    /**
+     * 存储对象访问被拒绝或权限不足
+     */
+    STORAGE_ACCESS_DENIED(40025, "存储对象访问被拒绝或权限不足");
 
     /**
      * 状态码数值

@@ -23,4 +23,7 @@ public class RateLimitResultVO implements Serializable {
     private String key;
     private Boolean allowed;
     private Long remainingPermits;
+    private Long limit;
+    private Long retryAfterMs;
+    private Long resetEpochMs;
 }

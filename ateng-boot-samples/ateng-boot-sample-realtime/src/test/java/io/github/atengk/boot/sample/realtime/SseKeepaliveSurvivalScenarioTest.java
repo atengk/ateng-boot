@@ -1,9 +1,16 @@
 package io.github.atengk.boot.sample.realtime;
 
+import cn.dev33.satoken.stp.StpUtil;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import io.github.atengk.boot.realtime.constant.RealtimeCloseStatus;
 import io.github.atengk.boot.realtime.model.RealtimeMessage;
 import io.github.atengk.boot.realtime.model.SessionKey;
+import io.github.atengk.boot.realtime.session.RealtimeSession;
+import io.github.atengk.boot.realtime.session.RealtimeSessionManager;
 import io.github.atengk.boot.realtime.template.RealtimeTemplate;
 import lombok.extern.slf4j.Slf4j;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -50,16 +57,45 @@ class SseKeepaliveSurvivalScenarioTest {
     @Autowired
     private RealtimeTemplate realtimeTemplate;
 
+    @Autowired
+    private RealtimeSessionManager sessionManager;
+
+    @Autowired
+    private ObjectMapper objectMapper;
+
+    @AfterEach
+    void tearDown() {
+        if (sessionManager != null) {
+            for (RealtimeSession s : sessionManager.getAllSessions()) {
+                sessionManager.removeAndClose(s.getSessionKey(), RealtimeCloseStatus.NORMAL);
+            }
+        }
+        try {
+            StpUtil.logout("sse-keepalive-user");
+        } catch (Throwable ignored) {
+        }
+    }
+
     @Test
-    @DisplayName("端到端验证: 健康 SSE 越过 idle-timeout (400ms) 持续接收 keepalive 与业务推送，断开后被探针清理")
+    @DisplayName("端到端验证: 实名健康 SSE 越过 idle-timeout (400ms) 持续接收 keepalive 与业务推送，断开后被探针清理")
     void testSseSurvivesBeyondIdleTimeoutAndCleansUpAfterClose() throws Exception {
         HttpClient client = HttpClient.newHttpClient();
-        SessionKey sessionKey = SessionKey.of("sse-keepalive-user", "default", "sse-keepalive-01");
-        String sseUrl = "http://127.0.0.1:" + port + "/sse/realtime?userId=sse-keepalive-user&clientId=sse-keepalive-01";
+        HttpRequest loginReq = HttpRequest.newBuilder()
+                .uri(URI.create("http://127.0.0.1:" + port + "/sample/realtime/auth/login?userId=sse-keepalive-user"))
+                .POST(HttpRequest.BodyPublishers.noBody())
+                .build();
+        HttpResponse<String> loginResp = client.send(loginReq, HttpResponse.BodyHandlers.ofString());
+        assertThat(loginResp.statusCode()).isEqualTo(200);
+        JsonNode loginNode = objectMapper.readTree(loginResp.body());
+        String token = loginNode.get("data").asText();
+
+        SessionKey sessionKey = SessionKey.of("sse-keepalive-user", "web", "sse-keepalive-01");
+        String sseUrl = "http://127.0.0.1:" + port + "/sse/realtime?clientId=sse-keepalive-01&deviceType=web";
 
         HttpRequest request = HttpRequest.newBuilder()
                 .uri(URI.create(sseUrl))
                 .header("Accept", "text/event-stream")
+                .header("Authorization", "Bearer " + token)
                 .GET()
                 .build();
 

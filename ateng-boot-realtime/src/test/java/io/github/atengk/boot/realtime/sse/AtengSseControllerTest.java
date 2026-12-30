@@ -124,7 +124,7 @@ class AtengSseControllerTest {
     }
 
     @Test
-    @DisplayName("MockMvc HTTP GET /sse/realtime 端点调用（匿名模式）")
+    @DisplayName("MockMvc HTTP GET /sse/realtime 端点调用（匿名模式 Fail-Closed 忽略 URL ?userId 冒充）")
     void testMockMvcGetSseEndpoint() throws Exception {
         RealtimeProperties properties = new RealtimeProperties();
         properties.getAuth().setAllowAnonymous(true);
@@ -138,8 +138,10 @@ class AtengSseControllerTest {
                         .param("clientId", "c-mvc"))
                 .andExpect(status().isOk());
 
-        SessionKey key = SessionKey.of("u-mvc", "c-mvc");
-        assertThat(sessionManager.getSession(key)).isNotNull();
+        // 匿名模式严禁采信 URL ?userId=u-mvc 冒充他人，强制分配匿名身份 anonymous:c-mvc
+        assertThat(sessionManager.getSession(SessionKey.of("u-mvc", "c-mvc"))).isNull();
+        SessionKey anonKey = SessionKey.anonymous("c-mvc");
+        assertThat(sessionManager.getSession(anonKey)).isNotNull();
     }
 
     @Test
@@ -201,11 +203,14 @@ class AtengSseControllerTest {
     }
 
     @Test
-    @DisplayName("重连携带 Last-Event-ID 触发离线消息只读重放")
+    @DisplayName("已认证用户重连携带 Last-Event-ID 触发只读重放，匿名连接严格跳过离线重放")
     void testLastEventIdReplay() {
         RealtimeProperties properties = new RealtimeProperties();
         properties.getAuth().setAllowAnonymous(true);
         RealtimeSessionManager sessionManager = new RealtimeSessionManager(properties);
+        RealtimeAuthHandshakeProvider authProvider = mockAuthProvider();
+        when(authProvider.authenticate("tok-replay")).thenReturn(RealtimeAuthPayload.of("u-replay", "web", 100L));
+
         io.github.atengk.boot.realtime.spi.RealtimeOfflineMessageProvider mockOfflineProvider =
                 mock(io.github.atengk.boot.realtime.spi.RealtimeOfflineMessageProvider.class);
 
@@ -215,20 +220,30 @@ class AtengSseControllerTest {
                 .thenReturn(java.util.List.of(missedMsg));
 
         StaticListableBeanFactory beanFactory = new StaticListableBeanFactory();
+        beanFactory.addBean("authProvider", authProvider);
         beanFactory.addBean("offlineProvider", mockOfflineProvider);
 
         AtengSseController controller = new AtengSseController(
                 properties,
                 sessionManager,
-                null,
+                beanFactory.getBeanProvider(RealtimeAuthHandshakeProvider.class),
                 null,
                 beanFactory.getBeanProvider(io.github.atengk.boot.realtime.spi.RealtimeOfflineMessageProvider.class)
         );
 
-        HttpServletRequest request = mock(HttpServletRequest.class);
-        when(request.getHeader("Last-Event-ID")).thenReturn("1700000000000");
+        // 1. 匿名用户伪造 ?userId=u-replay + Last-Event-ID 严禁触发离线重放
+        HttpServletRequest anonReq = mock(HttpServletRequest.class);
+        when(anonReq.getHeader("Last-Event-ID")).thenReturn("1700000000000");
+        controller.connect("c-anon-replay", "u-replay", "web", null, anonReq);
+        org.mockito.Mockito.verify(mockOfflineProvider, org.mockito.Mockito.never())
+                .getOfflineMessagesSince(org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.anyString());
 
-        SseEmitter emitter = controller.connect("c-replay", "u-replay", "web", null, request);
+        // 2. 携带合法 Token 的实名用户正常触发只读重放
+        HttpServletRequest authReq = mock(HttpServletRequest.class);
+        when(authReq.getHeader("Authorization")).thenReturn("Bearer tok-replay");
+        when(authReq.getHeader("Last-Event-ID")).thenReturn("1700000000000");
+
+        SseEmitter emitter = controller.connect("c-replay", null, "web", null, authReq);
         assertThat(emitter).isNotNull();
 
         verify(mockOfflineProvider).getOfflineMessagesSince("u-replay", "1700000000000");
@@ -380,12 +395,14 @@ class AtengSseControllerTest {
         when(goodTokenReq.getHeader("Authorization")).thenReturn("Bearer valid-tok");
         assertResponseStatus(HttpStatus.FORBIDDEN, () -> controller.connect("c-anon-conflict", "bob", null, null, goodTokenReq));
 
-        // 3. 匿名模式下不带 Token 兼容 ?userId= 与 ?tenantId=
+        // 3. 匿名模式下不带 Token 严禁信任 ?userId= 与 ?tenantId=，强制 Fail-Closed 分配匿名会话
         HttpServletRequest noTokenReq = mock(HttpServletRequest.class);
         controller.connect("c-anon-guest", "guest-user", "web", 50L, noTokenReq);
-        RealtimeSession guestSession = sessionManager.getSession(SessionKey.of("guest-user", "web", "c-anon-guest"));
+        assertThat(sessionManager.getSession(SessionKey.of("guest-user", "web", "c-anon-guest"))).isNull();
+        RealtimeSession guestSession = sessionManager.getSession(SessionKey.of(SessionKey.ANONYMOUS_USER_PREFIX + "c-anon-guest", "web", "c-anon-guest"));
         assertThat(guestSession).isNotNull();
-        assertThat(guestSession.getTenantId()).isEqualTo(50L);
+        assertThat(guestSession.getTenantId()).isNull();
+        assertThat(guestSession.getSessionKey().isAnonymous()).isTrue();
 
         // 4. 匿名模式下不带 Token 且无 ?userId= -> 回退 anon:<clientId>
         controller.connect("c-anon-id", null, null, null, noTokenReq);

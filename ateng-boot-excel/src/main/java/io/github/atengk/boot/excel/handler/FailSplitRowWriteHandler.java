@@ -105,12 +105,12 @@ public class FailSplitRowWriteHandler implements RowWriteHandler, CellWriteHandl
 
                 errorSummaryByRowIndex.merge(r, item, (oldVal, newVal) -> oldVal + "；" + newVal);
 
-                // 2. 映射单个单元格错误
+                // 2. 映射单个单元格错误（同单元格命中多条校验约束时以分号聚合，避免后条覆盖前条）
                 if (err.getColumnIndex() != null) {
-                    errorByRowAndCol.put(r + "_" + err.getColumnIndex(), msg);
+                    errorByRowAndCol.merge(r + "_" + err.getColumnIndex(), msg, (oldVal, newVal) -> oldVal + "；" + newVal);
                 }
                 if (err.getFieldName() != null) {
-                    errorByRowAndField.put(r + "_" + err.getFieldName(), msg);
+                    errorByRowAndField.merge(r + "_" + err.getFieldName(), msg, (oldVal, newVal) -> oldVal + "；" + newVal);
                 }
             }
         }
@@ -211,17 +211,37 @@ public class FailSplitRowWriteHandler implements RowWriteHandler, CellWriteHandl
             int baseCol = entityColumnCount;
             ensureHeadStyle(workbook, row, baseCol);
 
+            int headRowCount = (context.getWriteSheetHolder() != null
+                    && context.getWriteSheetHolder().getExcelWriteHeadProperty() != null)
+                    ? Math.max(1, context.getWriteSheetHolder().getExcelWriteHeadProperty().getHeadRowNumber())
+                    : 1;
+            int currentHeadRow = context.getRelativeRowIndex() != null ? context.getRelativeRowIndex() : row.getRowNum();
+            boolean isFirstHeadRow = (currentHeadRow == 0);
+            boolean isLastHeadRow = (currentHeadRow == headRowCount - 1);
+
             int colOffset = 0;
             if (includeRowIndexColumn) {
                 Cell rowIndexHeadCell = row.createCell(baseCol + colOffset);
-                rowIndexHeadCell.setCellValue(ROW_INDEX_COLUMN_TITLE);
+                if (isFirstHeadRow) {
+                    rowIndexHeadCell.setCellValue(ROW_INDEX_COLUMN_TITLE);
+                }
                 rowIndexHeadCell.setCellStyle(errorHeadStyle);
+                if (headRowCount > 1 && isLastHeadRow) {
+                    row.getSheet().addMergedRegionUnsafe(new org.apache.poi.ss.util.CellRangeAddress(
+                            row.getRowNum() - (headRowCount - 1), row.getRowNum(), baseCol + colOffset, baseCol + colOffset));
+                }
                 colOffset++;
             }
 
             Cell errorHeadCell = row.createCell(baseCol + colOffset);
-            errorHeadCell.setCellValue(ERROR_COLUMN_TITLE);
+            if (isFirstHeadRow) {
+                errorHeadCell.setCellValue(ERROR_COLUMN_TITLE);
+            }
             errorHeadCell.setCellStyle(errorHeadStyle);
+            if (headRowCount > 1 && isLastHeadRow) {
+                row.getSheet().addMergedRegionUnsafe(new org.apache.poi.ss.util.CellRangeAddress(
+                        row.getRowNum() - (headRowCount - 1), row.getRowNum(), baseCol + colOffset, baseCol + colOffset));
+            }
             return;
         }
 
@@ -359,7 +379,8 @@ public class FailSplitRowWriteHandler implements RowWriteHandler, CellWriteHandl
             return "";
         }
         if (formulaProtectionEnabled) {
-            return ExcelSecurityUtil.escapeFormulaLeading(summary);
+            return ExcelSecurityUtil.escapeFormulaLeading(summary,
+                    ExcelUtil.getSecurityProperties().isFormulaProtectionPipeChar());
         }
         return summary;
     }
@@ -456,6 +477,9 @@ public class FailSplitRowWriteHandler implements RowWriteHandler, CellWriteHandl
             anchor.setRow1(cell.getRowIndex());
             anchor.setRow2(cell.getRowIndex() + 2);
 
+            if (cell.getCellComment() != null) {
+                cell.removeCellComment();
+            }
             Comment comment = drawing.createCellComment(anchor);
             comment.setString(factory.createRichTextString(commentText));
             comment.setAuthor("System");

@@ -3,6 +3,7 @@ package io.github.atengk.boot.sample.storage.controller;
 import io.github.atengk.boot.core.model.Result;
 import io.github.atengk.boot.storage.cleaner.StorageChunkCleaner;
 import io.github.atengk.boot.storage.model.PresignedUrl;
+import io.github.atengk.boot.storage.model.StorageChunkPart;
 import io.github.atengk.boot.storage.model.StorageObject;
 import io.github.atengk.boot.storage.template.StorageOperations;
 import io.github.atengk.boot.storage.template.StorageTemplate;
@@ -23,6 +24,7 @@ import org.springframework.web.multipart.MultipartFile;
 import java.io.IOException;
 import java.io.InputStream;
 import java.time.Duration;
+import java.util.List;
 
 /**
  * 大文件分片上传状态机、端侧直传与孤儿碎片治理控制器
@@ -107,6 +109,21 @@ public class StorageChunkController {
         StorageOperations ops = getOperations(source);
         PresignedUrl presignedUrl = ops.getPresignedUploadPartUrl(path, uploadId, chunkIndex, Duration.ofSeconds(durationSeconds));
         return Result.success(presignedUrl);
+    }
+
+    /**
+     * 查询当前分片上传会话已成功落盘的分片清单（按 chunkIndex 正序排列，供前端断点续传跳过已传分片）
+     *
+     * @param uploadId 分片上传会话标识
+     * @param source   目标存储源标识（可选，默认当前活动源）
+     * @return 已上传分片元数据清单
+     */
+    @GetMapping("/parts")
+    public Result<List<StorageChunkPart>> listUploadedChunks(
+            @RequestParam("uploadId") @NotBlank(message = "会话标识 uploadId 不能为空") String uploadId,
+            @RequestParam(value = "source", required = false) String source) {
+        StorageOperations ops = getOperations(source);
+        return Result.success(ops.listUploadedChunks(uploadId));
     }
 
     /**

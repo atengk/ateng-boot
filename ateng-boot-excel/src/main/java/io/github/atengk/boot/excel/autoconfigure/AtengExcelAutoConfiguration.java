@@ -5,12 +5,12 @@ import io.github.atengk.boot.excel.async.InMemoryAsyncExportTaskService;
 import io.github.atengk.boot.excel.async.RedisAsyncExportTaskService;
 import io.github.atengk.boot.excel.async.storage.ExportFileStorage;
 import io.github.atengk.boot.excel.async.storage.LocalFileSystemStorage;
+import io.github.atengk.boot.excel.metrics.ExcelMetricsRecorder;
 import io.github.atengk.boot.excel.properties.ExcelProperties;
 import io.github.atengk.boot.excel.spi.DictProvider;
-import io.github.atengk.boot.excel.spi.DictProviderHolder;
-import io.github.atengk.boot.excel.util.ExcelUtil;
 import org.apache.fesod.sheet.FesodSheet;
 import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.beans.factory.SmartInitializingSingleton;
 import org.springframework.boot.autoconfigure.AutoConfiguration;
 import org.springframework.boot.autoconfigure.AutoConfigureAfter;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnBean;
@@ -20,6 +20,7 @@ import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
+import org.springframework.core.env.Environment;
 import org.springframework.data.redis.core.StringRedisTemplate;
 
 /**
@@ -39,24 +40,41 @@ import org.springframework.data.redis.core.StringRedisTemplate;
 public class AtengExcelAutoConfiguration {
 
     /**
-     * 容器初始化完成后自动将受管配置与字典提供者注入静态工具门面与持有者
-     * 规避在构造方法中对静态状态产生副作用的生命周期异味
+     * 静态门面与进程级策略对称生命周期守护器
      *
-     * @param properties 配置属性
-     * @param dictProviderProvider 字典提供者 SPI
+     * @return 生命周期守护 Bean
+     */
+    @Bean
+    @ConditionalOnMissingBean
+    public ExcelStaticFacadesLifecycle excelStaticFacadesLifecycle() {
+        return new ExcelStaticFacadesLifecycle();
+    }
+
+    /**
+     * 容器初始化完成后自动将受管配置、字典提供者、指标记录器及安全护栏注入静态门面并纳入生命周期托管
+     *
+     * @param properties              配置属性
+     * @param dictProviderProvider    字典提供者 SPI
+     * @param metricsRecorderProvider 低基数指标记录器 SPI
+     * @param lifecycle               静态门面生命周期守护器
      * @return SmartInitializingSingleton 实例
      */
     @Bean
     @ConditionalOnMissingBean(name = "excelStaticFacadeInitializer")
-    public org.springframework.beans.factory.SmartInitializingSingleton excelStaticFacadeInitializer(
+    public SmartInitializingSingleton excelStaticFacadeInitializer(
             ExcelProperties properties,
-            ObjectProvider<DictProvider> dictProviderProvider) {
+            ObjectProvider<DictProvider> dictProviderProvider,
+            ObjectProvider<ExcelMetricsRecorder> metricsRecorderProvider,
+            ExcelStaticFacadesLifecycle lifecycle) {
         return () -> {
             if (properties != null) {
-                ExcelUtil.initProperties(properties);
+                lifecycle.registerProperties(properties);
             }
             if (dictProviderProvider != null) {
-                dictProviderProvider.ifAvailable(DictProviderHolder::setProvider);
+                dictProviderProvider.ifAvailable(lifecycle::registerDictProvider);
+            }
+            if (metricsRecorderProvider != null) {
+                metricsRecorderProvider.ifAvailable(lifecycle::registerMetricsRecorder);
             }
         };
     }
@@ -70,6 +88,7 @@ public class AtengExcelAutoConfiguration {
 
     @Configuration(proxyBeanMethods = false)
     @ConditionalOnClass(name = "org.springframework.data.redis.core.StringRedisTemplate")
+    @ConditionalOnProperty(prefix = "ateng.boot.excel.async-export", name = "enabled", havingValue = "true", matchIfMissing = true)
     public static class RedisAsyncExportConfiguration {
 
         @Bean
@@ -79,8 +98,10 @@ public class AtengExcelAutoConfiguration {
         public AsyncExportTaskService redisAsyncExportTaskService(
                 ExcelProperties properties,
                 StringRedisTemplate redisTemplate,
-                ExportFileStorage fileStorage) {
-            return new RedisAsyncExportTaskService(properties, redisTemplate, fileStorage);
+                ExportFileStorage fileStorage,
+                ObjectProvider<Environment> environmentProvider) {
+            return new RedisAsyncExportTaskService(properties, redisTemplate, fileStorage,
+                    environmentProvider != null ? environmentProvider.getIfAvailable() : null);
         }
     }
 
@@ -89,7 +110,9 @@ public class AtengExcelAutoConfiguration {
     @ConditionalOnProperty(prefix = "ateng.boot.excel.async-export", name = "enabled", havingValue = "true", matchIfMissing = true)
     public AsyncExportTaskService asyncExportTaskService(
             ExcelProperties properties,
-            ExportFileStorage fileStorage) {
-        return new InMemoryAsyncExportTaskService(properties, fileStorage);
+            ExportFileStorage fileStorage,
+            ObjectProvider<Environment> environmentProvider) {
+        return new InMemoryAsyncExportTaskService(properties, fileStorage,
+                environmentProvider != null ? environmentProvider.getIfAvailable() : null);
     }
 }

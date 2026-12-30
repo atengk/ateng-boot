@@ -5,12 +5,14 @@
     <include resource="org/springframework/boot/logging/logback/defaults.xml"/>
     <include resource="org/springframework/boot/logging/logback/console-appender.xml"/>
 
-    <!-- 动态从 Spring Environment 读取文件落盘配置属性 -->
-    <springProperty scope="context" name="APP_NAME" source="spring.application.name" defaultValue="application"/>
-    <springProperty scope="context" name="LOG_PATH" source="ateng.boot.core.logging.file.path" defaultValue="logs"/>
-    <springProperty scope="context" name="MAX_FILE_SIZE" source="ateng.boot.core.logging.file.max-file-size" defaultValue="100MB"/>
-    <springProperty scope="context" name="MAX_HISTORY" source="ateng.boot.core.logging.file.max-history" defaultValue="30"/>
-    <springProperty scope="context" name="TOTAL_SIZE_CAP" source="ateng.boot.core.logging.file.total-size-cap" defaultValue="10GB"/>
+    <!-- 动态从 Spring Environment 读取经规范化后的文件落盘配置属性 -->
+    <springProperty scope="context" name="APP_NAME" source="ATENG_LOG_APP_NAME" defaultValue="application"/>
+    <springProperty scope="context" name="LOG_PATH" source="ATENG_LOG_FILE_PATH" defaultValue="logs"/>
+    <springProperty scope="context" name="MAX_FILE_SIZE" source="ATENG_LOG_MAX_FILE_SIZE" defaultValue="100MB"/>
+    <springProperty scope="context" name="MAX_HISTORY" source="ATENG_LOG_MAX_HISTORY" defaultValue="30"/>
+    <springProperty scope="context" name="TOTAL_SIZE_CAP" source="ATENG_LOG_TOTAL_SIZE_CAP" defaultValue="10GB"/>
+    <springProperty scope="context" name="INFO_TOTAL_SIZE_CAP" source="ATENG_LOG_INFO_TOTAL_SIZE_CAP" defaultValue="8GB"/>
+    <springProperty scope="context" name="ERROR_TOTAL_SIZE_CAP" source="ATENG_LOG_ERROR_TOTAL_SIZE_CAP" defaultValue="2GB"/>
     <springProperty scope="context" name="CLEAN_HISTORY_ON_START" source="LOG_FILE_CLEAN_HISTORY_ON_START" defaultValue="false"/>
     <springProperty scope="context" name="LOG_LEVEL" source="logging.level.root" defaultValue="INFO"/>
 

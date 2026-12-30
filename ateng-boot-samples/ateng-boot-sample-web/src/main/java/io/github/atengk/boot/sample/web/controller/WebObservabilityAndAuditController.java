@@ -4,7 +4,9 @@ import io.github.atengk.boot.core.audit.OperateTypeEnum;
 import io.github.atengk.boot.core.code.CommonResultCode;
 import io.github.atengk.boot.core.exception.BusinessException;
 import io.github.atengk.boot.core.model.Result;
+import io.github.atengk.boot.sample.web.dto.AuditDefaultMaskDTO;
 import io.github.atengk.boot.sample.web.dto.AuditUserDTO;
+import io.github.atengk.boot.sample.web.dto.PayloadEchoDTO;
 import io.github.atengk.boot.sample.web.vo.UserRegisterVO;
 import io.github.atengk.boot.web.annotation.OperateLog;
 import io.github.atengk.boot.web.annotation.WebLog;
@@ -132,7 +134,7 @@ public class WebObservabilityAndAuditController {
      * @return 回显报文
      */
     @PostMapping("/payload-echo")
-    public Result<Map<String, Object>> echoPayload(@RequestBody Map<String, Object> payload) {
+    public Result<PayloadEchoDTO> echoPayload(@Valid @RequestBody PayloadEchoDTO payload) {
         return Result.success(payload);
     }
 
@@ -144,7 +146,7 @@ public class WebObservabilityAndAuditController {
      * @return 回显报文
      */
     @PostMapping("/payload-excluded")
-    public Result<Map<String, Object>> excludedPayload(@RequestBody Map<String, Object> payload) {
+    public Result<PayloadEchoDTO> excludedPayload(@Valid @RequestBody PayloadEchoDTO payload) {
         return Result.success(payload);
     }
 
@@ -234,9 +236,9 @@ public class WebObservabilityAndAuditController {
      */
     @PostMapping("/audit/default-mask")
     @OperateLog(module = "权限中心", type = OperateTypeEnum.OTHER, description = "默认基线操作审计")
-    public Result<Map<String, Object>> operateLogDefaultMask(@RequestBody Map<String, Object> payload) {
+    public Result<Map<String, Object>> operateLogDefaultMask(@Valid @RequestBody AuditDefaultMaskDTO payload) {
         Map<String, Object> data = new LinkedHashMap<>();
-        data.put("account", payload.get("account"));
+        data.put("account", payload.getAccount());
         data.put("status", "MASKED");
         return Result.success(data);
     }
@@ -310,9 +312,9 @@ public class WebObservabilityAndAuditController {
      */
     @PostMapping("/weblog/default-mask")
     @WebLog(value = "默认基线WebLog审计", printCostTime = true)
-    public Result<Map<String, Object>> webLogDefaultMask(@RequestBody Map<String, Object> payload) {
+    public Result<Map<String, Object>> webLogDefaultMask(@Valid @RequestBody AuditDefaultMaskDTO payload) {
         Map<String, Object> data = new LinkedHashMap<>();
-        data.put("account", payload.get("account"));
+        data.put("account", payload.getAccount());
         data.put("traceId", TraceUtil.getTraceId());
         return Result.success(data);
     }

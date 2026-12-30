@@ -105,7 +105,8 @@ class RabbitBatchTenantIsolationTest {
                         .andExpect(jsonPath("$.data.successRecords[1].tenantId").doesNotExist())
                         .andExpect(jsonPath("$.data.successRecords[2].orderId").value("ORD-OK-2"))
                         .andExpect(jsonPath("$.data.successRecords[2].tenantId").value("tenant-beta"))
-                        .andExpect(jsonPath("$.data.successRecords[2].ignoreTenant").value(true))
+                        // 默认 Fail-Closed 拦截外部入站 X-Ignore-Tenant: true，防止越权绕过多租户隔离
+                        .andExpect(jsonPath("$.data.successRecords[2].ignoreTenant").value(false))
                         .andExpect(jsonPath("$.data.failedRecords", hasSize(1)))
                         .andExpect(jsonPath("$.data.failedRecords[0].orderId").value("FAIL-ORD-1"))
                         .andExpect(jsonPath("$.data.failedRecords[0].tenantId").value("tenant-fail")));

@@ -4,18 +4,21 @@ import io.github.atengk.boot.core.util.IdUtil;
 import io.github.atengk.boot.core.util.JsonUtil;
 import io.github.atengk.boot.satoken.cluster.enums.SaTokenClusterEventType;
 import io.github.atengk.boot.satoken.cluster.model.SaTokenClusterMessage;
+import io.github.atengk.boot.satoken.metrics.SaTokenMetricsRecorder;
 import io.github.atengk.boot.satoken.properties.SaTokenProperties;
 import lombok.Getter;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.core.env.Environment;
 import org.springframework.data.redis.core.StringRedisTemplate;
 
+import java.util.Locale;
 import java.util.Map;
 
 /**
  * Sa-Token 分布式集群广播器门面
  * 基于 Redis Pub/Sub 实现全网轻量状态同步；内嵌本机节点唯一标识 (instanceId) 防自重入风暴；
- * 自适应支持无 Redis 环境静默降级为单机无害模式
+ * 支持可选叠加 {@code ateng.boot.redis.key-prefix} 频道隔离前缀，并自适应无 Redis 环境静默降级为单机无害模式
  *
  * @author Ateng
  * @since 2026-10-20
@@ -31,19 +34,73 @@ public class SaTokenClusterBroadcaster {
 
     private final ObjectProvider<StringRedisTemplate> redisTemplateProvider;
     private final SaTokenProperties properties;
+    private final Environment environment;
+    private final SaTokenMetricsRecorder metricsRecorder;
 
     public SaTokenClusterBroadcaster(ObjectProvider<StringRedisTemplate> redisTemplateProvider, SaTokenProperties properties) {
-        this(IdUtil.fastSimpleUUID(), redisTemplateProvider, properties);
+        this(IdUtil.fastSimpleUUID(), redisTemplateProvider, properties, null, SaTokenMetricsRecorder.NOOP);
     }
 
     /**
      * 测试用构造函数，允许注入指定的 instanceId
      */
     public SaTokenClusterBroadcaster(String instanceId, ObjectProvider<StringRedisTemplate> redisTemplateProvider, SaTokenProperties properties) {
+        this(instanceId, redisTemplateProvider, properties, null, SaTokenMetricsRecorder.NOOP);
+    }
+
+    /**
+     * 生产全参构造函数（支持多环境 Redis 键前缀隔离与低基数指标采集）
+     */
+    public SaTokenClusterBroadcaster(String instanceId,
+                                     ObjectProvider<StringRedisTemplate> redisTemplateProvider,
+                                     SaTokenProperties properties,
+                                     Environment environment,
+                                     SaTokenMetricsRecorder metricsRecorder) {
         this.instanceId = instanceId != null && !instanceId.isBlank() ? instanceId : IdUtil.fastSimpleUUID();
         this.redisTemplateProvider = redisTemplateProvider;
         this.properties = properties;
+        this.environment = environment;
+        this.metricsRecorder = metricsRecorder != null ? metricsRecorder : SaTokenMetricsRecorder.NOOP;
         log.info("Sa-Token 集群同步广播器初始化完成: instanceId={}", this.instanceId);
+    }
+
+    /**
+     * 解析最终生效的 Redis Pub/Sub 频道名称（当 {@code cluster-sync.apply-key-prefix=true} 时自动叠加 {@code ateng.boot.redis.key-prefix}）
+     *
+     * @param properties  Sa-Token 配置属性
+     * @param environment Spring 环境配置（可选）
+     * @return 最终频道名称
+     */
+    public static String resolveEffectiveChannel(SaTokenProperties properties, Environment environment) {
+        String baseChannel = (properties != null && properties.getClusterSync() != null
+                && properties.getClusterSync().getChannel() != null
+                && !properties.getClusterSync().getChannel().isBlank())
+                ? properties.getClusterSync().getChannel().trim()
+                : "ateng:satoken:cluster-sync";
+        if (properties == null || properties.getClusterSync() == null || !properties.getClusterSync().isApplyKeyPrefix()) {
+            return baseChannel;
+        }
+        if (environment == null) {
+            return baseChannel;
+        }
+        String keyPrefix = environment.getProperty("ateng.boot.redis.key-prefix");
+        if (keyPrefix == null || keyPrefix.isBlank()) {
+            return baseChannel;
+        }
+        String normalizedPrefix = keyPrefix.trim();
+        if (!normalizedPrefix.endsWith(":")) {
+            normalizedPrefix = normalizedPrefix + ":";
+        }
+        return baseChannel.startsWith(normalizedPrefix) ? baseChannel : normalizedPrefix + baseChannel;
+    }
+
+    /**
+     * 获取当前广播器实际发布使用的频道名
+     *
+     * @return 生效频道名
+     */
+    public String getEffectiveChannel() {
+        return resolveEffectiveChannel(properties, environment);
     }
 
     /**
@@ -122,12 +179,14 @@ public class SaTokenClusterBroadcaster {
             if (extra != null && !extra.isEmpty()) {
                 message.getExtra().putAll(extra);
             }
-            String channel = properties.getClusterSync().getChannel();
+            String channel = getEffectiveChannel();
             String payload = JsonUtil.toJsonString(message);
             redisTemplate.convertAndSend(channel, payload);
+            metricsRecorder.recordClusterSync("publish", eventType.name().toLowerCase(Locale.ROOT));
             log.debug("成功发送 Sa-Token 集群同步广播: channel={}, eventType={}, loginType={}, tenantId={}, targetKey={}",
                     channel, eventType, loginType, tenantId, targetKey);
         } catch (Throwable ex) {
+            metricsRecorder.recordClusterSync("error", eventType.name().toLowerCase(Locale.ROOT));
             // 异常隔离防卫，严禁广播异常阻断核心业务主链路
             log.warn("Sa-Token 集群广播消息发送异常（降级忽略）: eventType={}, loginType={}, tenantId={}, targetKey={}, error={}",
                     eventType, loginType, tenantId, targetKey, ex.toString());

@@ -1,16 +1,21 @@
 package io.github.atengk.boot.web.ip.properties;
 
+import io.github.atengk.boot.core.util.CidrMatcher;
 import io.github.atengk.boot.web.ip.IpAccessMode;
 import lombok.Getter;
 import lombok.Setter;
 import org.springframework.boot.context.properties.ConfigurationProperties;
 import org.springframework.boot.context.properties.NestedConfigurationProperty;
+import org.springframework.util.StringUtils;
+import org.springframework.validation.Errors;
+import org.springframework.validation.Validator;
 
 import java.util.ArrayList;
 import java.util.List;
 
 /**
  * IP 访问控制防火墙运行时配置属性
+ * 实现 Spring 原生 {@link Validator}，在启动期对全部 IP / CIDR 规则清单与授信代理网段执行 Fail-Fast 校验
  *
  * @author Ateng
  * @since 2026-10-27
@@ -18,7 +23,7 @@ import java.util.List;
 @Getter
 @Setter
 @ConfigurationProperties(prefix = "ateng.boot.web.ip-access-control")
-public class IpAccessControlProperties {
+public class IpAccessControlProperties implements Validator {
 
     /**
      * 是否启用 IP 访问控制模块（默认 true）
@@ -56,6 +61,65 @@ public class IpAccessControlProperties {
      */
     @NestedConfigurationProperty
     private Filter filter = new Filter();
+
+    @Override
+    public boolean supports(Class<?> clazz) {
+        return IpAccessControlProperties.class.isAssignableFrom(clazz);
+    }
+
+    @Override
+    public void validate(Object target, Errors errors) {
+        IpAccessControlProperties props = (IpAccessControlProperties) target;
+        if (props.mode == null) {
+            errors.rejectValue("mode", "invalid.mode", "ateng.boot.web.ip-access-control.mode 不能为空");
+        }
+        validateCidrList(props.rules, "rules", errors);
+        validateCidrList(props.trustedProxies, "trustedProxies", errors);
+        if (props.filter != null) {
+            validateCidrList(props.filter.getRules(), "filter.rules", errors);
+        }
+    }
+
+    /**
+     * 校验列表中的每条非空规则均为合法的单个 IP 或 IPv4/IPv6 CIDR 网段
+     */
+    private static void validateCidrList(List<String> entries, String fieldPath, Errors errors) {
+        if (entries == null || entries.isEmpty()) {
+            return;
+        }
+        for (int i = 0; i < entries.size(); i++) {
+            String raw = entries.get(i);
+            if (!StringUtils.hasText(raw)) {
+                errors.rejectValue(fieldPath, "invalid.cidr.blank",
+                        "IP/CIDR 规则列表 " + fieldPath + "[" + i + "] 不能为空白");
+                continue;
+            }
+            if (!isValidIpOrCidr(raw.trim())) {
+                errors.rejectValue(fieldPath, "invalid.cidr.format",
+                        "IP/CIDR 规则格式非法: " + fieldPath + "[" + i + "]=" + raw);
+            }
+        }
+    }
+
+    /**
+     * 纯字节校验单个 IP 或 CIDR 格式（委托 Core {@link CidrMatcher}，零 DNS 阻塞）
+     */
+    public static boolean isValidIpOrCidr(String rule) {
+        if (!StringUtils.hasText(rule)) {
+            return false;
+        }
+        String trimmed = rule.trim();
+        int slashIdx = trimmed.indexOf('/');
+        if (slashIdx >= 0 && trimmed.indexOf('/', slashIdx + 1) >= 0) {
+            return false;
+        }
+        String ipPart = (slashIdx >= 0) ? trimmed.substring(0, slashIdx).trim() : trimmed;
+        if (!StringUtils.hasText(ipPart)) {
+            return false;
+        }
+        // 自身 IP 匹配自身规则：CidrMatcher 内部纯字节解析 IP 并严格校验 IPv4(0..32)/IPv6(0..128) 前缀合法性
+        return CidrMatcher.matches(ipPart, trimmed);
+    }
 
     /**
      * URL 路径级全局过滤器属性配置

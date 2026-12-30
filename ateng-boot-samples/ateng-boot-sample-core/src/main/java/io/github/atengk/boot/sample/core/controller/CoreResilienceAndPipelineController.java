@@ -90,6 +90,7 @@ public class CoreResilienceAndPipelineController {
                 .userId(request.getUserId())
                 .orderAmount(request.getOrderAmount())
                 .items(List.of(item))
+                .simulatePricingError(request.isSimulatePricingError())
                 .auditTrail(new ArrayList<>())
                 .build();
 
@@ -105,6 +106,8 @@ public class CoreResilienceAndPipelineController {
                 .interruptReason(result.getInterruptReason())
                 .discountAmount(context.getDiscountAmount())
                 .auditTrail(context.getAuditTrail())
+                .errorHandlerInvoked(context.isErrorHandlerInvoked())
+                .handledErrorMessage(context.getHandledErrorMessage())
                 .build();
 
         return Result.success(vo);

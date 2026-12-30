@@ -16,6 +16,7 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executor;
@@ -117,7 +118,12 @@ public final class AsyncUtil {
         if (cfs == null || cfs.length == 0) {
             return CompletableFuture.completedFuture(null);
         }
-        return CompletableFuture.allOf(cfs);
+        List<CompletableFuture<?>> valid = new ArrayList<>(cfs.length);
+        for (CompletableFuture<?> cf : cfs) {
+            Objects.requireNonNull(cf, "cfs 中的任务元素不能为 null");
+            valid.add(cf);
+        }
+        return CompletableFuture.allOf(valid.toArray(new CompletableFuture<?>[0]));
     }
 
     /**
@@ -130,7 +136,12 @@ public final class AsyncUtil {
         if (cfs == null || cfs.isEmpty()) {
             return CompletableFuture.completedFuture(null);
         }
-        return CompletableFuture.allOf(cfs.toArray(new CompletableFuture<?>[0]));
+        List<CompletableFuture<?>> snapshot = new ArrayList<>(cfs.size());
+        for (CompletableFuture<?> cf : cfs) {
+            Objects.requireNonNull(cf, "cfs 中的任务元素不能为 null");
+            snapshot.add(cf);
+        }
+        return CompletableFuture.allOf(snapshot.toArray(new CompletableFuture<?>[0]));
     }
 
     /**
@@ -141,7 +152,8 @@ public final class AsyncUtil {
      * @param timeout 超时上限（强类型 Duration，必须大于 0）
      * @param <T>     结果泛型
      * @return 按输入顺序排列的任务结果不可变列表；futures 为空时安全返回空列表
-     * @throws IllegalArgumentException 当 timeout 非法或集合内包含 null 元素时抛出
+     * @throws IllegalArgumentException 当 timeout 非法时抛出
+     * @throws NullPointerException     当集合内包含 null 元素时抛出
      * @throws BusinessException        当任务执行失败、超时或被中断时抛出
      */
     public static <T> List<T> allOf(Collection<? extends CompletableFuture<T>> futures, Duration timeout) {
@@ -149,18 +161,20 @@ public final class AsyncUtil {
         if (futures == null || futures.isEmpty()) {
             return Collections.emptyList();
         }
-        for (CompletableFuture<?> f : futures) {
+        List<CompletableFuture<T>> snapshot = new ArrayList<>(futures.size());
+        for (CompletableFuture<T> f : futures) {
             Objects.requireNonNull(f, "futures 中的任务元素不能为 null");
+            snapshot.add(f);
         }
 
         CompletableFuture<Void> coordinator = new CompletableFuture<>();
-        AtomicInteger remaining = new AtomicInteger(futures.size());
+        AtomicInteger remaining = new AtomicInteger(snapshot.size());
 
-        for (CompletableFuture<T> f : futures) {
+        for (CompletableFuture<T> f : snapshot) {
             f.whenComplete((res, ex) -> {
                 if (ex != null) {
                     if (coordinator.completeExceptionally(ex)) {
-                        cancelPendingFutures(futures);
+                        cancelPendingFutures(snapshot);
                     }
                     return;
                 }
@@ -170,13 +184,50 @@ public final class AsyncUtil {
             });
         }
 
-        awaitCoordinator(coordinator, futures, timeout, "异步任务批量并行汇聚");
+        awaitCoordinator(coordinator, snapshot, timeout, "异步任务批量并行汇聚");
 
-        List<T> results = new ArrayList<>(futures.size());
-        for (CompletableFuture<T> f : futures) {
+        List<T> results = new ArrayList<>(snapshot.size());
+        for (CompletableFuture<T> f : snapshot) {
             results.add(f.join());
         }
         return Collections.unmodifiableList(results);
+    }
+
+    /**
+     * 等待一组同类异步任务中任意一个率先正常完成并返回其结果，同时取消其余未完成任务（带超时保护）
+     *
+     * @param futures 待竞争的 CompletableFuture 集合（不可为空）
+     * @param timeout 超时上限（强类型 Duration，必须大于 0）
+     * @param <T>     结果泛型
+     * @return 最先正常完成的任务结果
+     */
+    public static <T> T anyOf(Collection<? extends CompletableFuture<T>> futures, Duration timeout) {
+        validateTimeout(timeout);
+        if (futures == null || futures.isEmpty()) {
+            throw new IllegalArgumentException("futures 不能为空或空集合");
+        }
+        List<CompletableFuture<T>> snapshot = new ArrayList<>(futures.size());
+        for (CompletableFuture<T> f : futures) {
+            Objects.requireNonNull(f, "futures 中的任务元素不能为 null");
+            snapshot.add(f);
+        }
+
+        CompletableFuture<T> winner = new CompletableFuture<>();
+        AtomicInteger remainingFailures = new AtomicInteger(snapshot.size());
+        for (CompletableFuture<T> f : snapshot) {
+            f.whenComplete((res, ex) -> {
+                if (ex == null) {
+                    if (winner.complete(res)) {
+                        cancelPendingFutures(snapshot);
+                    }
+                    return;
+                }
+                if (remainingFailures.decrementAndGet() == 0) {
+                    winner.completeExceptionally(ex);
+                }
+            });
+        }
+        return awaitCoordinator(winner, snapshot, timeout, "异步多源竞争汇聚");
     }
 
     /**
@@ -326,14 +377,23 @@ public final class AsyncUtil {
                                           Duration timeout,
                                           String actionDescription) {
         try {
-            return coordinator.get(timeout.toNanos(), TimeUnit.NANOSECONDS);
+            long timeoutNanos;
+            try {
+                timeoutNanos = timeout.toNanos();
+            } catch (ArithmeticException ex) {
+                timeoutNanos = Long.MAX_VALUE;
+            }
+            return coordinator.get(timeoutNanos, TimeUnit.NANOSECONDS);
         } catch (TimeoutException ex) {
             cancelPendingFutures(futures);
             throw new BusinessException(CommonResultCode.INTERNAL_SERVER_ERROR,
                     actionDescription + "超时 [timeout=" + timeout + "]", ex);
         } catch (ExecutionException ex) {
             cancelPendingFutures(futures);
-            Throwable cause = ex.getCause() != null ? ex.getCause() : ex;
+            Throwable cause = unwrapAsyncException(ex);
+            if (cause instanceof VirtualMachineError) {
+                throw (Error) cause;
+            }
             if (cause instanceof BusinessException be) {
                 throw be;
             }
@@ -346,9 +406,24 @@ public final class AsyncUtil {
                     actionDescription + "被中断", ex);
         } catch (Throwable ex) {
             cancelPendingFutures(futures);
+            if (ex instanceof VirtualMachineError) {
+                throw (Error) ex;
+            }
             throw new BusinessException(CommonResultCode.INTERNAL_SERVER_ERROR,
                     actionDescription + "发生未预料异常: " + ex.getMessage(), ex);
         }
+    }
+
+    private static Throwable unwrapAsyncException(Throwable ex) {
+        Throwable current = ex;
+        int depth = 0;
+        while ((current instanceof ExecutionException || current instanceof CompletionException)
+                && current.getCause() != null
+                && depth < 16) {
+            current = current.getCause();
+            depth++;
+        }
+        return current;
     }
 
     private static void validateTimeout(Duration timeout) {
@@ -417,10 +492,18 @@ public final class AsyncUtil {
             return ThreadPoolStatus.of(tpe);
         }
         if (executor instanceof org.springframework.core.task.SimpleAsyncTaskExecutor sate) {
-            return ThreadPoolStatus.ofVirtual(sate);
+            int activeCount = resolveVirtualActiveCount(sate);
+            return ThreadPoolStatus.ofVirtual(sate, sate.getConcurrencyLimit(), activeCount);
         }
         throw new UnsupportedOperationException("执行器 [" + (StringUtils.hasText(poolName) ? poolName : "default")
                 + "] 类型为 [" + executor.getClass().getName() + "]，不支持获取 ThreadPoolStatus 监控指标");
+    }
+
+    private static int resolveVirtualActiveCount(org.springframework.core.task.SimpleAsyncTaskExecutor executor) {
+        if (executor instanceof io.github.atengk.boot.core.autoconfigure.AsyncExecutorFactory.ObservableVirtualTaskExecutor observable) {
+            return observable.getActiveCount();
+        }
+        return 0;
     }
 
     /**
@@ -557,21 +640,44 @@ public final class AsyncUtil {
     }
 
     private static void resizeTaskExecutor(ThreadPoolTaskExecutor taskExecutor, int corePoolSize, int maxPoolSize) {
-        ThreadPoolExecutor underlyingExecutor = null;
+        LOCK.lock();
         try {
-            underlyingExecutor = taskExecutor.getThreadPoolExecutor();
-        } catch (IllegalStateException ignored) {
-            // 未初始化时忽略
-        }
+            ThreadPoolExecutor underlyingExecutor = null;
+            try {
+                underlyingExecutor = taskExecutor.getThreadPoolExecutor();
+            } catch (IllegalStateException ignored) {
+                // 未初始化时忽略
+            }
 
-        if (underlyingExecutor != null) {
-            resizeThreadPoolExecutor(underlyingExecutor, corePoolSize, maxPoolSize);
+            if (underlyingExecutor != null) {
+                resizeThreadPoolExecutorLocked(underlyingExecutor, corePoolSize, maxPoolSize);
+            }
+            if (corePoolSize > taskExecutor.getMaxPoolSize()) {
+                taskExecutor.setMaxPoolSize(maxPoolSize);
+                taskExecutor.setCorePoolSize(corePoolSize);
+            } else {
+                taskExecutor.setCorePoolSize(corePoolSize);
+                taskExecutor.setMaxPoolSize(maxPoolSize);
+            }
+        } finally {
+            if (LOCK.isHeldByCurrentThread()) {
+                LOCK.unlock();
+            }
         }
-        taskExecutor.setCorePoolSize(corePoolSize);
-        taskExecutor.setMaxPoolSize(maxPoolSize);
     }
 
     private static void resizeThreadPoolExecutor(ThreadPoolExecutor executor, int corePoolSize, int maxPoolSize) {
+        LOCK.lock();
+        try {
+            resizeThreadPoolExecutorLocked(executor, corePoolSize, maxPoolSize);
+        } finally {
+            if (LOCK.isHeldByCurrentThread()) {
+                LOCK.unlock();
+            }
+        }
+    }
+
+    private static void resizeThreadPoolExecutorLocked(ThreadPoolExecutor executor, int corePoolSize, int maxPoolSize) {
         int currentMax = executor.getMaximumPoolSize();
 
         // 调参顺序防护：
@@ -597,6 +703,9 @@ public final class AsyncUtil {
                     executor.setMaxPoolSize(cores * 2);
                     executor.setQueueCapacity(1000);
                     executor.setThreadNamePrefix("ateng-fallback-async-");
+                    executor.setRejectedExecutionHandler(new ThreadPoolExecutor.CallerRunsPolicy());
+                    executor.setWaitForTasksToCompleteOnShutdown(true);
+                    executor.setAwaitTerminationSeconds(10);
                     executor.setTaskDecorator(new ContextCopyingTaskDecorator());
                     executor.initialize();
 

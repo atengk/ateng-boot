@@ -4,12 +4,15 @@ import cn.dev33.satoken.SaManager;
 import cn.dev33.satoken.dao.SaTokenDao;
 import cn.dev33.satoken.dao.SaTokenDaoDefaultImpl;
 import cn.dev33.satoken.temp.SaTempUtil;
+import com.fasterxml.jackson.core.type.TypeReference;
 import io.github.atengk.boot.core.code.CommonResultCode;
 import io.github.atengk.boot.core.exception.BusinessException;
 import io.github.atengk.boot.core.util.JsonUtil;
 import lombok.extern.slf4j.Slf4j;
 
 import java.time.Duration;
+import java.util.Collections;
+import java.util.List;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.UnaryOperator;
 
@@ -80,6 +83,57 @@ public final class TempTokenHelper {
     }
 
     /**
+     * 签发临时业务令牌并按需记录反向索引（对接 Sa-Token 1.46.0 {@code createToken(value, timeout, isRecordIndex)}）
+     * <p>
+     * 开启 {@code isRecordIndex=true} 后可通过 {@link #getTempTokenList(Object)} 反查同一载荷下签发的活跃临时令牌列表；
+     * 若配合 {@link #consumeTempToken} 经 Redis Lua 原子删除主键，反向索引中的已消费令牌将在 {@link #getTempTokenList(Object)}
+     * 查询时自动过滤或随原 TTL 过期清理。
+     * </p>
+     *
+     * @param value         业务载荷（字符串直存，POJO 自动转为纯净 JSON 字符串），不能为空
+     * @param timeout       令牌有效期，必须为正数且不少于 1 秒
+     * @param isRecordIndex 是否记录反向索引
+     * @return 生成的临时业务令牌凭据
+     */
+    public static String createTempToken(Object value, Duration timeout, boolean isRecordIndex) {
+        if (value == null) {
+            throw new IllegalArgumentException("签发临时令牌失败：载荷 (value) 不能为空");
+        }
+        if (value instanceof CharSequence cs && cs.toString().isBlank()) {
+            throw new IllegalArgumentException("签发临时令牌失败：字符串载荷不能为空白");
+        }
+        long timeoutSeconds = validatePositiveDurationSeconds(timeout, "签发临时令牌");
+        String rawPayload = (value instanceof CharSequence cs) ? cs.toString() : JsonUtil.toJsonString(value);
+        try {
+            return SaTempUtil.createToken(rawPayload, timeoutSeconds, isRecordIndex);
+        } catch (Exception ex) {
+            throw new BusinessException(CommonResultCode.INTERNAL_SERVER_ERROR, "签发临时业务令牌失败: " + ex.getMessage(), ex);
+        }
+    }
+
+    /**
+     * 反查指定业务载荷已记录反向索引的活跃临时令牌列表（空安全保底，无匹配返回空列表）
+     *
+     * @param value 签发时传入的业务载荷（字符串直查，POJO 自动按相同 JSON 序列化键反查）
+     * @return 活跃临时令牌列表
+     */
+    public static List<String> getTempTokenList(Object value) {
+        if (value == null) {
+            throw new IllegalArgumentException("查询临时令牌反向索引失败：载荷 (value) 不能为空");
+        }
+        if (value instanceof CharSequence cs && cs.toString().isBlank()) {
+            throw new IllegalArgumentException("查询临时令牌反向索引失败：字符串载荷不能为空白");
+        }
+        String rawPayload = (value instanceof CharSequence cs) ? cs.toString() : JsonUtil.toJsonString(value);
+        try {
+            List<String> tokens = SaTempUtil.getTempTokenList(rawPayload);
+            return tokens != null ? tokens : Collections.emptyList();
+        } catch (Exception ex) {
+            throw new BusinessException(CommonResultCode.INTERNAL_SERVER_ERROR, "查询临时令牌反向索引失败: " + ex.getMessage(), ex);
+        }
+    }
+
+    /**
      * 解析临时业务令牌并还原为原始字符串载荷
      *
      * @param token 临时业务令牌凭据
@@ -132,6 +186,37 @@ public final class TempTokenHelper {
         } catch (Exception ex) {
             throw new BusinessException(CommonResultCode.BAD_REQUEST,
                     "临时令牌载荷反序列化为 " + clazz.getSimpleName() + " 失败: " + ex.getMessage(), ex);
+        }
+    }
+
+    /**
+     * 解析临时业务令牌并反序列化为复杂泛型对象（如 {@code List<T>}、{@code Map<String, Object>}）
+     *
+     * @param token         临时业务令牌凭据
+     * @param typeReference Jackson 泛型类型引用，不能为 null
+     * @param <T>           目标返回类型泛型
+     * @return 强类型对象实例；若令牌已过期或不存在则返回 null
+     */
+    public static <T> T parseTempToken(String token, TypeReference<T> typeReference) {
+        String normalizedToken = validateToken(token, "解析临时令牌");
+        if (typeReference == null) {
+            throw new IllegalArgumentException("解析临时令牌失败：目标泛型引用 (typeReference) 不能为 null");
+        }
+        Object raw;
+        try {
+            raw = SaTempUtil.parseToken(normalizedToken);
+        } catch (Exception ex) {
+            throw new BusinessException(CommonResultCode.INTERNAL_SERVER_ERROR, "解析临时业务令牌失败: " + ex.getMessage(), ex);
+        }
+        if (raw == null) {
+            return null;
+        }
+        String rawJson = raw instanceof String str ? str : String.valueOf(raw);
+        try {
+            return JsonUtil.parseObject(rawJson, typeReference);
+        } catch (Exception ex) {
+            throw new BusinessException(CommonResultCode.BAD_REQUEST,
+                    "临时令牌载荷反序列化为目标泛型失败: " + ex.getMessage(), ex);
         }
     }
 
@@ -211,6 +296,32 @@ public final class TempTokenHelper {
         } catch (Exception ex) {
             throw new BusinessException(CommonResultCode.BAD_REQUEST,
                     "临时令牌载荷反序列化为 " + clazz.getSimpleName() + " 失败: " + ex.getMessage(), ex);
+        }
+    }
+
+    /**
+     * 单次原子消费临时业务令牌并反序列化为复杂泛型对象（入参校验失败先 Fail-Fast，绝不误销毁合法令牌）
+     *
+     * @param token         临时业务令牌凭据
+     * @param typeReference Jackson 泛型类型引用，不能为 {@code null}
+     * @param <T>           目标返回类型泛型
+     * @return 强类型对象实例；若令牌不存在、已过期或已被其他请求消费则返回 {@code null}
+     */
+    public static <T> T consumeTempToken(String token, TypeReference<T> typeReference) {
+        String normalizedToken = validateToken(token, "原子消费临时令牌");
+        if (typeReference == null) {
+            throw new IllegalArgumentException("原子消费临时令牌失败：目标泛型引用 (typeReference) 不能为 null");
+        }
+        Object raw = consumeRaw(normalizedToken);
+        if (raw == null) {
+            return null;
+        }
+        String rawJson = raw instanceof String str ? str : String.valueOf(raw);
+        try {
+            return JsonUtil.parseObject(rawJson, typeReference);
+        } catch (Exception ex) {
+            throw new BusinessException(CommonResultCode.BAD_REQUEST,
+                    "临时令牌载荷反序列化为目标泛型失败: " + ex.getMessage(), ex);
         }
     }
 

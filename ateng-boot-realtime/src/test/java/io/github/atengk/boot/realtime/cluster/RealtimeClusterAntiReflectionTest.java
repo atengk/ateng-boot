@@ -8,6 +8,7 @@ import org.junit.jupiter.api.Test;
 import org.redisson.api.RTopic;
 import org.redisson.api.RedissonClient;
 import org.redisson.api.listener.MessageListener;
+import org.redisson.client.codec.StringCodec;
 
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
@@ -33,7 +34,7 @@ class RealtimeClusterAntiReflectionTest {
     void testAntiReflectionFiltering() {
         RedissonClient redissonClient = mock(RedissonClient.class);
         RTopic topic = mock(RTopic.class);
-        when(redissonClient.getTopic(anyString())).thenReturn(topic);
+        when(redissonClient.getTopic(anyString(), eq(StringCodec.INSTANCE))).thenReturn(topic);
 
         AtomicReference<MessageListener<String>> listenerHolder = new AtomicReference<>();
         when(topic.addListener(eq(String.class), any())).thenAnswer(invocation -> {

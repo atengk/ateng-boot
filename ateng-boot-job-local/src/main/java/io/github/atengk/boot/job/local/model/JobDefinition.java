@@ -81,6 +81,13 @@ public class JobDefinition {
     private Duration timeout;
 
     /**
+     * 单次任务软性慢任务预警阈值（达到时发布 JobSlowEvent，不中断执行）
+     */
+    @Getter
+    @Setter
+    private Duration slowThreshold;
+
+    /**
      * 失败重试次数（内部可空以区分未显式赋值，getter 缺省返回 0）
      */
     private Integer maxRetries;
@@ -91,6 +98,34 @@ public class JobDefinition {
     @Getter
     @Setter
     private Duration retryInterval;
+
+    /**
+     * 可选任务级重试退避乘子（null 表示沿用全局 ateng.boot.job.local.retry.multiplier）
+     */
+    @Getter
+    @Setter
+    private Double retryMultiplier;
+
+    /**
+     * 可选任务级最大重试退避上限（null 表示沿用全局 ateng.boot.job.local.retry.max-delay）
+     */
+    @Getter
+    @Setter
+    private Duration maxRetryDelay;
+
+    /**
+     * 可选任务级重试 Equal Jitter 抖动开关（null 表示沿用全局 ateng.boot.job.local.retry.jitter）
+     */
+    @Getter
+    @Setter
+    private Boolean retryJitter;
+
+    /**
+     * 可选任务级致命异常短路重试开关（null 表示沿用全局 ateng.boot.job.local.retry.skip-fatal-exceptions）
+     */
+    @Getter
+    @Setter
+    private Boolean retrySkipFatalExceptions;
 
     /**
      * 是否开启集群互斥锁（内部可空以区分未显式赋值，getter 缺省返回 false）
@@ -306,8 +341,13 @@ public class JobDefinition {
         copy.initialDelay = this.initialDelay;
         copy.strategy = this.strategy;
         copy.timeout = this.timeout;
+        copy.slowThreshold = this.slowThreshold;
         copy.maxRetries = this.maxRetries;
         copy.retryInterval = this.retryInterval;
+        copy.retryMultiplier = this.retryMultiplier;
+        copy.maxRetryDelay = this.maxRetryDelay;
+        copy.retryJitter = this.retryJitter;
+        copy.retrySkipFatalExceptions = this.retrySkipFatalExceptions;
         copy.clusterLock = this.clusterLock;
         copy.clusterLockLeaseTime = this.clusterLockLeaseTime;
         copy.clusterLockMinHoldTime = this.clusterLockMinHoldTime;
@@ -376,6 +416,11 @@ public class JobDefinition {
             return this;
         }
 
+        public JobDefinitionBuilder slowThreshold(Duration slowThreshold) {
+            instance.setSlowThreshold(slowThreshold);
+            return this;
+        }
+
         public JobDefinitionBuilder maxRetries(int maxRetries) {
             instance.setMaxRetries(maxRetries);
             return this;
@@ -383,6 +428,26 @@ public class JobDefinition {
 
         public JobDefinitionBuilder retryInterval(Duration retryInterval) {
             instance.setRetryInterval(retryInterval);
+            return this;
+        }
+
+        public JobDefinitionBuilder retryMultiplier(Double retryMultiplier) {
+            instance.setRetryMultiplier(retryMultiplier);
+            return this;
+        }
+
+        public JobDefinitionBuilder maxRetryDelay(Duration maxRetryDelay) {
+            instance.setMaxRetryDelay(maxRetryDelay);
+            return this;
+        }
+
+        public JobDefinitionBuilder retryJitter(Boolean retryJitter) {
+            instance.setRetryJitter(retryJitter);
+            return this;
+        }
+
+        public JobDefinitionBuilder retrySkipFatalExceptions(Boolean retrySkipFatalExceptions) {
+            instance.setRetrySkipFatalExceptions(retrySkipFatalExceptions);
             return this;
         }
 

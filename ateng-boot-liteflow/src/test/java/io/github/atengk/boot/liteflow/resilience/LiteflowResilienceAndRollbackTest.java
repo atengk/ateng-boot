@@ -17,6 +17,8 @@ import org.springframework.stereotype.Component;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -41,6 +43,7 @@ class LiteflowResilienceAndRollbackTest {
     @BeforeEach
     void setUp() {
         ResilienceTestContext.SLOW_NODE_INTERRUPTED.set(false);
+        ResilienceTestContext.SLOW_NODE_INTERRUPTED_LATCH = new CountDownLatch(1);
     }
 
     @Configuration(proxyBeanMethods = false)
@@ -65,6 +68,7 @@ class LiteflowResilienceAndRollbackTest {
      */
     public static class ResilienceTestContext {
         public static final AtomicBoolean SLOW_NODE_INTERRUPTED = new AtomicBoolean(false);
+        public static volatile CountDownLatch SLOW_NODE_INTERRUPTED_LATCH = new CountDownLatch(1);
 
         private final List<String> processLogs = new ArrayList<>();
         private final List<String> rollbackLogs = new ArrayList<>();
@@ -227,10 +231,11 @@ class LiteflowResilienceAndRollbackTest {
         @Override
         public void process(ResilienceTestContext context) {
             try {
-                // 模拟耗时 5 秒的长任务，预期在 300ms 超时后被中断
-                Thread.sleep(5000);
+                // 模拟耗时 10 秒的长任务，预期在 300ms 超时后被中断
+                Thread.sleep(10000);
             } catch (InterruptedException e) {
                 ResilienceTestContext.SLOW_NODE_INTERRUPTED.set(true);
+                ResilienceTestContext.SLOW_NODE_INTERRUPTED_LATCH.countDown();
                 Thread.currentThread().interrupt();
             }
         }
@@ -308,13 +313,10 @@ class LiteflowResilienceAndRollbackTest {
         // 预期在 300ms 超时熔断，总耗时应远低于 5000ms
         assertThat(duration).isLessThan(3000);
 
-        // 等待短暂片刻以确保子线程接收到中断信号并完成标志位设置
-        int attempts = 0;
-        while (!ResilienceTestContext.SLOW_NODE_INTERRUPTED.get() && attempts++ < 20) {
-            Thread.sleep(50);
-        }
+        // 通过 CountDownLatch 等待子线程响应中断（兼顾零轮询延迟与高并发 CI 调度抖动容错）
+        boolean interrupted = ResilienceTestContext.SLOW_NODE_INTERRUPTED_LATCH.await(3, TimeUnit.SECONDS);
 
-        assertThat(ResilienceTestContext.SLOW_NODE_INTERRUPTED.get())
+        assertThat(interrupted && ResilienceTestContext.SLOW_NODE_INTERRUPTED.get())
                 .as("超时熔断后应协同向 slowHangNode 子线程发出中断信号")
                 .isTrue();
     }

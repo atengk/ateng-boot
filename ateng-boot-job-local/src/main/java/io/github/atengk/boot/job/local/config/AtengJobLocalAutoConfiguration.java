@@ -4,6 +4,7 @@ import io.github.atengk.boot.core.autoconfigure.AsyncExecutorFactory;
 import io.github.atengk.boot.core.enums.AsyncExecutionMode;
 import io.github.atengk.boot.core.properties.AsyncPoolProperties;
 import io.github.atengk.boot.job.local.actuator.LocalJobEndpoint;
+import io.github.atengk.boot.job.local.actuator.LocalJobHealthIndicator;
 import io.github.atengk.boot.job.local.alert.AntiStormJobAlertAggregator;
 import io.github.atengk.boot.job.local.alert.InMemoryJobAlertStateStore;
 import io.github.atengk.boot.job.local.alert.JobAlertHandler;
@@ -56,6 +57,7 @@ import org.springframework.data.redis.listener.RedisMessageListenerContainer;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.boot.actuate.endpoint.annotation.Endpoint;
+import org.springframework.boot.actuate.health.HealthIndicator;
 import org.springframework.boot.autoconfigure.AutoConfiguration;
 import org.springframework.boot.autoconfigure.AutoConfigureAfter;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnBean;
@@ -71,8 +73,11 @@ import org.springframework.core.task.SimpleAsyncTaskExecutor;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.scheduling.concurrent.ThreadPoolTaskExecutor;
 import org.springframework.scheduling.concurrent.ThreadPoolTaskScheduler;
+import org.springframework.transaction.PlatformTransactionManager;
 
+import java.time.Duration;
 import java.util.Collections;
+import java.util.concurrent.ThreadPoolExecutor;
 
 /**
  * 单机定时任务核心防御性自动装配
@@ -87,7 +92,9 @@ import java.util.Collections;
         "org.springframework.boot.autoconfigure.jdbc.DataSourceAutoConfiguration",
         "org.springframework.boot.autoconfigure.jdbc.JdbcTemplateAutoConfiguration",
         "org.springframework.boot.actuate.autoconfigure.metrics.CompositeMeterRegistryAutoConfiguration",
-        "org.springframework.boot.actuate.autoconfigure.metrics.MetricsAutoConfiguration"
+        "org.springframework.boot.actuate.autoconfigure.metrics.MetricsAutoConfiguration",
+        "io.github.atengk.boot.redis.autoconfigure.AtengRedisAutoConfiguration",
+        "io.github.atengk.boot.notification.autoconfigure.AtengNotificationAutoConfiguration"
 })
 @EnableConfigurationProperties(JobLocalProperties.class)
 @ConditionalOnProperty(prefix = "ateng.boot.job.local", name = "enabled", havingValue = "true", matchIfMissing = true)
@@ -117,10 +124,16 @@ public class AtengJobLocalAutoConfiguration {
     @ConditionalOnMissingBean(name = "localJobTaskScheduler")
     public ThreadPoolTaskScheduler localJobTaskScheduler(JobLocalProperties properties) {
         ThreadPoolTaskScheduler scheduler = new ThreadPoolTaskScheduler();
-        scheduler.setPoolSize(properties.getPoolSize());
+        scheduler.setPoolSize(Math.max(1, properties.getPoolSize()));
         scheduler.setThreadNamePrefix(properties.getThreadNamePrefix());
+        scheduler.setRemoveOnCancelPolicy(true);
+        scheduler.setErrorHandler(t -> log.error("Uncaught exception in localJobTaskScheduler: {}", t.getMessage(), t));
         scheduler.setWaitForTasksToCompleteOnShutdown(true);
-        scheduler.setAwaitTerminationSeconds((int) properties.getShutdownAwaitTerminationPeriod().toSeconds());
+        Duration awaitPeriod = properties.getShutdownAwaitTerminationPeriod() != null
+                ? properties.getShutdownAwaitTerminationPeriod()
+                : Duration.ofSeconds(30);
+        int awaitSec = (int) Math.min(Integer.MAX_VALUE, Math.max(0L, awaitPeriod.toSeconds()));
+        scheduler.setAwaitTerminationSeconds(awaitSec);
         scheduler.initialize();
         log.info("Initialized dedicated ThreadPoolTaskScheduler [localJobTaskScheduler] with pool size [{}] and prefix [{}]",
                 properties.getPoolSize(), properties.getThreadNamePrefix());
@@ -285,6 +298,7 @@ public class AtengJobLocalAutoConfiguration {
         @Bean
         @ConditionalOnMissingBean(JobClusterLockProvider.class)
         public JobClusterLockProvider jdbcJobClusterLockProvider(ObjectProvider<JdbcTemplate> jdbcTemplateProvider,
+                                                                  ObjectProvider<PlatformTransactionManager> txManagerProvider,
                                                                   JobLocalProperties properties,
                                                                   ObjectProvider<LocalJobIdentity> identityProvider,
                                                                   Environment environment) {
@@ -308,7 +322,8 @@ public class AtengJobLocalAutoConfiguration {
                     identity.namespace(),
                     identity.nodeId(),
                     clusterLock.getDefaultLeaseTime(),
-                    jdbc.isAutoCreateTable()
+                    jdbc.isAutoCreateTable(),
+                    txManagerProvider != null ? txManagerProvider.getIfAvailable() : null
             );
         }
     }
@@ -400,7 +415,7 @@ public class AtengJobLocalAutoConfiguration {
                     redisTemplate, properties.getClusterSync(), eventPublisher, effectiveTopic, identity.nodeId());
         }
 
-        @Bean(name = "localJobClusterSyncRedisMessageListenerContainer")
+        @Bean(name = "localJobClusterSyncRedisMessageListenerContainer", autowireCandidate = false)
         @ConditionalOnMissingBean(name = "localJobClusterSyncRedisMessageListenerContainer")
         @ConditionalOnBean(type = {
                 "org.springframework.data.redis.connection.RedisConnectionFactory",
@@ -408,19 +423,53 @@ public class AtengJobLocalAutoConfiguration {
         })
         public RedisMessageListenerContainer localJobClusterSyncRedisMessageListenerContainer(
                 RedisConnectionFactory connectionFactory,
-                RedisLocalJobClusterSyncProvider syncProvider) {
+                RedisLocalJobClusterSyncProvider syncProvider,
+                JobLocalProperties properties) {
+            JobLocalProperties.ClusterSyncProperties syncProps = properties != null && properties.getClusterSync() != null
+                    ? properties.getClusterSync()
+                    : new JobLocalProperties.ClusterSyncProperties();
+            int corePool = Math.max(1, syncProps.getListenerCorePoolSize());
+            int maxPool = Math.max(corePool, syncProps.getListenerMaxPoolSize());
+            int queueCap = Math.max(1, syncProps.getListenerQueueCapacity());
+
+            ThreadPoolTaskExecutor listenerExecutor = new ThreadPoolTaskExecutor();
+            listenerExecutor.setCorePoolSize(corePool);
+            listenerExecutor.setMaxPoolSize(maxPool);
+            listenerExecutor.setQueueCapacity(queueCap);
+            listenerExecutor.setThreadNamePrefix("ateng-job-sync-");
+            listenerExecutor.setDaemon(true);
+            listenerExecutor.setRejectedExecutionHandler(new ThreadPoolExecutor.CallerRunsPolicy());
+            listenerExecutor.setWaitForTasksToCompleteOnShutdown(true);
+            listenerExecutor.setAwaitTerminationSeconds(5);
+            listenerExecutor.initialize();
+
             RedisMessageListenerContainer container = new RedisMessageListenerContainer() {
                 @Override
                 public void start() {
                     try {
                         super.start();
                     } catch (Throwable ex) {
+                        if (ex instanceof VirtualMachineError || ex instanceof LinkageError) {
+                            throw (Error) ex;
+                        }
                         log.warn("LocalJob cluster sync RedisMessageListenerContainer failed to start (Fail-Open degraded): {}",
                                 ex.getMessage());
                     }
                 }
+
+                @Override
+                public void destroy() throws Exception {
+                    try {
+                        super.destroy();
+                    } finally {
+                        listenerExecutor.shutdown();
+                    }
+                }
             };
             container.setConnectionFactory(connectionFactory);
+            container.setTaskExecutor(listenerExecutor);
+            container.setSubscriptionExecutor(listenerExecutor);
+            container.setErrorHandler(t -> log.warn("LocalJob cluster sync listener container error: {}", t.getMessage()));
             container.addMessageListener(syncProvider, new ChannelTopic(syncProvider.getTopic()));
             return container;
         }
@@ -595,11 +644,38 @@ public class AtengJobLocalAutoConfiguration {
     }
 
     /**
+     * Actuator 云原生健康探针自动装配（当类路径存在 HealthIndicator 且 health.enabled=true 时装配）
+     */
+    @Configuration(proxyBeanMethods = false)
+    @ConditionalOnClass(HealthIndicator.class)
+    @ConditionalOnProperty(prefix = "ateng.boot.job.local.health", name = "enabled", havingValue = "true", matchIfMissing = true)
+    static class LocalJobHealthAutoConfiguration {
+
+        @Bean
+        @ConditionalOnMissingBean(LocalJobHealthIndicator.class)
+        public LocalJobHealthIndicator localJobHealthIndicator(
+                JobLocalProperties properties,
+                LocalJobRegistry localJobRegistry,
+                ObjectProvider<LocalJobLifecycleManager> lifecycleManagerProvider,
+                ObjectProvider<JobClusterLockProvider> clusterLockProviderHolder,
+                ObjectProvider<LocalJobClusterSyncProvider> clusterSyncProviderHolder,
+                @Qualifier("localJobWorkerExecutor") ObjectProvider<AsyncTaskExecutor> workerExecutorProvider) {
+            return new LocalJobHealthIndicator(
+                    properties,
+                    localJobRegistry,
+                    lifecycleManagerProvider != null ? lifecycleManagerProvider.getIfAvailable() : null,
+                    clusterLockProviderHolder != null ? clusterLockProviderHolder.getIfAvailable() : null,
+                    clusterSyncProviderHolder != null ? clusterSyncProviderHolder.getIfAvailable() : null,
+                    workerExecutorProvider != null ? workerExecutorProvider.getIfAvailable() : null
+            );
+        }
+    }
+
+    /**
      * 任务异常失败与超时告警桥接自动装配（当 ateng.boot.job.local.alert.enabled=true 时装配）
      */
     @Configuration(proxyBeanMethods = false)
     @ConditionalOnProperty(prefix = "ateng.boot.job.local.alert", name = "enabled", havingValue = "true")
-    @AutoConfigureAfter(name = "io.github.atengk.boot.notification.config.AtengNotificationAutoConfiguration")
     static class LocalJobAlertAutoConfiguration {
 
         @Configuration(proxyBeanMethods = false)
@@ -644,7 +720,8 @@ public class AtengJobLocalAutoConfiguration {
                 JobLocalProperties.ClusterLockProperties clusterLock = properties.getClusterLock() != null
                         ? properties.getClusterLock()
                         : new JobLocalProperties.ClusterLockProperties();
-                if (storeType == AlertStateStoreType.AUTO && clusterLock.getType() == ClusterLockType.LOCAL) {
+                if (storeType == AlertStateStoreType.AUTO
+                        && (!clusterLock.isEnabled() || clusterLock.getType() == ClusterLockType.LOCAL)) {
                     return new InMemoryJobAlertStateStore();
                 }
                 StringRedisTemplate redisTemplate = redisTemplateProvider.getIfAvailable();
@@ -699,8 +776,27 @@ public class AtengJobLocalAutoConfiguration {
         @Bean
         @ConditionalOnMissingBean
         public LocalJobAlertListener localJobAlertListener(JobAlertHandler jobAlertHandler,
-                                                           ObjectProvider<AntiStormJobAlertAggregator> antiStormAggregatorProvider) {
-            return new LocalJobAlertListener(jobAlertHandler, antiStormAggregatorProvider.getIfAvailable());
+                                                           ObjectProvider<AntiStormJobAlertAggregator> antiStormAggregatorProvider,
+                                                           JobLocalProperties properties,
+                                                           ObjectProvider<LocalJobIdentity> identityProvider,
+                                                           Environment environment) {
+            LocalJobIdentity identity = identityProvider != null
+                    ? identityProvider.getIfAvailable(() -> new LocalJobIdentity(
+                    JobIdentitySupport.resolveNamespace(properties, environment),
+                    JobIdentitySupport.resolveNodeId(properties)))
+                    : new LocalJobIdentity(
+                    JobIdentitySupport.resolveNamespace(properties, environment),
+                    JobIdentitySupport.resolveNodeId(properties));
+            boolean slowAlertEnabled = properties == null
+                    || properties.getAlert() == null
+                    || properties.getAlert().isSlowAlertEnabled();
+            return new LocalJobAlertListener(
+                    jobAlertHandler,
+                    antiStormAggregatorProvider != null ? antiStormAggregatorProvider.getIfAvailable() : null,
+                    identity.namespace(),
+                    identity.nodeId(),
+                    slowAlertEnabled
+            );
         }
     }
 

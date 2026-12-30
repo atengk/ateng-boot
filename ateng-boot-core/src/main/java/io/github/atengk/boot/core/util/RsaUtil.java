@@ -44,10 +44,16 @@ public final class RsaUtil {
     public static final String SIGN_ALGORITHM_SHA256 = "SHA256withRSA";
     public static final String SIGN_ALGORITHM_PSS = "RSASSA-PSS";
     public static final int DEFAULT_KEY_SIZE = 2048;
+    public static final int MIN_KEY_SIZE = 2048;
+    public static final int MAX_KEY_SIZE = 8192;
     public static final int OAEP_SHA256_OVERHEAD = 66;
     public static final String JWK_KTY_RSA = "RSA";
     public static final String JWK_USE_SIG = "sig";
     public static final String JWK_ALG_RS256 = "RS256";
+
+    private static final int MAX_KEY_TEXT_LENGTH = 16_384;
+    private static final int MAX_JWK_FIELD_LENGTH = 2_048;
+    private static final BigInteger MIN_PUBLIC_EXPONENT = BigInteger.valueOf(3);
 
     private static final Base64.Encoder BASE64_URL_ENCODER = Base64.getUrlEncoder().withoutPadding();
     private static final Base64.Decoder BASE64_URL_DECODER = Base64.getUrlDecoder();
@@ -176,6 +182,9 @@ public final class RsaUtil {
         if (publicKeyStr == null || publicKeyStr.isBlank()) {
             throw new IllegalArgumentException("RSA 公钥不能为空");
         }
+        if (publicKeyStr.length() > MAX_KEY_TEXT_LENGTH) {
+            throw new IllegalArgumentException("RSA 公钥文本长度超出安全上限");
+        }
         String clean = cleanKeyString(publicKeyStr, "PUBLIC KEY");
         byte[] keyBytes;
         try {
@@ -187,20 +196,23 @@ public final class RsaUtil {
     }
 
     /**
-     * 解析 X.509 DER 二进制编码的 RSA 公钥
+     * 解析 X.509 DER 二进制编码的 RSA 公钥（严格校验模数位长在 [2048, 8192] 与合法奇数公钥指数）
      *
      * @param x509DerBytes X.509 DER 字节数组
      * @return RSA {@link PublicKey}
-     * @throws IllegalArgumentException 字节数组为空或结构非法时抛出
+     * @throws IllegalArgumentException 字节数组为空、密钥强度不合规或结构非法时抛出
      */
     public static PublicKey parsePublicKey(byte[] x509DerBytes) {
         if (x509DerBytes == null || x509DerBytes.length == 0) {
             throw new IllegalArgumentException("RSA 公钥 DER 字节数组不能为空");
         }
+        if (x509DerBytes.length > MAX_KEY_TEXT_LENGTH) {
+            throw new IllegalArgumentException("RSA 公钥 DER 字节长度超出安全上限");
+        }
         try {
             X509EncodedKeySpec spec = new X509EncodedKeySpec(x509DerBytes);
             PublicKey key = KeyFactory.getInstance(ALGORITHM_RSA).generatePublic(spec);
-            getKeyLengthBytes(key);
+            validateRsaKey(key);
             return key;
         } catch (IllegalArgumentException e) {
             throw e;
@@ -214,11 +226,14 @@ public final class RsaUtil {
      *
      * @param privateKeyStr PKCS#8 PEM 或 Base64 私钥字符串
      * @return RSA {@link PrivateKey}
-     * @throws IllegalArgumentException 私钥为空、为传统 PKCS#1 或格式非法时抛出
+     * @throws IllegalArgumentException 私钥为空、为传统 PKCS#1、密钥强度不合规或格式非法时抛出
      */
     public static PrivateKey parsePrivateKey(String privateKeyStr) {
         if (privateKeyStr == null || privateKeyStr.isBlank()) {
             throw new IllegalArgumentException("RSA 私钥不能为空");
+        }
+        if (privateKeyStr.length() > MAX_KEY_TEXT_LENGTH) {
+            throw new IllegalArgumentException("RSA 私钥文本长度超出安全上限");
         }
         boolean hasPkcs1Header = privateKeyStr.contains("BEGIN RSA PRIVATE KEY");
         String clean = cleanKeyString(privateKeyStr, "PRIVATE KEY");
@@ -244,20 +259,23 @@ public final class RsaUtil {
     }
 
     /**
-     * 解析 PKCS#8 DER 二进制编码的 RSA 私钥
+     * 解析 PKCS#8 DER 二进制编码的 RSA 私钥（严格校验模数位长在 [2048, 8192]）
      *
      * @param pkcs8DerBytes PKCS#8 DER 字节数组
      * @return RSA {@link PrivateKey}
-     * @throws IllegalArgumentException 字节数组为空或非合法 PKCS#8 格式时抛出
+     * @throws IllegalArgumentException 字节数组为空、密钥强度不合规或非合法 PKCS#8 格式时抛出
      */
     public static PrivateKey parsePrivateKey(byte[] pkcs8DerBytes) {
         if (pkcs8DerBytes == null || pkcs8DerBytes.length == 0) {
             throw new IllegalArgumentException("RSA 私钥 DER 字节数组不能为空");
         }
+        if (pkcs8DerBytes.length > MAX_KEY_TEXT_LENGTH) {
+            throw new IllegalArgumentException("RSA 私钥 DER 字节长度超出安全上限");
+        }
         try {
             PKCS8EncodedKeySpec spec = new PKCS8EncodedKeySpec(pkcs8DerBytes);
             PrivateKey key = KeyFactory.getInstance(ALGORITHM_RSA).generatePrivate(spec);
-            getKeyLengthBytes(key);
+            validateRsaKey(key);
             return key;
         } catch (IllegalArgumentException e) {
             throw e;
@@ -357,6 +375,11 @@ public final class RsaUtil {
         }
         if (privateKey == null) {
             throw new IllegalArgumentException("RSA 解密私钥不能为 null");
+        }
+        int keyBytes = getKeyLengthBytes(privateKey);
+        if (ciphertext.length != keyBytes) {
+            throw new IllegalArgumentException(
+                    "RSA-OAEP 单块密文长度必须等于密钥字节长度 (" + keyBytes + " 字节)，实际: " + ciphertext.length);
         }
         try {
             Cipher cipher = Cipher.getInstance(TRANSFORMATION_OAEP_SHA256);
@@ -686,6 +709,7 @@ public final class RsaUtil {
             if (!(key instanceof RSAPublicKey rsaPublicKey)) {
                 throw new IllegalArgumentException("无法构造标准 RSAPublicKey");
             }
+            validateRsaKey(rsaPublicKey);
             return rsaPublicKey;
         } catch (IllegalArgumentException e) {
             throw e;
@@ -699,14 +723,24 @@ public final class RsaUtil {
         if (!(raw instanceof String str) || str.isBlank()) {
             throw new IllegalArgumentException("RSA JWK 缺少合法字符串字段: " + field);
         }
+        String trimmed = str.trim();
+        if (trimmed.length() > MAX_JWK_FIELD_LENGTH) {
+            throw new IllegalArgumentException("RSA JWK 字段长度超出安全上限: " + field);
+        }
+        if (trimmed.indexOf('=') >= 0) {
+            throw new IllegalArgumentException("RSA JWK Base64urlUInt 字段不允许包含 '=' 填充字符: " + field);
+        }
         byte[] bytes;
         try {
-            bytes = BASE64_URL_DECODER.decode(str.trim());
+            bytes = BASE64_URL_DECODER.decode(trimmed);
         } catch (IllegalArgumentException e) {
             throw new IllegalArgumentException("RSA JWK 字段 Base64URL 格式非法: " + field, e);
         }
         if (bytes.length == 0) {
             throw new IllegalArgumentException("RSA JWK 字段解码字节为空: " + field);
+        }
+        if (bytes.length > 1 && bytes[0] == 0x00) {
+            throw new IllegalArgumentException("RSA JWK Base64urlUInt 字段不允许包含冗余前导零字节: " + field);
         }
         return new BigInteger(1, bytes);
     }
@@ -718,6 +752,7 @@ public final class RsaUtil {
         if (privateKey == null) {
             throw new IllegalArgumentException("RSA 签名私钥不能为 null");
         }
+        validateRsaKey(privateKey);
         try {
             Signature signer = Signature.getInstance(algorithm);
             if (pssSpec != null) {
@@ -737,6 +772,7 @@ public final class RsaUtil {
             return false;
         }
         try {
+            validateRsaKey(publicKey);
             Signature verifier = Signature.getInstance(algorithm);
             if (pssSpec != null) {
                 verifier.setParameter(pssSpec);
@@ -764,11 +800,34 @@ public final class RsaUtil {
         }
     }
 
-    private static int getKeyLengthBytes(Key key) {
-        if (key instanceof RSAKey rsaKey) {
-            return (rsaKey.getModulus().bitLength() + 7) / 8;
+    private static void validateRsaKey(Key key) {
+        if (!(key instanceof RSAKey rsaKey)) {
+            throw new IllegalArgumentException("非 RSA 密钥类型，无法通过安全参数校验");
         }
-        throw new IllegalArgumentException("非 RSA 密钥类型，无法获取密钥模数长度");
+        BigInteger modulus = rsaKey.getModulus();
+        if (modulus == null || modulus.signum() <= 0) {
+            throw new IllegalArgumentException("RSA 模数 n 非法");
+        }
+        int bitLength = modulus.bitLength();
+        if (bitLength < MIN_KEY_SIZE || bitLength > MAX_KEY_SIZE) {
+            throw new IllegalArgumentException(
+                    "RSA 密钥模数位长必须在 [" + MIN_KEY_SIZE + ", " + MAX_KEY_SIZE + "] 范围内，实际为: " + bitLength);
+        }
+        if (key instanceof RSAPublicKey rsaPublicKey) {
+            BigInteger exponent = rsaPublicKey.getPublicExponent();
+            if (exponent == null
+                    || exponent.compareTo(MIN_PUBLIC_EXPONENT) < 0
+                    || !exponent.testBit(0)
+                    || exponent.compareTo(modulus) >= 0) {
+                throw new IllegalArgumentException("RSA 公钥指数 e 非法：必须为大于等于 3 且小于模数 n 的奇数");
+            }
+        }
+    }
+
+    private static int getKeyLengthBytes(Key key) {
+        validateRsaKey(key);
+        RSAKey rsaKey = (RSAKey) key;
+        return (rsaKey.getModulus().bitLength() + 7) / 8;
     }
 
     private static String cleanKeyString(String keyStr, String type) {

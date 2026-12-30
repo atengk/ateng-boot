@@ -515,6 +515,87 @@ public class WorkbookReportController {
         }
     }
 
+    /**
+     * 端点 7：多组命名列表复合模板填充（FillWrapper + 单对象占位符 + 打开强制重算公式）
+     */
+    @GetMapping("/fill-multi")
+    @WebLog(value = "多列表复合报表模板填充", printParams = false, printResult = false, printCostTime = true)
+    public ResponseEntity<StreamingResponseBody> fillMultiLists(
+            @RequestParam(value = "fileName", defaultValue = "季度采购与审批联合报表.xlsx") String fileName) {
+        byte[] tplBytes = buildMultiListTemplateBytes();
+        Map<String, Object> headerVars = Map.of(
+                "reportTitle", "2026 Q4 采购与审批联合汇总单",
+                "department", "平台基础架构部"
+        );
+        Map<String, List<Map<String, Object>>> namedLists = new java.util.LinkedHashMap<>();
+        namedLists.put("items", List.of(
+                Map.of("name", "云主机集群扩容", "amount", new BigDecimal("42000.00")),
+                Map.of("name", "对象存储流量包", "amount", new BigDecimal("8500.00"))
+        ));
+        namedLists.put("approvals", List.of(
+                Map.of("step", "部门主管复核", "operator", "张总监"),
+                Map.of("step", "财务终审", "operator", "李会计")
+        ));
+        return ExcelWebUtil.toResponseEntityFillMulti(
+                fileName, "Sheet1", new ByteArrayInputStream(tplBytes), headerVars, namedLists, null, null);
+    }
+
+    /**
+     * 端点 8：横向列表模板填充（按季度列横向展开营收数据 + 强制重算公式）
+     */
+    @GetMapping("/fill-horizontal")
+    @WebLog(value = "横向列表季度营收模板填充", printParams = false, printResult = false, printCostTime = true)
+    public ResponseEntity<StreamingResponseBody> fillHorizontalQuarters(
+            @RequestParam(value = "fileName", defaultValue = "年度分季度横向营收报表.xlsx") String fileName) {
+        byte[] tplBytes = buildHorizontalTemplateBytes();
+        Map<String, Object> headerVars = Map.of("title", "2026 年度分季度横向营收汇总");
+        List<Map<String, Object>> quarters = List.of(
+                Map.of("quarter", "Q1", "revenue", new BigDecimal("120.50")),
+                Map.of("quarter", "Q2", "revenue", new BigDecimal("148.00")),
+                Map.of("quarter", "Q3", "revenue", new BigDecimal("162.80")),
+                Map.of("quarter", "Q4", "revenue", new BigDecimal("195.20"))
+        );
+        return ExcelWebUtil.toResponseEntityFillHorizontal(
+                fileName, "Sheet1", new ByteArrayInputStream(tplBytes), headerVars, quarters, null);
+    }
+
+    private byte[] buildHorizontalTemplateBytes() {
+        try (Workbook wb = new XSSFWorkbook()) {
+            Sheet sheet = wb.createSheet("Sheet1");
+            sheet.createRow(0).createCell(0).setCellValue("{title}");
+            Row qRow = sheet.createRow(1);
+            qRow.createCell(0).setCellValue("季度");
+            qRow.createCell(1).setCellValue("{.quarter}");
+            Row rRow = sheet.createRow(2);
+            rRow.createCell(0).setCellValue("营收(万元)");
+            rRow.createCell(1).setCellValue("{.revenue}");
+            ByteArrayOutputStream bos = new ByteArrayOutputStream();
+            wb.write(bos);
+            return bos.toByteArray();
+        } catch (IOException e) {
+            throw new IllegalStateException("动态构建横向填充模板失败", e);
+        }
+    }
+
+    private byte[] buildMultiListTemplateBytes() {
+        try (Workbook wb = new XSSFWorkbook()) {
+            Sheet sheet = wb.createSheet("Sheet1");
+            sheet.createRow(0).createCell(0).setCellValue("{reportTitle}");
+            sheet.createRow(1).createCell(0).setCellValue("归属部门：{department}");
+            Row itemRow = sheet.createRow(2);
+            itemRow.createCell(0).setCellValue("{items.name}");
+            itemRow.createCell(1).setCellValue("{items.amount}");
+            Row approvalRow = sheet.createRow(4);
+            approvalRow.createCell(0).setCellValue("{approvals.step}");
+            approvalRow.createCell(1).setCellValue("{approvals.operator}");
+            ByteArrayOutputStream bos = new ByteArrayOutputStream();
+            wb.write(bos);
+            return bos.toByteArray();
+        } catch (IOException e) {
+            throw new IllegalStateException("动态构建多列表填充模板失败", e);
+        }
+    }
+
     private List<EmployeeRosterVO> createSampleRoster() {
         return List.of(
                 EmployeeRosterVO.builder()

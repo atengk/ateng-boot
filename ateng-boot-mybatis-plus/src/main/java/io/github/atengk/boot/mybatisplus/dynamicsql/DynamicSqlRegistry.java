@@ -1,5 +1,7 @@
 package io.github.atengk.boot.mybatisplus.dynamicsql;
 
+import io.github.atengk.boot.mybatisplus.annotation.DataScope;
+import io.github.atengk.boot.mybatisplus.dynamicquery.DynamicSqlProjectionResolver;
 import org.apache.ibatis.mapping.MappedStatement;
 import org.apache.ibatis.mapping.ResultMap;
 import org.apache.ibatis.mapping.SqlCommandType;
@@ -9,10 +11,17 @@ import org.apache.ibatis.session.Configuration;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-import io.github.atengk.boot.mybatisplus.dynamicquery.DynamicSqlProjectionResolver;
-
 import java.lang.reflect.Field;
-import java.util.*;
+import java.util.ArrayList;
+import java.util.Collection;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.locks.ReentrantLock;
@@ -20,7 +29,11 @@ import java.util.function.Consumer;
 
 /**
  * 外部动态 SQL 注册与热替换中心
- * 负责将 DynamicSqlDefinition 预编译并原子注入或刷新至 MyBatis Configuration，解除 StrictMap 冲突限制
+ * <p>
+ * 负责将 {@link DynamicSqlDefinition} 预编译并原子注入或刷新至 MyBatis {@link Configuration}，
+ * 解除 {@code StrictMap} 冲突限制并严守跨 Mapper 短名所有权隔离；
+ * 提供对称注销/清理、变更监听解锁后回调、Loader 全量刷新旧条目回收以及数据权限元数据解析能力。
+ * </p>
  *
  * @author Ateng
  * @since 2026-10-18
@@ -32,6 +45,7 @@ public class DynamicSqlRegistry {
     private final Configuration configuration;
     private final ExternalSqlLoader loader;
     private final Map<String, DynamicSqlDefinition> definitions = new ConcurrentHashMap<>();
+    private final Set<String> loaderManagedIds = ConcurrentHashMap.newKeySet();
     private final Field mappedStatementsField;
     private final boolean defaultAutoScriptWrap;
     private final List<Consumer<String>> statementChangeListeners = new CopyOnWriteArrayList<>();
@@ -53,7 +67,16 @@ public class DynamicSqlRegistry {
     }
 
     /**
-     * 注册语句变更监听器（供二级缓存如 DynamicQueryTemplate 联动更新）
+     * 获取底层 {@code Configuration.mappedStatements} 变更共享锁（供 {@link io.github.atengk.boot.mybatisplus.dynamicquery.DynamicQueryTemplate} 协同串行化写入）
+     *
+     * @return 受管 ReentrantLock 实例
+     */
+    public ReentrantLock getRegistryLock() {
+        return lock;
+    }
+
+    /**
+     * 注册语句变更监听器（供二级缓存与数据权限缓存联动失效）
      *
      * @param listener 变更回调函数（入参为 statementId）
      */
@@ -61,6 +84,16 @@ public class DynamicSqlRegistry {
         if (listener != null) {
             statementChangeListeners.add(listener);
         }
+    }
+
+    /**
+     * 注销已注册的语句变更监听器（与 {@link #addStatementChangeListener(Consumer)} 对称）
+     *
+     * @param listener 需移除的监听器
+     * @return 成功移除返回 true
+     */
+    public boolean removeStatementChangeListener(Consumer<String> listener) {
+        return listener != null && statementChangeListeners.remove(listener);
     }
 
     private void notifyStatementChanged(String statementId) {
@@ -84,25 +117,26 @@ public class DynamicSqlRegistry {
             return false;
         }
         String id = definition.getId();
+        boolean registered = false;
         lock.lock();
         try {
-            // 1. 在内存沙箱中尝试预编译构建 MappedStatement（语法损坏时在此处 Fail-Fast 抛出异常）
+            // 1. 在内存沙箱中尝试预编译构建 MappedStatement（语法损坏时在此处 Fail-Fast 抛出异常，不污染容器）
             MappedStatement ms = buildMappedStatement(definition);
 
-            // 2. 原子注入或热覆盖进 MyBatis Configuration 容器（彻底消除 StrictMap 冲突与读并发瞬态空隙）
-            safelyPutStatement(id, ms);
-
-            // 3. 若为 SELECT 查询，提取 SQL AST 投影字典并挂载至元数据快照中，同时刷新全局投影缓存
+            // 2. 若为 SELECT 查询，先完成 AST 投影解析，确保后续写入容器前零失败风险
+            DynamicSqlDefinition enriched = definition;
             if (definition.getCommandType() == SqlCommandType.SELECT) {
                 Map<String, String> projections = DynamicSqlProjectionResolver.refreshProjections(id, definition.getSqlScript());
-                definition = definition.withProjections(projections);
+                enriched = definition.withProjections(projections);
             }
 
-            // 4. 更新本地元数据快照并通知外部监听器
-            definitions.put(id, definition);
-            notifyStatementChanged(id);
+            // 3. 原子注入或热覆盖进 MyBatis Configuration 容器（消除 StrictMap 冲突并保护跨 Mapper 短名）
+            safelyPutStatement(id, ms);
+
+            // 4. 更新本地元数据快照
+            definitions.put(id, enriched);
+            registered = true;
             log.info("外部动态 SQL [{}] 成功注册/热更新至持久层容器", id);
-            return true;
         } catch (Exception e) {
             log.error("外部动态 SQL [{}] 预编译/注册失败，系统已安全拦截并保留上一版本状态: {}", id, e.getMessage(), e);
             return false;
@@ -111,6 +145,11 @@ public class DynamicSqlRegistry {
                 lock.unlock();
             }
         }
+        // 5. 锁外通知外部监听器，杜绝回调重入引发锁顺序反转死锁
+        if (registered) {
+            notifyStatementChanged(id);
+        }
+        return true;
     }
 
     /**
@@ -123,23 +162,29 @@ public class DynamicSqlRegistry {
         if (id == null || id.isBlank()) {
             return false;
         }
+        String normalizedId = id.trim();
+        boolean removed = false;
         lock.lock();
         try {
-            boolean exists = hasStatement(id) || definitions.containsKey(id);
+            boolean exists = hasStatement(normalizedId) || definitions.containsKey(normalizedId);
             if (!exists) {
                 return false;
             }
-            removeStatementFromConfiguration(id);
-            definitions.remove(id);
-            DynamicSqlProjectionResolver.invalidate(id);
-            notifyStatementChanged(id);
-            log.info("外部动态 SQL [{}] 已成功从持久层容器中注销", id);
-            return true;
+            removeStatementFromConfiguration(normalizedId);
+            definitions.remove(normalizedId);
+            loaderManagedIds.remove(normalizedId);
+            DynamicSqlProjectionResolver.invalidate(normalizedId);
+            removed = true;
+            log.info("外部动态 SQL [{}] 已成功从持久层容器中注销", normalizedId);
         } finally {
             if (lock.isHeldByCurrentThread()) {
                 lock.unlock();
             }
         }
+        if (removed) {
+            notifyStatementChanged(normalizedId);
+        }
+        return true;
     }
 
     /**
@@ -158,7 +203,8 @@ public class DynamicSqlRegistry {
         }
         int count = 0;
         for (DynamicSqlDefinition def : list) {
-            if (register(def)) {
+            if (def != null && register(def)) {
+                loaderManagedIds.add(def.getId());
                 count++;
             }
         }
@@ -181,16 +227,67 @@ public class DynamicSqlRegistry {
             log.warn("无法从 ExternalSqlLoader 获取到 SQL [{}] 的最新定义，热更新已终止", id);
             return false;
         }
-        return register(defOpt.get());
+        DynamicSqlDefinition def = defOpt.get();
+        boolean ok = register(def);
+        if (ok) {
+            loaderManagedIds.add(def.getId());
+        }
+        return ok;
     }
 
     /**
-     * 触发全量动态 SQL 热刷新
+     * 触发全量动态 SQL 热刷新，并自动裁剪已从外部加载源移除的陈旧动态语句（保留编程式手动注册的语句）
      *
      * @return 成功刷新的语句数量
      */
     public int refreshAll() {
-        return loadAndRegisterAll();
+        if (loader == null) {
+            log.debug("未注入 ExternalSqlLoader，跳过全量热刷新");
+            return 0;
+        }
+        List<DynamicSqlDefinition> latestList = loader.loadAll();
+        Set<String> latestIds = new HashSet<>();
+        int count = 0;
+        if (latestList != null) {
+            for (DynamicSqlDefinition def : latestList) {
+                if (def != null) {
+                    latestIds.add(def.getId());
+                    if (register(def)) {
+                        loaderManagedIds.add(def.getId());
+                        count++;
+                    }
+                }
+            }
+        }
+        // 清理已从外部加载源删除的旧语句，防止幽灵 Statement 长期滞留容器
+        List<String> staleIds = new ArrayList<>();
+        for (String managedId : loaderManagedIds) {
+            if (!latestIds.contains(managedId)) {
+                staleIds.add(managedId);
+            }
+        }
+        for (String staleId : staleIds) {
+            remove(staleId);
+        }
+        log.info("外部动态 SQL 全量热刷新完成：装载 {} 条，裁剪失效 {} 条", count, staleIds.size());
+        return count;
+    }
+
+    /**
+     * 清空当前注册中心托管的所有外部动态 SQL 定义并从持久层容器卸载（与 {@link #register} 对称）
+     *
+     * @return 实际卸载清理的语句数量
+     */
+    public int clear() {
+        List<String> allIds = new ArrayList<>(definitions.keySet());
+        int removedCount = 0;
+        for (String id : allIds) {
+            if (remove(id)) {
+                removedCount++;
+            }
+        }
+        loaderManagedIds.clear();
+        return removedCount;
     }
 
     /**
@@ -226,12 +323,47 @@ public class DynamicSqlRegistry {
     }
 
     /**
+     * 获取当前已注册的所有外部动态 SQL 语句 ID 只读快照
+     *
+     * @return 语句 ID 不可变集合
+     */
+    public Set<String> listStatementIds() {
+        return Set.copyOf(definitions.keySet());
+    }
+
+    /**
+     * 解析目标外部动态 SQL 声明的数据权限规则集合（兼容分页计数 {@code _mpCount} 与自适应 {@code $dynamicAdaptive} 衍生后缀），
+     * 供 {@link io.github.atengk.boot.mybatisplus.permission.AtengDataPermissionInnerInterceptor#setExternalScopeResolver} 无循环依赖接入。
+     *
+     * @param statementId MyBatis StatementId（可能带 _mpCount 或 $dynamicAdaptive 后缀）
+     * @return 匹配的数据权限规则集合，无声明时返回空集合
+     */
+    public List<DataScope> resolveDataScopes(String statementId) {
+        if (statementId == null || statementId.isBlank()) {
+            return Collections.emptyList();
+        }
+        String key = statementId.trim();
+        DynamicSqlDefinition def = definitions.get(key);
+        if (def == null) {
+            String normalized = key;
+            if (normalized.endsWith("_mpCount")) {
+                normalized = normalized.substring(0, normalized.length() - "_mpCount".length());
+            }
+            if (normalized.endsWith("$dynamicAdaptive")) {
+                normalized = normalized.substring(0, normalized.length() - "$dynamicAdaptive".length());
+            }
+            def = definitions.get(normalized);
+        }
+        return (def != null) ? def.getDataScopes() : Collections.emptyList();
+    }
+
+    /**
      * 基于 DynamicSqlDefinition 预编译构建 MyBatis 标准 MappedStatement
      */
     private MappedStatement buildMappedStatement(DynamicSqlDefinition definition) {
         String id = definition.getId();
         String script = definition.getSqlScript();
-        if (definition.isAutoScriptWrap() && defaultAutoScriptWrap && !script.trim().startsWith("<script>")) {
+        if (definition.isAutoScriptWrap() && defaultAutoScriptWrap && !DynamicSqlDefinition.isAlreadyWrappedWithScript(script)) {
             script = DynamicSqlDefinition.wrapScriptIfNecessary(script, true);
         }
         LanguageDriver languageDriver = configuration.getDefaultScriptingLanguageInstance();
@@ -266,25 +398,26 @@ public class DynamicSqlRegistry {
 
     /**
      * 安全注入或原子热覆盖 MappedStatement
-     * 规避 StrictMap duplicate key 异常，并彻底消除 remove 导致的读并发毫秒级空隙
+     * 规避 StrictMap duplicate key 异常，消除 remove 导致的读并发空隙，并校验短名所有权避免误覆盖其他 Mapper 同名语句
      */
     @SuppressWarnings("unchecked")
     private void safelyPutStatement(String id, MappedStatement ms) {
         if (mappedStatementsField != null) {
             try {
-                Map<String, MappedStatement> map = (Map<String, MappedStatement>) mappedStatementsField.get(configuration);
-                if (map != null) {
-                    // 若已存在旧映射，利用 HashMap.putAll 无锁原子覆盖已有条目，避免调用覆写了 put 检查的 StrictMap
-                    if (map.containsKey(id)) {
-                        Map<String, MappedStatement> patch = new HashMap<>();
-                        patch.put(id, ms);
-                        if (id.contains(".")) {
-                            String shortKey = id.substring(id.lastIndexOf('.') + 1);
+                Map<String, Object> map = (Map<String, Object>) mappedStatementsField.get(configuration);
+                if (map != null && map.containsKey(id)) {
+                    Map<String, Object> patch = new HashMap<>(4);
+                    patch.put(id, ms);
+                    if (id.contains(".")) {
+                        String shortKey = id.substring(id.lastIndexOf('.') + 1);
+                        Object existingShort = map.get(shortKey);
+                        // 仅当短名尚不存在或明确归属于当前 id 时更新短名，绝不覆盖其他 Mapper 或 Ambiguity 占位对象
+                        if (existingShort == null || (existingShort instanceof MappedStatement existingMs && id.equals(existingMs.getId()))) {
                             patch.put(shortKey, ms);
                         }
-                        map.putAll(patch);
-                        return;
                     }
+                    map.putAll(patch);
+                    return;
                 }
             } catch (Exception e) {
                 log.debug("putAll 原子覆盖尝试失败，将回退至安全注册机制: {}", e.getMessage());
@@ -295,7 +428,7 @@ public class DynamicSqlRegistry {
     }
 
     /**
-     * 从 MyBatis Configuration 的 mappedStatements 中受控移除旧 Statement
+     * 从 MyBatis Configuration 的 mappedStatements 中受控移除旧 Statement（严格按所有权移除短名）
      */
     private void removeStatementFromConfiguration(String id) {
         if (mappedStatementsField == null) {
@@ -305,12 +438,21 @@ public class DynamicSqlRegistry {
             @SuppressWarnings("unchecked")
             Map<String, ?> map = (Map<String, ?>) mappedStatementsField.get(configuration);
             if (map != null) {
+                String adaptiveId = id + "$dynamicAdaptive";
                 map.remove(id);
-                map.remove(id + "$dynamicAdaptive");
+                map.remove(adaptiveId);
                 if (id.contains(".")) {
                     String shortName = id.substring(id.lastIndexOf('.') + 1);
-                    map.remove(shortName);
-                    map.remove(shortName + "$dynamicAdaptive");
+                    Object existingShort = map.get(shortName);
+                    if (existingShort instanceof MappedStatement existingMs && id.equals(existingMs.getId())) {
+                        map.remove(shortName);
+                    }
+                    String adaptiveShort = shortName + "$dynamicAdaptive";
+                    Object existingAdaptiveShort = map.get(adaptiveShort);
+                    if (existingAdaptiveShort instanceof MappedStatement existingAdaptiveMs
+                            && adaptiveId.equals(existingAdaptiveMs.getId())) {
+                        map.remove(adaptiveShort);
+                    }
                 }
             }
         } catch (Exception e) {

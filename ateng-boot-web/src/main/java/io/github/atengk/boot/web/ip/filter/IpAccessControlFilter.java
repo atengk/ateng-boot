@@ -14,7 +14,6 @@ import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.core.Ordered;
-import org.springframework.util.StringUtils;
 import org.springframework.web.filter.OncePerRequestFilter;
 
 import java.io.IOException;
@@ -86,19 +85,28 @@ public class IpAccessControlFilter extends OncePerRequestFilter implements Order
 
         if (blocked) {
             log.warn("IpAccessControlFilter blocked request from IP [{}] on URI [{}] (mode={}, rules={})",
-                    clientIp, request.getRequestURI(), mode, rules);
-            response.setHeader(DENIED_HEADER, DENIED_REASON);
-            if (properties.isHttpStatus403()) {
-                response.setStatus(HttpServletResponse.SC_FORBIDDEN);
-            } else {
-                response.setStatus(HttpServletResponse.SC_OK);
+                    sanitizeLogValue(clientIp), sanitizeLogValue(request.getRequestURI()), mode, rules);
+            if (!response.isCommitted()) {
+                response.setHeader(DENIED_HEADER, DENIED_REASON);
+                if (properties.isHttpStatus403()) {
+                    response.setStatus(HttpServletResponse.SC_FORBIDDEN);
+                } else {
+                    response.setStatus(HttpServletResponse.SC_OK);
+                }
+                Result<Void> result = Result.fail(CommonResultCode.FORBIDDEN.getCode(), properties.getDefaultDeniedMessage());
+                ServletUtil.writeJson(response, JsonUtil.toJsonString(result));
             }
-            Result<Void> result = Result.fail(CommonResultCode.FORBIDDEN.getCode(), properties.getDefaultDeniedMessage());
-            ServletUtil.writeJson(response, JsonUtil.toJsonString(result));
             return;
         }
 
         filterChain.doFilter(request, response);
+    }
+
+    private static String sanitizeLogValue(String value) {
+        if (value == null || value.isEmpty()) {
+            return "";
+        }
+        return value.replace('\r', '_').replace('\n', '_');
     }
 
     private boolean isExcluded(HttpServletRequest request, List<String> excludeUrls) {

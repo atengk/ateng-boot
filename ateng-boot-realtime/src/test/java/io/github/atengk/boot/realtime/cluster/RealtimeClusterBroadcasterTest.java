@@ -68,7 +68,7 @@ class RealtimeClusterBroadcasterTest {
     void testRedissonBroadcaster() throws Exception {
         RedissonClient redissonClient = mock(RedissonClient.class);
         RTopic topic = mock(RTopic.class);
-        when(redissonClient.getTopic(anyString())).thenReturn(topic);
+        when(redissonClient.getTopic(anyString(), eq(StringCodec.INSTANCE))).thenReturn(topic);
 
         @SuppressWarnings("unchecked")
         RFuture<Long> future = mock(RFuture.class);
@@ -170,11 +170,11 @@ class RealtimeClusterBroadcasterTest {
         broadcaster.onSessionRegistered(s1);
         broadcaster.onSessionRegistered(s2);
         Map<String, String> syncMap = userPresenceBacking.get("ateng:realtime:cluster:nodes:users:u-sync");
-        assertThat(syncMap).containsEntry(selfNodeId, "2");
+        assertThat(syncMap.get(selfNodeId)).isNotNull().startsWith("2:");
         assertThat(nodeUsersBacking.get(selfNodeUsersKey)).contains("u-sync");
 
         broadcaster.onSessionClosed(s1, CloseStatus.NORMAL);
-        assertThat(syncMap).containsEntry(selfNodeId, "1");
+        assertThat(syncMap.get(selfNodeId)).isNotNull().startsWith("1:");
         broadcaster.onSessionClosed(s2, CloseStatus.NORMAL);
         assertThat(syncMap).doesNotContainKey(selfNodeId);
         assertThat(nodeUsersBacking.get(selfNodeUsersKey)).doesNotContain("u-sync");
@@ -217,7 +217,8 @@ class RealtimeClusterBroadcasterTest {
         // 3. 验证 destroy() 停机注销会清空本节点尚未关闭的在线用户残留与节点反向索引
         RealtimeSession sDestroy = RealtimeSession.ofWebSocket(SessionKey.of("u-destroy", "web", "d1"), ws1);
         broadcaster.onSessionRegistered(sDestroy);
-        assertThat(userPresenceBacking.get("ateng:realtime:cluster:nodes:users:u-destroy")).containsEntry(selfNodeId, "1");
+        assertThat(userPresenceBacking.get("ateng:realtime:cluster:nodes:users:u-destroy").get(selfNodeId))
+                .isNotNull().startsWith("1:");
         assertThat(nodeUsersBacking.get(selfNodeUsersKey)).contains("u-destroy");
         broadcaster.destroy();
         assertThat(userPresenceBacking.get("ateng:realtime:cluster:nodes:users:u-destroy")).doesNotContainKey(selfNodeId);

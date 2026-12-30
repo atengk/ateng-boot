@@ -41,4 +41,22 @@ public class StorageGuardProperties {
      * 单文件允许写入的最大容量上限（默认不限制，仅在配置正值且开启 guard.enabled 时拦截并抛出 40020）
      */
     private DataSize maxFileSize;
+
+    /**
+     * 是否拦截包含主动脚本或外链载荷的恶意 SVG 矢量文件（默认 true，仅在 guard.enabled=true 时生效）
+     * 拦截 {@code <script}、{@code on*=} 事件属性、{@code javascript:}、{@code vbscript:}、{@code data:text/html}、
+     * {@code <foreignObject}、{@code <iframe}、{@code <embed}、{@code <object} 等 XSS 攻击载体
+     */
+    private boolean blockActiveSvg = true;
+
+    /**
+     * 恶意 SVG 全内容扫描的最大体积上限（默认 2MB；单个 SVG 超过此阈值时按 Fail-Closed 策略直接拒收并抛出 40011）
+     */
+    private DataSize maxSvgInspectSize = DataSize.ofMegabytes(2);
+
+    /**
+     * 是否在分片上传合并（{@code completeChunkedUpload}）后复核最终对象大小、魔数特征与恶意 SVG（默认 true，仅在 guard.enabled=true 时生效）
+     * 复核不通过时自动清理已落盘脏对象并抛出 40010 / 40011 / 40020
+     */
+    private boolean inspectChunkedComplete = true;
 }

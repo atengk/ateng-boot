@@ -80,15 +80,27 @@ final class LocalJobTimeoutFallbackSupport {
                                                           String methodName,
                                                           JobContext context,
                                                           JobTimeoutException timeoutEx) {
-        Object invokeTarget = unwrapTargetBean(rawTarget);
-        ReflectionUtils.makeAccessible(method);
-        Object[] args = resolveFallbackArgs(method, context, timeoutEx);
+        Method selected = AopUtils.selectInvocableMethod(method, rawTarget.getClass());
+        Object invokeTarget;
+        Method targetMethod;
+        if (selected.getDeclaringClass().isInstance(rawTarget)) {
+            invokeTarget = rawTarget;
+            targetMethod = selected;
+        } else {
+            invokeTarget = unwrapTargetBean(rawTarget);
+            targetMethod = method;
+        }
+        ReflectionUtils.makeAccessible(targetMethod);
+        Object[] args = resolveFallbackArgs(targetMethod, context, timeoutEx);
         try {
-            Object result = args.length == 0 ? method.invoke(invokeTarget) : method.invoke(invokeTarget, args);
+            Object result = args.length == 0 ? targetMethod.invoke(invokeTarget) : targetMethod.invoke(invokeTarget, args);
             log.info("Job [{}] executed fallbackMethod [{}] after hard timeout", jobName, methodName);
             return normalizeFallbackResult(result, "Timeout fallback executed: " + methodName);
         } catch (InvocationTargetException ex) {
             Throwable cause = ex.getTargetException() != null ? ex.getTargetException() : ex;
+            if (cause instanceof VirtualMachineError || cause instanceof LinkageError) {
+                throw (Error) cause;
+            }
             if (cause instanceof JobTimeoutException timeoutCause) {
                 throw timeoutCause;
             }
@@ -97,6 +109,9 @@ final class LocalJobTimeoutFallbackSupport {
             }
             throw new BusinessException("Fallback method [" + methodName + "] failed: " + cause.getMessage(), cause);
         } catch (Throwable ex) {
+            if (ex instanceof VirtualMachineError || ex instanceof LinkageError) {
+                throw (Error) ex;
+            }
             throw new BusinessException("Failed to invoke fallback method [" + methodName + "]: " + ex.getMessage(), ex);
         }
     }
@@ -106,6 +121,9 @@ final class LocalJobTimeoutFallbackSupport {
         Class<?> current = targetClass;
         while (current != null && !Object.class.equals(current)) {
             for (Method method : current.getDeclaredMethods()) {
+                if (method.isBridge() || method.isSynthetic()) {
+                    continue;
+                }
                 if (method.getName().equals(methodName)) {
                     candidates.add(method);
                 }

@@ -2,6 +2,7 @@ package io.github.atengk.boot.excel.handler;
 
 import io.github.atengk.boot.core.util.SpringUtil;
 import io.github.atengk.boot.excel.util.ExcelUtil;
+import org.apache.fesod.sheet.event.NotRepeatExecutor;
 import org.apache.fesod.sheet.write.handler.CellWriteHandler;
 import org.apache.fesod.sheet.write.handler.context.CellWriteHandlerContext;
 import org.apache.poi.ss.usermodel.Cell;
@@ -27,7 +28,7 @@ import java.util.regex.Pattern;
  * @author Ateng
  * @since 2026-10-20
  */
-public class I18nHeadWriteHandler implements CellWriteHandler {
+public class I18nHeadWriteHandler implements CellWriteHandler, NotRepeatExecutor {
 
     private static final Logger log = LoggerFactory.getLogger(I18nHeadWriteHandler.class);
 
@@ -95,6 +96,11 @@ public class I18nHeadWriteHandler implements CellWriteHandler {
     public int order() {
         // 保证在列宽计算 (0) 与单元格样式渲染 (-50000) 之前完成文本转译
         return -80000;
+    }
+
+    @Override
+    public String uniqueValue() {
+        return "AtengI18nHeadWriteHandler";
     }
 
     @Override

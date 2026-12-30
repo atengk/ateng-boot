@@ -9,6 +9,7 @@ import io.github.atengk.boot.job.local.event.JobClusterLockRenewFailedEvent;
 import io.github.atengk.boot.job.local.event.JobClusterSyncEvent;
 import io.github.atengk.boot.job.local.event.JobDiscardedEvent;
 import io.github.atengk.boot.job.local.event.JobFailedEvent;
+import io.github.atengk.boot.job.local.event.JobSlowEvent;
 import io.github.atengk.boot.job.local.event.JobSuccessEvent;
 import io.github.atengk.boot.job.local.event.JobTimeoutEvent;
 import io.github.atengk.boot.job.local.registry.LocalJobRegistry;
@@ -40,6 +41,9 @@ public class LocalJobMetricsBinder implements MeterBinder {
     public static final String METRIC_EXECUTION = "ateng.job.local.execution";
     public static final String METRIC_DISCARDED = "ateng.job.local.discarded";
     public static final String METRIC_ACTIVE = "ateng.job.local.active";
+    public static final String METRIC_REGISTERED = "ateng.job.local.registered";
+    public static final String METRIC_SLOW = "ateng.job.local.slow";
+    public static final String METRIC_RETRY = "ateng.job.local.retry";
     public static final String METRIC_CLUSTER_LOCK_ERROR = "ateng.job.local.cluster.lock.error";
     public static final String METRIC_CLUSTER_LOCK_RENEW_FAILED = "ateng.job.local.cluster.lock.renew.failed";
     public static final String METRIC_CLUSTER_SYNC = "ateng.job.local.cluster.sync";
@@ -50,6 +54,9 @@ public class LocalJobMetricsBinder implements MeterBinder {
 
     public static final String REASON_OVERLAPPING_DISCARD = "OVERLAPPING_DISCARD";
     public static final String REASON_CLUSTER_LOCKED = "CLUSTER_LOCKED";
+    public static final String REASON_INTERCEPTOR_REJECTED = "INTERCEPTOR_REJECTED";
+    public static final String REASON_WORKER_POOL_SATURATED = "WORKER_POOL_SATURATED";
+    public static final String REASON_OTHER = "OTHER";
 
     private final LocalJobRegistry localJobRegistry;
     private volatile MeterRegistry meterRegistry;
@@ -76,6 +83,9 @@ public class LocalJobMetricsBinder implements MeterBinder {
             Gauge.builder(METRIC_ACTIVE, localJobRegistry, LocalJobRegistry::getActiveExecutionCount)
                     .description("Current active worker executions across local jobs")
                     .register(registry);
+            Gauge.builder(METRIC_REGISTERED, localJobRegistry, LocalJobRegistry::getRegisteredJobCount)
+                    .description("Total number of registered local jobs")
+                    .register(registry);
         }
     }
 
@@ -88,6 +98,7 @@ public class LocalJobMetricsBinder implements MeterBinder {
     public void onJobSuccess(JobSuccessEvent event) {
         if (event != null) {
             recordExecution(event.getJobName(), STATUS_SUCCESS, event.getTriggerType(), event.getDurationMs());
+            recordRetries(event.getJobName(), event.getTriggerType(), event.getRetryCount());
         }
     }
 
@@ -100,6 +111,7 @@ public class LocalJobMetricsBinder implements MeterBinder {
     public void onJobFailed(JobFailedEvent event) {
         if (event != null) {
             recordExecution(event.getJobName(), STATUS_FAILED, event.getTriggerType(), event.getDurationMs());
+            recordRetries(event.getJobName(), event.getTriggerType(), event.getRetryCount());
         }
     }
 
@@ -112,7 +124,28 @@ public class LocalJobMetricsBinder implements MeterBinder {
     public void onJobTimeout(JobTimeoutEvent event) {
         if (event != null) {
             recordExecution(event.getJobName(), STATUS_TIMEOUT, event.getTriggerType(), event.getDurationMs());
+            recordRetries(event.getJobName(), event.getTriggerType(), event.getRetryCount());
         }
+    }
+
+    /**
+     * 监听软性慢任务预警事件并累加低基数慢任务计数器
+     *
+     * @param event 慢任务预警事件
+     */
+    @EventListener
+    public void onJobSlow(JobSlowEvent event) {
+        if (meterRegistry == null || event == null) {
+            return;
+        }
+        String jobName = event.getJobName() != null ? event.getJobName() : "UNKNOWN";
+        String triggerType = event.getTriggerType() != null ? event.getTriggerType().name() : "UNKNOWN";
+        Counter.builder(METRIC_SLOW)
+                .tag("jobName", jobName)
+                .tag("triggerType", triggerType)
+                .description("Count of local job executions exceeding soft slow threshold")
+                .register(meterRegistry)
+                .increment();
     }
 
     /**
@@ -218,9 +251,25 @@ public class LocalJobMetricsBinder implements MeterBinder {
                 .record(Math.max(0, durationMs), TimeUnit.MILLISECONDS);
     }
 
+    private void recordRetries(String jobName, TriggerType triggerType, int retryCount) {
+        if (meterRegistry == null || retryCount <= 0) {
+            return;
+        }
+        String triggerName = triggerType != null ? triggerType.name() : "UNKNOWN";
+        Counter.builder(METRIC_RETRY)
+                .tag("jobName", jobName != null ? jobName : "UNKNOWN")
+                .tag("triggerType", triggerName)
+                .description("Count of local job retry attempts")
+                .register(meterRegistry)
+                .increment(retryCount);
+    }
+
+    /**
+     * 将自由文本丢弃原因严格收敛至低基数白名单枚举，杜绝异常堆栈或动态文案导致时序库基数爆炸
+     */
     private String resolveDiscardReason(String reason) {
         if (reason == null || reason.isBlank()) {
-            return "UNKNOWN";
+            return REASON_OTHER;
         }
         String lower = reason.toLowerCase();
         if (lower.contains("cluster lock")) {
@@ -229,7 +278,13 @@ public class LocalJobMetricsBinder implements MeterBinder {
         if (lower.contains("discard")) {
             return REASON_OVERLAPPING_DISCARD;
         }
-        return reason.trim();
+        if (lower.contains("interceptor")) {
+            return REASON_INTERCEPTOR_REJECTED;
+        }
+        if (lower.contains("worker") || lower.contains("saturated") || lower.contains("rejected")) {
+            return REASON_WORKER_POOL_SATURATED;
+        }
+        return REASON_OTHER;
     }
 
     public MeterRegistry getMeterRegistry() {

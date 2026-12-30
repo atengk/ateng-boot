@@ -50,4 +50,14 @@ public class TenantCacheStatusVO implements Serializable {
      * 当前缓存条目总数
      */
     private Integer currentCacheSize;
+
+    /**
+     * 淘汰回调监听器 EvictionListener 是否捕获到容量淘汰事件
+     */
+    private boolean evictionEventRecorded;
+
+    /**
+     * 单条目独立 TTL + Single-Flight 并发计算是否仅触发单次加载
+     */
+    private boolean singleFlightLoadedOnce;
 }

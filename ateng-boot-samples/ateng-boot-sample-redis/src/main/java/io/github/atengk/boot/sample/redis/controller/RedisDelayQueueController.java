@@ -9,6 +9,8 @@ import io.github.atengk.boot.sample.redis.model.delay.OrderDelaySendRequest;
 import io.github.atengk.boot.sample.redis.model.delay.OrderDelayVO;
 import io.github.atengk.boot.sample.redis.service.OrderDelayScenarioService;
 import jakarta.validation.Valid;
+import jakarta.validation.constraints.Min;
+import jakarta.validation.constraints.NotBlank;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.util.StringUtils;
@@ -49,12 +51,13 @@ public class RedisDelayQueueController {
      */
     @PostMapping("/order/cancel/send")
     public Result<OrderDelayVO> sendOrderCancel(@Valid @RequestBody OrderDelaySendRequest request) {
-        log.info("[RedisDelayQueueController] 投递延时取消任务: orderId={}, delaySeconds={}",
-                request.getOrderId(), request.getDelaySeconds());
+        log.info("[RedisDelayQueueController] 投递延时取消任务: orderId={}, taskId={}, delaySeconds={}",
+                request.getOrderId(), request.getTaskId(), request.getDelaySeconds());
         orderDelayScenarioService.sendOrderCancelTask(
                 request.getOrderId(),
                 Duration.ofSeconds(request.getDelaySeconds()),
-                request.getReason()
+                request.getReason(),
+                request.getTaskId()
         );
 
         OrderDelayVO vo = OrderDelayVO.builder()
@@ -64,6 +67,41 @@ public class RedisDelayQueueController {
                 .triggerTime(LocalDateTime.now().plusSeconds(request.getDelaySeconds()))
                 .build();
         return Result.success(vo);
+    }
+
+    /**
+     * 事务提交后投递订单延时取消任务（防事务回滚产生幽灵关单任务）
+     *
+     * @param request 延时任务请求参数
+     * @return 延时任务投递结果 VO
+     */
+    @PostMapping("/order/cancel/send-after-commit")
+    public Result<OrderDelayVO> sendOrderCancelAfterCommit(@Valid @RequestBody OrderDelaySendRequest request) {
+        log.info("[RedisDelayQueueController] 事务提交后投递延时取消任务: orderId={}, delaySeconds={}",
+                request.getOrderId(), request.getDelaySeconds());
+        orderDelayScenarioService.sendOrderCancelTaskAfterCommit(
+                request.getOrderId(),
+                Duration.ofSeconds(request.getDelaySeconds()),
+                request.getReason()
+        );
+        return Result.success(OrderDelayVO.builder()
+                .orderId(request.getOrderId())
+                .status("SCHEDULED_AFTER_COMMIT")
+                .message("已注册事务提交后投递延时取消任务")
+                .triggerTime(LocalDateTime.now().plusSeconds(request.getDelaySeconds()))
+                .build());
+    }
+
+    /**
+     * 基于 O(1) 墓碑机制取消已投递的待到期延时任务（用户提前支付后撤单）
+     *
+     * @param taskId 投递时绑定的 taskId
+     * @return 是否成功写入取消墓碑
+     */
+    @PostMapping("/order/cancel/revoke")
+    public Result<Boolean> revokeOrderCancel(@RequestParam("taskId") @NotBlank(message = "taskId 不能为空") String taskId) {
+        log.info("[RedisDelayQueueController] 执行 O(1) 墓碑撤销延时任务: taskId={}", taskId);
+        return Result.success(orderDelayScenarioService.cancelOrderTask(taskId));
     }
 
     /**
@@ -125,7 +163,8 @@ public class RedisDelayQueueController {
      * @return 死信消息列表
      */
     @GetMapping({"/dlq/peek", "/dead-letter/peek"})
-    public Result<List<DeadLetterMessage<OrderDelayPayload>>> peekDeadLetters(@RequestParam(defaultValue = "10") int limit) {
+    public Result<List<DeadLetterMessage<OrderDelayPayload>>> peekDeadLetters(
+            @RequestParam(defaultValue = "10") @Min(value = 1, message = "limit 不能小于 1") int limit) {
         log.info("[RedisDelayQueueController] 批量非破坏性检视死信: limit={}", limit);
         List<DeadLetterMessage<OrderDelayPayload>> list = orderDelayScenarioService.peekCancelOrderDeadLetters(limit);
         return Result.success(list);
@@ -139,8 +178,9 @@ public class RedisDelayQueueController {
      * @return 实际成功重放的消息数量
      */
     @PostMapping({"/dlq/replay", "/dead-letter/replay"})
-    public Result<Integer> replayDeadLetters(@RequestParam(defaultValue = "1") int count,
-                                             @RequestParam(defaultValue = "0") long delaySeconds) {
+    public Result<Integer> replayDeadLetters(
+            @RequestParam(defaultValue = "1") @Min(value = 1, message = "count 不能小于 1") int count,
+            @RequestParam(defaultValue = "0") @Min(value = 0, message = "delaySeconds 不能小于 0") long delaySeconds) {
         log.info("[RedisDelayQueueController] 受控重放延时队列死信: count={}, delaySeconds={}", count, delaySeconds);
         int replayed = orderDelayScenarioService.replayCancelOrderDeadLetters(count, Duration.ofSeconds(delaySeconds));
         return Result.success(replayed);

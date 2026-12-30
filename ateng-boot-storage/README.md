@@ -8,38 +8,41 @@
 
 | 特性分类 | 特性名称 | 核心门面 / 注解 / SPI | 关键配置项 (`ateng.boot.*`) | 关键 API 签名 / 核心行为 | 锚定验证源头 (*Test / Sample) |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **文件上传** | 流式与表单文件上传 | `StorageTemplate`<br>`StorageOperations`<br>`StorageProperties` | `ateng.boot.storage.enabled`<br>`ateng.boot.storage.type` | `upload(String, InputStream)` / `upload(String, InputStream, String, long)` / `upload(String, MultipartFile)` / `upload(MultipartFile)` / `upload(StorageUploadRequest)`，自动推导 MIME、日期归档路径生成并清洗边界 | `StorageTemplateTest` / `StorageObjectController` / `SampleStorageIntegrationTest` |
+| **文件上传** | 流式、表单与对象级高级上传 | `StorageTemplate`<br>`StorageOperations`<br>`StorageUploadRequest`<br>`StorageProperties` | `ateng.boot.storage.enabled`<br>`ateng.boot.storage.type` | `upload(String, InputStream)` / `upload(String, MultipartFile)` / `upload(MultipartFile)` / `upload(StorageUploadRequest)`，支持单次覆盖 `storageClass`/`serverSideEncryption`/`kmsKeyId`/`cacheControl`/`contentDisposition`、单 RTT 原生 `tags` 与单遍流式 `expectedHash` 完整性校验（不匹配抛 `40021`） | `StorageTemplateTest` / `StorageHardeningDriverAndResilienceTest` / `StorageObjectController` / `SampleStorageIntegrationTest` / `SampleS3DualModeIntegrationTest` |
 | **幂等防覆盖上传** | 同名防覆盖写入控制 | `StorageTemplate`<br>`StorageOperations`<br>`StorageResultCode` | - | `uploadIfAbsent(MultipartFile, String)` / `uploadIfAbsent(InputStream, String, String, long)` / `uploadIfAbsent(StorageUploadRequest)`，目标已存在时拒绝覆盖并抛出 `STORAGE_OBJECT_ALREADY_EXISTS` (40024) | `StorageTemplateTest` / `StorageObjectController` / `SampleStorageIntegrationTest` |
 | **事务感知协同** | 提交后删除与回滚防孤儿清理 | `StorageTemplate`<br>`StorageOperations`<br>`TransactionUtil` | - | `uploadWithRollbackDelete(...)` / `registerRollbackDelete(String)` 在事务回滚时自动删除孤儿对象；`deleteAfterCommit(String)` / `deleteBatchAfterCommit(List<String>)` 在物理事务提交后延迟执行删除（无事务平滑降级） | `StorageTemplateTransactionTest` / `StorageObjectController` / `SampleStorageIntegrationTest` |
 | **自定义元数据** | 对象业务扩展元数据注入 | `StorageTemplate`<br>`StorageOperations`<br>`StorageObject` | - | `upload(String, InputStream, Map<String, String>)` / `upload(String, InputStream, String, long, Map<String, String>)` / `upload(String, MultipartFile, Map<String, String>)`，携带扩展元数据并在 `StorageObject.getUserMetadata()` 反查 | `StorageTemplateTest` / `StorageObjectController` / `SampleStorageIntegrationTest` |
 | **自适应上传防 OOM** | 未知流长双阶分片缓冲 | `StorageTemplate`<br>`StorageOperations`<br>`S3Driver` | `ateng.boot.storage.s3.*` | `upload(String, InputStream, String, -1L)`，彻底取缔 `readAllBytes()`，恒定 $\le 5\,\text{MB}$ 有界内存缓冲，首阶直传 / 次阶流式分片，异常自动熔断 `abortMultipartUpload` | `S3AdaptiveStreamingTest` / `StorageTransferController` / `SampleS3DualModeIntegrationTest` |
 | **便捷载荷存取** | 文本/字节/JSON 强类型存取 | `StorageTemplate`<br>`StorageOperations` | - | `uploadString(String, String)` / `downloadString(String)` / `uploadBytes(String, byte[])` / `uploadBytes(String, byte[], String)` / `downloadBytes(String)` / `uploadJson(String, Object)` / `downloadJson(String, Class<T>)` | `StorageTemplateTest` / `StorageObjectController` / `SampleStorageIntegrationTest` |
-| **对象复制与移动** | 跨路径/跨源复制与迁移 | `StorageTemplate`<br>`StorageOperations` | - | 同源零拷贝 `copy(String, String)` / `move(String, String)`；跨存储源流式传输 `copyTo(String, String, String)` / `moveTo(String, String, String)`，迁移先验落盘后幂等删源 | `StorageTemplateTest` / `StorageObjectController` / `SampleStorageIntegrationTest` / `SampleS3DualModeIntegrationTest` |
-| **目录检索与分页** | 树状前缀列举与标准分页检索 | `StorageTemplate`<br>`StorageOperations`<br>`StorageObject` | - | `list(String)` / `list(String, boolean)` / `listPage(String, PageQuery)` / `listPage(String, PageQuery, boolean)`，统一区分文件与虚拟目录项并自动过滤 `.chunks` 系统隐藏项 | `StorageTemplateTest` / `StorageObjectController` / `SampleStorageIntegrationTest` |
-| **天然幂等删除** | 单文件/批量/目录幂等删除 | `StorageTemplate`<br>`StorageOperations` | - | `delete(String)` / `deleteBatch(List<String>)` / `deleteDirectory(String)`，天然幂等语义，文件不存在亦平滑返回 `true` | `StorageTemplateTest` / `StorageObjectController` / `SampleStorageIntegrationTest` |
+| **对象复制与移动** | 跨路径/跨源复制与迁移 | `StorageTemplate`<br>`StorageOperations` | `ateng.boot.storage.s3.multipart-copy-threshold`<br>`ateng.boot.storage.s3.multipart-copy-part-size` | 同源零拷贝 `copy(String, String)` / `move(String, String)`（同路径短路防自删，Local 对称保留 `tags`，S3 超 5GB 自动服务端 `UploadPartCopy` Multipart Copy）；跨源流式传输 `copyTo` / `moveTo` 并保留标签 | `StorageTemplateTest` / `StorageHardeningDriverAndResilienceTest` / `StorageObjectController` / `SampleS3DualModeIntegrationTest` |
+| **目录检索与游标分页** | 前缀列举、标准分页与海量游标分页 | `StorageTemplate`<br>`StorageOperations`<br>`StorageObject`<br>`StorageCursorPage` | `ateng.boot.storage.max-list-keys`<br>`ateng.boot.storage.local.list-etag-max-file-size` | `list(String, boolean)`（受 `max-list-keys` 保护防爆内存）、`listPage(String, PageQuery, boolean)`、原生游标真分页 `listCursor(String, String, int, boolean)` 与流式遍历 `forEachObject`，全分页循环内置停滞游标熔断 | `StorageTemplateTest` / `StorageHardeningDriverAndResilienceTest` / `StorageObjectController` / `SampleStorageIntegrationTest` / `SampleS3DualModeIntegrationTest` |
+| **天然幂等删除** | 单文件/批量/目录幂等删除 | `StorageTemplate`<br>`StorageOperations` | - | `delete(String)` / `deleteBatch(List<String>)` / `deleteDirectory(String)`，天然幂等语义（空路径安全跳过）；S3 `deleteBatch` 严查 `DeleteObjectsResponse.errors()`，权限不足抛 `STORAGE_ACCESS_DENIED` (40025) | `StorageTemplateTest` / `StorageHardeningDriverAndResilienceTest` / `StorageObjectController` / `SampleStorageIntegrationTest` |
 | **前缀批量删除** | 前缀级流式批量删除与熔断 | `StorageTemplate`<br>`StorageOperations` | - | `deletePrefix(String)`，流式切片批量清除指定前缀下的所有对象，前置强行熔断空前缀、根路径 `/` 与通配符防误删 | `StorageTemplateTest` / `LocalDriverTest` / `S3DriverTest` / `StorageObjectController` |
-| **文件下载与探测** | 流式下载与存在性/元数据探测 | `StorageTemplate`<br>`StorageOperations`<br>`StorageObject` | - | `download(String)` (返回 `InputStream`) / `exists(String)` / `getMetadata(String)`，严格遵循 `try-with-resources` 资源确定性释放 | `StorageTemplateTest` / `StorageTransferController` / `SampleStorageIntegrationTest` |
+| **文件下载与直出** | 流式下载、原子落盘与响应直出 | `StorageTemplate`<br>`StorageOperations`<br>`StorageObject` | - | `download(String)` / `downloadTo(String, OutputStream)` / `downloadTo(String, Path)`（`.tmp` 原子落盘）/ `downloadToResponse(String, HttpServletResponse, String)`（前置验存 + `nosniff` + RFC 6266）/ `exists` / `getMetadata` | `StorageTemplateTest` / `StorageHardeningDriverAndResilienceTest` / `StorageTransferController` / `SampleStorageIntegrationTest` |
 | **Spring 原生集成** | 原生 WritableResource 断点续传 | `StorageResource`<br>`StorageTemplate` | `ateng.boot.storage.guard.max-file-size` | 实现 Spring `Resource` 与 `WritableResource`，支持 `storageTemplate.getResource(path)` 获得受管资源（`getOutputStream()` 具备幂等 `close()`、扩展名/魔数与字节上限 `40020` 守卫）与 HTTP Range `206` 响应 | `StorageResourceTest` / `StorageTransferController` / `SampleStorageIntegrationTest` |
 | **字节范围读取** | 断点续传与音视频流 Seek | `StorageTemplate`<br>`StorageOperations` | - | `download(String, long, long)`，按需拉取指定起始偏移量与字节长度切片，S3 原生映射 HTTP Range 报头，Local 依托 `FileChannel.position` 零拷贝定位 | `StorageRangeAndPresignTest` / `StorageTransferController` / `SampleS3DualModeIntegrationTest` |
 | **打包归档** | 多文件纯流式 ZIP 打包响应 | `StorageTemplate`<br>`StorageOperations` | - | `downloadAsZip(List<String>, OutputStream)` / `downloadAsZip(Map<String, String>, OutputStream)` / `downloadAsZip(List<String>, HttpServletResponse, String)`，零磁盘临时文件、重名自动消解与 RFC 5987 中文编码 | `StorageTemplateZipTest` / `StorageTransferController` / `SampleStorageIntegrationTest` |
 | **流式散列与秒传** | 原生零拷贝流式散列计算 | `StorageHashUtil`<br>`HashAlgorithm`<br>`StorageTemplate` | - | `StorageHashUtil.sha256Hex(InputStream)` / `md5Hex` / `sha1Hex` / `crc32Hex` / `crc32` / `hashHex`；`storageTemplate.calculateHash(String, HashAlgorithm)`，流指针零截断与极速秒传指纹比对 | `StorageHashUtilTest` / `StorageTransferController` / `SampleStorageIntegrationTest` |
-| **预签名只读** | 安全只读防盗链预签名外链 | `StorageTemplate`<br>`PresignedUrl`<br>`PresignedDownloadRequest` | `ateng.boot.storage.local.download-endpoint`<br>`ateng.boot.storage.local.secret-key`<br>`ateng.boot.storage.s3.presign-endpoint` | `getPresignedUrl(String, Duration)` / `getPresignedUrl(String, Duration, String)` / `getPresignedUrl(PresignedDownloadRequest)`，支持 RFC 5987 友好中文下载文件名重写；S3 支持独立公网 `presignEndpoint` | `StorageRangeAndPresignTest` / `LocalDriverTest` / `S3DriverTest` / `SampleS3DualModeIntegrationTest` |
-| **客户端直传预签名** | 预签名安全直传写入外链凭据 | `StorageTemplate`<br>`PresignedUploadRequest`<br>`PresignedUrl` | `ateng.boot.storage.local.upload-endpoint`<br>`ateng.boot.storage.s3.presign-endpoint` | `getPresignedUploadUrl(String, Duration)` / `getPresignedUploadUrl(PresignedUploadRequest)`，支持 `contentType`、`maxSizeBytes`（上限）与 `contentLength`（精确字节长度锁定，不回显受限头）；S3 支持独立 `presignEndpoint` 并跳过 `domain` 替换 | `LocalStorageUploadControllerTest` / `S3DriverTest` / `SampleStorageIntegrationTest` / `SampleS3DualModeIntegrationTest` |
+| **预签名只读** | 安全只读防盗链预签名外链 | `StorageTemplate`<br>`PresignedUrl`<br>`PresignedDownloadRequest` | `ateng.boot.storage.max-presign-duration`<br>`ateng.boot.storage.local.download-endpoint`<br>`ateng.boot.storage.local.secret-key`<br>`ateng.boot.storage.s3.presign-endpoint` | `getPresignedUrl(String, Duration)` / `getPresignedUrl(PresignedDownloadRequest)`，支持 RFC 5987 友好中文名、`max-presign-duration`（默认 7d）防呆上限、`source` 跨源路由及独立公网 `presignEndpoint` | `StorageRangeAndPresignTest` / `StorageHardeningSecurityAndProtocolTest` / `SampleS3DualModeIntegrationTest` |
+| **客户端直传预签名** | 预签名安全直传写入外链凭据 | `StorageTemplate`<br>`PresignedUploadRequest`<br>`PresignedUrl` | `ateng.boot.storage.max-presign-duration`<br>`ateng.boot.storage.local.upload-endpoint`<br>`ateng.boot.storage.s3.presign-endpoint` | `getPresignedUploadUrl(String, Duration)` / `getPresignedUploadUrl(PresignedUploadRequest)`，支持 `contentType`、`maxSizeBytes`、`contentLength`（精确长度锁定）与自定义 `headers`（`signedHeaders` 对称验签） | `LocalStorageUploadControllerTest` / `StorageHardeningSecurityAndProtocolTest` / `SampleStorageIntegrationTest` / `SampleS3DualModeIntegrationTest` |
 | **分片直传预签名** | 端侧大文件分块直传预签名 | `StorageTemplate`<br>`StorageOperations` | `ateng.boot.storage.local.upload-endpoint`<br>`ateng.boot.storage.s3.presign-endpoint` | `getPresignedUploadPartUrl(String, String, int, Duration)`，生成指定分片 PUT 写入外链，前端并发直传各分片后通知后端一键合并；S3 支持独立 `presignEndpoint` | `LocalStorageUploadControllerTest` / `S3DriverTest` / `SampleStorageIntegrationTest` |
-| **公共读与永久直链** | 公开桶直链与公共读授权 | `StorageTemplate`<br>`StorageOperations` | `ateng.boot.storage.s3.domain`<br>`ateng.boot.storage.s3.path-style` | `getUrl(String)` 返回永久访问 URL；`uploadPublic(String, InputStream, ...)` / `uploadPublic(String, MultipartFile)` 自动挂载 `PUBLIC_READ`，三级拓扑自适应 | `StoragePublicUrlTest` / `S3DriverTest` / `SampleS3DualModeIntegrationTest` |
-| **本地受控端点** | 本地文件安全下载与直传端点 | `LocalStorageDownloadController`<br>`LocalStorageUploadController` | `ateng.boot.storage.local.endpoint-enabled`<br>`ateng.boot.storage.local.download-endpoint-enabled`<br>`ateng.boot.storage.local.upload-endpoint-enabled`<br>`ateng.boot.storage.local.download-endpoint`<br>`ateng.boot.storage.local.upload-endpoint`<br>`ateng.boot.storage.local.whitelist-presigned-download`<br>`ateng.boot.storage.local.whitelist-presigned-upload`<br>`ateng.boot.storage.local.secret-key` | 提供 `/storage/local/download` 与 `/storage/local/upload`（同时承接带 `uploadId` 与 `chunkIndex` 参数的分片直传），支持总开关与下载/上传独立启停（停用上传端点可由上层自建鉴权接口），支持按需将对应端点加入 Sa-Token 白名单（默认全关）并校验同路径冲突，基于 HMAC-SHA256 常量时间验签并对称校验 `maxBytes` 与精确 `contentLength`（偏大 413、偏小 400 并清理残留） | `LocalStorageDownloadControllerTest` / `LocalStorageUploadControllerTest` / `AtengStorageAutoConfigurationTest` / `SampleStorageIntegrationTest` |
-| **分片上传状态机** | 服务端大文件分片合并暂存 | `StorageTemplate`<br>`StorageOperations`<br>`S3ChunkTokenUtil` | `ateng.boot.storage.max-chunk-size` | `initiateChunkedUpload(String)` / `uploadChunk(String, int, InputStream, long)` / `uploadChunk(String, int, byte[])` / `completeChunkedUpload(String, String, int)` / `abortChunkedUpload(String)`，1-based 连续性与 `max-chunk-size` 强校验 | `StorageTemplateChunkedTest` / `SampleStorageIntegrationTest` |
-| **碎片治理守护** | 孤儿分片碎片生命周期治理 | `StorageChunkCleaner`<br>`StorageTemplate`<br>`ChunkCleanerProperties` | `ateng.boot.storage.chunk-cleaner.enabled`<br>`ateng.boot.storage.chunk-cleaner.interval`<br>`ateng.boot.storage.chunk-cleaner.max-age` | 后台守护定时扫描及门面手动方法 `cleanExpiredChunkSessions()` / `cleanExpiredChunkSessions(Duration)`，安全回收超期滞留的 `.chunks` 孤儿碎片目录 | `StorageChunkCleanerTest` |
-| **文件安全防卫** | 文件类型与魔数嗅探防卫器 | `StorageGuard`<br>`StorageFileType`<br>`StorageGuardProperties` | `ateng.boot.storage.guard.enabled`<br>`ateng.boot.storage.guard.strict-magic-check`<br>`ateng.boot.storage.guard.allowed-extensions`<br>`ateng.boot.storage.guard.disallowed-extensions`<br>`ateng.boot.storage.guard.max-file-size` | 识别 15+ 种标准魔数与高危 PE/ELF/Shell 脚本特征，执行黑名单一票否决（40011，`validatePathAndExtension`）、单文件大小配额拦截（40020，`validateFileSize` / `resolveMaxFileSizeBytes`）与 `mark/reset` 零流截断魔数检验（40010） | `StorageGuardTest` / `StorageResourceTest` / `StorageGovernanceController` / `SampleStorageIntegrationTest` |
-| **路径安全清洗** | 路径穿越防御与常量时间验签 | `StorageSecurityUtil`<br>`FileUtil` | - | `StorageSecurityUtil.normalizePath(String)` / `normalizeEndpointPath(String, String)` / `validatePresignedUploadConstraints(Long, long, Map<String, String>)` / `buildPresignedDownloadSignaturePayload(...)` / `buildPresignedUploadSignaturePayload(...)` / `buildPresignedUploadPartSignaturePayload(...)` / `hmacSha256(String, String)` / `verifyHmacSha256(String, String, String)` / `isDangerousExtension(String)` 配合 `FileUtil.cleanFilename(String)`，拦截 `..` 逃逸、空字符、受限头冲突与时序攻击 | `StorageSecurityUtilTest` / `StoragePresignedController` |
-| **多源路由调度** | 编程式与声明式多存储源路由 | `StorageTemplate`<br>`@Storage`<br>`StorageAspect`<br>`StorageSourceProperties` | `ateng.boot.storage.primary`<br>`ateng.boot.storage.sources.*` | `storageTemplate.use(String)` 返回绑定目标源的不可变操作门面；`@Storage("source")` AOP 自动切换并在 `finally` 严密恢复 | `StorageRoutingTest` / `SampleStorageIntegrationTest` |
-| **多源作用域与透传** | 函数式切源与跨线程异步透传 | `StorageContextHolder`<br>`StorageAsyncContextSnapshotProvider`<br>`StorageTaskDecorator` | - | `executeWith(String, Supplier<T>)` / `runWith(String, Runnable)` 函数式作用域切源与自恢复；`set` / `get` / `getDataSource` / `clear` / `wrap` / `wrapSupplier` 配合 `StorageAsyncContextSnapshotProvider` 联动 Core 五维上下文跨线程透传 | `StorageContextHolderTest` / `AtengStorageAutoConfigurationTest` / `StorageGovernanceController` / `SampleStorageIntegrationTest` |
-| **对象标签治理** | 对象业务标签完整生命周期 | `StorageTemplate`<br>`StorageOperations` | - | `setObjectTags(String, Map<String, String>)` / `getObjectTags(String)` / `deleteObjectTags(String)`，打通云端生命周期冷热归档与部门财务审计 | `StorageTaggingAndHardeningTest` / `SampleS3DualModeIntegrationTest` |
-| **存储分层与加密** | 冷热分层与服务端加密支持 | `S3StorageProperties`<br>`StorageObject` | `ateng.boot.storage.s3.default-storage-class`<br>`ateng.boot.storage.s3.default-server-side-encryption` | 支持配置默认存储类型与服务端加密，并在 `StorageObject` 元数据反查 `storageClass` (`STANDARD`/`STANDARD_IA`/`GLACIER`) 与 `serverSideEncryption` (`AES256`/`aws:kms`) | `StorageTaggingAndHardeningTest` / `S3StoragePropertiesTest` / `SampleS3DualModeIntegrationTest` |
-| **连接池与自愈建桶** | 生产级连接池、超时与桶自愈 | `S3Driver`<br>`S3StorageProperties` | `ateng.boot.storage.s3.connect-timeout`<br>`ateng.boot.storage.s3.socket-timeout`<br>`ateng.boot.storage.s3.api-call-timeout`<br>`ateng.boot.storage.s3.max-connections`<br>`ateng.boot.storage.s3.connection-acquisition-timeout`<br>`ateng.boot.storage.s3.auto-create-bucket` | 强类型 `Duration` 三级超时控制与 `ApacheHttpClient` 连接池并发治理；开启 `auto-create-bucket` 时遇 `404 NoSuchBucket` 自动完成建桶自愈 | `S3StoragePropertiesTest` / `StorageTaggingAndHardeningTest` |
-| **双核驱动与工厂** | 存储驱动 SPI 与多源工厂 | `StorageDriver`<br>`LocalDriver`<br>`S3Driver`<br>`StorageDriverFactory`<br>`LocalStorageProperties` | `ateng.boot.storage.local.base-path`<br>`ateng.boot.storage.local.domain`<br>`ateng.boot.storage.s3.endpoint`<br>`ateng.boot.storage.s3.presign-endpoint`<br>`ateng.boot.storage.s3.bucket` | 统一抽象本地磁盘文件系统与云原生 S3 兼容协议 SPI，支持下游通过 `StorageDriver` 扩展自定义存储后端 | `LocalDriverTest` / `S3DriverTest` |
-| **健康探针与诊断** | Actuator 健康探针与运行时诊断 | `StorageHealthIndicator`<br>`StorageTemplate`<br>`StorageOperations` | `management.health.storage.enabled` | 深度集成 `/actuator/health`；`AtengStorageAutoConfiguration` 声明 `@AutoConfigureAfter(AtengHealthAutoConfiguration)` 与类型/名称双重 `@ConditionalOnMissingBean` 守卫，存在 `ateng-boot-observability` 时自动让位给异步防假死超时版探针，独立使用时零类加载异常；提供 `storageTemplate.ping()` 与 `getDiagnostics()` | `StorageHealthIndicatorTest` / `AtengStorageAutoConfigurationTest` / `SampleStorageIntegrationTest` / `SampleS3DualModeIntegrationTest` |
-| **事件与异常体系** | 生命周期事件与因果异常体系 | `StorageEvent`<br>`StorageUploadedEvent`<br>`StorageDeletedEvent`<br>`StorageException`<br>`StorageResultCode` | - | 上传与删除成功后广播 Spring 事件（Fail-Safe 异常隔离不阻断主链路）；底层 IO/SDK 异常统一转译为 `StorageException` 并 100% 保留原始 `cause` 因果链 | `StorageTemplateEventTest` / `StorageTemplateTest` / `SampleStorageIntegrationTest` |
+| **公共读与永久直链** | 公开桶直链与公共读授权 | `StorageTemplate`<br>`StorageOperations` | `ateng.boot.storage.s3.domain`<br>`ateng.boot.storage.s3.path-style` | `getUrl(String)` 返回永久访问 URL（RFC 3986 分段编码保留 `/`）；`uploadPublic(String, InputStream, ...)` / `uploadPublic(String, MultipartFile)` 自动挂载 `PUBLIC_READ`，三级拓扑自适应 | `StoragePublicUrlTest` / `S3DriverTest` / `SampleS3DualModeIntegrationTest` |
+| **本地受控端点** | 本地文件安全下载与直传端点 | `LocalStorageDownloadController`<br>`LocalStorageUploadController` | `ateng.boot.storage.local.endpoint-enabled`<br>`ateng.boot.storage.local.download-endpoint-enabled`<br>`ateng.boot.storage.local.upload-endpoint-enabled`<br>`ateng.boot.storage.local.download-endpoint`<br>`ateng.boot.storage.local.upload-endpoint`<br>`ateng.boot.storage.local.whitelist-presigned-download`<br>`ateng.boot.storage.local.whitelist-presigned-upload`<br>`ateng.boot.storage.local.secret-key` | 下载端点支持 `GET`/`HEAD`、`X-Content-Type-Options: nosniff`、`Accept-Ranges`、`ETag`/`Last-Modified`/`If-None-Match` 304 与 Range `206`/`416`；上传端点支持 `signedHeaders` 验签、叠加全局 `guard.max-file-size`、`.tmp` 非破坏暂存原子提交、拦截器与 `StorageUploadedEvent` 广播 | `LocalStorageDownloadControllerTest` / `LocalStorageUploadControllerTest` / `StorageHardeningSecurityAndProtocolTest` / `SampleStorageIntegrationTest` |
+| **分片上传状态机** | 服务端大文件分片合并与断点查询 | `StorageTemplate`<br>`StorageOperations`<br>`StorageChunkPart`<br>`S3ChunkTokenUtil` | `ateng.boot.storage.max-chunk-size` | `initiateChunkedUpload(String)` / 4 参元数据重载、`uploadChunk`（S3 未知长 >4MB 溢写临时文件防 OOM）、`listUploadedChunks(String)`、`completeChunkedUpload`（Local 路径绑定 + 分段 `ReentrantLock` + 安全复核）、`abortChunkedUpload`（404 幂等）；`S3ChunkTokenUtil` V2 防分隔符碰撞并兼容 V1 | `StorageTemplateChunkedTest` / `StorageHardeningDriverAndResilienceTest` / `StorageChunkController` / `SampleStorageIntegrationTest` / `SampleS3DualModeIntegrationTest` |
+| **碎片治理守护** | 孤儿分片与孤儿元数据定期回收 | `StorageChunkCleaner`<br>`StorageLifecycleLockProvider`<br>`ChunkCleanerProperties` | `ateng.boot.storage.chunk-cleaner.enabled`<br>`ateng.boot.storage.chunk-cleaner.interval`<br>`ateng.boot.storage.chunk-cleaner.max-age`<br>`ateng.boot.storage.chunk-cleaner.lock-lease-time` | 基于 Core `AsyncExecutorFactory` 受管调度器定时扫描及手动 `cleanExpiredChunkSessions` 回收超时 `.chunks` 与孤儿 `.meta/`，内置 `ReentrantLock` 防重入、可选 `StorageLifecycleLockProvider` 分布式锁与指标埋点 | `StorageChunkCleanerTest` / `StorageHardeningDriverAndResilienceTest` / `StorageChunkController` |
+| **前缀 TTL 生命周期清理** | 可配置多规则过期对象定时清理 | `StorageLifecycleCleaner`<br>`StorageLifecycleLockProvider`<br>`LifecycleCleanerProperties`<br>`PrefixCleanupResult`<br>`StorageLifecycleCleanupSummary` | `ateng.boot.storage.lifecycle-cleaner.enabled`<br>`ateng.boot.storage.lifecycle-cleaner.interval`<br>`ateng.boot.storage.lifecycle-cleaner.initial-delay`<br>`ateng.boot.storage.lifecycle-cleaner.fail-fast-on-invalid-rule`<br>`ateng.boot.storage.lifecycle-cleaner.default-batch-size`<br>`ateng.boot.storage.lifecycle-cleaner.max-delete-per-run`<br>`ateng.boot.storage.lifecycle-cleaner.prune-empty-directories`<br>`ateng.boot.storage.lifecycle-cleaner.lock-lease-time`<br>`ateng.boot.storage.lifecycle-cleaner.rules.*` | 按多条 `{ source, prefix, maxAge }` 规则定时或手动 `triggerClean()` / 编程式 `cleanExpiredObjects(prefix, maxAge)` 分批幂等清理过期对象并可选回收空目录，内置防清库根路径熔断、`ReentrantLock` 与分布式锁 SPI | `StorageLifecycleCleanerTest` / `StorageGovernanceController` / `SampleStorageIntegrationTest` / `SampleS3DualModeIntegrationTest` |
+| **文件安全防卫** | 魔数嗅探、主动 SVG 与分片复核 | `StorageGuard`<br>`StorageFileType`<br>`StorageGuardProperties` | `ateng.boot.storage.guard.enabled`<br>`ateng.boot.storage.guard.strict-magic-check`<br>`ateng.boot.storage.guard.block-active-svg`<br>`ateng.boot.storage.guard.max-svg-inspect-size`<br>`ateng.boot.storage.guard.inspect-chunked-complete`<br>`ateng.boot.storage.guard.allowed-extensions`<br>`ateng.boot.storage.guard.disallowed-extensions`<br>`ateng.boot.storage.guard.max-file-size` | 识别 25+ 种现代魔数与 Webshell/PE/ELF/Mach-O 特征，拦截恶意主动 SVG（超 `max-svg-inspect-size` Fail-Closed）、未知长度流运行时有界计数熔断（40020）及分片合并落盘前/后安全复核（40010 / 40011 / 40020） | `StorageGuardTest` / `StorageHardeningSecurityAndProtocolTest` / `StorageGovernanceController` / `SampleStorageIntegrationTest` |
+| **路径安全清洗** | 路径穿越、符号链接与常量验签 | `StorageSecurityUtil`<br>`FileUtil` | - | 拦截 `..`、`\0`、ASCII 控制字符、Windows 保留设备名与符号链接目录逃逸（收敛 Core `FileUtil.resolveSafePath` Fail-Closed），提供 RFC 3986 `encodeUrlPath`、`signedHeaders` 规范化与 HMAC-SHA256 常量时间验签 | `StorageSecurityUtilTest` / `StorageHardeningSecurityAndProtocolTest` / `StoragePresignedController` |
+| **多源路由调度** | 编程式、声明式、接口与元注解切源 | `StorageTemplate`<br>`@Storage`<br>`StorageAspect`<br>`StorageSourceProperties` | `ateng.boot.storage.primary`<br>`ateng.boot.storage.sources.*` | `storageTemplate.use(String)` 返回不可变句柄；`@Storage("source")` 通过 `StorageAspect` 与静态 `storageInterfaceAnnotationAdvisor` 支持实现类、组合元注解（`@AliasFor`）及接口契约切源并在 `finally` 恢复 | `StorageRoutingTest` / `StorageHardeningDriverAndResilienceTest` / `SampleStorageIntegrationTest` |
+| **多源作用域与透传** | 函数式切源与跨线程异步透传 | `StorageContextHolder`<br>`StorageAsyncContextSnapshotProvider`<br>`StorageTaskDecorator` | - | `executeWith` / `runWith` 函数式作用域切源与自恢复；`wrap` / `wrapSupplier` 具备幂等标记防重复包装并在已注册 Provider 时委派单次五维快照捕获 | `StorageContextHolderTest` / `StorageHardeningDriverAndResilienceTest` / `StorageGovernanceController` / `SampleStorageIntegrationTest` |
+| **对象标签治理** | 对象业务标签持久化与单 RTT 写入 | `StorageTemplate`<br>`StorageOperations` | `ateng.boot.storage.local.metadata-persistence-enabled`<br>`ateng.boot.storage.local.metadata-cache-max-size` | `setObjectTags` / `getObjectTags` / `deleteObjectTags` 与 `StorageUploadRequest.tags` 单 RTT 写入；Local 驱动通过 `.meta/<sha256>.json` Sidecar + Core `ConcurrentLruCache` 持久化跨重启恢复 | `StorageTaggingAndHardeningTest` / `StorageHardeningDriverAndResilienceTest` / `SampleStorageIntegrationTest` / `SampleS3DualModeIntegrationTest` |
+| **存储分层、加密与 STS** | 冷热分层、SSE-KMS 与 STS 临时凭证 | `S3StorageProperties`<br>`StorageObject` | `ateng.boot.storage.s3.session-token`<br>`ateng.boot.storage.s3.default-storage-class`<br>`ateng.boot.storage.s3.default-server-side-encryption`<br>`ateng.boot.storage.s3.kms-key-id` | 支持 STS `AwsSessionCredentials`、`defaultStorageClass`、`AES256`/`aws:kms` + `kmsKeyId`（含分片初始化自动继承与单次 `StorageUploadRequest` 覆写）及元数据反查 | `StorageTaggingAndHardeningTest` / `StorageHardeningDriverAndResilienceTest` / `SampleS3DualModeIntegrationTest` |
+| **连接池、兼容开关与自愈** | 生产级连接池、超时、兼容开关与桶自愈 | `S3Driver`<br>`S3StorageProperties`<br>`S3ClientCustomizer`<br>`S3PresignerCustomizer` | `ateng.boot.storage.s3.connect-timeout`<br>`ateng.boot.storage.s3.socket-timeout`<br>`ateng.boot.storage.s3.api-call-timeout`<br>`ateng.boot.storage.s3.max-connections`<br>`ateng.boot.storage.s3.connection-acquisition-timeout`<br>`ateng.boot.storage.s3.connection-max-idle-time`<br>`ateng.boot.storage.s3.connection-time-to-live`<br>`ateng.boot.storage.s3.tcp-keep-alive`<br>`ateng.boot.storage.s3.chunked-encoding-enabled`<br>`ateng.boot.storage.s3.checksum-validation-enabled`<br>`ateng.boot.storage.s3.multipart-part-size`<br>`ateng.boot.storage.s3.auto-create-bucket` | ApacheHttpClient 全周期超时/Idle/TTL/Keep-Alive 治理、OSS/COS 兼容开关、自定义构建器 SPI、单源复用容器客户端（`ownsClient` 生命周期隔离）与 `auto-create-bucket` 建桶自愈 | `S3StoragePropertiesTest` / `StorageHardeningDriverAndResilienceTest` / `SampleS3DualModeIntegrationTest` |
+| **双核驱动与工厂** | 存储驱动 SPI、对称注销与启动强校验 | `StorageDriver`<br>`LocalDriver`<br>`S3Driver`<br>`StorageDriverFactory`<br>`StorageProperties` | `ateng.boot.storage.local.base-path`<br>`ateng.boot.storage.local.domain`<br>`ateng.boot.storage.s3.endpoint`<br>`ateng.boot.storage.s3.bucket`<br>`ateng.boot.storage.s3.access-key`<br>`ateng.boot.storage.s3.secret-key`<br>`ateng.boot.storage.s3.region` | 统一抽象本地磁盘（`.tmp` 原子落盘）与 S3 兼容协议 SPI；`StorageDriverFactory` 支持动态注册（覆盖释旧）与对称 `unregisterDriver`；`StorageProperties` 实现纯 Spring `Validator` 启动期仅校验活跃源 | `LocalDriverTest` / `S3DriverTest` / `StorageHardeningDriverAndResilienceTest` |
+| **横切拦截器 SPI** | 上传/下载/删除可插拔横切拦截链 | `StorageInterceptor`<br>`StorageOperationContext` | - | 支持 `@Order` 排序并覆盖 `StorageTemplate` 与本地预签名端点：`before*` 前置 Fail-Fast（租户配额/病毒查杀/注入元数据），`after*` 后置 Fail-Safe（合规审计不冲垮主业务） | `StorageHardeningDriverAndResilienceTest` / `SampleStorageAuditInterceptor` / `SampleStorageIntegrationTest` |
+| **低基数可观测指标** | Micrometer 零爆炸低基数核心指标 | `StorageMetricsRecorder`<br>`StorageMetrics`<br>`StorageMetricsConfiguration`<br>`StorageMetricsProperties` | `ateng.boot.storage.metrics.enabled` | 可选依赖 `micrometer-core` 条件装配，上报 `ateng.storage.operation.duration` / `bytes.total` / `security.blocked.total` / `cleanup.objects.total` 四项低基数指标（无 Micrometer 零开销 `NOOP`） | `StorageHardeningDriverAndResilienceTest` |
+| **健康探针与诊断** | Actuator 健康探针、脱敏与防刷缓存 | `StorageHealthIndicator`<br>`StorageHealthProperties`<br>`StorageTemplate` | `management.health.storage.enabled`<br>`ateng.boot.storage.health.cache-ttl` | 集成 `/actuator/health`，自动让位给 `ateng-boot-observability` 异步超时版；全面脱敏 URL 内嵌账密、`Authorization` 与 SigV4 参数，放行 `VirtualMachineError`，独立模式支持可选 `cache-ttl` 防刷缓存 | `StorageHealthIndicatorTest` / `StorageHardeningDriverAndResilienceTest` / `SampleStorageIntegrationTest` / `SampleS3DualModeIntegrationTest` |
+| **事件与异常体系** | 生命周期事件与精准细分因果异常 | `StorageEvent`<br>`StorageUploadedEvent`<br>`StorageDeletedEvent`<br>`StorageException`<br>`StorageResultCode` | - | 上传（含本地预签名直传）与删除成功后 Fail-Safe 广播事件；精准细分 `STORAGE_ACCESS_DENIED` (40025)、`STORAGE_HASH_MISMATCH` (40021)、`STORAGE_CHUNK_EXPIRED` (40022)、`STORAGE_CHUNK_INVALID` (40013) 等并 100% 保留 `cause` 链 | `StorageTemplateEventTest` / `StorageHardeningSecurityAndProtocolTest` / `StorageHardeningDriverAndResilienceTest` |
 
 ---
 
@@ -156,7 +159,7 @@ flowchart TD
 
 ### 2.2 六大核心设计不变量 (Core Design Invariants)
 
-1. **流指针零截断不变量 (Zero-Stream-Truncation Invariant)**：`StorageGuard` 执行文件头部魔数特征嗅探时，强制依托 `BufferedInputStream.mark(512)` 与 `reset()` 精准复位流指针；`StorageHashUtil` 采用 8KB 定长缓冲区分块流式计算散列，确保下游存储驱动读取到 100% 完整的原始字节流。
+1. **流指针零截断不变量 (Zero-Stream-Truncation Invariant)**：`StorageGuard` 执行文件头部魔数特征嗅探时，强制依托 `BufferedInputStream.mark(512)` 与 `reset()` 精准复位流指针；`StorageHashUtil` 采用 16KB 定长缓冲区分块流式计算散列，确保下游存储驱动读取到 100% 完整的原始字节流。
 2. **双阶自适应有界内存防 OOM 不变量 (Bounded-Memory Adaptive Streaming Invariant)**：面对未知长度输入流（`size < 0`），彻底取缔 `InputStream.readAllBytes()`，在 `S3Driver` 内部维持恒定 $\le 5\,\text{MB}$ 有界内存缓冲区；流总长 $\le 5\,\text{MB}$ 时单次 `PutObject` 一步直传，超过 $5\,\text{MB}$ 时自动无缝升阶为 S3 Multipart Upload 流式分片上传，任何中途异常自动触发 `abortMultipartUpload` 熔断清理云端碎片。
 3. **分布式天然幂等删除与防误删熔断不变量 (Idempotent Delete & Anti-Purge Fuse Invariant)**：`delete`、`deleteBatch`、`deleteDirectory`、`deleteObjectTags` 天然幂等，目标不存在时静默返回成功，绝不抛出 404 阻断分布式重试；`deletePrefix` 与 `deleteDirectory` 内置前置强校验，凡遇到空字符串、空白符、根路径 `/` 或通配符 `*` 立即抛出 `StorageException(StorageResultCode.INVALID_PATH)` 强行熔断，杜绝误删全盘或整个存储桶。
 4. **确定性生命周期与句柄零泄漏不变量 (Deterministic Resource Cleanup Invariant)**：所有文件流、NIO `FileChannel`、S3 `ResponseInputStream` 及 `ZipOutputStream` 均在 `try-with-resources` 中闭环管理；大文件流式 ZIP 打包（`downloadAsZip`）全程基于内存流边读边压，零物理临时文件落盘，且在写出前强制执行全量文件存在性预检。
@@ -230,15 +233,39 @@ public class StorageObjectController {
         StorageObject object = storageTemplate.upload(path, file, customMeta);
         return Result.success(object);
     }
+
+    // 5. 高级对象级上传（单遍流式 SHA-256 完整性校验 40021、单 RTT 原生业务标签与 Cache-Control）
+    @PostMapping("/upload-advanced")
+    public Result<StorageObject> uploadAdvanced(
+            @RequestParam("file") @NotNull MultipartFile file,
+            @RequestParam("path") @NotBlank String path,
+            @RequestParam(value = "expectedHash", required = false) String expectedHash,
+            @RequestParam(value = "hashAlgorithm", defaultValue = "SHA256") HashAlgorithm hashAlgorithm,
+            @RequestParam(value = "cacheControl", required = false) String cacheControl,
+            @RequestParam(value = "tagKey", required = false) String tagKey,
+            @RequestParam(value = "tagValue", required = false) String tagValue,
+            @RequestParam(value = "source", required = false) String source) throws IOException {
+        StorageOperations ops = (source != null && !source.isBlank()) ? storageTemplate.use(source) : storageTemplate;
+        Map<String, String> tags = (tagKey != null && !tagKey.isBlank() && tagValue != null)
+                ? Map.of(tagKey.trim(), tagValue.trim()) : null;
+        try (InputStream in = file.getInputStream()) {
+            StorageUploadRequest request = StorageUploadRequest.builder()
+                    .path(path).inputStream(in).contentType(file.getContentType()).size(file.getSize())
+                    .expectedHash(expectedHash).hashAlgorithm(hashAlgorithm)
+                    .cacheControl(cacheControl).tags(tags).build();
+            return Result.success(ops.upload(request));
+        }
+    }
 }
 ```
 
 #### 核心机制与边界防御
-- **路径穿越自动净化**：`MultipartFile.getOriginalFilename()` 由 `FileUtil.cleanFilename` 剥离客户端伪造的父目录前缀（如 `../../evil.jsp`）并经 `StorageSecurityUtil.normalizePath` 清洗归一化，防止目录穿越覆写系统文件。
-- **幂等防覆盖原语 (`uploadIfAbsent`)**：S3 驱动原生映射 `IfNoneMatch("*")` 条件 PUT 原子语义，Local 驱动采用 `StandardOpenOption.CREATE_NEW` 原子建档语义；冲突时统一转译抛出 `40024`（`STORAGE_OBJECT_ALREADY_EXISTS`），绝不覆盖历史关键存证。
-- **自定义元数据跨介质边界**：
-  - **S3 协议驱动**：`userMetadata` 原生映射为云端对象自定义请求头（`x-amz-meta-*`）并永久持久化，后续随时调用 `storageTemplate.getMetadata(path)` 均可完整反查；
-  - **Local 磁盘驱动**：因跨平台文件系统无统一扩展属性标准，`userMetadata` 随本次上传返回的 `StorageObject` 即时回传；若需在 Local 模式下长期检索业务扩展属性，建议由业务数据库落库维护。
+- **路径穿越与符号链接自动净化**：`MultipartFile.getOriginalFilename()` 由 `FileUtil.cleanFilename` 剥离伪造父目录前缀，经 `StorageSecurityUtil.normalizePath` 拦截控制字符与 Windows 保留名，Local 驱动进一步委托 Core `FileUtil.resolveSafePath` 彻底封堵符号链接逃逸与悬空链接。
+- **对象级完整性校验与非破坏落盘 (`expectedHash`)**：配置 `expectedHash` 时，模板在数据流经磁盘/云端的同时通过零拷贝 `HashingInputStream` 单遍计算摘要；若不匹配抛出 `40021`（`STORAGE_HASH_MISMATCH`），Local 驱动在 `.tmp` 替换前直接中止绝不破坏旧对象，S3 驱动立即清理远端脏对象。
+- **幂等防覆盖原语 (`uploadIfAbsent`)**：S3 驱动原生映射 `IfNoneMatch("*")` 条件 PUT 原子语义，Local 驱动采用同盘 `.tmp` 暂存配合内核级原子硬链（`Files.createLink` 存在即抛 `FileAlreadyExistsException`，不支持硬链的文件系统降级非替换 `Files.move`）；冲突时统一转译抛出 `40024`（`STORAGE_OBJECT_ALREADY_EXISTS`），绝不覆盖历史关键存证。
+- **自定义元数据与标签持久化对称**：
+  - **S3 协议驱动**：`userMetadata` 映射为 `x-amz-meta-*`，`StorageUploadRequest.tags` 经 `PutObjectRequest.tagging` 单 RTT 随上传原子写入；
+  - **Local 磁盘驱动**：默认启用 `.meta/<sha256(path)>.json` Sidecar 持久化（`metadata-persistence-enabled: true`）配合 Core `ConcurrentLruCache` 有界缓存与分段 `ReentrantLock`，支持重启后完整恢复 `userMetadata`、`tags`、`contentType` 与 ETag，损坏 JSON 降级为 WARN 绝不阻断正常读取。
 
 ---
 
@@ -406,13 +433,13 @@ public Result<StorageObject> moveTo(
 ```
 
 #### 核心机制与边界防御
-- **同源免流复制与 NIO 零拷贝**：`S3Driver.copy` 直接调用 S3 服务端 `CopyObject` 指令，数据无需流经应用服务器内存或占用公网带宽；`LocalDriver.copy` 采用 `Files.copy(..., StandardCopyOption.REPLACE_EXISTING)` 内核态零拷贝并自动创建目标父目录。
-- **跨源流式桥接与防丢失迁移 (`copyTo` / `moveTo`)**：自动提取源对象元数据（`size`、`contentType`、`userMetadata`）并以流式透传写入目标存储源；`moveTo` 严格遵守“先落盘确认目标写入成功、再幂等删除源对象”的两阶段语义，防止网络中断引发数据双丢。
-- **事件完整闭环**：`copy` / `copyTo` 成功后广播目标路径 `StorageUploadedEvent`；`move` / `moveTo` 成功后依次广播目标路径 `StorageUploadedEvent` 与源路径 `StorageDeletedEvent`，确保下游审计日志与缓存状态绝对同步。
+- **同源免流复制、同路径防自删与 >5GB Multipart Copy**：同路径 `copy(p, p)` 与 `move(p, p)` 验存后安全短路，彻底根除 `move(p, p)` 自删灾难；`S3Driver.copy` 在对象体积超过 `multipart-copy-threshold`（默认 `5GB`）时自动切换服务端 `UploadPartCopy` Multipart Copy 突破单请求 5GB 协议上限；`LocalDriver.copy` 采用 `.tmp` 原子写入并对称复制 `userMetadata` 与 `tags`。
+- **跨源流式桥接与防丢失迁移 (`copyTo` / `moveTo`)**：自动提取源对象元数据（`size`、`contentType`、`userMetadata`、`tags`）并以流式透传写入目标存储源；`moveTo` 严格遵守“先落盘确认目标写入成功、再幂等删除源对象”的两阶段语义，防止网络中断引发数据双丢。
+- **事件完整闭环**：`copy` / `copyTo` 成功后广播目标路径 `StorageUploadedEvent`；`move` / `moveTo` 成功后依次广播目标路径 `StorageUploadedEvent` 与源路径 `StorageDeletedEvent`（同路径 `move(p,p)` 短路不误发删除事件），确保下游审计日志与缓存状态绝对同步。
 
 ---
 
-### 3.5 目录树层级列举与 `PageQuery` 标准分页检索 (`list` / `listPage`)
+### 3.5 目录树列举、标准分页与海量原生游标真分页 (`list` / `listPage` / `listCursor` / `forEachObject`)
 
 #### 本节专属 YAML 配置
 ```yaml
@@ -420,9 +447,10 @@ ateng:
   boot:
     storage:
       enabled: true
-      type: local
+      max-list-keys: 10000                  # 全量 list() 保护上限（默认 10000，超限 Fail-Fast 引导使用游标分页）
       local:
-        base-path: /data/storage            # 自动过滤 .chunks 分片目录与系统隐藏文件
+        base-path: /data/storage            # 自动过滤 .chunks / .meta 目录与系统隐藏文件
+        list-etag-max-file-size: 4MB        # 列表期计算 MD5 ETag 的文件体积阈值（默认 4MB，超大文件跳过重算防 IO 风暴）
 ```
 
 #### 实战业务代码范式
@@ -432,24 +460,34 @@ ateng:
 public Result<List<StorageObject>> list(
         @RequestParam(value = "prefix", required = false) String prefix,
         @RequestParam(value = "recursive", defaultValue = "false") boolean recursive) {
-    List<StorageObject> list = storageTemplate.list(prefix, recursive);
-    return Result.success(list);
+    return Result.success(storageTemplate.list(prefix, recursive));
 }
 
-// 2. 结合 ateng-boot-core 标准 PageQuery / PageResult 分页检索
+// 2. 结合 ateng-boot-core 标准 PageQuery / PageResult 分页检索（适合中小目录）
 @GetMapping("/list-page")
 public Result<PageResult<StorageObject>> listPage(
         @RequestParam(value = "prefix", required = false) String prefix,
         @Valid @ModelAttribute PageQuery pageQuery,
         @RequestParam(value = "recursive", defaultValue = "false") boolean recursive) {
-    PageResult<StorageObject> pageResult = storageTemplate.listPage(prefix, pageQuery, recursive);
-    return Result.success(pageResult);
+    return Result.success(storageTemplate.listPage(prefix, pageQuery, recursive));
+}
+
+// 3. 海量归档目录原生游标真分页检索（S3 侧原生 ListObjectsV2 O(pageSize) 游标拉取，Local 侧稳定字典序游标切片）
+@GetMapping("/list-cursor")
+public Result<StorageCursorPage> listCursor(
+        @RequestParam(value = "prefix", required = false) String prefix,
+        @RequestParam(value = "continuationToken", required = false) String continuationToken,
+        @RequestParam(value = "maxKeys", defaultValue = "100") @Min(1) @Max(1000) int maxKeys,
+        @RequestParam(value = "recursive", defaultValue = "true") boolean recursive,
+        @RequestParam(value = "source", required = false) String source) {
+    StorageOperations ops = (source != null && !source.isBlank()) ? storageTemplate.use(source) : storageTemplate;
+    return Result.success(ops.listCursor(prefix, continuationToken, maxKeys, recursive));
 }
 ```
 
 #### 核心机制与边界防御
-- **虚拟目录与文件统一建模**：非递归列举（`recursive = false`）时，子目录统一封装为 `StorageObject`（`directory = true`、`size = 0L`），消除 S3 虚拟公共前缀（`CommonPrefixes`）与本地物理文件夹的模型差异。
-- **隐性系统文件自动过滤**：列举过程自动过滤以 `.` 开头的隐藏文件及 `.chunks` 分片暂存目录，且无匹配结果时保底返回 `Collections.emptyList()`，绝不返回 `null`。
+- **海量目录 OOM 防线与游标防死循环**：全量 `list()` 超过 `max-list-keys`（默认 `10000`）立即 Fail-Fast 引导改用 `listCursor` 或流式 `forEachObject`；S3 与 Local 全部分页循环内置停滞游标检测，防止异常网关返回重复 Token 造成无限死循环。
+- **虚拟目录统一建模与隐性系统文件过滤**：非递归列举时子目录统一封装为 `StorageObject(directory=true)`，自动过滤 `.` 隐藏文件、`.chunks`/`.meta` 目录及 `desktop.ini`/`thumbs.db`，无匹配保底返回空集合。
 
 ---
 
@@ -549,7 +587,7 @@ public Result<Boolean> deleteAfterCommit(
 
 本章围绕**电子合同流式调阅、大文件音视频/日志分段加载、多份财务凭证打包下载与企业知识库文档秒传**场景，展示零临时文件流式传输体系。
 
-### 4.1 基础流式下载、存在性探测与确定性资源释放 (`download` / `exists` / `getMetadata`)
+### 4.1 基础流式下载、原子落盘与响应直出 (`download` / `downloadTo` / `downloadToResponse` / `exists` / `getMetadata`)
 
 #### 本节专属 YAML 配置
 ```yaml
@@ -564,26 +602,24 @@ ateng:
 
 #### 实战业务代码范式
 ```java
-public byte[] inspectAndReadContract(String path) {
-    // 1. 轻量级存在性探测与元数据提取（不拉取文件实体流）
-    if (!storageTemplate.exists(path)) {
-        throw new StorageException(StorageResultCode.OBJECT_NOT_FOUND, "合同文件不存在: " + path);
-    }
-    StorageObject metadata = storageTemplate.getMetadata(path);
-    log.info("准备读取合同: path={}, size={}, etag={}", metadata.getPath(), metadata.getSize(), metadata.getEtag());
-
-    // 2. 流式下载并在 try-with-resources 中确保底层句柄与 HTTP 连接确定性释放
-    try (InputStream in = storageTemplate.download(path)) {
-        return in.readAllBytes();
-    } catch (IOException e) {
-        throw new StorageException(StorageResultCode.DOWNLOAD_FAILED, "读取合同流失败: " + path, e);
+// 1. 零样板流式输出至 HttpServletResponse（前置验存不污染错误响应，自动下发 nosniff 与 RFC 6266 中文文件名头）
+@GetMapping("/download-response")
+public void downloadToResponse(
+        @RequestParam("path") @NotBlank(message = "下载路径不能为空") String path,
+        @RequestParam(value = "filename", required = false) String filename,
+        @RequestParam(value = "source", required = false) String source,
+        HttpServletResponse response) {
+    if (source != null && !source.isBlank()) {
+        storageTemplate.use(source).downloadToResponse(path, response, filename);
+    } else {
+        storageTemplate.downloadToResponse(path, response, filename);
     }
 }
 ```
 
 #### 核心机制与边界防御
-- **确定性连接归还**：`S3Driver.download(path)` 返回底层 `ResponseInputStream<GetObjectResponse>`，直接持有 Apache HTTP Client 连接池租约；调用方**必须**将其置于 `try-with-resources` 中关闭，否则将导致 HTTP 连接池耗尽悬挂。
-- **精准异常语义**：当目标对象不存在时，`download` 与 `getMetadata` 统一抛出 `StorageException(StorageResultCode.OBJECT_NOT_FOUND)`（错误码 `50001`）。
+- **确定性连接归还与原子落盘**：除 `downloadToResponse` 外，门面同步提供 `downloadTo(String path, OutputStream out)` 与 `downloadTo(String path, Path targetFile)`（锚定测试 `StorageHardeningDriverAndResilienceTest`），内部严格在 `try-with-resources` 中关闭底层 S3 `ResponseInputStream` 或文件句柄，彻底避免调用方遗漏关流引发的连接池耗尽；`downloadTo(Path)` 先写同目录 `.tmp` 再原子替换目标文件，异常自动清理残留。
+- **精准异常语义与零响应头污染**：`downloadToResponse` 前置获取元数据与打开输入流成功后再写入 `Content-Type` / `Content-Disposition` / `X-Content-Type-Options: nosniff`，对象不存在时直接抛出 `StorageException(StorageResultCode.OBJECT_NOT_FOUND)`（`50001`）而不污染错误响应头。
 
 ---
 
@@ -748,7 +784,7 @@ public Result<StorageObject> fastUpload(
 ```
 
 #### 核心机制与边界防御
-- **定长分块流式吞吐**：`StorageHashUtil` 100% 基于 JDK 原生 `MessageDigest` 与 `CRC32`，通过 `8192` 字节定长缓冲区分块读取，计算 GB 级大文件散列时堆内存占用恒定为 KB 级，彻底免疫 OOM。
+- **定长分块流式吞吐**：`StorageHashUtil` 100% 基于 JDK 原生 `MessageDigest` 与 `CRC32`，通过 `16384` 字节（16KB）定长缓冲区分块读取，计算 GB 级大文件散列时堆内存占用恒定为 KB 级，彻底免疫 OOM。
 - **秒传零网络上传开销**：秒传命中后直接调用 `storageTemplate.copy(poolSourcePath, targetPath)` 完成服务端零拷贝复用，毫秒级返回完整 `StorageObject` 元数据。
 
 ---
@@ -800,8 +836,8 @@ public class StoragePresignedController {
 ```
 
 #### 核心机制与边界防御
-- **双核驱动行为平替**：Local 驱动自动基于 HMAC-SHA256 对 `path` 与 `expires` 生成签名参数，输出指向内置受控端点（`/storage/local/download`）的外链；S3 驱动原生对接 AWS S3 SigV4 算法生成签名外链，双核对外返回统一强类型 `PresignedUrl`。
-- **时效与防篡改硬防御**：外部客户端访问本地受控端点时，控制器自动验证时间戳是否过期，并经由 `StorageSecurityUtil.verifyHmacSha256` 常量时间比对签名，若签名不符或参数被篡改立即返回 HTTP 403 Forbidden，路径逃逸拦截返回 400 Bad Request。
+- **双核驱动行为平替与有效期上限防呆**：Local 驱动基于 HMAC-SHA256 签发指向内置受控端点（`/storage/local/download`）的外链；S3 驱动原生对接 AWS SigV4；门面强制校验 `duration <= max-presign-duration`（默认 `7d`）并支持 `PresignedDownloadRequest.source` 自动路由（与显式 `use(...)` 冲突时 Fail-Fast）。
+- **完备 HTTP 语义与防篡改防御**：内置本地下载端点完整支持 `GET`/`HEAD`、`X-Content-Type-Options: nosniff`、`Accept-Ranges: bytes`、`ETag`/`Last-Modified`、`If-None-Match` 304 协商与 Range `206`/`416` 断点续传；签名不符或过期返回 403，非法路径或非法 `contentType` 返回 400。
 - **Sa-Token 可选免登录白名单协同**：若项目同时引入 `ateng-boot-satoken` 并开启全域 `check-login=true`，浏览器 `<img>` / `<video>` / `<a>` 直链无法附加 Token 请求头。出于安全向后兼容，框架默认保持 `whitelist-presigned-download: false`；确认只读下载完全由 HMAC 签名防护时，显式置为 `true` 即可通过条件隔离装配的 `SaTokenWhitelistProvider` 动态放行规范化后的 `download-endpoint`（不放行上传端点；未引入 `ateng-boot-satoken` 时零类加载依赖）。
 
 ---
@@ -962,6 +998,7 @@ public Result<StorageObject> customAuthorizedUpload(
   - 设置 `contentLength > 0` 时，S3 驱动将其写入 `PutObjectRequest.Builder#contentLength` 签入 SigV4 头部校验（载荷偏大或偏小均在存储侧直接拒绝），Local 驱动将其纳入防篡改 HMAC 签名载荷并在直传端点执行精确字节数拦截（偏大返回 `413 Payload Too Large`，偏小返回 `400 Bad Request`，流式异常实时中断并清理落盘残留）；
   - 签发期 Fail-Fast 拦截 `contentLength <= 0` 或 `contentLength > maxSizeBytes`（`40020`），并无条件禁止通过 `PresignedUploadRequest.headers` 手工传入任意大小写 `Content-Length`；
   - 因 `Content-Length` 属于浏览器 Fetch Forbidden Request-Header 与 JDK `HttpClient` 受限头，**`PresignedUrl.headers` 刻意不回显 `Content-Length`**，客户端发起 PUT 请求时由 HTTP 栈按实际载荷自动发送。
+- **自定义签名头与非破坏式暂存提交**：`PresignedUploadRequest.headers` 在 Local 驱动通过规范化 `signedHeaders` 纳入防篡改 HMAC 签名并在直传端点强校验；内置上传端点强制叠加全局 `guard.max-file-size` 拦截，先写入同文件系统 `.tmp` 暂存文件，校验全部通过后再原子替换目标对象（任何失败均不破坏已有旧文件）并联动 `StorageInterceptor` 与 `StorageUploadedEvent` 广播。
 - **上传权限双轨可编程控制**：内置直传端点默认不加入 Sa-Token 白名单（`whitelist-presigned-upload: false`），可直接通过 Sa-Token 的 `check-login` 与 `path-permissions` 控制上传权限；若需按业务数据归属、部门目录或租户配额精细鉴权，可配置 `upload-endpoint-enabled: false` 关闭内置端点，并在上层自建接口中复用 `StorageSecurityUtil.buildPresignedUploadSignaturePayload`（及分片载荷 `buildPresignedUploadPartSignaturePayload`）完成对称验签；注意当同时启用下载与上传内置端点且两项白名单开关一开一关时，两者不可配置为同一路径，否则启动阶段即快速失败阻断穿透。
 
 ---
@@ -1065,7 +1102,15 @@ public class StorageChunkController {
         return Result.success();
     }
 
-    // 3. 触发分片合并落盘（严格校验 1 ~ totalChunks 连续性，缺片快速失败返回 40012）
+    // 3. 查询当前会话已成功落盘的分片清单（按 chunkIndex 正序排列，供前端断点续传跳过已传分片）
+    @GetMapping("/parts")
+    public Result<List<StorageChunkPart>> listUploadedChunks(
+            @RequestParam("uploadId") @NotBlank String uploadId,
+            @RequestParam(value = "source", required = false) String source) {
+        return Result.success(getOperations(source).listUploadedChunks(uploadId));
+    }
+
+    // 4. 触发分片合并落盘（严格校验 1 ~ totalChunks 连续性，缺片快速失败返回 40012）
     @PostMapping("/complete")
     public Result<StorageObject> completeChunk(
             @RequestParam("uploadId") @NotBlank String uploadId,
@@ -1077,10 +1122,7 @@ public class StorageChunkController {
 ```
 
 #### 核心机制与边界防御
-- **1-based 连续性强校验**：分片序号强制为 `1 ~ totalChunks`；合并时严格检测每一片的存在性与连续性，任一分片缺失立即快速失败抛出业务错误码 `40012`（`STORAGE_CHUNK_MISSING`）。
-- **双核行为平替与零拷贝合并**：
-  - **Local 本地驱动**：在受管 `.chunks/<uploadId>/` 临时隔离目录中暂存碎片，合并时利用 Java NIO `FileChannel.transferTo` **零拷贝流式按序追加合并**，合并完成后立即原子删除临时目录；
-  - **S3 云原生驱动**：封装 AWS S3 Multipart Upload 原生 API（`CreateMultipartUpload` -> `UploadPart` -> `CompleteMultipartUpload`），由云端服务端执行无损合并。
+- **1-based 连续性、目标路径绑定与并发合并保护**：分片序号强制为 `1 ~ totalChunks`，缺片抛出 `40012`（`STORAGE_CHUNK_MISSING`）；Local 驱动通过 `.session.json` 校验 `targetPath` 绑定（不匹配抛 `INVALID_PATH`）并基于 `uploadId` 分段 `ReentrantLock` 互斥保护并发合并，合并结果写入 `.tmp` 并经 `StorageGuard` 复核后原子替换；S3 驱动通过 V2 Base64URL 无状态 Token 免疫 `::` 碰撞（100% 兼容 V1）、未知长分片超 `4MB` 自动溢写受管临时文件防 OOM、`initiateChunkedUpload` 自动继承默认 `storageClass`/`SSE`/`kmsKeyId`，且细分 `NoSuchUpload(40022)` 与 `EntityTooSmall(40013)`。
 
 ---
 
@@ -1173,9 +1215,80 @@ public Result<Integer> cleanExpired() {
 ```
 
 #### 核心机制与边界防御
-- **自动注册守护任务**：开启 `ateng.boot.storage.chunk-cleaner.enabled: true` 后，系统自动注册 `StorageChunkCleaner` 单线程调度任务；
-- **存活阈值安全保护**：仅清理最后修改时间超过 `max-age`（默认 24 小时）的孤儿碎片目录，绝不误删正在进行中的正常分片会话；
-- **异常捕获与隔离**：单源清理异常不会扩散阻断其他存储源的扫描，保障系统宿主长期稳定运行。
+- **Core 受管调度器与防重入分布式锁**：基于 Core `AsyncExecutorFactory` 受管调度器（或复用外部 `TaskScheduler`）定时巡检，内置 `ReentrantLock` 单点防重入并支持注入可选 `StorageLifecycleLockProvider` 分布式锁 SPI 协同；同步回收孤儿 `.meta/` Sidecar 并记录清理指标；
+- **存活阈值安全保护与致命异常穿透**：仅依据会话目录与实际分片文件活跃时间判定超期（忽略内部 `.session.json`），单源异常隔离继续后续巡检，遇 `VirtualMachineError` 原样透传。
+
+---
+
+### 6.5 通用可配置前缀 TTL 生命周期过期清理守护 (`StorageLifecycleCleaner` / `cleanExpiredObjects`)
+
+#### 本节专属 YAML 配置
+```yaml
+ateng:
+  boot:
+    storage:
+      lifecycle-cleaner:
+        enabled: true                       # 开启通用前缀 TTL 过期清理定时守护（默认 false，需显式开启）
+        interval: 30m                       # 定时扫描间隔周期（默认 1h，强类型 Duration）
+        initial-delay: 1m                   # 应用启动后首次执行延迟（默认 1m）
+        default-batch-size: 500             # 单批删除对象上限（默认 500，S3 自动收敛 <= 1000）
+        max-delete-per-run: 2000            # 单轮单规则最大删除上限（<= 0 不限制）
+        prune-empty-directories: true       # Local 清理后自动回收空子目录（默认 true）
+        lock-lease-time: 10m                # 分布式锁租约时长（默认 10m）
+        rules:
+          - name: temp-export-cleanup       # 规则名称（便于日志追踪）
+            source: default                 # 目标存储源（留空表示遍历全部已注册源）
+            prefix: temp/exports/           # 安全子前缀（严禁根路径或路径穿越）
+            max-age: 24h                    # 对象最大存活时长（lastModified 早于 now - maxAge 即回收）
+```
+
+#### 实战业务代码范式
+```java
+@Autowired(required = false)
+private StorageLifecycleCleaner lifecycleCleaner;
+
+// 1. 手动触发一轮后台配置的全部前缀 TTL 生命周期清理规则
+@PostMapping("/lifecycle/clean-expired")
+public Result<StorageLifecycleCleanupSummary> triggerLifecycleClean() {
+    StorageLifecycleCleanupSummary summary = (lifecycleCleaner != null)
+            ? lifecycleCleaner.triggerClean()
+            : StorageLifecycleCleanupSummary.empty();
+    return Result.success(summary);
+}
+
+// 2. 编程式按需执行单前缀过期清理（支持多源动态路由）
+@PostMapping("/lifecycle/clean-prefix")
+public Result<PrefixCleanupResult> cleanExpiredByPrefix(
+        @RequestParam("prefix") @NotBlank String prefix,
+        @RequestParam(value = "maxAgeSeconds", defaultValue = "86400") @Min(1) long maxAgeSeconds,
+        @RequestParam(value = "source", required = false) String source) {
+    StorageOperations ops = (source != null && !source.isBlank()) ? storageTemplate.use(source) : storageTemplate;
+    return Result.success(ops.cleanExpiredObjects(prefix, Duration.ofSeconds(maxAgeSeconds)));
+}
+
+// 3. 集群模式可选接入分布式锁 SPI（同时协同 StorageLifecycleCleaner 与 StorageChunkCleaner）
+@Bean
+public StorageLifecycleLockProvider storageLifecycleLockProvider(RedissonClient redissonClient) {
+    return (lockKey, leaseTime, task) -> {
+        RLock lock = redissonClient.getLock(lockKey);
+        if (!lock.tryLock(0, leaseTime.toMillis(), TimeUnit.MILLISECONDS)) {
+            return false;
+        }
+        try {
+            task.run();
+            return true;
+        } finally {
+            if (lock.isHeldByCurrentThread()) {
+                lock.unlock();
+            }
+        }
+    };
+}
+```
+
+#### 核心机制与边界防御
+- **防清库硬护栏与启动期校验**：规则前缀强制执行 `StorageSecurityUtil.validateLifecyclePrefix`（拦截空前缀、根路径 `/`、通配符 `*`、`.`/`..`），`fail-fast-on-invalid-rule: true`（默认）在启动期直接阻断非法规则。
+- **集群单点防并发**：内建 `ReentrantLock` 防止同节点重入，集群部署时实现 `StorageLifecycleLockProvider` SPI（如衔接 Redis 分布式锁）即可保障每轮仅单节点执行扫描与清理。
 
 ---
 
@@ -1217,9 +1330,8 @@ ateng:
 StorageOperations backupOps = storageTemplate.use("backup");
 backupOps.uploadBytes("backup/doc.txt", payload);
 
-// 跨源业务编排：将文件从默认源复制至辅助备份源
-byte[] data = storageTemplate.downloadBytes("source/contract.txt");
-storageTemplate.use("backup").uploadBytes("archive/contract.txt", data);
+// 跨源流式业务编排：将文件从默认源零整包堆缓存流式复制至 backup 备份源（对称保留元数据与标签）
+StorageObject backedUp = storageTemplate.copyTo("source/contract.txt", "backup", "archive/contract.txt");
 ```
 
 #### 核心机制与边界防御
@@ -1262,7 +1374,7 @@ public class FileStorageDemoService {
 ```
 
 #### 核心机制与边界防御
-- **AOP 切面生命周期管理**：`StorageAspect` 在进入标注了 `@Storage` 的方法前将目标存储源推入 `StorageContextHolder`，并在 `finally` 块中严格弹出恢复现场，防止在异步调用或异常时造成上下文污染。
+- **AOP 切面与组合元注解/接口契约全面感知**：`StorageAspect` 依托 `AopUtils.getMostSpecificMethod` 与 `AnnotatedElementUtils.findMergedAnnotation` 完整支持目标类、方法及 `@AliasFor` 组合元注解，并配套 `@Role(ROLE_INFRASTRUCTURE)` 静态 `storageInterfaceAnnotationAdvisor` 补位覆盖 JDK 动态代理下仅在接口声明 `@Storage` 的场景且绝无双重拦截；执行完毕在 `finally` 块严格恢复现场。
 
 ---
 
@@ -1344,6 +1456,9 @@ ateng:
       guard:
         enabled: true                       # 开启文件安全防卫与魔数嗅探拦截（默认 false）
         strict-magic-check: true            # 开启严格魔数强校验（默认 false）
+        block-active-svg: true              # 拦截含 <script>/on*/javascript:/foreignObject 的主动恶意 SVG（默认 true）
+        max-svg-inspect-size: 2MB           # 主动 SVG 扫描字节上限（默认 2MB，超限 Fail-Closed 拒收）
+        inspect-chunked-complete: true      # 分片合并落盘前/后强制执行魔数、体积与 SVG 复核（默认 true）
         allowed-extensions:                 # 允许上传的文件扩展名白名单（默认空集合，即不限白名单）
           - png
           - jpg
@@ -1357,7 +1472,7 @@ ateng:
           - bat
           - jsp
           - bak
-        max-file-size: 50MB                 # 单文件允许写入的最大容量上限（强类型 DataSize，默认不限制；配置正值后超限抛出 40020）
+        max-file-size: 50MB                 # 单文件允许写入的最大容量上限（强类型 DataSize，默认不限制；未知长流亦运行时计数拦截 40020）
 ```
 
 #### 实战业务代码范式
@@ -1373,7 +1488,7 @@ public Result<StorageObject> uploadGuarded(
 ```
 
 #### 核心机制与边界防御
-- **三级防卫裁决优先级**：① 用户配置 `disallowed-extensions` 黑名单一票否决（优先级高于白名单，示例禁用了 `.jsp`、`.bak` 等）与内置高危后缀 `DANGEROUS_EXTENSIONS`（`.exe`、`.sh`、`.bat`、`.cmd`、`.ps1` 等）快速失败拦截并抛出 `40011`（`STORAGE_FILE_NOT_ALLOWED`）；② 若配置了非空 `allowed-extensions` 白名单，不在白名单内的扩展名抛出 `40011`；③ 若配置了正值 `max-file-size`，超过容量配额的 `StorageTemplate` 上传或 `StorageResource.getOutputStream()` 写入立即抛出 `40020`（`STORAGE_SIZE_EXCEEDED`）并清理临时文件；④ 对二进制字节流头部嗅探真实魔数特征与扩展名不符（如文本伪装成 `.png`）时抛出 `40010`（`STORAGE_FILE_TYPE_MISMATCH`）。
+- **三级防卫裁决与分片复核闭环**：① 黑名单 `disallowed-extensions` 与内置高危/Webshell 后缀（`.exe`/`.jsp`/`.php`/`.aspx`/`.war`/`.class`/`.hta` 等）一票否决（`40011`）；② 非空 `allowed-extensions` 白名单校验（`40011`）；③ 正值 `max-file-size` 前置声明检验 + 未知流长运行时 `BoundedSizeInputStream` 实时计数熔断（`40020`）；④ 25+ 种现代二进制魔数防伪（`HEIC`/`AVIF`/`MOV`/`RAR`/`ICO`/`TIFF`/`FLAC`/`OGG`/`MKV`/`MACH_O`/`PE`/`ELF`/`Shell` 等，`40010`）与主动恶意 SVG 扫描（超过 `max-svg-inspect-size` Fail-Closed 拒收，`40011`）；⑤ `inspect-chunked-complete: true` 确保分片合并无法绕过安全检查（Local 替换前拦截不毁旧档，S3 复核失败自动删档）。
 - **零流截断损耗保障 (Zero-Truncation Invariant)**：基于 `BufferedInputStream.mark(512)` 与 `reset()` 机制安全嗅探特征头，嗅探完毕自动精准复位指针，确保下游存储驱动拿到 100% 完整的原始流与 MD5/SHA-256 散列；
 - **恶意二进制精准识别**：内置识别 Windows PE（`MZ`）、Linux ELF（`.ELF`）、Shell 脚本（`#!`）、Java 字节码（`CAFEBABE`），彻底防御伪装上传。
 
@@ -1401,8 +1516,8 @@ boolean isValid = StorageSecurityUtil.verifyHmacSha256(payload, secretKey, clien
 ```
 
 #### 核心机制与边界防御
-- **自动过滤空字符与盘符**：拦截 `\0` 空字符截断攻击与 Windows 盘符（如 `C:`）；
-- **深度消解相对路径**：逐级拆解路径片段，对任何包含 `..` 的逃逸路径快速失败抛出 `StorageException(StorageResultCode.INVALID_PATH)`。
+- **全维度非法字符与文件系统防卫**：拦截 `\0` 空字符、ASCII 控制字符（`\r`/`\n`/`\t`）、Windows 盘符与保留设备名（`CON`/`NUL`/`COM1` 等）、`..` 相对路径逃逸以及符号链接目录逃逸（Local 驱动委托 Core `FileUtil.resolveSafePath` 按 `toRealPath()` Fail-Closed 拦截）；
+- **RFC 3986 分段编码与常量时间验签**：`encodeUrlPath` 安全编码空格/`#`/`%`/`?` 且保留 `/` 路径层级；HMAC-SHA256 验签严格使用 `MessageDigest.isEqual` 常量时间比对。
 
 ---
 
@@ -1525,11 +1640,21 @@ ateng:
             secret-key: YOUR_SECRET_KEY
             default-storage-class: STANDARD       # 默认存储级别（STANDARD, STANDARD_IA, GLACIER 等）
             default-server-side-encryption: AES256 # 默认服务端加密算法（AES256 或 aws:kms）
+            # kms-key-id: YOUR_KMS_KEY_ID         # 可选：aws:kms 主密钥 ID/ARN
+            # session-token: YOUR_STS_TOKEN       # 可选：STS 临时安全令牌
+            # chunked-encoding-enabled: false     # 可选：适配阿里云 OSS / 腾讯云 COS 签名兼容
+            # checksum-validation-enabled: false  # 可选：适配老版本 S3 网关
             connect-timeout: 10s                  # HTTP 连接建立硬超时（默认 10s）
             socket-timeout: 30s                   # 数据流读取与网络 IO 挂起超时（默认 30s）
             api-call-timeout: 60s                 # 单次 S3 API 调用总体硬超时（默认 60s）
             max-connections: 50                   # Apache HTTP Client 连接池最大并发连接数（默认 50）
             connection-acquisition-timeout: 10s   # 从连接池获取可用连接的租约最长等待时间（默认 10s）
+            connection-max-idle-time: 60s         # 空闲连接最大存活时长（默认 60s）
+            connection-time-to-live: 5m           # 单物理连接最大生命周期（默认 5m）
+            tcp-keep-alive: true                  # TCP Keep-Alive 探活（默认 true）
+            multipart-part-size: 5MB              # 自适应上传单分片大小（默认 5MB，最小 5MB）
+            multipart-copy-threshold: 5GB         # 触发服务端 Multipart Copy 体积阈值（默认 5GB）
+            multipart-copy-part-size: 100MB       # 服务端 Multipart Copy 单分片跨度（默认 100MB）
             auto-create-bucket: false             # 启动/操作时若桶不存在是否自愈自动建桶（默认 false）
 ```
 
@@ -1564,10 +1689,18 @@ public Result<StorageObject> getMetadata(
 
 ---
 
-### 8.4 Actuator 健康探针感知与运行时指标诊断 (`StorageHealthIndicator` / `ping` / `getDiagnostics`)
+### 8.4 Actuator 健康探针、凭据脱敏与 Micrometer 低基数指标 (`StorageHealthIndicator` / `StorageMetrics`)
 
 #### 本节专属 YAML 配置
 ```yaml
+ateng:
+  boot:
+    storage:
+      metrics:
+        enabled: true                       # 引入 Micrometer 时自动上报 4 项低基数指标（默认 true）
+      health:
+        cache-ttl: 0s                       # 独立模式健康探测结果缓存 TTL（默认 0s 实时探测；高频探活建议 10s~30s）
+
 management:
   health:
     storage:
@@ -1593,13 +1726,12 @@ public Result<Map<String, Object>> getDiagnostics(@RequestParam(value = "source"
 ```
 
 #### 核心机制与边界防御
-- **双核深度感知**：Local 驱动检查物理路径是否存在且具备读写权限；S3 驱动发起轻量级 `HeadBucket` 探测，状态异常时降级为 `DOWN`；
-- **装配顺序防竞态让位**：`AtengStorageAutoConfiguration` 声明 `@AutoConfigureAfter` 排在 `AtengHealthAutoConfiguration` 之后，并通过类名称+Bean 名双重 `@ConditionalOnMissingBean` 守卫，在引入 `ateng-boot-observability` 时可靠让位给异步超时版 `StorageHealthIndicator`（独立引入 `ateng-boot-storage` 时零类加载异常，锚定测试 `AtengStorageAutoConfigurationTest`）；
-- **诊断指标输出**：`getDiagnostics()` 提取当前驱动类型、端点、存储桶、连接池容量与活动连接数，方便运维排查。
+- **全量凭据脱敏与防刷缓存**：双版本 `StorageHealthIndicator` 统一脱敏 URL 内嵌账密（`https://user:pass@host`）、`Authorization` 与 `X-Amz-Signature`/`X-Amz-Credential`/`X-Amz-Security-Token`/`sessionToken`，放行致命 `VirtualMachineError`；独立模式支持 `ateng.boot.storage.health.cache-ttl` 防止高频探活打爆对象存储；引入 `ateng-boot-observability` 时自动让位给异步超时版探针。
+- **零高基数爆炸 Micrometer 指标 (`StorageMetrics`)**：仅在类路径存在 `MeterRegistry` 时条件装配，上报 `ateng.storage.operation.duration`（`op`/`driver`/`outcome`）、`ateng.storage.bytes.total`（`direction`/`driver`）、`ateng.storage.security.blocked.total`（`reason`）与 `ateng.storage.cleanup.objects.total`（`kind`/`outcome`），严禁将对象路径或租户 ID 注入标签。
 
 ---
 
-### 8.5 生产扩展接管与自定义存储驱动 SPI (`StorageDriver` / `StorageDriverFactory` / `@ConditionalOnMissingBean`)
+### 8.5 生产扩展接管 SPI (`StorageInterceptor` / `S3ClientCustomizer` / `StorageDriver` / `StorageDriverFactory`)
 
 #### 本节专属 YAML 配置
 ```yaml
@@ -1607,37 +1739,39 @@ ateng:
   boot:
     storage:
       enabled: true
-      type: custom-fastdfs                  # 注册并选用自定义存储驱动
 ```
 
 #### 实战业务代码范式
 ```java
-// 1. 实现通用 StorageDriver SPI 接口
-public class FastDfsStorageDriver implements StorageDriver {
-    // 覆盖 upload / download / exists / delete / copy 等全部基础方法
+// 1. 注册可插拔横切拦截器 SPI（支持 @Order 排序；before* Fail-Fast 阻断，after* Fail-Safe 隔离）
+@Order(100)
+@Component
+public class SampleStorageAuditInterceptor implements StorageInterceptor {
     @Override
-    public StorageObject upload(String path, InputStream in, String contentType, long size, Map<String, String> userMetadata) {
-        // 自定义 FastDFS 上传逻辑...
-        return StorageObject.builder().path(path).size(size).contentType(contentType).build();
+    public void beforeUpload(StorageOperationContext context) {
+        context.putAttribute("auditStartMark", Boolean.TRUE);
     }
-    // ...其余接口方法对称实现
-}
 
-// 2. 注入受管 Bean（标配 @ConditionalOnMissingBean，支持下游开发者覆盖）
-@Configuration
-public class CustomStorageConfiguration {
-
-    @Bean
-    @ConditionalOnMissingBean(name = "fastDfsStorageDriver")
-    public StorageDriver fastDfsStorageDriver() {
-        return new FastDfsStorageDriver();
+    @Override
+    public void afterUpload(StorageOperationContext context) {
+        log.info("存储上传审计完成: source={}, channel={}, path={}, success={}",
+                context.getSourceKey(), context.getChannel(), context.getPath(), context.getError() == null);
     }
 }
+
+// 2. 非侵入定制云原生 S3 客户端或预签名客户端（如私有 CA、HTTP 代理或自定义重试退避）
+@Bean
+public S3ClientCustomizer customS3ClientCustomizer() {
+    return (builder, props) -> builder.overrideConfiguration(conf -> conf.apiCallTimeout(Duration.ofSeconds(90)));
+}
+
+// 3. 运行期动态热注册/覆盖（自动释旧）与对称注销命名驱动
+driverFactory.registerDriver("tenant-oss", customDriver);
+driverFactory.unregisterDriver("tenant-oss");
 ```
 
 #### 核心机制与边界防御
-- **完备对称 SPI 契约**：`StorageDriver` 提供了读写对称、增删对称、分片全生命周期与元数据提取的完备抽象，下游仅需实现该 SPI 即可无缝接入 Ceph、FastDFS、FTP 或私有自研对象存储；
-- **无缝集成门面**：自定义驱动可直接注册至 `StorageDriverFactory`，下游统一通过 `storageTemplate.use("custom-fastdfs")` 调用，享受一致的防卫与事件体系。
+- **全生命周期扩展矩阵**：业务方可通过 `StorageInterceptor` 实现租户配额/病毒查杀/审计埋点，通过 `S3ClientCustomizer`/`S3PresignerCustomizer` 深度定制 SDK，通过 `StorageLifecycleLockProvider` 接入分布式锁，或实现 `StorageDriver` SPI 无缝扩展自研存储后端。
 
 ---
 
@@ -1653,6 +1787,8 @@ ateng:
       type: local                           # 单源模式默认存储驱动类型：local 或 s3（默认 local）
       primary: primary                      # 多源模式默认活动主存储源名称（默认 primary）
       max-chunk-size: 100MB                 # 单个分片允许的最大容量上限（默认 100MB，强类型 DataSize）
+      max-presign-duration: 7d              # 预签名外链允许签发的最大有效期上限（默认 7d，强类型 Duration）
+      max-list-keys: 10000                  # 全量 list() 允许返回的最大对象数量上限（默认 10000，<= 0 不限制）
 
       # 本地磁盘存储驱动专有属性 (LocalStorageProperties)
       local:
@@ -1666,6 +1802,9 @@ ateng:
         whitelist-presigned-download: false # 是否将内置下载端点加入 Sa-Token 免登录白名单（默认 false）
         whitelist-presigned-upload: false   # 是否将内置上传端点加入 Sa-Token 免登录白名单（默认 false）
         secret-key: YOUR_HMAC_SECRET_KEY   # HMAC-SHA256 签名密钥（生产环境建议配置 32 位以上高强度字符）
+        metadata-persistence-enabled: true  # 是否开启 .meta/<sha256>.json 扩展元数据与标签 Sidecar 持久化（默认 true）
+        metadata-cache-max-size: 10000      # 本地元数据内存有界 LRU 缓存最大条目数（默认 10000）
+        list-etag-max-file-size: 4MB        # 列表期计算 MD5 ETag 的单文件体积上限阈值（默认 4MB，强类型 DataSize）
 
       # 云原生 S3 兼容协议驱动专有属性 (S3StorageProperties)
       s3:
@@ -1674,22 +1813,35 @@ ateng:
         bucket: ateng-bucket                # 目标默认存储桶名称
         access-key: YOUR_ACCESS_KEY         # 访问密钥 AccessKey
         secret-key: YOUR_SECRET_KEY         # 私有密钥 SecretKey
+        session-token: YOUR_STS_SESSION_TOKEN # STS 临时安全令牌（可选，非空时自动启用 AwsSessionCredentials）
         region: us-east-1                   # 区域标识（默认 us-east-1）
         path-style: true                    # 是否开启 Path-Style 寻址模式（本地自建存储推荐 true，公有云 OSS 设为 false）
         domain: https://cdn.example.com     # 自定义对外直连域名 / CDN 加速域名（可选，getUrl 优先使用）
         auto-create-bucket: false           # 启动/操作时若存储桶不存在是否自愈自动建桶（默认 false）
         default-storage-class: STANDARD     # 默认存储级别（冷热分层：STANDARD, STANDARD_IA, GLACIER 等，可选）
         default-server-side-encryption: AES256 # 默认服务端加密算法（AES256 或 aws:kms，可选）
+        kms-key-id: YOUR_KMS_KEY_ID         # 默认 KMS 加密主密钥标识（可选，使用 aws:kms 时生效）
+        chunked-encoding-enabled: false     # 可选：是否开启 Chunked Encoding（默认 null 遵循 SDK；兼容 OSS/COS 按需设为 false）
+        checksum-validation-enabled: false  # 可选：是否开启校验和验证（默认 null 遵循 SDK；兼容老网关按需设为 false）
+        multipart-part-size: 5MB            # 未知流长自适应上传单分片缓冲大小（默认 5MB，最小 5MB，强类型 DataSize）
+        multipart-copy-threshold: 5GB       # 触发服务端分片复制（Multipart Copy）体积阈值（默认 5GB，强类型 DataSize）
+        multipart-copy-part-size: 100MB     # 服务端 Multipart Copy 单分片复制跨度大小（默认 100MB，最小 5MB，强类型 DataSize）
         connect-timeout: 10s                # HTTP 连接建立硬超时（默认 10s，强类型 Duration）
         socket-timeout: 30s                 # 数据流读取与网络 IO 挂起超时（默认 30s，强类型 Duration）
         api-call-timeout: 60s               # 单次 S3 API 调用总体硬超时（默认 60s，强类型 Duration）
         max-connections: 50                 # Apache HTTP Client 连接池最大并发连接数（默认 50）
         connection-acquisition-timeout: 10s # 从连接池获取可用连接的租约最长等待时间（默认 10s，强类型 Duration）
+        connection-max-idle-time: 60s       # 连接池空闲连接最大存活时长（默认 60s，强类型 Duration）
+        connection-time-to-live: 5m         # 连接池单个物理连接最大生命周期（默认 5m，强类型 Duration）
+        tcp-keep-alive: true                # HTTP 传输层是否启用 TCP Keep-Alive 探活（默认 true）
 
       # 文件安全防卫器专有属性 (StorageGuardProperties)
       guard:
         enabled: true                       # 是否启用文件上传安全防卫与魔数特征嗅探（默认 false）
         strict-magic-check: true            # 是否开启严格魔数强校验（默认 false，开启时已知二进制格式必须与扩展名特征绝对吻合）
+        block-active-svg: true              # 是否拦截含脚本/事件处理器/外联对象的主动恶意 SVG（默认 true）
+        max-svg-inspect-size: 2MB           # 主动 SVG 内容安全扫描体积上限（默认 2MB，超限 Fail-Closed 拒收）
+        inspect-chunked-complete: true      # 是否在分片合并落盘前/后强制执行魔数、体积与 SVG 安全复核（默认 true）
         allowed-extensions:                 # 允许上传的文件扩展名白名单（默认空集合，即不限制白名单）
           - png
           - jpg
@@ -1701,13 +1853,39 @@ ateng:
           - sh
           - bat
           - elf
-        max-file-size: 50MB                 # 单文件允许写入的最大容量上限（强类型 DataSize，默认不限制；配置正值后生效）
+        max-file-size: 50MB                 # 单文件允许写入的最大容量上限（强类型 DataSize，默认不限制；未知长流同步拦截 40020）
 
       # 孤儿分片碎片生命周期治理专有属性 (ChunkCleanerProperties)
       chunk-cleaner:
         enabled: true                       # 是否开启孤儿碎片定时治理清理守护（默认 true）
         interval: 2h                        # 后台巡检扫描间隔周期（默认 2h，强类型 Duration）
         max-age: 24h                        # 孤儿分片会话最大滞留容忍存活期（默认 24h，强类型 Duration）
+        lock-lease-time: 10m                # 协同分布式锁 SPI 时的锁租约时长（默认 10m，强类型 Duration）
+
+      # 通用可配置前缀对象 TTL 过期清理守护属性 (LifecycleCleanerProperties)
+      lifecycle-cleaner:
+        enabled: false                      # 是否开启通用前缀 TTL 过期清理后台定时守护（默认 false，需显式开启）
+        interval: 1h                        # 定时扫描周期（默认 1h，强类型 Duration）
+        initial-delay: 1m                   # 启动后首次执行延迟（默认 1m，强类型 Duration）
+        fail-fast-on-invalid-rule: true     # 启动期校验到非法前缀/TTL 规则是否 Fail-Fast 阻断启动（默认 true）
+        prune-empty-directories: true       # Local 清理后是否同步回收规则前缀内空子目录（默认 true）
+        default-batch-size: 500             # 默认单批删除对象数上限（默认 500，S3 自动收敛 <= 1000）
+        max-delete-per-run: 0               # 单轮单规则最大删除对象上限（<= 0 不限制）
+        lock-lease-time: 10m                # 协同分布式锁 SPI 时的锁租约时长（默认 10m，强类型 Duration）
+        rules:
+          - name: temp-export-cleanup       # 规则名称（可选）
+            source: default                 # 目标存储源（留空表示全部已注册源）
+            prefix: temp/exports/           # 安全子前缀（必填，禁止根路径或穿越）
+            max-age: 24h                    # 对象最大存活寿命（必填，> 0）
+            enabled: true                   # 是否启用本条规则（默认 true）
+
+      # Micrometer 低基数指标属性 (StorageMetricsProperties)
+      metrics:
+        enabled: true                       # 类路径存在 MeterRegistry 时是否启用存储低基数指标（默认 true）
+
+      # 独立模式健康探针属性 (StorageHealthProperties)
+      health:
+        cache-ttl: 0s                       # 独立模式健康探测缓存 TTL（默认 0s 实时探测；高频探活建议 10s~30s）
 
       # 命名多存储源配置字典 (StorageSourceProperties)
       sources:
@@ -1759,13 +1937,13 @@ management:
 ### 1. 五大高内聚业务领域控制器速查
 | 控制器类名 | 统一路由前缀 | 核心业务职责与功能范畴 |
 | :--- | :--- | :--- |
-| `StorageObjectController` | `/sample/storage/object` | 电子合同表单/单参快捷上传、幂等防覆盖上传（40024）、自定义元数据注入、批注文本/快照 JSON 便捷读写、同源与跨源（`copyTo`/`moveTo`）迁移、事务感知防孤儿回滚与提交后延迟删除、目录树分页检索与防误删熔断 |
-| `StorageTransferController` | `/sample/storage/transfer` | 基于 Spring StorageResource 的流式下载与 HTTP Range 206 断点续传、Byte-Range 字节范围切片、未知流长双阶自适应上传防 OOM、纯流式打包 ZIP、SHA-256 极速秒传 |
+| `StorageObjectController` | `/sample/storage/object` | 电子合同表单/单参快捷上传、对象级高级上传（SHA-256 校验 `40021` + 单 RTT 标签 `upload-advanced`）、幂等防覆盖上传（40024）、自定义元数据注入、批注文本/快照 JSON 便捷读写、同源与跨源（`copyTo`/`moveTo`）迁移、事务感知防孤儿回滚与提交后延迟删除、目录树分页与原生游标真分页（`listCursor`）及防误删熔断 |
+| `StorageTransferController` | `/sample/storage/transfer` | 基于 Spring StorageResource 的流式下载与 HTTP Range 206 断点续传、零样板响应直出（`downloadToResponse`）、Byte-Range 字节范围切片、未知流长双阶自适应上传防 OOM、纯流式打包 ZIP、SHA-256 极速秒传 |
 | `StoragePresignedController` | `/sample/storage/presigned` | Local HMAC-SHA256 与云端 S3 预签名安全只读外链、RFC 5987 友好中文文件名定制响应头重写、客户端 HTTP PUT 直传外链（含上限与精确 `contentLength` 锁定）、自建受控直传验签端点、公共读权限直传与永久直接访问直链 |
-| `StorageChunkController` | `/sample/storage/chunk` | 大文件分片上传会话生命周期状态机（初始化、逐片上传、正序合并与缺片 40012 防卫）、端侧分块直传预签名外链、主动中止清理与后台孤儿碎片守护巡检 |
-| `StorageGovernanceController` | `/sample/storage/governance` | 声明式 `@Storage`、编程式 `use(...)` 与 `StorageContextHolder.executeWith` 函数式作用域切源、`StorageGuard` 扩展名黑名单拦截（40011）、对象业务标签生命周期治理、冷热分层与加密探查、连通性探针 (`ping`) 与连接池诊断字典提取 |
+| `StorageChunkController` | `/sample/storage/chunk` | 大文件分片上传会话生命周期状态机（初始化、逐片上传、已传分片清单 `/parts`、正序合并与缺片 40012 防卫）、端侧分块直传预签名外链、主动中止清理与后台孤儿碎片守护巡检 |
+| `StorageGovernanceController` | `/sample/storage/governance` | 声明式 `@Storage`、编程式 `use(...)` 与 `StorageContextHolder.executeWith`/`runWith` 函数式作用域切源、`StorageGuard` 扩展名黑名单与主动 SVG 拦截（40011）、对象业务标签生命周期治理、通用前缀 TTL 过期清理守护（`StorageLifecycleCleaner` / `cleanExpiredObjects`）、冷热分层与加密探查、连通性探针 (`ping`) 与连接池诊断字典提取 |
 
-### 2. 本地与双源端到端集成测试 (28 项用例，`SampleStorageIntegrationTest`)
+### 2. 本地与双源端到端集成测试 (31 项用例，`SampleStorageIntegrationTest`)
 | 序号 | 测试方法名 | 对应验证特性与业务场景 |
 | :---: | :--- | :--- |
 | 1 | `testUploadFile` | 表单上传电子合同与 `Result<StorageObject>` 契约及物理文件落盘 |
@@ -1796,8 +1974,11 @@ management:
 | 26 | `testBatchTxAndRunWithAsyncContextPropagation` | `deleteBatchAfterCommit`、`registerRollbackDelete` 及 `StorageContextHolder.runWith` + `wrapSupplier` 跨线程异步上下文透传 |
 | 27 | `testCustomAuthorizedPresignedUpload` | 上层自建受控直传端点复用对称签名载荷并实现部门目录越权防卫 |
 | 28 | `testPresignedDirectUploadExactContentLength` | 单文件预签名直传精确 `contentLength` 锁定闭环（等长 200 / 偏大 413 / 偏小 400 / 篡改 403 且不回显受限头） |
+| 29 | `testCursorPaginationDownloadToResponseAndForEach` | 海量游标真分页（`listCursor`）、`forEachObject` 与 `downloadToResponse` 零样板流式下载 |
+| 30 | `testAdvancedUploadHashIntegrityLocalMetaTagsAndActiveSvgGuard` | 高级对象上传 SHA-256 完整性校验（`40021`）、Local `.meta/` 标签持久化、拦截器审计与主动恶意 SVG 拦截（`40011`） |
+| 31 | `testChunkPartsQueryAndLifecycleCleanerGovernance` | 分片断点已传清单查询（`/chunk/parts`）与 `StorageLifecycleCleaner` / `cleanExpiredObjects` 前缀 TTL 过期清理全闭环 |
 
-### 3. 云原生 S3 双模自适应集成测试 (9 大生产场景，`SampleS3DualModeIntegrationTest`)
+### 3. 云原生 S3 双模自适应集成测试 (13 大生产场景，`SampleS3DualModeIntegrationTest`)
 | 序号 | 测试方法名 | 对应验证特性与业务场景 |
 | :---: | :--- | :--- |
 | 1 | `testUploadAdaptiveStream_ShouldSucceed` | 未知流长自适应流式分片上传（双阶内存缓冲 $\le 5\,\text{MB}$ 防 OOM） |
@@ -1809,6 +1990,10 @@ management:
 | 7 | `testS3HealthPingAndDiagnostics_ShouldSucceed` | S3 存储源健康探测 (`ping`) 与连接池/配置运维诊断 (`diagnostics`) |
 | 8 | `testCrossSourceCopyToS3AndExecuteWithScope_ShouldSucceed` | Local -> S3 跨存储源流式复制 (`copyTo`) 与 `executeWith` 作用域协同探测 |
 | 9 | `testPresignedUploadExactContentLength_ShouldSucceed` | 单文件预签名直传精确 `contentLength` 锁定（`X-Amz-SignedHeaders` 签名校验与 `local` 模式真实 HTTP PUT 偏大/偏小拒绝、等长 200） |
+| 10 | `testS3UploadIfAbsentAndSamePathMoveProtection` | S3 幂等防覆盖 `uploadIfAbsent` (`40024`) 与同路径 `copy`/`move` 防自删保护 |
+| 11 | `testS3AdvancedUploadHashAndNativeTags` | S3 高级对象上传 SHA-256 完整性校验（不匹配 `40021` 自动清理远端脏档）与单 RTT 原生标签写入 |
+| 12 | `testS3CursorPaginationForEachAndPrefixCleanup` | S3 原生游标真分页 `listCursor`、`forEachObject` 与 `cleanExpiredObjects` / `deletePrefix` 前缀清理 |
+| 13 | `testS3MultipartChunkedUploadListPartsAndAbortIdempotency` | S3 服务端 V2 Token 分片上传、`/chunk/parts` 已传分片清单查询、合并与 `abortChunkedUpload` 连续调用幂等性 |
 
 ### 4. 单套件双模自适应验证指令
 
@@ -1816,7 +2001,7 @@ management:
 ```bash
 mvn test -pl ateng-boot-storage,ateng-boot-samples/ateng-boot-sample-storage -am -T 1C -nsu -B
 ```
-- **机制**：自动激活 `@Profile("!local")` 内存桩，样例 37 项集成测试全部通过，保证云端 CI 100% 极速稳定。
+- **机制**：自动激活 `@Profile("!local")` 内存桩，样例 44 项集成测试全部通过，保证云端 CI 100% 极速稳定。
 
 #### 阶梯 B：本地真实中间件联调（直连物理 RustFS / MinIO 服务）
 1. 在 `ateng-boot-sample-storage/src/main/resources/` 将模板 `application-local.example.yml` 复制为 `application-local.yml` 并填入真实服务连接信息；

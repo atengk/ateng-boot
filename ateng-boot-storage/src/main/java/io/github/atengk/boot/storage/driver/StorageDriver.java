@@ -7,7 +7,10 @@ import io.github.atengk.boot.storage.model.PrefixCleanupResult;
 import io.github.atengk.boot.storage.model.PresignedDownloadRequest;
 import io.github.atengk.boot.storage.model.PresignedUploadRequest;
 import io.github.atengk.boot.storage.model.PresignedUrl;
+import io.github.atengk.boot.storage.model.StorageChunkPart;
+import io.github.atengk.boot.storage.model.StorageCursorPage;
 import io.github.atengk.boot.storage.model.StorageObject;
+import io.github.atengk.boot.storage.model.StorageUploadRequest;
 import io.github.atengk.boot.storage.util.StorageSecurityUtil;
 
 import java.io.InputStream;
@@ -17,6 +20,8 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
+import java.util.function.Consumer;
 
 /**
  * 统一存储协议驱动 SPI 契约
@@ -91,6 +96,34 @@ public interface StorageDriver extends AutoCloseable {
             throw new StorageException(StorageResultCode.STORAGE_OBJECT_ALREADY_EXISTS, "目标存储对象已存在，禁止覆盖写入: " + path);
         }
         return upload(path, in, contentType, size, userMetadata, publicRead);
+    }
+
+    /**
+     * 按结构化上传请求执行对象级控制上传（支持存储分层、SSE/KMS 加密、Cache-Control、Content-Disposition 与对象标签）
+     * <p>
+     * 默认实现向后兼容既有自定义驱动；内置 {@code LocalDriver} 与 {@code S3Driver} 均提供原生完整实现。
+     * </p>
+     *
+     * @param request 结构化上传请求对象（非空）
+     * @return 存储对象元数据
+     */
+    default StorageObject upload(StorageUploadRequest request) {
+        if (request == null) {
+            throw new StorageException(StorageResultCode.UPLOAD_FAILED, "上传请求对象不能为空");
+        }
+        StorageObject uploaded = request.isOverwrite()
+                ? upload(request.getPath(), request.getInputStream(), request.getContentType(),
+                        request.getSize(), request.getUserMetadata(), request.isPublicRead())
+                : uploadIfAbsent(request.getPath(), request.getInputStream(), request.getContentType(),
+                        request.getSize(), request.getUserMetadata(), request.isPublicRead());
+        if (request.getTags() != null && !request.getTags().isEmpty()) {
+            try {
+                setObjectTags(uploaded.getPath(), request.getTags());
+            } catch (UnsupportedOperationException ignored) {
+                // 兼容未实现标签能力的自定义驱动
+            }
+        }
+        return uploaded;
     }
 
     /**
@@ -277,6 +310,96 @@ public interface StorageDriver extends AutoCloseable {
     List<StorageObject> list(String prefix, boolean recursive);
 
     /**
+     * 基于游标令牌按页流式检索存储对象（海量对象防 OOM 真分页）
+     * <p>
+     * 默认实现基于 {@link #list(String, boolean)} 提供向后兼容游标切分；内置 {@code LocalDriver} 与 {@code S3Driver}
+     * 均覆写为原生低内存增量游标实现。
+     * </p>
+     *
+     * @param prefix            路径前缀（为 null 或空白表示根目录）
+     * @param continuationToken 上一页返回的游标令牌（首页传 null 或空白）
+     * @param maxKeys           单页最大返回对象数（必须 > 0，超过 1000 时内部自动收敛）
+     * @param recursive         是否递归遍历子目录
+     * @return 当前游标分页结果
+     */
+    default StorageCursorPage listCursor(String prefix, String continuationToken, int maxKeys, boolean recursive) {
+        int effectiveMaxKeys = maxKeys > 0 ? Math.min(maxKeys, 1000) : 1000;
+        List<StorageObject> all = list(prefix, recursive);
+        if (all == null || all.isEmpty()) {
+            return StorageCursorPage.builder()
+                    .objects(Collections.emptyList())
+                    .nextContinuationToken(null)
+                    .truncated(false)
+                    .maxKeys(effectiveMaxKeys)
+                    .build();
+        }
+        int startIndex = 0;
+        if (continuationToken != null && !continuationToken.isBlank()) {
+            String trimmed = continuationToken.trim();
+            try {
+                startIndex = Integer.parseInt(trimmed);
+                if (startIndex < 0) {
+                    throw new StorageException(StorageResultCode.OPERATION_FAILED, "非法游标令牌: " + continuationToken);
+                }
+            } catch (NumberFormatException e) {
+                throw new StorageException(StorageResultCode.OPERATION_FAILED, "非法游标令牌: " + continuationToken, e);
+            }
+        }
+        if (startIndex >= all.size()) {
+            return StorageCursorPage.builder()
+                    .objects(Collections.emptyList())
+                    .nextContinuationToken(null)
+                    .truncated(false)
+                    .maxKeys(effectiveMaxKeys)
+                    .build();
+        }
+        int endIndex = Math.min(startIndex + effectiveMaxKeys, all.size());
+        boolean hasMore = endIndex < all.size();
+        List<StorageObject> pageItems = Collections.unmodifiableList(new ArrayList<>(all.subList(startIndex, endIndex)));
+        return StorageCursorPage.builder()
+                .objects(pageItems)
+                .nextContinuationToken(hasMore ? String.valueOf(endIndex) : null)
+                .truncated(hasMore)
+                .maxKeys(effectiveMaxKeys)
+                .build();
+    }
+
+    /**
+     * 基于游标分页流式遍历指定前缀下的全部存储对象（零全量堆堆积，内置停滞游标防死循环护栏）
+     *
+     * @param prefix    路径前缀（为 null 或空白表示根目录）
+     * @param recursive 是否递归遍历子目录
+     * @param consumer  单对象消费回调（非空）
+     */
+    default void forEachObject(String prefix, boolean recursive, Consumer<StorageObject> consumer) {
+        Objects.requireNonNull(consumer, "consumer 不能为空");
+        String token = null;
+        while (true) {
+            StorageCursorPage page = listCursor(prefix, token, 1000, recursive);
+            if (page == null) {
+                break;
+            }
+            List<StorageObject> items = page.getObjects();
+            if (items != null) {
+                for (StorageObject item : items) {
+                    if (item != null) {
+                        consumer.accept(item);
+                    }
+                }
+            }
+            if (!page.isTruncated()) {
+                break;
+            }
+            String nextToken = page.getNextContinuationToken();
+            if (nextToken == null || nextToken.isBlank() || nextToken.equals(token)) {
+                throw new StorageException(StorageResultCode.OPERATION_FAILED,
+                        "检测到存储列举游标停滞或重复，已熔断防止无限循环: prefix=" + prefix);
+            }
+            token = nextToken;
+        }
+    }
+
+    /**
      * 获取预签名只读下载外链凭证
      *
      * @param path     存储对象相对路径
@@ -362,6 +485,32 @@ public interface StorageDriver extends AutoCloseable {
      * @return 全局唯一分片上传会话标识 uploadId
      */
     String initiateChunkedUpload(String path);
+
+    /**
+     * 初始化大文件分片上传会话（携带 MIME 内容类型、用户自定义元数据与公共读权限控制）
+     *
+     * @param path         目标存储对象路径
+     * @param contentType  MIME 内容类型（为空时自动推导）
+     * @param userMetadata 用户自定义元数据键值对
+     * @param publicRead   是否赋予公共读取权限
+     * @return 全局唯一分片上传会话标识 uploadId
+     */
+    default String initiateChunkedUpload(String path, String contentType, Map<String, String> userMetadata, boolean publicRead) {
+        return initiateChunkedUpload(path);
+    }
+
+    /**
+     * 查询指定分片上传会话已成功上传的分片清单（按 {@code chunkIndex} 升序排列）
+     * <p>
+     * 用于大文件客户端断网重连后的真断点续传，仅重传缺失分片。
+     * </p>
+     *
+     * @param uploadId 分片上传会话标识
+     * @return 已上传分片列表（无已上传分片时返回不可变空列表）
+     */
+    default List<StorageChunkPart> listUploadedChunks(String uploadId) {
+        throw new UnsupportedOperationException("Current storage driver does not support listing uploaded chunks");
+    }
 
     /**
      * 上传单个分片数据（1-based 序号）

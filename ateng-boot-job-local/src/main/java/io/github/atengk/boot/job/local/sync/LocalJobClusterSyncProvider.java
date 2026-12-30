@@ -61,4 +61,13 @@ public interface LocalJobClusterSyncProvider {
     default String getTopic() {
         return ClusterSyncNodeIdSupport.DEFAULT_TOPIC;
     }
+
+    /**
+     * 执行轻量无副作用的同步通道连通性探活（供云原生健康探针调用）
+     *
+     * @return true 表示底层同步通道连通可用；false 表示不可达或异常
+     */
+    default boolean checkHealth() {
+        return true;
+    }
 }

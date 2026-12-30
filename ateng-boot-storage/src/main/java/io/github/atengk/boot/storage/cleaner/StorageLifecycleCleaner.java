@@ -1,9 +1,11 @@
 package io.github.atengk.boot.storage.cleaner;
 
+import io.github.atengk.boot.core.autoconfigure.AsyncExecutorFactory;
 import io.github.atengk.boot.storage.driver.StorageDriver;
 import io.github.atengk.boot.storage.exception.StorageException;
 import io.github.atengk.boot.storage.exception.StorageResultCode;
 import io.github.atengk.boot.storage.factory.StorageDriverFactory;
+import io.github.atengk.boot.storage.metrics.StorageMetricsRecorder;
 import io.github.atengk.boot.storage.model.PrefixCleanupResult;
 import io.github.atengk.boot.storage.model.StorageLifecycleCleanupSummary;
 import io.github.atengk.boot.storage.properties.LifecycleCleanerProperties;
@@ -43,6 +45,7 @@ public class StorageLifecycleCleaner implements DisposableBean {
     private final ObjectProvider<StorageDriverFactory> driverFactoryProvider;
     private final ObjectProvider<StorageDriver> defaultDriverProvider;
     private final ObjectProvider<StorageLifecycleLockProvider> lockProvider;
+    private final StorageMetricsRecorder metricsRecorder;
     private final TaskScheduler taskScheduler;
     private final ThreadPoolTaskScheduler ownedTaskScheduler;
     private final ScheduledFuture<?> scheduledFuture;
@@ -93,10 +96,26 @@ public class StorageLifecycleCleaner implements DisposableBean {
             ObjectProvider<StorageDriver> defaultDriverProvider,
             ObjectProvider<TaskScheduler> taskSchedulerProvider,
             ObjectProvider<StorageLifecycleLockProvider> lockProvider) {
+        this(properties, driverFactoryProvider, defaultDriverProvider, taskSchedulerProvider, lockProvider, null);
+    }
+
+    /**
+     * 构造前缀生命周期清理器（支持外部 TaskScheduler、分布式锁 SPI 与可观测指标埋点）
+     */
+    public StorageLifecycleCleaner(
+            StorageProperties properties,
+            ObjectProvider<StorageDriverFactory> driverFactoryProvider,
+            ObjectProvider<StorageDriver> defaultDriverProvider,
+            ObjectProvider<TaskScheduler> taskSchedulerProvider,
+            ObjectProvider<StorageLifecycleLockProvider> lockProvider,
+            ObjectProvider<StorageMetricsRecorder> metricsRecorderProvider) {
         this.properties = properties;
         this.driverFactoryProvider = driverFactoryProvider;
         this.defaultDriverProvider = defaultDriverProvider;
         this.lockProvider = lockProvider;
+        this.metricsRecorder = metricsRecorderProvider != null
+                ? metricsRecorderProvider.getIfAvailable(() -> StorageMetricsRecorder.NOOP)
+                : StorageMetricsRecorder.NOOP;
 
         // 调度器分配前前置校验全部启用规则，确保非法前缀配置 Fail-Fast 且不泄漏后台线程资源
         validateConfiguredRules();
@@ -106,10 +125,8 @@ public class StorageLifecycleCleaner implements DisposableBean {
             this.taskScheduler = externalScheduler;
             this.ownedTaskScheduler = null;
         } else {
-            ThreadPoolTaskScheduler fallback = new ThreadPoolTaskScheduler();
-            fallback.setPoolSize(1);
-            fallback.setThreadNamePrefix("storage-lifecycle-cleaner-");
-            fallback.setDaemon(true);
+            ThreadPoolTaskScheduler fallback = AsyncExecutorFactory.createScheduledExecutor(
+                    "storage-lifecycle-cleaner", 1, Duration.ofSeconds(5));
             fallback.setWaitForTasksToCompleteOnShutdown(false);
             fallback.initialize();
             this.taskScheduler = fallback;
@@ -134,7 +151,7 @@ public class StorageLifecycleCleaner implements DisposableBean {
                 cleanerProps.getRules() != null ? cleanerProps.getRules().size() : 0,
                 initialDelaySeconds,
                 periodSeconds,
-                externalScheduler != null ? "external" : "internal-ThreadPoolTaskScheduler");
+                externalScheduler != null ? "external" : "core-AsyncExecutorFactory");
     }
 
     /**
@@ -303,10 +320,18 @@ public class StorageLifecycleCleaner implements DisposableBean {
                                 result.getElapsedMillis());
                     }
                 } catch (Exception e) {
+                    totalFailed++;
                     log.warn("存储源 [{}] 前缀 [{}] 生命周期清理异常，已隔离继续后续任务: {}",
                             sourceKey, safePrefix, e.getMessage());
                 }
             }
+        }
+
+        if (totalDeleted > 0) {
+            metricsRecorder.recordCleanup("lifecycle", "deleted", totalDeleted);
+        }
+        if (totalFailed > 0) {
+            metricsRecorder.recordCleanup("lifecycle", "failed", totalFailed);
         }
 
         return StorageLifecycleCleanupSummary.builder()

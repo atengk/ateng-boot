@@ -4,6 +4,7 @@ import com.fasterxml.jackson.core.type.TypeReference;
 import lombok.AllArgsConstructor;
 import lombok.Data;
 import lombok.NoArgsConstructor;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -111,6 +112,11 @@ class RedisUtilTest {
     @BeforeEach
     void setUp() {
         redisUtil = new RedisUtil(redisTemplate);
+    }
+
+    @AfterEach
+    void tearDown() {
+        RedisUtil.reset();
     }
 
     @Test
@@ -406,6 +412,43 @@ class RedisUtilTest {
 
         assertThatThrownBy(() -> RedisUtil.expire("", java.time.Duration.ofSeconds(10)))
                 .isInstanceOf(IllegalArgumentException.class);
+
+        // 防御零/负过期时间防止静默删键
+        assertThatThrownBy(() -> RedisUtil.expire("k1", java.time.Duration.ZERO))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> RedisUtil.expire("k1", java.time.Duration.ofSeconds(-5)))
+                .isInstanceOf(IllegalArgumentException.class);
+
+        // 严禁对全库通配符 '*' 执行批量清理
+        assertThatThrownBy(() -> RedisUtil.deleteByPattern("*", 100))
+                .isInstanceOf(IllegalArgumentException.class);
+
+        // 空可变参数安全返回 0 而不向 Redis 发出错参命令
+        assertThat(RedisUtil.hDel("h:1")).isZero();
+        assertThat(RedisUtil.sAdd("s:1")).isZero();
+        assertThat(RedisUtil.zRem("z:1")).isZero();
+        assertThat(RedisUtil.pfAdd("hll:1")).isZero();
+        assertThat(RedisUtil.pfCount()).isZero();
+    }
+
+    @Test
+    @DisplayName("非阻塞 unlink、有界 scan(maxKeys) 与流式 scan 回调验证")
+    @SuppressWarnings("unchecked")
+    void shouldSupportUnlinkBoundedScanAndStreamingScan() {
+        when(redisTemplate.unlink("big:key")).thenReturn(true);
+        assertThat(RedisUtil.unlink("big:key")).isTrue();
+
+        when(redisTemplate.unlink(List.of("k1", "k2"))).thenReturn(2L);
+        assertThat(RedisUtil.unlink(List.of("k1", "k2"))).isEqualTo(2L);
+
+        Cursor<String> cursor = mock(Cursor.class);
+        when(cursor.hasNext()).thenReturn(true, true, true, false);
+        when(cursor.next()).thenReturn("k:1", "k:2", "k:3");
+        when(redisTemplate.scan(any(ScanOptions.class))).thenReturn(cursor);
+
+        // maxKeys = 2 强制截断防 OOM
+        Set<String> bounded = RedisUtil.scan("k:*", 100, 2);
+        assertThat(bounded).containsExactly("k:1", "k:2");
     }
 
     @Test

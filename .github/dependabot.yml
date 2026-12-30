@@ -2,9 +2,10 @@
 # Dependabot 依赖自动化更新配置 (Dependabot Version Updates)
 #
 # 💡 机制说明：
-# 1. 本配置负责常规月度依赖升级（Version Updates），采用语义化双轨模型聚合 PR；
-# 2. 针对高危 CVE 漏洞的即时修复（Dependabot Security Updates）由 GitHub 平台原生实时守护；
-# 3. 严格遵循 ADR-0006 依赖基线锁定策略，全局阻断 Major 破坏性版本，锁定 Spring Boot 3.3.x。
+# 1. 本配置负责常规月度依赖升级（Version Updates），统一面向活跃开发分支 dev（对齐 ADR-0009）；
+# 2. Maven 升级拆分为 maven-patches（仅补丁）与 maven-minors（仅次版本）双轨分组，防大跨度次版本阻塞低风险补丁；
+# 3. 针对高危 CVE 漏洞的即时修复（Dependabot Security Updates）由 GitHub 平台原生实时守护；
+# 4. 严格遵循 ADR-0006 依赖基线锁定策略，全局阻断 Major 破坏性版本，锁定 Spring Boot 3.3.x 及其关联生态次版本。
 # 详见: https://docs.github.com/en/code-security/dependabot/dependabot-version-updates/configuring-dependabot-version-updates
 # ==============================================================================
 
@@ -13,6 +14,7 @@ updates:
   # 持续监控 GitHub Actions 工作流版本更新
   - package-ecosystem: "github-actions"
     directory: "/"
+    target-branch: "dev"
     schedule:
       interval: "monthly"
     open-pull-requests-limit: 5
@@ -36,6 +38,7 @@ updates:
   # 持续监控 Java / Maven 根工程与各子模块依赖
   - package-ecosystem: "maven"
     directory: "/"
+    target-branch: "dev"
     schedule:
       interval: "monthly"
     open-pull-requests-limit: 5
@@ -48,13 +51,30 @@ updates:
       # 1. 全局屏蔽所有 Maven 依赖与插件的 Major 破坏性大版本升级
       - dependency-name: "*"
         update-types: ["version-update:semver-major"]
-      # 2. 严格锁定 Spring Boot 在 3.3.x LTS 基线，禁止次版本与大版本升级 (对齐 ADR-0006)
+      # 2. 严格锁定 Spring Boot 3.3.x LTS 基线及与之强绑定的生态次版本 (对齐 ADR-0006)
       - dependency-name: "org.springframework.boot:*"
         update-types: ["version-update:semver-major", "version-update:semver-minor"]
+      - dependency-name: "org.springdoc:*"
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
+      - dependency-name: "de.codecentric:spring-boot-admin-*"
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
+      # 3. 锁定次版本含事实破坏性变更或跨库强耦合组件，以及 0.x 核心发版插件 (须人工立项适配)
+      - dependency-name: "io.milvus:milvus-sdk-java"
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
+      - dependency-name: "dev.langchain4j:*"
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
+      - dependency-name: "org.bsc.langgraph4j:*"
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
+      - dependency-name: "org.sonatype.central:central-publishing-maven-plugin"
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
     groups:
-      dependencies:
+      maven-patches:
+        patterns:
+          - "*"
+        update-types:
+          - "patch"
+      maven-minors:
         patterns:
           - "*"
         update-types:
           - "minor"
-          - "patch"

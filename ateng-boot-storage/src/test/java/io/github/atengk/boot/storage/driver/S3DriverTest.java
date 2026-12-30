@@ -333,7 +333,7 @@ class S3DriverTest {
     }
 
     @Test
-    @DisplayName("S3 异常精准转译测试：404/NoSuchKey 转为 OBJECT_NOT_FOUND，403 与其他错误转为 OPERATION_FAILED")
+    @DisplayName("S3 异常精准转译测试：404/NoSuchKey 转为 OBJECT_NOT_FOUND，403/AccessDenied 转为 STORAGE_ACCESS_DENIED")
     void testExceptionTranslation() {
         // NoSuchKeyException
         when(s3Client.getObject(any(GetObjectRequest.class)))
@@ -354,7 +354,7 @@ class S3DriverTest {
         when(s3Client.headObject(any(HeadObjectRequest.class))).thenThrow(accessDeniedEx);
 
         StorageException ex2 = assertThrows(StorageException.class, () -> s3Driver.getMetadata("forbidden.txt"));
-        assertEquals(StorageResultCode.OPERATION_FAILED.getCode(), ex2.getCode());
+        assertEquals(StorageResultCode.STORAGE_ACCESS_DENIED.getCode(), ex2.getCode());
         assertTrue(ex2.getMessage().contains("403"));
     }
 

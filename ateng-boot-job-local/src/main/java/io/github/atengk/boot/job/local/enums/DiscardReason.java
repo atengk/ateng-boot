@@ -27,6 +27,11 @@ public enum DiscardReason {
     INTERCEPTOR_REJECTED("被任务切面拦截器拦截跳过"),
 
     /**
+     * Worker 执行线程池饱和触发拒绝策略丢弃
+     */
+    WORKER_POOL_SATURATED("Worker 线程池饱和拒单"),
+
+    /**
      * 其他自定义或未知原因
      */
     OTHER("其他原因");

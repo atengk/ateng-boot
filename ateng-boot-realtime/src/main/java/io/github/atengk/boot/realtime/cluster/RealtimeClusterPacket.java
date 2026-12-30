@@ -1,5 +1,6 @@
 package io.github.atengk.boot.realtime.cluster;
 
+import io.github.atengk.boot.realtime.enums.ChannelType;
 import io.github.atengk.boot.realtime.enums.ClusterBroadcastType;
 import io.github.atengk.boot.realtime.model.RealtimeMessage;
 import io.github.atengk.boot.realtime.model.SessionKey;
@@ -10,6 +11,7 @@ import lombok.NoArgsConstructor;
 
 import java.io.Serial;
 import java.io.Serializable;
+import java.util.Base64;
 import java.util.Collection;
 import java.util.LinkedHashSet;
 import java.util.Set;
@@ -17,8 +19,8 @@ import java.util.Set;
 /**
  * 集群分布式广播数据包契约载荷
  * <p>
- * 统一承载跨节点广播的事件类型、路由目标、业务消息及踢人信令，
- * 内置 {@code sourceNodeId} 以支持自发自收防反射过滤。
+ * 统一承载跨节点广播的事件类型、路由目标、协议通道过滤、账号体系与令牌指纹、
+ * 业务消息/预序列化文本/Base64 二进制载荷及踢人信令，内置 {@code sourceNodeId} 防反射自发自收过滤。
  * </p>
  *
  * @author Ateng
@@ -31,7 +33,7 @@ import java.util.Set;
 public class RealtimeClusterPacket implements Serializable {
 
     @Serial
-    private static final long serialVersionUID = 1L;
+    private static final long serialVersionUID = 2L;
 
     /**
      * 发送方源节点唯一标识（用于自发自收防反射过滤）
@@ -39,22 +41,37 @@ public class RealtimeClusterPacket implements Serializable {
     private String sourceNodeId;
 
     /**
-     * 集群广播类型（USER / GROUP / TENANT / ALL / KICKOUT）
+     * 集群广播类型
      */
     private ClusterBroadcastType broadcastType;
 
     /**
-     * 目标路由键（根据 broadcastType 分别为 userId、groupId 或 tenantId）
+     * 目标路由键（根据 broadcastType 分别为 userId、groupId、tenantId、endpointId 或格式化 SessionKey）
      */
     private String targetKey;
 
     /**
-     * 关联的租户标识（用于多租户单播隔离过滤，可选）
+     * 关联的租户标识（用于多租户单播与踢人隔离过滤，可选）
      */
     private Long tenantId;
 
     /**
-     * 实时业务消息载荷（踢人信令时可为空）
+     * 可选协议通道定向过滤（WEBSOCKET / SSE，为空时双通道投递）
+     */
+    private ChannelType channelType;
+
+    /**
+     * 可选 Sa-Token 多账号体系过滤（用于多端点异构账号体系精确强退，防误伤其他体系会话）
+     */
+    private String loginType;
+
+    /**
+     * 可选不可逆 SHA-256 令牌指纹（用于单端精确登出/顶替强退，绝不传输明文 Token）
+     */
+    private String tokenFingerprint;
+
+    /**
+     * 实时业务消息载荷（踢人或二进制信令时可为空）
      */
     private RealtimeMessage<?> message;
 
@@ -79,6 +96,11 @@ public class RealtimeClusterPacket implements Serializable {
     private String rawText;
 
     /**
+     * 可选：Base64 编码的二进制帧载荷（仅 SESSION_BINARY / USER_BINARY / GROUP_BINARY 路径填充，常规文本路径恒为 null）
+     */
+    private String binaryPayloadBase64;
+
+    /**
      * 慢消费者背压策略下是否允许作为可丢弃帧优先驱逐（仅在为 {@code true} 时随广播包透传）
      */
     private Boolean droppable;
@@ -89,23 +111,14 @@ public class RealtimeClusterPacket implements Serializable {
     @Builder.Default
     private long timestamp = System.currentTimeMillis();
 
-    /**
-     * 构建指定用户单播广播包
-     */
     public static RealtimeClusterPacket ofUser(String sourceNodeId, Object userId, RealtimeMessage<?> message) {
         return ofUser(sourceNodeId, userId, null, message, null);
     }
 
-    /**
-     * 构建指定租户下指定用户单播广播包
-     */
     public static RealtimeClusterPacket ofUser(String sourceNodeId, Object userId, Long tenantId, RealtimeMessage<?> message) {
         return ofUser(sourceNodeId, userId, tenantId, message, null);
     }
 
-    /**
-     * 构建指定租户下指定用户单播广播包（支持排除指定会话）
-     */
     public static RealtimeClusterPacket ofUser(String sourceNodeId,
                                                Object userId,
                                                Long tenantId,
@@ -122,16 +135,49 @@ public class RealtimeClusterPacket implements Serializable {
                 .build();
     }
 
-    /**
-     * 构建房间/频道群组组播广播包
-     */
+    public static RealtimeClusterPacket ofUserViaChannel(String sourceNodeId,
+                                                         Object userId,
+                                                         ChannelType channelType,
+                                                         RealtimeMessage<?> message) {
+        return RealtimeClusterPacket.builder()
+                .sourceNodeId(sourceNodeId)
+                .broadcastType(ClusterBroadcastType.USER)
+                .targetKey(userId != null ? String.valueOf(userId) : null)
+                .channelType(channelType)
+                .message(message)
+                .droppable(message != null && message.isDroppableFlag() ? Boolean.TRUE : null)
+                .build();
+    }
+
+    public static RealtimeClusterPacket ofSession(String sourceNodeId,
+                                                  SessionKey sessionKey,
+                                                  ChannelType channelType,
+                                                  RealtimeMessage<?> message) {
+        return RealtimeClusterPacket.builder()
+                .sourceNodeId(sourceNodeId)
+                .broadcastType(ClusterBroadcastType.SESSION)
+                .targetKey(sessionKey != null ? sessionKey.format() : null)
+                .channelType(channelType)
+                .message(message)
+                .droppable(message != null && message.isDroppableFlag() ? Boolean.TRUE : null)
+                .build();
+    }
+
+    public static RealtimeClusterPacket ofSessionBinary(String sourceNodeId,
+                                                        SessionKey sessionKey,
+                                                        byte[] binaryPayload) {
+        return RealtimeClusterPacket.builder()
+                .sourceNodeId(sourceNodeId)
+                .broadcastType(ClusterBroadcastType.SESSION_BINARY)
+                .targetKey(sessionKey != null ? sessionKey.format() : null)
+                .binaryPayloadBase64(binaryPayload != null ? Base64.getEncoder().encodeToString(binaryPayload) : null)
+                .build();
+    }
+
     public static RealtimeClusterPacket ofGroup(String sourceNodeId, String groupId, RealtimeMessage<?> message) {
         return ofGroup(sourceNodeId, groupId, message, null);
     }
 
-    /**
-     * 构建房间/频道群组组播广播包（支持排除指定会话）
-     */
     public static RealtimeClusterPacket ofGroup(String sourceNodeId,
                                                 String groupId,
                                                 RealtimeMessage<?> message,
@@ -146,9 +192,6 @@ public class RealtimeClusterPacket implements Serializable {
                 .build();
     }
 
-    /**
-     * 构建指定租户隔离广播包
-     */
     public static RealtimeClusterPacket ofTenant(String sourceNodeId, Long tenantId, RealtimeMessage<?> message) {
         return RealtimeClusterPacket.builder()
                 .sourceNodeId(sourceNodeId)
@@ -160,16 +203,20 @@ public class RealtimeClusterPacket implements Serializable {
                 .build();
     }
 
-    /**
-     * 构建全网全员广播包
-     */
+    public static RealtimeClusterPacket ofEndpoint(String sourceNodeId, String endpointId, RealtimeMessage<?> message) {
+        return RealtimeClusterPacket.builder()
+                .sourceNodeId(sourceNodeId)
+                .broadcastType(ClusterBroadcastType.ENDPOINT)
+                .targetKey(endpointId)
+                .message(message)
+                .droppable(message != null && message.isDroppableFlag() ? Boolean.TRUE : null)
+                .build();
+    }
+
     public static RealtimeClusterPacket ofAll(String sourceNodeId, RealtimeMessage<?> message) {
         return ofAll(sourceNodeId, message, null);
     }
 
-    /**
-     * 构建全网全员广播包（支持排除指定会话）
-     */
     public static RealtimeClusterPacket ofAll(String sourceNodeId,
                                               RealtimeMessage<?> message,
                                               Collection<SessionKey> excludeSessionKeys) {
@@ -182,39 +229,43 @@ public class RealtimeClusterPacket implements Serializable {
                 .build();
     }
 
-    private static Set<String> toExcludeKeySet(Collection<SessionKey> excludeSessionKeys) {
-        if (excludeSessionKeys == null || excludeSessionKeys.isEmpty()) {
-            return null;
-        }
-        Set<String> keys = new LinkedHashSet<>(excludeSessionKeys.size());
-        for (SessionKey key : excludeSessionKeys) {
-            if (key != null) {
-                keys.add(key.format());
-            }
-        }
-        return keys.isEmpty() ? null : keys;
+    public static RealtimeClusterPacket ofUserBinary(String sourceNodeId, Object userId, byte[] payload) {
+        return RealtimeClusterPacket.builder()
+                .sourceNodeId(sourceNodeId)
+                .broadcastType(ClusterBroadcastType.USER_BINARY)
+                .targetKey(userId != null ? String.valueOf(userId) : null)
+                .channelType(ChannelType.WEBSOCKET)
+                .binaryPayloadBase64(payload != null ? Base64.getEncoder().encodeToString(payload) : null)
+                .build();
     }
 
-    /**
-     * 构建踢人下线信令广播包
-     */
+    public static RealtimeClusterPacket ofGroupBinary(String sourceNodeId, String groupId, byte[] payload) {
+        return RealtimeClusterPacket.builder()
+                .sourceNodeId(sourceNodeId)
+                .broadcastType(ClusterBroadcastType.GROUP_BINARY)
+                .targetKey(groupId)
+                .channelType(ChannelType.WEBSOCKET)
+                .binaryPayloadBase64(payload != null ? Base64.getEncoder().encodeToString(payload) : null)
+                .build();
+    }
+
     public static RealtimeClusterPacket ofKickout(String sourceNodeId, Object userId, Integer closeStatusCode, String reason) {
-        return ofKickout(sourceNodeId, userId, null, closeStatusCode, reason);
+        return ofKickout(sourceNodeId, userId, null, null, null, closeStatusCode, reason);
     }
 
-    /**
-     * 构建租户作用域踢人下线信令广播包
-     *
-     * @param sourceNodeId    源节点标识
-     * @param userId          目标用户标识
-     * @param tenantId        可选租户标识（为 null 时匹配该用户全部租户会话）
-     * @param closeStatusCode 关闭状态码
-     * @param reason          关闭原因说明
-     * @return 集群踢人信令包
-     */
     public static RealtimeClusterPacket ofKickout(String sourceNodeId,
                                                   Object userId,
                                                   Long tenantId,
+                                                  Integer closeStatusCode,
+                                                  String reason) {
+        return ofKickout(sourceNodeId, userId, tenantId, null, null, closeStatusCode, reason);
+    }
+
+    public static RealtimeClusterPacket ofKickout(String sourceNodeId,
+                                                  Object userId,
+                                                  Long tenantId,
+                                                  String loginType,
+                                                  String tokenFingerprint,
                                                   Integer closeStatusCode,
                                                   String reason) {
         return RealtimeClusterPacket.builder()
@@ -222,14 +273,39 @@ public class RealtimeClusterPacket implements Serializable {
                 .broadcastType(ClusterBroadcastType.KICKOUT)
                 .targetKey(userId != null ? String.valueOf(userId) : null)
                 .tenantId(tenantId)
+                .loginType(loginType)
+                .tokenFingerprint(tokenFingerprint)
                 .closeStatusCode(closeStatusCode)
                 .reason(reason)
                 .build();
     }
 
-    /**
-     * 构建解散群组房间信令广播包
-     */
+    public static RealtimeClusterPacket ofKickoutSession(String sourceNodeId,
+                                                         SessionKey sessionKey,
+                                                         Integer closeStatusCode,
+                                                         String reason) {
+        return RealtimeClusterPacket.builder()
+                .sourceNodeId(sourceNodeId)
+                .broadcastType(ClusterBroadcastType.KICKOUT_SESSION)
+                .targetKey(sessionKey != null ? sessionKey.format() : null)
+                .closeStatusCode(closeStatusCode)
+                .reason(reason)
+                .build();
+    }
+
+    public static RealtimeClusterPacket ofKickoutEndpoint(String sourceNodeId,
+                                                          String endpointId,
+                                                          Integer closeStatusCode,
+                                                          String reason) {
+        return RealtimeClusterPacket.builder()
+                .sourceNodeId(sourceNodeId)
+                .broadcastType(ClusterBroadcastType.KICKOUT_ENDPOINT)
+                .targetKey(endpointId)
+                .closeStatusCode(closeStatusCode)
+                .reason(reason)
+                .build();
+    }
+
     public static RealtimeClusterPacket ofDismissGroup(String sourceNodeId, String groupId) {
         return RealtimeClusterPacket.builder()
                 .sourceNodeId(sourceNodeId)
@@ -238,9 +314,6 @@ public class RealtimeClusterPacket implements Serializable {
                 .build();
     }
 
-    /**
-     * 构建租户全量剔除信令广播包
-     */
     public static RealtimeClusterPacket ofKickoutTenant(String sourceNodeId, Long tenantId, Integer closeStatusCode, String reason) {
         return RealtimeClusterPacket.builder()
                 .sourceNodeId(sourceNodeId)
@@ -252,9 +325,6 @@ public class RealtimeClusterPacket implements Serializable {
                 .build();
     }
 
-    /**
-     * 构建原始 JSON 文本广播包（零反序列化直通跨节点）
-     */
     public static RealtimeClusterPacket ofRawText(String sourceNodeId,
                                                   ClusterBroadcastType broadcastType,
                                                   String targetKey,
@@ -263,9 +333,6 @@ public class RealtimeClusterPacket implements Serializable {
         return ofRawText(sourceNodeId, broadcastType, targetKey, tenantId, rawText, false);
     }
 
-    /**
-     * 构建原始 JSON 文本广播包（零反序列化直通跨节点，支持透传可丢弃标记）
-     */
     public static RealtimeClusterPacket ofRawText(String sourceNodeId,
                                                   ClusterBroadcastType broadcastType,
                                                   String targetKey,
@@ -280,5 +347,32 @@ public class RealtimeClusterPacket implements Serializable {
                 .rawText(rawText)
                 .droppable(droppable ? Boolean.TRUE : null)
                 .build();
+    }
+
+    /**
+     * 解码 Base64 二进制载荷（无二进制载荷或非法 Base64 时返回 null）
+     */
+    public byte[] decodeBinaryPayload() {
+        if (binaryPayloadBase64 == null || binaryPayloadBase64.isEmpty()) {
+            return null;
+        }
+        try {
+            return Base64.getDecoder().decode(binaryPayloadBase64);
+        } catch (IllegalArgumentException ignored) {
+            return null;
+        }
+    }
+
+    private static Set<String> toExcludeKeySet(Collection<SessionKey> excludeSessionKeys) {
+        if (excludeSessionKeys == null || excludeSessionKeys.isEmpty()) {
+            return null;
+        }
+        Set<String> keys = new LinkedHashSet<>(excludeSessionKeys.size());
+        for (SessionKey key : excludeSessionKeys) {
+            if (key != null) {
+                keys.add(key.format());
+            }
+        }
+        return keys.isEmpty() ? null : keys;
     }
 }

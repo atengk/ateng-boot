@@ -4,7 +4,7 @@
 
 ---
 
-## 1. 架构定位与解耦矩阵（全量 43 个场景子模块）
+## 1. 架构定位与解耦矩阵（全量 44 个场景子模块）
 
 `ateng-boot-samples` 是 `ateng-boot` 框架的官方自验工程与消费端最佳实践示范矩阵。遵循 [ADR-0028](../docs/adr/0028-samples-modularization-and-incremental-integration-testing.md)，工程全面采用多模块解耦架构：**坚决杜绝胖单体与公共抽离（Zero-Shared-Code），各场景子模块 100% 自包含、开箱即用、一键复制**，并严格满足 `ateng-boot-<module> ↔ ateng-boot-sample-<module>`（及 `ateng-boot-all ↔ ateng-boot-sample-smoke-test`）1:1 映射。
 
@@ -44,6 +44,7 @@
 | **`ateng-boot-sample-liteflow`** | **LiteFlow 规则编排与流程管道 Demo**<br/>电商算价与金融风控 DAG 编排、受管 `WHEN` 并行池、静态 EL 预检、历史回滚与 Saga 反向补偿 | LiteFlow / Web | **零 DB 依赖** | [查看](./ateng-boot-sample-liteflow/README.md) |
 | **`ateng-boot-sample-workflow`** | **轻量持久化审批工作流引擎 Demo**<br/>费用报销与用印审批、并行 Fork-Join、会签短路、退回重提、字段权限守卫、`oa_` 表前缀与双库迁移 | Workflow / MP / Flyway / Web / H2 | H2 内存库 | [查看](./ateng-boot-sample-workflow/README.md) |
 | **`ateng-boot-sample-pay`** | **企业级多渠道支付收单 Demo**<br/>微信支付 v3 / 支付宝双规驱动、统一收单门面 `PayTemplate`、分账与全生命周期 Webhook 验签防重 | Pay / Web | **零 DB 依赖** | [查看](./ateng-boot-sample-pay/README.md) |
+| **`ateng-boot-sample-wechat-mp`** | **微信小程序协议底座双模 Demo**<br/>登录换码、手机号水印强校验与脱敏、无限制小程序码 Data URI、订阅消息、受管逃生舱、令牌治理与动态租户热驱逐 | Wechat-MP / Web / Redis (local) | **零 DB / 离线协议桩** | [查看](./ateng-boot-sample-wechat-mp/README.md) |
 | **`ateng-boot-sample-sms`** | **多渠道零 SDK 短信与配额防线 Demo**<br/>15 大内建驱动路由、平滑加权熔断、测试沙箱、单渠道日配额熔断、延时发送与验证码防暴破 | Sms / Web | **零 DB 依赖** | [查看](./ateng-boot-sample-sms/README.md) |
 | **`ateng-boot-sample-mail`** | **工业级邮件与批量合并通知 Demo**<br/>多账号路由、国际化模板、片内连接复用批量合并、测试沙箱、`testConnection` 与事务后补偿 | Mail / Observability / Web | **零 DB 依赖** | [查看](./ateng-boot-sample-mail/README.md) |
 | **`ateng-boot-sample-notification`** | **企业协同机器人 Webhook 推送 Demo**<br/>企微/钉钉/飞书跨平台卡片转译、`@NotifyAlert` 三阶防风暴聚合、多通道并发广播与容灾切换 | Notification / Web | **零 DB 依赖** | [查看](./ateng-boot-sample-notification/README.md) |

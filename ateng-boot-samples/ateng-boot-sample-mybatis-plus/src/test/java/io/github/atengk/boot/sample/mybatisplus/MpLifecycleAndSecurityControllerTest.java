@@ -224,7 +224,7 @@ class MpLifecycleAndSecurityControllerTest {
     }
 
     @Test
-    @DisplayName("3. 验证数据安全三态隔离：持久层 v1: 密文落盘、Service 内存 100% 真明文与 UserVO 响应动态脱敏")
+    @DisplayName("3. 验证数据安全三态隔离：持久层 v2 AEAD 密文落盘、Service 内存 100% 真明文与 UserVO 响应动态脱敏")
     void shouldIsolateDatabaseCiphertextInMemoryPlaintextAndViewMasking() throws Exception {
         UserCreateDTO dto = new UserCreateDTO();
         dto.setName("周八");
@@ -237,8 +237,8 @@ class MpLifecycleAndSecurityControllerTest {
                         .content(JsonUtil.toJsonString(dto)))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.code", equalTo(200)))
-                .andExpect(jsonPath("$.data.dbCipherPhone", startsWith("v1:")))
-                .andExpect(jsonPath("$.data.dbCipherEmail", startsWith("v1:")))
+                .andExpect(jsonPath("$.data.dbCipherPhone", startsWith("v2:AES_GCM:k2:")))
+                .andExpect(jsonPath("$.data.dbCipherEmail", startsWith("v2:AES_SIV:k2:")))
                 .andExpect(jsonPath("$.data.inMemoryPlaintextVerified", equalTo(true)))
                 .andExpect(jsonPath("$.data.inMemoryPhoneLength", equalTo(11)))
                 .andExpect(jsonPath("$.data.maskedView.phone", equalTo("138****5678")))

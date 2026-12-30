@@ -123,7 +123,7 @@ class ExcelThemeWriteHandlerTest {
     @Test
     @DisplayName("测试石墨灰主题高对比度与极简白默认样式")
     void testClassicGreyContrastAndMinimalClean() throws IOException {
-        // 1. 验证石墨灰 (CLASSIC_GREY - 方案 B-2)：厚重灰表头(#B0B7C0) + 黑色加粗文字 + 清晰浅灰斑马纹(#DEE2E6)
+        // 1. 验证石墨灰 (CLASSIC_GREY)：厚重灰表头(#B0B7C0) + 黑色加粗文字 + 清晰浅灰斑马纹(#DEE2E6)
         ByteArrayOutputStream outGrey = new ByteArrayOutputStream();
         ExcelThemeWriteHandler greyHandler = new ExcelThemeWriteHandler(ExcelThemeEnum.CLASSIC_GREY, true, "微软雅黑");
         FesodSheet.write(outGrey, SampleUser.class).registerWriteHandler(greyHandler).sheet("石墨灰").doWrite(createSampleUsers());

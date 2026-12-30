@@ -15,13 +15,19 @@ import org.aspectj.lang.annotation.Pointcut;
 import org.aspectj.lang.reflect.MethodSignature;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.aop.support.AopUtils;
 import org.springframework.core.Ordered;
-import org.springframework.core.annotation.AnnotationUtils;
+import org.springframework.core.annotation.AnnotatedElementUtils;
 
 import java.lang.reflect.Method;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
+import java.util.Set;
+import java.util.concurrent.TimeUnit;
 
 /**
  * Web 接口审计日志切面
@@ -79,28 +85,38 @@ public class WebLogAspect implements Ordered {
     public Object around(ProceedingJoinPoint joinPoint) throws Throwable {
         MethodSignature signature = (MethodSignature) joinPoint.getSignature();
         Method method = signature.getMethod();
+        Class<?> targetClass = joinPoint.getTarget() != null ? joinPoint.getTarget().getClass() : signature.getDeclaringType();
+        Method specificMethod = AopUtils.getMostSpecificMethod(method, targetClass);
 
-        // 优先获取方法级注解，若无则回退至类级注解
-        WebLog webLog = AnnotationUtils.findAnnotation(method, WebLog.class);
-        if (webLog == null) {
-            webLog = AnnotationUtils.findAnnotation(joinPoint.getTarget().getClass(), WebLog.class);
+        // 优先获取实现类具体方法级注解，并支持合并类级排除参数清单
+        WebLog methodWebLog = AnnotatedElementUtils.findMergedAnnotation(specificMethod, WebLog.class);
+        if (methodWebLog == null && !Objects.equals(specificMethod, method)) {
+            methodWebLog = AnnotatedElementUtils.findMergedAnnotation(method, WebLog.class);
         }
+        WebLog classWebLog = targetClass != null ? AnnotatedElementUtils.findMergedAnnotation(targetClass, WebLog.class) : null;
+        WebLog webLog = methodWebLog != null ? methodWebLog : classWebLog;
         if (webLog == null) {
             return joinPoint.proceed();
         }
 
         HttpServletRequest request = ServletUtil.getRequest();
-        String uri = request != null ? request.getRequestURI() : "";
-        String httpMethod = request != null ? request.getMethod() : "";
-        String ip = IpUtil.getClientIp(request);
+        String uri = AuditParamSanitizer.sanitizeLogSingleLine(request != null ? request.getRequestURI() : "");
+        String httpMethod = AuditParamSanitizer.sanitizeLogSingleLine(request != null ? request.getMethod() : "");
+        String ip = AuditParamSanitizer.sanitizeLogSingleLine(IpUtil.getClientIp(request));
         String targetMethod = signature.getDeclaringTypeName() + "#" + signature.getName();
-        String description = webLog.value();
+        String description = AuditParamSanitizer.sanitizeLogSingleLine(webLog.value());
+        String[] mergedExcludes = mergeExcludes(classWebLog, methodWebLog);
 
-        // 提取并过滤入参
+        WebProperties.LogProperties logProps = webProperties.getLog();
+        int maxParamLen = logProps != null ? logProps.getMaxParamLength() : 4096;
+        int maxResultLen = logProps != null ? logProps.getMaxResultLength() : 4096;
+
+        // 提取、脱敏并限长截断入参（清洗 CRLF 防日志伪造注入）
         String paramsJson = "";
         if (webLog.printParams()) {
-            Map<String, Object> paramMap = extractParams(joinPoint, webLog);
-            paramsJson = toJson(paramMap);
+            Map<String, Object> paramMap = extractParams(joinPoint, mergedExcludes);
+            paramsJson = AuditParamSanitizer.sanitizeLogSingleLine(
+                    AuditParamSanitizer.truncateText(toJson(paramMap), maxParamLen));
             log.info("[WebLog] 开始请求: URL=[{} {}], IP=[{}], 操作=[{}], 目标=[{}], 入参={}",
                     httpMethod, uri, ip, description, targetMethod, paramsJson);
         } else {
@@ -108,12 +124,12 @@ public class WebLogAspect implements Ordered {
                     httpMethod, uri, ip, description, targetMethod);
         }
 
-        long startTime = System.currentTimeMillis();
+        long startNanos = System.nanoTime();
         Object result;
         try {
             result = joinPoint.proceed();
         } catch (Throwable ex) {
-            long costTime = System.currentTimeMillis() - startTime;
+            long costTime = TimeUnit.NANOSECONDS.toMillis(Math.max(0L, System.nanoTime() - startNanos));
             StringBuilder errorMsg = new StringBuilder("[WebLog] 请求异常: URL=[{} {}], IP=[{}], 操作=[{}], 目标=[{}]");
             List<Object> errorArgs = new ArrayList<>(8);
             errorArgs.add(httpMethod);
@@ -128,11 +144,14 @@ public class WebLogAspect implements Ordered {
             }
             if (webLog.printParams()) {
                 errorMsg.append(", 入参={}");
-                errorArgs.add(paramsJson.isEmpty() ? toJson(extractParams(joinPoint, webLog)) : paramsJson);
+                errorArgs.add(paramsJson.isEmpty()
+                        ? AuditParamSanitizer.sanitizeLogSingleLine(
+                                AuditParamSanitizer.truncateText(toJson(extractParams(joinPoint, mergedExcludes)), maxParamLen))
+                        : paramsJson);
             }
             errorMsg.append(", 异常=[{}] {}");
             errorArgs.add(ex.getClass().getSimpleName());
-            errorArgs.add(ex.getMessage());
+            errorArgs.add(AuditParamSanitizer.sanitizeLogSingleLine(ex.getMessage()));
             if (ex instanceof BusinessException) {
                 log.warn(errorMsg.toString(), errorArgs.toArray());
             } else {
@@ -141,7 +160,7 @@ public class WebLogAspect implements Ordered {
             throw ex;
         }
 
-        long costTime = System.currentTimeMillis() - startTime;
+        long costTime = TimeUnit.NANOSECONDS.toMillis(Math.max(0L, System.nanoTime() - startNanos));
         StringBuilder finishMsg = new StringBuilder("[WebLog] 结束请求: URL=[{} {}]");
         List<Object> finishArgs = new ArrayList<>(4);
         finishArgs.add(httpMethod);
@@ -153,7 +172,7 @@ public class WebLogAspect implements Ordered {
         }
         if (webLog.printResult()) {
             finishMsg.append(", 出参={}");
-            finishArgs.add(sanitizeResult(result));
+            finishArgs.add(AuditParamSanitizer.sanitizeLogSingleLine(sanitizeResult(result, mergedExcludes, maxResultLen)));
         }
 
         log.info(finishMsg.toString(), finishArgs.toArray());
@@ -161,13 +180,25 @@ public class WebLogAspect implements Ordered {
         return result;
     }
 
-    private Map<String, Object> extractParams(ProceedingJoinPoint joinPoint, WebLog webLog) {
-        List<String> defaults = webProperties.getLog() != null ? webProperties.getLog().getDefaultExcludeParams() : null;
-        return AuditParamSanitizer.extractParams(joinPoint, defaults, webLog.excludeParams(), objectMapper);
+    private static String[] mergeExcludes(WebLog classAnn, WebLog methodAnn) {
+        Set<String> merged = new LinkedHashSet<>();
+        if (classAnn != null && classAnn.excludeParams() != null) {
+            Collections.addAll(merged, classAnn.excludeParams());
+        }
+        if (methodAnn != null && methodAnn.excludeParams() != null) {
+            Collections.addAll(merged, methodAnn.excludeParams());
+        }
+        return merged.toArray(String[]::new);
     }
 
-    private String sanitizeResult(Object result) {
-        return AuditParamSanitizer.sanitizeResult(result, objectMapper);
+    private Map<String, Object> extractParams(ProceedingJoinPoint joinPoint, String[] excludeParams) {
+        List<String> defaults = webProperties.getLog() != null ? webProperties.getLog().getDefaultExcludeParams() : null;
+        return AuditParamSanitizer.extractParams(joinPoint, defaults, excludeParams, objectMapper);
+    }
+
+    private String sanitizeResult(Object result, String[] excludeParams, int maxResultLen) {
+        List<String> defaults = webProperties.getLog() != null ? webProperties.getLog().getDefaultExcludeParams() : null;
+        return AuditParamSanitizer.sanitizeResult(result, defaults, excludeParams, true, objectMapper, maxResultLen);
     }
 
     private String toJson(Object obj) {

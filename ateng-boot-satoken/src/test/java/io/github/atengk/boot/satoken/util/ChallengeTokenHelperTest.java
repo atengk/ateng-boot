@@ -297,7 +297,9 @@ class ChallengeTokenHelperTest {
                 .isInstanceOf(IllegalArgumentException.class);
 
         String token = localHelper.create("plain-non-json", 3, Duration.ofMinutes(1));
-        assertThatThrownBy(() -> localHelper.consumeIfValid(token, null))
+        assertThatThrownBy(() -> localHelper.consumeIfValid(token, (Class<?>) null))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> localHelper.consumeIfValid(token, (com.fasterxml.jackson.core.type.TypeReference<?>) null))
                 .isInstanceOf(IllegalArgumentException.class);
         assertThat(localHelper.inspect(token, String.class)).isNotNull();
 
@@ -309,6 +311,37 @@ class ChallengeTokenHelperTest {
         assertThatThrownBy(() -> localHelper.recordFailureAndConsumeIfExhausted(" "))
                 .isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> localHelper.delete("")).isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
+    @DisplayName("9. 复杂泛型 TypeReference 与原子续期 extendTtl（本地与 Redis Lua 双模验证）")
+    void testTypeReferenceAndExtendTtl() {
+        var listRef = new com.fasterxml.jackson.core.type.TypeReference<List<ChallengeTicket>>() {
+        };
+        List<ChallengeTicket> payload = List.of(
+                new ChallengeTicket("STEP_1", "u-1", "d-1"),
+                new ChallengeTicket("STEP_2", "u-1", "d-2")
+        );
+
+        // 本地模式：extendTtl + inspect/consumeSnapshotIfValid(TypeReference)
+        String localToken = localHelper.create(payload, 3, Duration.ofSeconds(10));
+        assertThat(localHelper.extendTtl(localToken, Duration.ofMinutes(10))).isTrue();
+        assertThat(localHelper.getRemainingTimeout(localToken)).isGreaterThan(300L);
+
+        ChallengeTokenSnapshot<List<ChallengeTicket>> inspected = localHelper.inspect(localToken, listRef);
+        assertThat(inspected).isNotNull();
+        assertThat(inspected.payload()).hasSize(2);
+
+        List<ChallengeTicket> consumed = localHelper.consumeIfValid(localToken, listRef);
+        assertThat(consumed).hasSize(2);
+        assertThat(localHelper.extendTtl(localToken, Duration.ofMinutes(5))).isFalse();
+
+        // Redis Lua 模式：extendTtl + TypeReference
+        String redisToken = redisHelper.create(payload, 2, Duration.ofSeconds(10));
+        assertThat(redisHelper.extendTtl(redisToken, Duration.ofMinutes(8))).isTrue();
+        assertThat(redisHelper.getRemainingTimeout(redisToken)).isGreaterThan(300L);
+        assertThat(redisHelper.consumeIfValid(redisToken, listRef)).hasSize(2);
+        assertThat(redisHelper.extendTtl(redisToken, Duration.ofMinutes(5))).isFalse();
     }
 
     private static void runConcurrentRace(int threads, Runnable task) throws Exception {
@@ -387,7 +420,7 @@ class ChallengeTokenHelperTest {
             luaLock.lock();
             try {
                 evictIfExpired(key);
-                if (lua.contains("PEXPIRE")) {
+                if (lua.contains("HSET") && lua.contains("PEXPIRE")) {
                     Map<String, String> entry = new HashMap<>();
                     entry.put("payload", String.valueOf(args[0]));
                     entry.put("metadata", String.valueOf(args[1]));
@@ -395,6 +428,19 @@ class ChallengeTokenHelperTest {
                     entry.put("attempts", "0");
                     hashes.put(key, entry);
                     expireAtMap.put(key, System.currentTimeMillis() + Long.parseLong(String.valueOf(args[3])));
+                    return script.getResultType().cast(1L);
+                }
+                if (lua.contains("PEXPIRE")) {
+                    Map<String, String> entry = hashes.get(key);
+                    if (entry == null) {
+                        return script.getResultType().cast(0L);
+                    }
+                    long maxAtt = Long.parseLong(entry.get("maxAttempts"));
+                    long curAtt = Long.parseLong(entry.get("attempts"));
+                    if (maxAtt <= 0 || curAtt >= maxAtt) {
+                        return script.getResultType().cast(0L);
+                    }
+                    expireAtMap.put(key, System.currentTimeMillis() + Long.parseLong(String.valueOf(args[0])));
                     return script.getResultType().cast(1L);
                 }
                 if (lua.contains("HINCRBY")) {

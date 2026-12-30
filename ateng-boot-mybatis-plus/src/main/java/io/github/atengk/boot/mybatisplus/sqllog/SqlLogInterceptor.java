@@ -6,6 +6,7 @@ import io.github.atengk.boot.core.context.TenantContextHolder;
 import io.github.atengk.boot.core.context.UserContextHolder;
 import io.github.atengk.boot.core.enums.SqlTypeEnum;
 import io.github.atengk.boot.mybatisplus.annotation.IgnoreSqlLog;
+import io.github.atengk.boot.mybatisplus.metrics.MybatisPlusMetricsRecorder;
 import io.github.atengk.boot.mybatisplus.properties.SqlLogProperties;
 import io.github.atengk.boot.mybatisplus.util.MybatisInterceptorUtil;
 import org.apache.ibatis.cursor.Cursor;
@@ -38,16 +39,21 @@ import java.util.List;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.Executor;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 
 /**
  * SQL 日志打印与可执行带参诊断拦截器
+ * <p>
  * 拦截 MyBatis 原生 StatementHandler 物理执行终态（query/update/batch/queryCursor），
  * 提供一键可执行带参 SQL 拼装、执行耗时、影响/返回行数看板与调用栈精准穿透；
  * 同时作为物理 SQL 审计数据源，支持双轨调度：本地控制台 ASCII 看板与外部 SPI（{@link SqlLogStorageProvider}）
  * 结构化持久化及 Spring 应用层事件广播（{@link SqlLogEvent}）。
- * 内置多值批量单条输出、敏感字段自动脱敏掩码、@IgnoreSqlLog 注解排除与超长截断防爆保护。
+ * 内置防重入循环保护（防存储 SPI 写库引发递归爆栈）、存储采样率（{@code storage.sample-rate}）、
+ * 异常摘要清洗截断、敏感字段自动脱敏与低基数 Micrometer 指标上报。
+ * </p>
  *
  * @author Ateng
  * @since 2026-10-22
@@ -62,6 +68,12 @@ public class SqlLogInterceptor implements Interceptor {
 
     private static final Logger log = LoggerFactory.getLogger(SqlLogInterceptor.class);
     private static final String MDC_TRACE_ID_KEY = "traceId";
+    private static final int MAX_ERROR_MESSAGE_LENGTH = 512;
+
+    /**
+     * 线程级重入守卫：当 SqlLogStorageProvider 或事件监听器本身写库时直接放行，杜绝无限递归栈溢出
+     */
+    private static final ThreadLocal<Boolean> IN_STORAGE_DISPATCH = new ThreadLocal<>();
 
     private static final Method DYNAMIC_DS_PEEK_METHOD;
     static {
@@ -99,15 +111,17 @@ public class SqlLogInterceptor implements Interceptor {
     private final Consumer<String> logConsumer;
     private final SqlLogStorageProvider storageProvider;
     private final ObjectProvider<Executor> taskExecutorProvider;
+    private final Executor resolvedTaskExecutor;
     private final ApplicationEventPublisher eventPublisher;
+    private final MybatisPlusMetricsRecorder metricsRecorder;
     private final ConcurrentMap<String, Boolean> ignoreAnnotationCache = new ConcurrentHashMap<>();
 
     public SqlLogInterceptor(SqlLogProperties properties) {
-        this(properties, null, null, null, null);
+        this(properties, null, null, null, null, null, null);
     }
 
     public SqlLogInterceptor(SqlLogProperties properties, Consumer<String> logConsumer) {
-        this(properties, logConsumer, null, null, null);
+        this(properties, logConsumer, null, null, null, null, null);
     }
 
     public SqlLogInterceptor(SqlLogProperties properties,
@@ -115,11 +129,32 @@ public class SqlLogInterceptor implements Interceptor {
                              SqlLogStorageProvider storageProvider,
                              ObjectProvider<Executor> taskExecutorProvider,
                              ApplicationEventPublisher eventPublisher) {
+        this(properties, logConsumer, storageProvider, taskExecutorProvider, null, eventPublisher, null);
+    }
+
+    public SqlLogInterceptor(SqlLogProperties properties,
+                             Consumer<String> logConsumer,
+                             SqlLogStorageProvider storageProvider,
+                             Executor resolvedTaskExecutor,
+                             ApplicationEventPublisher eventPublisher,
+                             MybatisPlusMetricsRecorder metricsRecorder) {
+        this(properties, logConsumer, storageProvider, null, resolvedTaskExecutor, eventPublisher, metricsRecorder);
+    }
+
+    private SqlLogInterceptor(SqlLogProperties properties,
+                              Consumer<String> logConsumer,
+                              SqlLogStorageProvider storageProvider,
+                              ObjectProvider<Executor> taskExecutorProvider,
+                              Executor resolvedTaskExecutor,
+                              ApplicationEventPublisher eventPublisher,
+                              MybatisPlusMetricsRecorder metricsRecorder) {
         this.properties = properties != null ? properties : new SqlLogProperties();
         this.logConsumer = logConsumer;
         this.storageProvider = storageProvider;
         this.taskExecutorProvider = taskExecutorProvider;
+        this.resolvedTaskExecutor = resolvedTaskExecutor;
         this.eventPublisher = eventPublisher;
+        this.metricsRecorder = metricsRecorder != null ? metricsRecorder : MybatisPlusMetricsRecorder.NOOP;
     }
 
     public SqlLogProperties getProperties() {
@@ -132,7 +167,11 @@ public class SqlLogInterceptor implements Interceptor {
 
     @Override
     public Object intercept(Invocation invocation) throws Throwable {
-        if (!properties.isEnabled()) {
+        // 1. 总开关与防重入快速短路（当控制台与存储双通道均关闭时零开销放行）
+        if (!properties.isEnabled() || Boolean.TRUE.equals(IN_STORAGE_DISPATCH.get())) {
+            return invocation.proceed();
+        }
+        if (!properties.isConsoleEnabled() && !isStorageActive()) {
             return invocation.proceed();
         }
 
@@ -196,17 +235,36 @@ public class SqlLogInterceptor implements Interceptor {
                                 long elapsedMillis,
                                 SqlExecutionContext ctx) {
         try {
+            boolean consoleEnabled = properties.isConsoleEnabled();
+            SqlTypeEnum sqlType = resolveSqlType(mappedStatement.getSqlCommandType());
+            boolean storageWillEmit = isStorageActive() && shouldDispatchToStorage(sqlType);
+            if (!consoleEnabled && !storageWillEmit) {
+                return;
+            }
+
+            // 成功链路执行存储采样率判定（仅在需入库时采样；控制台输出不受存储采样率影响）
+            if (storageWillEmit && !hitSampleRate()) {
+                metricsRecorder.recordSqlLog(sqlType.name(), "sampled_out");
+                storageWillEmit = false;
+                if (!consoleEnabled) {
+                    return;
+                }
+            }
+
             String statementId = mappedStatement.getId();
             Configuration configuration = mappedStatement.getConfiguration();
             BoundSql boundSql = statementHandler.getBoundSql();
 
-            String sql = formatAndTruncateSql(boundSql, configuration, properties.getMaxSqlLength());
-            String rowDesc = resolveRowDescription(methodName, result);
             String callLocation = properties.isShowCallLocation() ? MybatisInterceptorUtil.resolveCallLocation() : null;
+            int consoleMaxLen = properties.getMaxSqlLength();
+            int storageMaxLen = properties.getStorage().getMaxSqlLength();
+            String consoleSql = null;
 
             // 1. 控制台诊断看板输出管道
-            if (properties.isConsoleEnabled()) {
-                StringBuilder sb = new StringBuilder(sql.length() + 256);
+            if (consoleEnabled) {
+                consoleSql = formatAndTruncateSql(boundSql, configuration, consoleMaxLen);
+                String rowDesc = resolveRowDescription(methodName, result);
+                StringBuilder sb = new StringBuilder(consoleSql.length() + 256);
                 sb.append("\n====== [MyBatis-Plus SQL 执行诊断] ======\n");
                 sb.append("MappedStatement : ").append(statementId).append("\n");
                 sb.append("实际执行耗时   : ").append(elapsedMillis).append(" ms\n");
@@ -214,24 +272,22 @@ public class SqlLogInterceptor implements Interceptor {
                 if (callLocation != null) {
                     sb.append("代码调用位置   : ").append(callLocation).append("\n");
                 }
-                sb.append("执行 SQL 语句  :\n").append(sql).append("\n");
+                sb.append("执行 SQL 语句  :\n").append(consoleSql).append("\n");
                 sb.append("=========================================");
                 outputLog(sb.toString(), false);
             }
 
-            // 2. 结构化 SPI 审计持久化管道
-            if (isStorageActive()) {
-                SqlTypeEnum sqlType = resolveSqlType(mappedStatement.getSqlCommandType());
-                if (shouldDispatchToStorage(sqlType)) {
-                    int storageMaxLen = properties.getStorage().getMaxSqlLength();
-                    String storageSql = formatAndTruncateSql(boundSql, configuration, storageMaxLen);
-                    Long affectedRows = resolveAffectedRows(methodName, result);
+            // 2. 结构化 SPI 审计持久化管道（长度阈值一致时复用已格式化 SQL，避免双次扫描）
+            if (storageWillEmit) {
+                String storageSql = (consoleSql != null && storageMaxLen == consoleMaxLen)
+                        ? consoleSql
+                        : formatAndTruncateSql(boundSql, configuration, storageMaxLen);
+                Long affectedRows = resolveAffectedRows(methodName, result);
 
-                    SqlLogModel logModel = buildLogModel(ctx, statementId, storageSql, sqlType,
-                            elapsedMillis, affectedRows, 0, null, callLocation);
+                SqlLogModel logModel = buildLogModel(ctx, statementId, storageSql, sqlType,
+                        elapsedMillis, affectedRows, 0, null, callLocation);
 
-                    dispatchLog(logModel);
-                }
+                dispatchLog(logModel, sqlType);
             }
         } catch (Throwable t) {
             log.error("输出 SQL 执行诊断日志异常", t);
@@ -247,14 +303,18 @@ public class SqlLogInterceptor implements Interceptor {
             String statementId = mappedStatement.getId();
             Configuration configuration = mappedStatement.getConfiguration();
             BoundSql boundSql = statementHandler.getBoundSql();
+            SqlTypeEnum sqlType = resolveSqlType(mappedStatement.getSqlCommandType());
 
-            String sql = formatAndTruncateSql(boundSql, configuration, properties.getMaxSqlLength());
+            int consoleMaxLen = properties.getMaxSqlLength();
+            int storageMaxLen = properties.getStorage().getMaxSqlLength();
+            String consoleSql = null;
             String callLocation = properties.isShowCallLocation() ? MybatisInterceptorUtil.resolveCallLocation() : null;
-            String errorMessage = (t != null) ? (t.getClass().getSimpleName() + ": " + t.getMessage()) : "UNKNOWN ERROR";
+            String errorMessage = SqlParameterFormatter.sanitizeErrorMessage(t, MAX_ERROR_MESSAGE_LENGTH);
 
             // 1. 控制台诊断看板输出管道
             if (properties.isConsoleEnabled()) {
-                StringBuilder sb = new StringBuilder(sql.length() + 256);
+                consoleSql = formatAndTruncateSql(boundSql, configuration, consoleMaxLen);
+                StringBuilder sb = new StringBuilder(consoleSql.length() + 256);
                 sb.append("\n====== [MyBatis-Plus SQL 执行失败诊断] ======\n");
                 sb.append("MappedStatement : ").append(statementId).append("\n");
                 sb.append("实际执行耗时   : ").append(elapsedMillis).append(" ms\n");
@@ -262,25 +322,36 @@ public class SqlLogInterceptor implements Interceptor {
                     sb.append("代码调用位置   : ").append(callLocation).append("\n");
                 }
                 sb.append("异常错误信息   : ").append(errorMessage).append("\n");
-                sb.append("执行 SQL 语句  :\n").append(sql).append("\n");
+                sb.append("执行 SQL 语句  :\n").append(consoleSql).append("\n");
                 sb.append("=============================================");
                 outputLog(sb.toString(), true);
             }
 
-            // 2. 结构化 SPI 审计持久化管道（失败现场 100% 采集，不受 includeSelect 过滤限制）
+            // 2. 结构化 SPI 审计持久化管道（失败现场 100% 采集，不受 includeSelect 与采样率限制）
             if (isStorageActive()) {
-                SqlTypeEnum sqlType = resolveSqlType(mappedStatement.getSqlCommandType());
-                int storageMaxLen = properties.getStorage().getMaxSqlLength();
-                String storageSql = formatAndTruncateSql(boundSql, configuration, storageMaxLen);
+                String storageSql = (consoleSql != null && storageMaxLen == consoleMaxLen)
+                        ? consoleSql
+                        : formatAndTruncateSql(boundSql, configuration, storageMaxLen);
 
                 SqlLogModel logModel = buildLogModel(ctx, statementId, storageSql, sqlType,
                         elapsedMillis, 0L, 1, errorMessage, callLocation);
 
-                dispatchLog(logModel);
+                dispatchLog(logModel, sqlType);
             }
         } catch (Throwable ex) {
             log.error("输出 SQL 执行失败现场日志异常", ex);
         }
+    }
+
+    private boolean hitSampleRate() {
+        double sampleRate = properties.getStorage().getSampleRate();
+        if (sampleRate >= 1.0d) {
+            return true;
+        }
+        if (sampleRate <= 0.0d) {
+            return false;
+        }
+        return ThreadLocalRandom.current().nextDouble() < sampleRate;
     }
 
     private SqlLogModel buildLogModel(SqlExecutionContext ctx,
@@ -324,37 +395,72 @@ public class SqlLogInterceptor implements Interceptor {
         return true;
     }
 
-    private void dispatchLog(SqlLogModel logModel) {
+    private void dispatchLog(SqlLogModel logModel, SqlTypeEnum sqlType) {
         if (logModel == null) {
             return;
         }
+        String typeTag = (sqlType != null) ? sqlType.name() : SqlTypeEnum.OTHER.name();
         boolean async = properties.getStorage().isAsync();
-        Executor executor = (async && taskExecutorProvider != null) ? taskExecutorProvider.getIfAvailable() : null;
+        Executor executor = async ? resolveTaskExecutor() : null;
         if (executor != null) {
             try {
-                Runnable task = AsyncContext.wrap(() -> safeStoreAndPublish(logModel));
+                Runnable task = AsyncContext.wrap(() -> safeStoreAndPublish(logModel, typeTag));
                 executor.execute(task);
+            } catch (RejectedExecutionException ree) {
+                metricsRecorder.recordSqlLog(typeTag, "rejected");
+                log.warn("[SQL_LOG] 异步线程池队列饱和拒绝 SQL 审计任务，降级同步执行: traceId={}, statementId={}",
+                        logModel.getTraceId(), logModel.getStatementId());
+                safeStoreAndPublish(logModel, typeTag);
             } catch (Exception e) {
                 log.warn("[SQL_LOG] 异步派发 SQL 审计记录失败，降级同步执行: traceId={}, statementId={}, error={}",
                         logModel.getTraceId(), logModel.getStatementId(), e.getMessage());
-                safeStoreAndPublish(logModel);
+                safeStoreAndPublish(logModel, typeTag);
             }
         } else {
-            safeStoreAndPublish(logModel);
+            safeStoreAndPublish(logModel, typeTag);
         }
     }
 
-    private void safeStoreAndPublish(SqlLogModel logModel) {
+    private Executor resolveTaskExecutor() {
+        if (resolvedTaskExecutor != null) {
+            return resolvedTaskExecutor;
+        }
+        if (taskExecutorProvider == null) {
+            return null;
+        }
         try {
+            return taskExecutorProvider.getIfAvailable();
+        } catch (Exception ex) {
+            // 多 Executor Bean 未标 @Primary 时平滑取首个有序可用执行器，不触发 NoUniqueBeanDefinitionException
+            return taskExecutorProvider.orderedStream().findFirst().orElse(null);
+        }
+    }
+
+    private void safeStoreAndPublish(SqlLogModel logModel, String typeTag) {
+        IN_STORAGE_DISPATCH.set(Boolean.TRUE);
+        try {
+            boolean failed = false;
             if (storageProvider != null) {
-                storageProvider.store(logModel);
+                try {
+                    storageProvider.store(logModel);
+                } catch (Throwable t) {
+                    failed = true;
+                    log.error("[SQL_LOG] 物理 SQL 审计存储持久化异常: traceId={}, statementId={}, error={}",
+                            logModel.getTraceId(), logModel.getStatementId(), t.getMessage(), t);
+                }
             }
             if (eventPublisher != null) {
-                eventPublisher.publishEvent(new SqlLogEvent(this, logModel));
+                try {
+                    eventPublisher.publishEvent(new SqlLogEvent(this, logModel));
+                } catch (Throwable t) {
+                    failed = true;
+                    log.error("[SQL_LOG] 发布 SqlLogEvent 审计事件异常: traceId={}, statementId={}, error={}",
+                            logModel.getTraceId(), logModel.getStatementId(), t.getMessage(), t);
+                }
             }
-        } catch (Throwable t) {
-            log.error("[SQL_LOG] 物理 SQL 审计存储持久化异常: traceId={}, statementId={}, error={}",
-                    logModel.getTraceId(), logModel.getStatementId(), t.getMessage(), t);
+            metricsRecorder.recordSqlLog(typeTag, failed ? "failed" : "dispatched");
+        } finally {
+            IN_STORAGE_DISPATCH.remove();
         }
     }
 

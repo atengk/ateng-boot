@@ -5,23 +5,27 @@
 ## Language
 
 **RealtimeTemplate**:
-实时通信统一业务推送门面具体类，提供自适应多通道智能路由、按用户/按租户/全员广播、协议定向单播、组播、基于 `PreparedRealtimeMessage` / `sendRawText*` 的预序列化推流、基于 `RealtimeCoalescer` 的时间窗合流组播（`sendToGroupCoalesced`）、强制踢人（含 `tenantId` / `originTenantId` 双租户匹配）及在线度量能力。
+实时通信统一业务推送门面具体类，提供自适应多通道智能路由、单会话/单用户/多用户去重（`sendToUsers`）/端点（`sendToEndpoint`）/群组/租户/全员广播、单会话与多端二进制推流（`sendBinary` / `sendBinaryToUser` / `sendBinaryToGroup`，SSE 通道安全不误关）、全谱系事务提交后投递（`*AfterCommit`）、基于 `PreparedRealtimeMessage` / `sendRawText*` 的预序列化推流、基于 `RealtimeCoalescer` 的时间窗合流组播（`sendToGroupCoalesced`）、多维度跨集群精准强退（`kickoutSession` / `kickoutUser` / `kickoutUserByToken` / `kickoutEndpoint` / `kickoutTenant`，覆盖 `tenantId` / `originTenantId` / `loginType` / `tokenFingerprint`）及在线度量与多租户离线管理能力。
 _Avoid_: WebSocketTemplate, SseTemplate, PushUtil, RealtimeService
 
 **RealtimeSession**:
-跨传输协议的受管统一会话抽象，封装底层物理连接（WebSocketSession 或 SseEmitter）、通道类型、所属端点（`endpointId`）、工作租户与原始归属租户（`originTenantId`）、认证方式（`authType`）、只读标记（`readOnly`）、权限范围快照（`scopes` / `roles` / `permissions` 及其零 Servlet 依赖查询方法）、最后活跃时间及会话唯一坐标。
+跨传输协议的受管统一会话抽象，封装底层物理连接（WebSocketSession 或 `AtengSseEmitter`）、每会话独立 `sseWriteLock`（防 SSE 并发写竞态）、通道类型、所属端点（`endpointId`）、工作租户与原始归属租户（`originTenantId`）、账号体系（`loginType`）、不可逆令牌指纹（`tokenFingerprint`）、认证方式（`authType`）、只读标记（`readOnly`）、权限范围快照（`scopes` / `roles` / `permissions` 及其零 Servlet 依赖查询方法）、业务活跃时间、上行活跃时间（`lastInboundActiveTime`）及会话唯一坐标。
 _Avoid_: UserSession, ClientConnection, SocketSession, ConnectionHolder
 
 **RealtimeSessionManager**:
-实时通信统一受管会话管理器，基于无锁并发哈希表统一纳管 WebSocket 与 SSE 双通道会话，提供基于 SessionKey、userId、channelType 与 tenantId 的多维极速索引与连接配额治理。
+实时通信统一受管会话管理器，基于 64 条带 `ReentrantLock`、实例 CAS 摘除与无锁并发索引统一纳管 WebSocket 与 SSE 双通道会话，提供基于 `SessionKey`、`userId`、`channelType`、`tenantId`、`originTenantId`、`endpointId` 与 `tokenFingerprint` 的 O(1) 多维索引，以及全局连接硬上限（`maxTotalConnections`）与单用户配额（`FIFO` / `LRU` / `REJECT`）原子治理。
 _Avoid_: SessionRegistry, ConnectionPool, SessionStore, WsSessionManager
 
 **AtengSseController**:
-实时通信原生 Server-Sent Events 长连接端点控制器，对外暴露 `/sse/realtime` HTTP GET 端点，托管 SseEmitter 生命周期并纳管至 RealtimeSessionManager；通过 `ServletServerHttpRequest` 适配 `RealtimeHandshakeContext` 共享有序复合鉴权链，非匿名且存在鉴权提供者时强制执行凭据鉴权并拒绝未授权的冲突查询参数覆写（403），仅在匿名兜底或无鉴权提供者内部透传场景兼容备用身份来源。
+实时通信原生 Server-Sent Events 长连接端点控制器，对外暴露 `/sse/realtime` HTTP GET 端点，创建防反代缓冲的 `AtengSseEmitter` 托管生命周期并纳管至 `RealtimeSessionManager`；通过 `ServletServerHttpRequest` 适配 `RealtimeHandshakeContext` 共享有序复合鉴权链与 `sse.allowed-auth-types` 门禁，支持匿名 Fail-Closed 与配额超限 `429 Too Many Requests`（无 `Last-Event-ID` 越权预重放），非匿名存在鉴权提供者时强制执行凭据鉴权并拒绝冲突查询参数覆写（403）。
 _Avoid_: SseEndpoint, RealtimeSseHandler, SseResource, SsePushController
 
+**AtengSseEmitter**:
+继承 Spring `SseEmitter` 的实时流式防缓冲发射器，在 `extendResponse` 阶段统一注入 `X-Accel-Buffering: no` 与 `Cache-Control: no-cache, no-transform` 响应头，杜绝 Nginx/ALB 等反向代理缓冲导致 SSE 事件与大模型打字机流卡顿滞留。
+_Avoid_: CustomSseEmitter, NoBufferSseEmitter, StreamEmitter
+
 **SessionKey**:
-用户端点会话唯一路由标识对象，由用户标识（userId）、设备类型（deviceType）与客户端会话标识（clientId）构成的确定性三维坐标。
+用户端点会话唯一路由标识对象，由用户标识（userId）、设备类型（deviceType）与客户端会话标识（clientId）构成的确定性三维坐标；构造期在 `trim()` 前前置阻断控制字符（`\r`/`\n`/`\0`）与超长溢出，禁止 `deviceType` / `clientId` 含冒号以保证 `format()` / `parse()` 双向严格可逆。
 _Avoid_: SessionId, ConnectionId, ChannelKey
 
 **RealtimeMessage**:
@@ -41,12 +45,24 @@ _Avoid_: AuthResult, UserPrincipal, AuthToken, RealtimeUser
 _Avoid_: HandshakeInterceptor, AuthProvider, TokenParser
 
 **SaTokenRealtimeAuthProvider**:
-基于 Sa-Token 框架的实时通信握手鉴权具体实现，按单实例可配 `loginType` 经由 `RealtimeStpLogicResolver` 动态解析 `StpLogic`，通过 `RealtimeUserIdResolver` 对称归一 `userId` 与原始归属租户 `originTenantId`，结合 `RealtimeTenantResolver` 解析受控切换后的工作租户 `tenantId`，并自适应提取 `deviceType` 及 `LoginUser` 会话实体与角色权限快照。
+基于 Sa-Token 框架的实时通信握手鉴权具体实现，按端点专属或全局 `loginType` 经由 `RealtimeStpLogicResolver` 动态解析 `StpLogic`，显式拦截已封禁账号（`isDisable` → `403`）、回退 Account-Session 获取角色权限且不进行跨主体 Cookie 超管提权，通过 `RealtimeUserIdResolver` 对称归一 `userId` 与原始归属租户 `originTenantId`，结合 `RealtimeTenantResolver` 解析受控切换后的工作租户 `tenantId`，并自适应提取 `deviceType`、不可逆令牌指纹（`tokenFingerprint`）及 `LoginUser` 权限快照。
 _Avoid_: SaTokenAuthService, SaTokenHandshakeHandler
 
 **RealtimeSaTokenListener**:
-基于 Sa-Token `SaTokenListener` 的安全下线联动侦听器，按当前实时域配置的 `loginType` 严格过滤 `doLogout` / `doKickout` / `doReplaced` / `doDisable` 事件，并借助 `RealtimeUserIdResolver` 对称归一身份触发本地及集群 `4002` 精准断连。
+基于 Sa-Token `SaTokenListener` 的安全下线联动侦听器（实现 `DisposableBean` 自动反注册防内存泄漏），在 `doBeforeLogout` / `doBeforeKickout` / `doBeforeReplaced` 阶段前置捕获 `LoginUser` 与令牌指纹，按 `auth.login-type` 与各端点 `endpoints.*.login-type` 白名单过滤事件，通过 `kickoutDisableServices` 精准区分登录封禁与子业务禁言，并联动触发单端令牌精准切断（`kickoutUserByToken`）与短票据撤销水位写入。
 _Avoid_: SaTokenKickoutListener, RealtimeAuthEventListener, SessionEvictionListener
+
+**RealtimeClusterSecuritySyncListener**:
+实时通信跨节点 Sa-Token 安全事件同步桥接监听器，消费 `ateng-boot-satoken` 发布的分布式下线/踢退/封禁领域事件并修正纯数字前缀 `loginId` 解析，确保非本地发起的安全下线在全集群实时通道同步切断。
+_Avoid_: ClusterSaTokenBridge, SecurityKickoutBridge, SaEventSyncListener
+
+**RealtimeTokenFingerprintUtil**:
+基于 JDK 标准 `MessageDigest("SHA-256")` 的不可逆令牌指纹计算工具，用于在会话索引、集群强退报文与短票据撤销水位中安全标识单端令牌，全程严禁在内存索引、日志或 Redis 广播报文中留存原始明文 Token。
+_Avoid_: TokenHashUtil, CredentialDigestHelper, SessionTokenEncoder
+
+**RealtimeRedisKeyResolver**:
+实时通信分布式键空间前缀解析器，自动探测并幂等拼接 `ateng.boot.redis.key-prefix`（受 `ateng.boot.realtime.cluster.apply-redis-key-prefix` 控制），确保共享同一物理 Redis 实例的多套环境（dev/test/prod）在 Topic、群组 Set、心跳 Hash、离线 ZSet 与短票据键空间上彻底物理隔离。
+_Avoid_: RedisPrefixHelper, KeyNamespaceUtil, ClusterKeyBuilder
 
 **RealtimeStpLogicResolver**:
 实时通信多账号体系 `StpLogic` 动态解析 SPI 扩展点，负责按配置的 `loginType` 在自定义解析器、Spring 容器 `StpLogic` Bean、`SaManager` 与 `LoginHelper` 间动态定位目标鉴权逻辑。
@@ -77,15 +93,15 @@ _Avoid_: SessionEventDispatcher, RealtimeEventBroadcaster
 _Avoid_: MessageBroadcaster, ClusterManager, RedisBroadcaster
 
 **GhostConnectionDetector**:
-幽灵连接与死链安全排空探针组件，对双工 WebSocket 周期发起 Ping 探测并在超过 `idleTimeout` 无上行应答时强制排空关闭，对单向 SSE 豁免 `idleTimeout` 误杀并周期下发 `:keepalive` 保活注释、在写失败时立即回收死链会话。
+幽灵连接与死链安全排空探针组件，基于延迟首拍调度的 `SmartLifecycle` 周期向双工 WebSocket 发起 Ping 探测并严格依据 `lastInboundActiveTime`（仅客户端上行刷新，杜绝服务端高频推送掩盖假死）在超过 `idleTimeout` 时强制排空，对单向 SSE 豁免 `idleTimeout` 误杀并周期下发 `:keepalive` 保活注释、在写失败时立即回收死链会话。
 _Avoid_: HeartbeatScheduler, IdleChecker, PingPongTask
 
 **RealtimeAction**:
-声明式客户端上行消息业务处理动作注解，绑定特定业务事件标识（event），由分发引擎自动路由调用对应 Spring Bean 业务方法。
+声明式客户端上行消息业务处理动作注解（支持组合元注解与代理接口透穿），绑定特定业务事件标识（`event`，禁止以系统保留前缀 `$` 开头），支持通过 `async = true` 将耗时业务委托至 Core 受管异步线程池并自动透传五维上下文（四维 + `RealtimeSessionContextHolder`）。
 _Avoid_: MessageMapping, SocketAction, OnMessage, ActionHandler
 
 **RealtimeMessageDispatcher**:
-客户端上行消息统一分发路由调度引擎，优先匹配声明式动作注解方法，缺省回退至函数式监听器。
+客户端上行消息统一分发路由调度引擎，启动期执行事件名碰撞与 `$` 系统前缀 Fail-Fast 预检、缓存参数元数据与拦截器排序，运行时支持 Jackson `JavaType` 泛型反序列化、级联 `@Valid` 校验、`@RealtimeAction(async = true)` 异步调度、零信任防伪造 `tenantId`、CRLF 清洗 `traceId` 及 `replyOnSystemError` 脱敏 500 兜底应答。
 _Avoid_: MessageRouter, ActionDispatcher, EventRouter
 
 **RealtimeMessageListener**:
@@ -113,15 +129,15 @@ _Avoid_: SseHelper, StreamUtil, SseFactory
 _Avoid_: RoomManager, ChannelManager, GroupService
 
 **RedissonRealtimeGroupManager**:
-基于 Redisson 与 Redis Set 双向索引构建的分布式群组协同受管管理器，在集群模式下纳管群组全域成员三维坐标与会话所属群组，提供集群全域房间人数与在线成员查询，并在会话断线或群组解散时执行原子级联清理。
+基于 Redisson `StringCodec` 与 Redis 三向 Set（群组成员、会话所属群组、节点归属群组会话）构建的分布式群组协同受管管理器（实现 `DisposableBean`），批清理采用 `RBatch` Pipeline 降低 RTT，支持 `dismissGroupLocally` 远端护键与 `cleanupDeadNodeGroups` 死节点级联清场。
 _Avoid_: RedisGroupService, DistributedRoomManager, ClusterGroupRegistry
 
 **RedissonRealtimeOfflineMessageProvider**:
-基于 Redisson 与 Redis ZSet 构建的企业级分布式离线消息暂存提供者，以毫秒时间戳作为有序分值，受单用户最大保留配额与 TTL 严格治理，支持跨节点上线增量拉取与 W3C SSE Last-Event-ID 断点重放。
+基于 Redisson `StringCodec` 与 Redis ZSet 构建的企业级分布式离线消息暂存提供者，采用双刻度单调评分（`ts * 1024 + seq` 解决同毫秒保序与历史秒级兼容）、单键 Lua `ZRANGE+DEL` 原子拉删防并发重复投递、18 位 Snowflake `Last-Event-ID` 兜底重放、单条消息体积防爆（`maxMessageSize`）与可选多租户邮箱隔离（`tenantIsolated`）。
 _Avoid_: RedisOfflineStore, DistributedMessageQueue, RedisOfflineBuffer
 
 **SessionRateLimiter**:
-长连接端点会话级内存无锁滑动窗口流量限制器，在会话内部执行纳秒级吞吐频控，支持超限 429 丢弃警告与持续恶意刷量 4005 状态码强制切断两阶惩罚治理。
+长连接端点会话级单调时钟（`System.nanoTime()`）每会话 `ReentrantLock` 滑动窗口流量限制器（虚拟线程友好、单连接零竞争），具备超限不污染窗口计数、独立宽松心跳 `ping` 限流（`maxPingsPerSecond`）与违规衰减静音窗（`violationDecayWindow` 防卡节奏洗白），支持 429 警告与 4005 恶意熔断两阶惩罚治理。
 _Avoid_: WsRateLimiter, TokenBucketFilter, MessageThrottle
 
 **RealtimeActionInterceptor**:
@@ -133,7 +149,7 @@ RFC 6455 标准扩展关闭状态码契约常量类，统一定义 4001（鉴权
 _Avoid_: WsStatus, CloseCode, DisconnectReason
 
 **RealtimeGracefulShutdownHandler**:
-实时底座优雅停机受管处理器，接入 Spring SmartLifecycle 体系，执行拒绝新连接握手、广播 1012 状态码与存量发送缓冲队列安全排空。
+实时底座云原生优雅停机受管处理器，联动 Spring `AvailabilityChangeEvent<ReadinessState>`（`REFUSING_TRAFFIC` 立即幂等排空）与 `SmartLifecycle`，零连接时毫秒级快路径退出，有连接时按“拒绝新握手 → 排空合流桶 → 下发 1012 通知并等待在途缓冲刷出 → 物理切断与注销集群”确定性收尾。
 _Avoid_: ShutdownManager, RealtimeCloser, WsShutdown
 
 **RealtimeBinaryMessageListener**:
@@ -145,8 +161,28 @@ _Avoid_: BinaryListener, WsBinaryHandler, StreamByteReceiver
 _Avoid_: LimitResult, RateStatus, QuotaDecision
 
 **RedissonClusterMetricsReporter**:
-基于 Redisson Hash 与节点心跳租约（`count:timestampMillis`）的集群在线连接数上报与聚合统计器，在周期心跳及查询聚合期间自动惰性淘汰超时失联的崩溃节点。
+基于 Redisson `StringCodec` Hash 与 Redis 服务端 `TIME` Lua 脚本的集群在线连接数上报与聚合统计器，恪守纯只读 CQS（`getClusterOnlineCount()` 绝不写删 Redis），在心跳上报期间通过原子 Lua CAS 精准摘除过期死节点并回调级联清理死节点用户在线表与分布式群组索引，全程零 `SCAN`。
 _Avoid_: ClusterStatsService, NodeCounter, OnlineMetricsStore
+
+**StripedClusterPacketDispatcher**:
+基于 64 条带单线程有序队列与 Core 受管执行器的集群广播报文分发器，按目标路由键哈希保序分片消费 Redis Pub/Sub 远端报文，避免耗时发送阻塞 Redisson Netty EventLoop 与乱序投递，随广播器销毁执行 `shutdown()` 优雅收尾。
+_Avoid_: ClusterPacketExecutor, PubSubThreadPool, BroadcastWorker
+
+**CoalesceOverflowPolicy**:
+高频群组合流器达到 `maxPendingKeys` 上限时的溢出治理策略枚举，区分丢弃最旧桶的 `DROP_OLDEST` 与立即同步冲刷最旧桶防丢数据的 `FLUSH_OLDEST`。
+_Avoid_: CoalesceEvictionMode, BucketOverflowStrategy
+
+**RealtimeSessionAsyncContextSnapshotProvider**:
+向 `ateng-boot-core` `AsyncContext` 自动注册的会话上下文快照提供者，负责在 `@RealtimeAction(async = true)` 与业务异步任务切换线程时无损透传并在 `finally` 中确定性清理 `RealtimeSessionContextHolder`。
+_Avoid_: SessionAsyncPropagator, WsContextDecorator
+
+**RealtimeMetricsRecorder**:
+实时通信低基数可观测性指标采集契约接口（默认无 Micrometer 时平滑退化为 `NOOP`），其 Micrometer 实现 `RealtimeMetrics` 暴露 10 项黄金指标（活跃连接 Gauge、握手/关闭/上行/下行/集群报文/离线/短票据/合流 Counter 与 Action 耗时 Timer），严格限制标签为低基数枚举值防时序爆炸。
+_Avoid_: RealtimeStatsCollector, WsMetricsExporter, RealtimeTelemetry
+
+**RealtimeHealthIndicator**:
+实时通信底座内置独立 Actuator 健康探针（位于 `realtime.health` 包，引入 `ateng-boot-observability` 时由异步超时熔断版自动接管），全程采用 O(1) 计数，排空态绕过缓存立即上报 `OUT_OF_SERVICE`，集群模式下实测 `clusterBroadcaster.isHealthy()` 并脱敏异常凭据，支持 `health.cache-ttl` 单调时钟防刷缓存。
+_Avoid_: RealtimeProbe, WsHealthChecker, RealtimeStatusEndpoint
 
 **WebSocketEndpointProperties**:
 附加 WebSocket 端点隔离策略配置属性（配置于 `ateng.boot.realtime.websocket.endpoints.<endpointId>`），独立定义 `path`、`allowedAuthTypes`、`allowAnonymous`、`tokenName`、`tokenQueryParamNames`、`readOnly`、`maxConnectionsPerUser` 覆盖及跨域/子协议策略。

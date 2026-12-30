@@ -10,6 +10,7 @@ import io.github.atengk.boot.core.context.TenantContextHolder;
 import io.github.atengk.boot.core.context.UserContextHolder;
 import io.github.atengk.boot.core.exception.BusinessException;
 import io.github.atengk.boot.satoken.context.SaTokenRouteContextHolder;
+import io.github.atengk.boot.satoken.model.AnonymousRule;
 import io.github.atengk.boot.satoken.model.PathPermissionRule;
 import io.github.atengk.boot.satoken.properties.SaTokenProperties;
 import io.github.atengk.boot.satoken.spi.DataPermissionBridge;
@@ -17,14 +18,15 @@ import io.github.atengk.boot.satoken.spi.DynamicPathPermissionProvider;
 import io.github.atengk.boot.satoken.spi.MyBatisPlusDataPermissionBridge;
 import io.github.atengk.boot.satoken.spi.TenantHeaderSwitchValidator;
 import io.github.atengk.boot.satoken.util.LoginHelper;
+import io.github.atengk.boot.satoken.util.SaTokenPathNormalizer;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.util.AntPathMatcher;
 import org.springframework.util.PathMatcher;
-import org.springframework.web.util.UrlPathHelper;
 
+import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.Comparator;
@@ -37,10 +39,15 @@ import java.util.regex.Pattern;
 
 /**
  * ateng-boot Sa-Token 增强路由拦截器
- * 继承原生 SaInterceptor，支持动态白名单（YAML + SPI + @Anonymous 声明式放行）；
- * 支持 check-login=true 严格模式下的多账号体系路由映射（login-type-routes 最精确匹配优先）与 primary-login-type 兜底；
- * 在鉴权放行后自动将当前命中账号体系的租户 ID 与用户唯一标识注入 TenantContextHolder 与 UserContextHolder，
- * 并在 afterCompletion 强制清空四维上下文，杜绝容器线程池复用污染
+ * <p>
+ * 1. 统一依托 {@link SaTokenPathNormalizer} 归一化请求路径并在入口拦截目录遍历/编码混淆风险段；
+ * 2. 支持双轨白名单：静态 YAML / {@code SaTokenWhitelistProvider} 全方法路径白名单 +
+ *    {@code @Anonymous}/{@code @SaIgnore} HTTP Method 感知白名单（{@link AnonymousRule}），根治 RESTful 同路径跨方法越权绕过；
+ * 3. 支持 {@code check-login=true} 严格模式下的多账号体系路由映射（{@code login-type-routes} 最精确匹配优先）、
+ *    多账号共享路径探测（{@code shared-login-type-paths}）与 {@code primary-login-type} 兜底；
+ * 4. 在 {@code preHandle} 入口即清空工作线程可能遗留的脏上下文，鉴权放行后精准注入租户、用户与数据权限超管上下文，
+ *    并在 {@code afterCompletion} 与异常路径确定性清理，杜绝容器线程池复用污染。
+ * </p>
  *
  * @author Ateng
  * @since 2026-10-17
@@ -51,9 +58,9 @@ public class AtengSaTokenInterceptor extends SaInterceptor {
     private static final Pattern TENANT_ID_PATTERN = Pattern.compile("^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$");
 
     private final PathMatcher pathMatcher = new AntPathMatcher();
-    private final UrlPathHelper urlPathHelper = UrlPathHelper.defaultInstance;
     private final ReentrantLock whitelistLock = new ReentrantLock();
     private volatile Set<String> whitelist = Collections.emptySet();
+    private volatile List<AnonymousRule> anonymousRules = Collections.emptyList();
     private final SaTokenProperties properties;
     private final ObjectProvider<DynamicPathPermissionProvider> dynamicPathPermissionProvider;
     private DynamicPathPermissionProvider customProvider;
@@ -136,7 +143,7 @@ public class AtengSaTokenInterceptor extends SaInterceptor {
     }
 
     /**
-     * 设置全量白名单路径集合（覆盖并去重）
+     * 设置全量静态/SPI 白名单路径集合（覆盖并去重，匹配全 HTTP 方法）
      *
      * @param paths 白名单路径集合
      */
@@ -146,7 +153,14 @@ public class AtengSaTokenInterceptor extends SaInterceptor {
             if (paths == null || paths.isEmpty()) {
                 this.whitelist = Collections.emptySet();
             } else {
-                this.whitelist = Collections.unmodifiableSet(new LinkedHashSet<>(paths));
+                Set<String> normalized = new LinkedHashSet<>();
+                for (String path : paths) {
+                    String p = SaTokenPathNormalizer.normalizePattern(path);
+                    if (p != null) {
+                        normalized.add(p);
+                    }
+                }
+                this.whitelist = normalized.isEmpty() ? Collections.emptySet() : Collections.unmodifiableSet(normalized);
             }
         } finally {
             if (whitelistLock.isHeldByCurrentThread()) {
@@ -156,7 +170,7 @@ public class AtengSaTokenInterceptor extends SaInterceptor {
     }
 
     /**
-     * 追加白名单路径集合
+     * 追加全方法白名单路径集合
      *
      * @param paths 待追加的路径集合
      */
@@ -167,7 +181,12 @@ public class AtengSaTokenInterceptor extends SaInterceptor {
         whitelistLock.lock();
         try {
             Set<String> merged = new LinkedHashSet<>(this.whitelist);
-            merged.addAll(paths);
+            for (String path : paths) {
+                String p = SaTokenPathNormalizer.normalizePattern(path);
+                if (p != null) {
+                    merged.add(p);
+                }
+            }
             this.whitelist = Collections.unmodifiableSet(merged);
         } finally {
             if (whitelistLock.isHeldByCurrentThread()) {
@@ -177,7 +196,7 @@ public class AtengSaTokenInterceptor extends SaInterceptor {
     }
 
     /**
-     * 获取当前生效的不可变白名单路径集合
+     * 获取当前生效的不可变静态/SPI 全方法白名单路径集合
      *
      * @return 白名单路径集合
      */
@@ -186,23 +205,83 @@ public class AtengSaTokenInterceptor extends SaInterceptor {
     }
 
     /**
-     * 判断指定请求路径是否命中白名单
+     * 设置声明式注解（{@code @Anonymous}/{@code @SaIgnore}）HTTP Method 感知白名单规则列表
+     *
+     * @param rules 规则集合
+     */
+    public void setAnonymousRules(Collection<AnonymousRule> rules) {
+        whitelistLock.lock();
+        try {
+            if (rules == null || rules.isEmpty()) {
+                this.anonymousRules = Collections.emptyList();
+            } else {
+                List<AnonymousRule> cleaned = new ArrayList<>();
+                for (AnonymousRule rule : rules) {
+                    if (rule != null && !rule.pattern().isEmpty()) {
+                        cleaned.add(rule);
+                    }
+                }
+                this.anonymousRules = cleaned.isEmpty() ? Collections.emptyList() : List.copyOf(cleaned);
+            }
+        } finally {
+            if (whitelistLock.isHeldByCurrentThread()) {
+                whitelistLock.unlock();
+            }
+        }
+    }
+
+    /**
+     * 获取当前生效的 HTTP Method 感知注解白名单规则列表
+     *
+     * @return 不可变规则列表
+     */
+    public List<AnonymousRule> getAnonymousRules() {
+        return this.anonymousRules;
+    }
+
+    /**
+     * 判断指定请求路径是否命中全方法白名单（不区分 HTTP 方法的向后兼容入口）
      *
      * @param lookupPath 请求路径
      * @return true 表示命中白名单直接放行
      */
     public boolean isWhitelisted(String lookupPath) {
-        if (lookupPath == null || lookupPath.isBlank() || this.whitelist.isEmpty()) {
+        return isWhitelisted(lookupPath, null);
+    }
+
+    /**
+     * 判断指定请求路径与 HTTP 方法是否命中双轨白名单（含路径穿越 Fail-Closed 拦截）
+     *
+     * @param lookupPath 请求路径
+     * @param httpMethod 请求 HTTP 方法（可为 null；为 null 时仅匹配全方法规则）
+     * @return true 表示命中白名单直接放行
+     */
+    public boolean isWhitelisted(String lookupPath, String httpMethod) {
+        if (lookupPath == null || lookupPath.isBlank()) {
             return false;
         }
-        // 1. 精确匹配快速通道 (O(1) 短路)
-        if (this.whitelist.contains(lookupPath)) {
-            return true;
+        if (SaTokenPathNormalizer.containsTraversalRisk(lookupPath)) {
+            return false;
         }
-        // 2. 通配符模式匹配
-        for (String pattern : this.whitelist) {
-            if (pathMatcher.match(pattern, lookupPath)) {
+        Set<String> staticList = this.whitelist;
+        if (!staticList.isEmpty()) {
+            // 1. 精确匹配快速通道 (O(1) 短路)
+            if (staticList.contains(lookupPath)) {
                 return true;
+            }
+            // 2. 通配符模式匹配
+            for (String pattern : staticList) {
+                if (pathMatcher.match(pattern, lookupPath)) {
+                    return true;
+                }
+            }
+        }
+        List<AnonymousRule> rules = this.anonymousRules;
+        if (!rules.isEmpty()) {
+            for (AnonymousRule rule : rules) {
+                if (rule.matches(pathMatcher, lookupPath, httpMethod)) {
+                    return true;
+                }
             }
         }
         return false;
@@ -210,29 +289,34 @@ public class AtengSaTokenInterceptor extends SaInterceptor {
 
     @Override
     public boolean preHandle(HttpServletRequest request, HttpServletResponse response, Object handler) throws Exception {
-        // 前置重置路由上下文与超管数据权限上下文，防止工作线程残留上一请求的脏状态
-        SaTokenRouteContextHolder.clear();
+        // 前置确定性清空工作线程可能残留的脏用户/租户/路由/超管数据权限上下文，杜绝容器线程池复用串染
+        clearAllRequestContexts();
         resetDataPermissionSuperAdmin();
         try {
+            String rawUri = request != null ? request.getRequestURI() : null;
             String lookupPath = getRequestPath(request);
-            if (isWhitelisted(lookupPath)) {
-                // 白名单/匿名路由：先写入命中的路由 loginType 上下文，再跳过 Sa-Token 鉴权并按需同步上下文
+            String httpMethod = request != null ? request.getMethod() : null;
+            boolean hasTraversalRisk = SaTokenPathNormalizer.containsTraversalRisk(rawUri)
+                    || SaTokenPathNormalizer.containsTraversalRisk(lookupPath);
+
+            // 存在路径穿越风险段时，强制 Fail-Closed 跳过白名单放行
+            if (!hasTraversalRisk && isWhitelisted(lookupPath, httpMethod)) {
                 String routeLoginType = resolveRouteLoginType(lookupPath);
                 if (routeLoginType != null) {
                     SaTokenRouteContextHolder.set(routeLoginType);
                 }
                 boolean loggedIn = syncContextIfLoggedIn(request, routeLoginType, routeLoginType != null);
                 if (!loggedIn) {
-                    applyAnonymousTenantHeaderIfAllowed(request, routeLoginType);
+                    applyAnonymousTenantHeaderIfAllowed(request, lookupPath, routeLoginType);
                 }
                 return true;
             }
 
             // 1. 先解析路径权限规则（DynamicPathPermissionProvider SPI 优先，未命中回退 YAML path-permissions）与路由 loginType
-            PathPermissionRule matchedRule = resolveDynamicPathRule(request, lookupPath);
-            String explicitTargetLoginType = resolveExplicitTargetLoginType(matchedRule, lookupPath);
+            PathPermissionRule matchedRule = hasTraversalRisk ? null : resolveDynamicPathRule(request, lookupPath);
+            String explicitTargetLoginType = hasTraversalRisk ? null : resolveExplicitTargetLoginType(matchedRule, lookupPath);
             String routedOrDetectedLoginType = explicitTargetLoginType;
-            if (routedOrDetectedLoginType == null && (isSharedLoginTypePath(lookupPath) || matchedRule != null)) {
+            if (routedOrDetectedLoginType == null && !hasTraversalRisk && (isSharedLoginTypePath(lookupPath) || matchedRule != null)) {
                 routedOrDetectedLoginType = resolveActiveLoginTypeCandidate(resolvePrimaryLoginType());
             }
             if (routedOrDetectedLoginType != null) {
@@ -265,7 +349,7 @@ public class AtengSaTokenInterceptor extends SaInterceptor {
             String syncPreferredType = routedOrDetectedLoginType != null ? routedOrDetectedLoginType : checkedLoginType;
             boolean loggedIn = syncContextIfLoggedIn(request, syncPreferredType, explicitTargetLoginType != null);
             if (!loggedIn) {
-                applyAnonymousTenantHeaderIfAllowed(request, explicitTargetLoginType);
+                applyAnonymousTenantHeaderIfAllowed(request, lookupPath, explicitTargetLoginType);
             }
             return true;
         } catch (Throwable ex) {
@@ -276,16 +360,13 @@ public class AtengSaTokenInterceptor extends SaInterceptor {
 
     /**
      * 按 {@code interceptor.login-type-routes} 解析当前请求路径对应的账号体系标识
-     * <p>
-     * 存在重叠路径模式时，使用 {@link AntPathMatcher#getPatternComparator(String)} 选取最精确模式；
-     * 精度相同时遵循配置声明顺序（先声明者优先）。
-     * </p>
      *
      * @param lookupPath 请求路径
      * @return 命中的 loginType；未命中时返回 null
      */
     public String resolveRouteLoginType(String lookupPath) {
-        if (!hasText(lookupPath) || properties == null || properties.getInterceptor() == null) {
+        if (!hasText(lookupPath) || SaTokenPathNormalizer.containsTraversalRisk(lookupPath)
+                || properties == null || properties.getInterceptor() == null) {
             return null;
         }
         Map<String, List<String>> routes = properties.getInterceptor().getLoginTypeRoutes();
@@ -305,7 +386,7 @@ public class AtengSaTokenInterceptor extends SaInterceptor {
             }
             String normalizedLoginType = loginType.trim();
             for (String rawPattern : patterns) {
-                String pattern = normalizeRoutePattern(rawPattern);
+                String pattern = SaTokenPathNormalizer.normalizePattern(rawPattern);
                 if (pattern == null || !pathMatcher.match(pattern, lookupPath)) {
                     continue;
                 }
@@ -340,7 +421,6 @@ public class AtengSaTokenInterceptor extends SaInterceptor {
 
     private PathPermissionRule resolveDynamicPathRule(HttpServletRequest request, String lookupPath) {
         String httpMethod = request != null ? request.getMethod() : null;
-        // 1. 优先匹配外部编程式或 Spring 容器注册的 DynamicPathPermissionProvider SPI
         if (this.customProvider != null) {
             PathPermissionRule matched = this.customProvider.matchRule(this.pathMatcher, lookupPath, httpMethod);
             if (matched != null) {
@@ -370,7 +450,6 @@ public class AtengSaTokenInterceptor extends SaInterceptor {
                 }
             }
         }
-        // 2. 动态规则未命中时，回退匹配 YAML 静态路径权限规则 (interceptor.path-permissions)
         return resolveStaticPathPermissionRule(lookupPath, httpMethod);
     }
 
@@ -397,7 +476,8 @@ public class AtengSaTokenInterceptor extends SaInterceptor {
      * @return true 表示属于多账号共享路径
      */
     public boolean isSharedLoginTypePath(String lookupPath) {
-        if (!hasText(lookupPath) || properties == null || properties.getInterceptor() == null) {
+        if (!hasText(lookupPath) || SaTokenPathNormalizer.containsTraversalRisk(lookupPath)
+                || properties == null || properties.getInterceptor() == null) {
             return false;
         }
         List<String> sharedPaths = properties.getInterceptor().getSharedLoginTypePaths();
@@ -405,7 +485,7 @@ public class AtengSaTokenInterceptor extends SaInterceptor {
             return false;
         }
         for (String rawPattern : sharedPaths) {
-            String pattern = normalizeRoutePattern(rawPattern);
+            String pattern = SaTokenPathNormalizer.normalizePattern(rawPattern);
             if (pattern != null && pathMatcher.match(pattern, lookupPath)) {
                 return true;
             }
@@ -460,7 +540,6 @@ public class AtengSaTokenInterceptor extends SaInterceptor {
             return;
         }
 
-        // 探测目标账号体系 StpLogic（动态规则/路由显式绑定 loginType 优先，否则自动探测当前活跃账号体系）
         String targetType = explicitTargetLoginType;
         if (targetType == null) {
             String preferredType = properties != null ? properties.getPrimaryLoginType() : null;
@@ -469,7 +548,6 @@ public class AtengSaTokenInterceptor extends SaInterceptor {
         }
         StpLogic logic = LoginHelper.getStpLogic(targetType);
 
-        // 先校验目标账号体系的登录态（若已在 check-login 阶段校验同一体系则避免重复调用）
         if (!targetType.equals(alreadyCheckedLoginType)) {
             logic.checkLogin();
         }
@@ -477,7 +555,6 @@ public class AtengSaTokenInterceptor extends SaInterceptor {
             return;
         }
 
-        // 超级管理员豁免放行
         if (LoginHelper.isSuperAdmin(targetType)) {
             return;
         }
@@ -495,7 +572,6 @@ public class AtengSaTokenInterceptor extends SaInterceptor {
         try {
             super.afterCompletion(request, response, handler, ex);
         } finally {
-            // 无论请求成功与否，强制清空当前线程用户、多租户及数据权限上下文，彻底杜绝容器线程池复用污染
             clearAllRequestContexts();
         }
     }
@@ -526,14 +602,6 @@ public class AtengSaTokenInterceptor extends SaInterceptor {
         }
     }
 
-    /**
-     * 若已登录，同步用户、多租户与数据权限超管上下文（支持多账号路由映射与 primary-login-type 探测）
-     *
-     * @param request            HTTP 请求（用于提取受控租户切换头）
-     * @param preferredLoginType 优先同步的账号体系类型
-     * @param strictExplicitType 是否为路由/规则显式绑定的账号体系（为 true 时仅同步该体系，避免跨账号串号）
-     * @return true 表示当前请求已处于登录态并完成上下文同步；false 表示当前未登录
-     */
     private boolean syncContextIfLoggedIn(HttpServletRequest request, String preferredLoginType, boolean strictExplicitType) {
         if (strictExplicitType && hasText(preferredLoginType)) {
             if (LoginHelper.isLogin(preferredLoginType)) {
@@ -551,7 +619,6 @@ public class AtengSaTokenInterceptor extends SaInterceptor {
             applyContextForLoginType(request, activeType);
             return true;
         }
-        // 保底兼容：当 activeType 探测未命中时使用无参 LoginHelper 登录态（兼容 Mock 静态打桩场景）
         if (LoginHelper.isLogin()) {
             applyResolvedContext(request, StpUtil.TYPE, LoginHelper.getUserId(), LoginHelper.getTenantId(), LoginHelper.isSuperAdmin());
             return true;
@@ -585,23 +652,62 @@ public class AtengSaTokenInterceptor extends SaInterceptor {
         syncDataPermissionSuperAdmin(superAdmin);
     }
 
-    private void applyAnonymousTenantHeaderIfAllowed(HttpServletRequest request, String routeLoginType) {
+    /**
+     * 判断指定请求路径是否命中路径级匿名租户头白名单 ({@code tenant.allow-anonymous-header-paths})
+     *
+     * @param lookupPath 请求路径
+     * @return true 表示命中白名单且不含路径遍历风险段
+     */
+    public boolean isAllowAnonymousHeaderPath(String lookupPath) {
+        return matchesAllowAnonymousHeaderPath(null, lookupPath, resolveTenantProperties());
+    }
+
+    private void applyAnonymousTenantHeaderIfAllowed(HttpServletRequest request, String lookupPath, String routeLoginType) {
         SaTokenProperties.TenantProperties tenantProps = resolveTenantProperties();
-        if (tenantProps == null || !tenantProps.isAllowAnonymousHeader()) {
+        if (tenantProps == null) {
+            return;
+        }
+        boolean allowed = tenantProps.isAllowAnonymousHeader()
+                || matchesAllowAnonymousHeaderPath(request, lookupPath, tenantProps);
+        if (!allowed) {
             return;
         }
         String headerTenantId = extractTenantHeader(request, tenantProps);
         if (headerTenantId == null) {
             return;
         }
-        // 防跨端绕过：即使目标路由对应 loginType 未登录，若请求携带了其他任意账号体系的有效 Token，
-        // 亦不得将其视为匿名请求而直接采信客户端伪造的 X-Tenant-Id
         if (hasAnyActiveLoginSession()) {
             log.debug("检测到请求已携带有效登录会话，拒绝按匿名规则解析租户请求头: routeLoginType={}", routeLoginType);
             return;
         }
         validateTenantHeaderFormatAndSwitch(headerTenantId, null, routeLoginType, true);
         TenantContextHolder.setTenantId(headerTenantId);
+    }
+
+    private boolean matchesAllowAnonymousHeaderPath(
+            HttpServletRequest request,
+            String lookupPath,
+            SaTokenProperties.TenantProperties tenantProps) {
+        if (!hasText(lookupPath) || tenantProps == null) {
+            return false;
+        }
+        List<String> allowedPaths = tenantProps.getAllowAnonymousHeaderPaths();
+        if (allowedPaths == null || allowedPaths.isEmpty()) {
+            return false;
+        }
+        String rawUri = request != null ? request.getRequestURI() : null;
+        if (SaTokenPathNormalizer.containsTraversalRisk(rawUri)
+                || SaTokenPathNormalizer.containsTraversalRisk(lookupPath)) {
+            log.warn("拦截含路径遍历风险段的匿名租户头路径匹配: rawUri={}, lookupPath={}", rawUri, lookupPath);
+            return false;
+        }
+        for (String rawPattern : allowedPaths) {
+            String pattern = SaTokenPathNormalizer.normalizePattern(rawPattern);
+            if (pattern != null && (pattern.equals(lookupPath) || pathMatcher.match(pattern, lookupPath))) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private boolean hasAnyActiveLoginSession() {
@@ -614,7 +720,6 @@ public class AtengSaTokenInterceptor extends SaInterceptor {
             String loginType,
             boolean superAdmin) {
         if (!superAdmin) {
-            // 普通已登录用户绝对忽略请求头租户参数，强制锁定会话归属租户
             return sessionTenantId;
         }
         SaTokenProperties.TenantProperties tenantProps = resolveTenantProperties();
@@ -714,14 +819,6 @@ public class AtengSaTokenInterceptor extends SaInterceptor {
         return StpUtil.TYPE;
     }
 
-    private static String normalizeRoutePattern(String rawPattern) {
-        if (!hasText(rawPattern)) {
-            return null;
-        }
-        String trimmed = rawPattern.trim();
-        return trimmed.startsWith("/") ? trimmed : "/" + trimmed;
-    }
-
     private static boolean hasText(String text) {
         return text != null && !text.isBlank();
     }
@@ -733,18 +830,6 @@ public class AtengSaTokenInterceptor extends SaInterceptor {
      * @return 路径字符串
      */
     protected String getRequestPath(HttpServletRequest request) {
-        if (request == null) {
-            return "";
-        }
-        try {
-            String uri = request.getRequestURI();
-            if (uri == null || uri.isBlank()) {
-                return "";
-            }
-            return urlPathHelper.getLookupPathForRequest(request);
-        } catch (Exception e) {
-            String uri = request.getRequestURI();
-            return uri != null ? uri : "";
-        }
+        return SaTokenPathNormalizer.resolveLookupPath(request);
     }
 }

@@ -25,17 +25,17 @@ public class AsyncPoolProperties {
     private boolean enabled = true;
 
     /**
-     * 核心线程数（默认可用 CPU 核心数）
+     * 核心线程数（默认可用 CPU 核心数，至少为 1）
      */
     private int corePoolSize = Math.max(1, Runtime.getRuntime().availableProcessors());
 
     /**
-     * 最大线程数（默认可用 CPU 核心数的两倍）
+     * 最大线程数（默认可用 CPU 核心数的两倍，至少为 1）
      */
     private int maxPoolSize = Math.max(1, Runtime.getRuntime().availableProcessors()) * 2;
 
     /**
-     * 阻塞队列容量（默认 1000）
+     * 阻塞队列容量（默认 1000，0 表示 SynchronousQueue 直接交接）
      */
     private int queueCapacity = 1000;
 
@@ -55,7 +55,7 @@ public class AsyncPoolProperties {
     private String virtualThreadNamePrefix;
 
     /**
-     * 虚拟线程并发任务限制数（默认 -1，表示无界/不设限制）
+     * 虚拟线程并发任务限制数（默认 -1 表示无界，正整数表示并发上限；严禁为 0）
      */
     private int concurrencyLimit = -1;
 

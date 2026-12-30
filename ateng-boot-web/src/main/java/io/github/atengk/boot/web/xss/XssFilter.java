@@ -1,6 +1,5 @@
 package io.github.atengk.boot.web.xss;
 
-import io.github.atengk.boot.web.filter.SecurityHeadersFilter;
 import io.github.atengk.boot.web.properties.WebProperties;
 import io.github.atengk.boot.web.util.ServletUtil;
 import jakarta.servlet.FilterChain;
@@ -10,6 +9,7 @@ import jakarta.servlet.http.HttpServletResponse;
 import org.springframework.core.Ordered;
 import org.springframework.util.StringUtils;
 import org.springframework.web.filter.OncePerRequestFilter;
+import org.springframework.web.util.WebUtils;
 
 import java.io.IOException;
 import java.util.Collection;
@@ -32,7 +32,7 @@ public class XssFilter extends OncePerRequestFilter implements Ordered {
     public static final String XSS_SKIP_ATTRIBUTE = XssFilter.class.getName() + ".SKIP";
 
     /**
-     * 过滤器执行优先级：置于安全响应头(+60)与 ETag(+70) 之后，保证进入业务逻辑前完成请求包装
+     * 过滤器执行优先级：置于 ETag(+70) 之后，保证进入业务逻辑前完成请求包装
      */
     public static final int ORDER = Ordered.HIGHEST_PRECEDENCE + 80;
 
@@ -76,6 +76,12 @@ public class XssFilter extends OncePerRequestFilter implements Ordered {
         if (isExcluded(request)) {
             // 标记当前请求为豁免状态，通知下游 Jackson 反序列化器跳过清洗
             request.setAttribute(XSS_SKIP_ATTRIBUTE, Boolean.TRUE);
+            filterChain.doFilter(request, response);
+            return;
+        }
+
+        // 防御嵌套/转发场景下被二次包装导致双重转义
+        if (WebUtils.getNativeRequest(request, XssHttpServletRequestWrapper.class) != null) {
             filterChain.doFilter(request, response);
             return;
         }

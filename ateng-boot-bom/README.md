@@ -224,9 +224,9 @@ mvn help:effective-pom -B
 | `software.amazon.awssdk:bom` | `2.25.70` | `pom` / `import` | 统一对齐 AWS SDK v2 S3 客户端与底层 HTTP / Auth / Regions 子构件版本 |
 
 <details>
-<summary><strong>展开查看全部 73 项显式纳管坐标（41 项 ateng-boot 模块 + 32 项第三方核心依赖）</strong></summary>
+<summary><strong>展开查看全部 76 项显式纳管坐标（44 项 ateng-boot 模块 + 32 项第三方核心依赖）</strong></summary>
 
-#### `ateng-boot` 全部分发构件 (41 项 = 1 聚合 + 40 Starter，版本随 BOM 同步)
+#### `ateng-boot` 全部分发构件 (44 项 = 1 聚合 + 43 Starter，版本随 BOM 同步)
 
 | 领域分组 | 构件坐标 (`io.github.atengk:*`) | 职责定位 | 文档 |
 | :--- | :--- | :--- | :--- |
@@ -237,6 +237,7 @@ mvn help:effective-pom -B
 | **基础底座** | `io.github.atengk:ateng-boot-redis` | 双核 Redis、`@DistributedLock`、防击穿缓存、L1+L2 缓存、延时队列与 Stream | [README](../ateng-boot-redis/README.md) |
 | **基础底座** | `io.github.atengk:ateng-boot-excel` | Apache Fesod 流式导出、`@ExcelSensitive`、行级校验回写、AES 工作簿加密 | [README](../ateng-boot-excel/README.md) |
 | **基础底座** | `io.github.atengk:ateng-boot-satoken` | `LoginHelper`、双轨拦截、L1+L2 权限缓存、多账号与 Same-Token 零信任 | [README](../ateng-boot-satoken/README.md) |
+| **基础底座** | `io.github.atengk:ateng-boot-i18n` | 多作用域动态国际化、L1+L2 共享缓存、集群热失效与多租户文案叠加 | [README](../ateng-boot-i18n/README.md) |
 | **数据持久** | `io.github.atengk:ateng-boot-datasource` | SaaS 动态多数据源、主从读写分离、从库自愈与事务假切源守卫 | [README](../ateng-boot-datasource/README.md) |
 | **数据持久** | `io.github.atengk:ateng-boot-flyway` | Flyway 10.x 数据库版本化迁移、生产守卫、加密隔离凭据与多源租户协同 | [README](../ateng-boot-flyway/README.md) |
 | **存储文档** | `io.github.atengk:ateng-boot-storage` | Local 与 S3 统一对象存储、自适应分片流式上传、断点续传 | [README](../ateng-boot-storage/README.md) |
@@ -259,8 +260,10 @@ mvn help:effective-pom -B
 | **通知触达** | `io.github.atengk:ateng-boot-notification` | 企微/钉钉/飞书 Webhook 机器人推送、`@NotifyAlert` 防风暴与故障转移 | [README](../ateng-boot-notification/README.md) |
 | **通知触达** | `io.github.atengk:ateng-boot-sms` | 零 SDK 第三方多渠道短信、负载均衡熔断与单日预算硬切断 | [README](../ateng-boot-sms/README.md) |
 | **安全交易** | `io.github.atengk:ateng-boot-pay` | 微信支付 v3 与支付宝官方 SDK 统一/专有收单门面、异步通知防重网关 | [README](../ateng-boot-pay/README.md) |
+| **安全交易** | `io.github.atengk:ateng-boot-wechat-mp` | 微信小程序轻量协议、`stable_token` 双层缓存防风暴与多租户热驱逐 | [README](../ateng-boot-wechat-mp/README.md) |
 | **安全交易** | `io.github.atengk:ateng-boot-social` | OAuth2 社会化登录、两阶段绑定票据与 Sa-Token 多端会话签发 | [README](../ateng-boot-social/README.md) |
 | **安全交易** | `io.github.atengk:ateng-boot-mfa` | 纯 JDK RFC 6238 TOTP 动态口令、安全 `otpauth://` 编解码、高熵恢复码与防重放 | [README](../ateng-boot-mfa/README.md) |
+| **安全交易** | `io.github.atengk:ateng-boot-oauth2-server` | 纯 JDK OAuth 2.0 / OIDC 1.0 授权服务器、PKCE `S256`、`RS256` 与多公钥轮换 | [README](../ateng-boot-oauth2-server/README.md) |
 | **安全交易** | `io.github.atengk:ateng-boot-encrypt` | 配置透明加解密、AES/RSA/SM2/SM4、原地回写 CLI 与 `/env` 掩码 | [README](../ateng-boot-encrypt/README.md) |
 | **调度流程** | `io.github.atengk:ateng-boot-statemachine` | 高性能无状态业务状态机 DSL、CAS 跃迁、事务同步与拓扑图导出 | [README](../ateng-boot-statemachine/README.md) |
 | **调度流程** | `io.github.atengk:ateng-boot-liteflow` | LiteFlow 规则与 DAG 编排、受管并行线程池、静态预检与快照回滚 | [README](../ateng-boot-liteflow/README.md) |

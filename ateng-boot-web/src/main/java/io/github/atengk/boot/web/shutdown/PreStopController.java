@@ -28,22 +28,27 @@ public class PreStopController {
     }
 
     /**
-     * HTTP GET 请求处理
+     * HTTP GET 请求处理（默认只读返回就绪与在途状态；仅在显式配置 {@code allow-get-trigger=true} 时触发排空）
      *
-     * @return 统一封装的排空结果响应
+     * @return 统一封装的状态或排空结果响应
      */
     @GetMapping
     public Result<Map<String, Object>> preStopGet() {
-        return Result.success(gracefulShutdownHandler.drain().toMap());
+        PreStopAccessGuard.verifyAccess(gracefulShutdownHandler.getProperties());
+        if (gracefulShutdownHandler.getProperties().isAllowGetTrigger()) {
+            return Result.success(gracefulShutdownHandler.drain().toMap());
+        }
+        return Result.success(gracefulShutdownHandler.getStatusSnapshot().toMap());
     }
 
     /**
-     * HTTP POST 请求处理
+     * HTTP POST 请求处理（触发就绪探针翻转与流量排空）
      *
      * @return 统一封装的排空结果响应
      */
     @PostMapping
     public Result<Map<String, Object>> preStopPost() {
+        PreStopAccessGuard.verifyAccess(gracefulShutdownHandler.getProperties());
         return Result.success(gracefulShutdownHandler.drain().toMap());
     }
 }

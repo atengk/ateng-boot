@@ -28,7 +28,13 @@ public @interface ExcelDropdown {
     Class<? extends DropdownProvider> source() default DropdownProvider.Default.class;
 
     /**
-     * 下拉约束生效起始行（默认从第 2 行开始，即跳过表头从首行数据生效）
+     * 枚举下拉源 Class（可选；指定后自动从该枚举的全部展示标签派生下拉选项；
+     * 若 {@code value}、{@code source} 与 {@code enumClass} 均未指定，且字段本身为枚举类型或标注了 {@link ExcelEnum}，将自动从关联枚举派生下拉选项）
+     */
+    Class<? extends Enum<?>> enumClass() default ExcelEnum.VoidEnum.class;
+
+    /**
+     * 下拉约束生效起始行（默认从第 2 行开始，即跳过表头从首行数据生效；多级表头场景下将自动顺延至叶子表头之后）
      */
     int firstRow() default 1;
 

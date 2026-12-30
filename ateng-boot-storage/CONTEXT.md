@@ -9,8 +9,20 @@
 _Avoid_: StorageAdapter, StorageClientImpl, FileDriver
 
 **StorageOperations**:
-存储操作高阶门面契约接口，定义上传（含防覆盖 `uploadIfAbsent`）、下载、预签名、分片、标签、多源路由（含跨源流式复移 `copyTo`/`moveTo`）与 Spring 事务感知协同（`deleteAfterCommit`/`uploadWithRollbackDelete`）的对称操作语义。
+存储操作高阶门面契约接口，定义上传（含对象级 `StorageUploadRequest` 完整性哈希校验与防覆盖 `uploadIfAbsent`）、下载（含流式 `downloadTo` 与 `downloadToResponse`）、游标真分页与遍历（`listCursor`/`forEachObject`）、预签名、分片（含 `listUploadedChunks` 与元数据重载）、标签、生命周期前缀过期清理（`cleanExpiredObjects`）、多源路由（含跨源流式复移 `copyTo`/`moveTo`）与 Spring 事务感知协同（`deleteAfterCommit`/`uploadWithRollbackDelete`）的对称操作语义。
 _Avoid_: FileService, StorageService, BlobOperations
+
+**StorageUploadRequest**:
+对象级统一上传强类型请求模型，除目标路径、输入流、MIME 与字节大小外，支持单次请求级覆盖存储类别（`storageClass`）、服务端加密（`serverSideEncryption`/`kmsKeyId`）、HTTP 缓存与下载头（`cacheControl`/`contentDisposition`）、单 RTT 原生业务标签（`tags`）以及单遍流式哈希完整性校验（`expectedHash`/`hashAlgorithm`，不匹配抛 `40021`）。
+_Avoid_: PutObjectParam, UploadCommand, FileUploadOptions
+
+**StorageCursorPage**:
+面向海量对象目录的原生游标真分页结果模型，封装当前页只读对象列表（`objects`）、下一页不透明游标令牌（`nextContinuationToken`）、是否仍有后续页（`truncated`）与单页上限（`maxKeys`）。
+_Avoid_: CursorResult, S3PageVo, ListPageDto
+
+**StorageChunkPart**:
+分片上传会话中已成功落盘的单个分片元数据模型，封装 1-based 分片序号（`chunkIndex`）、字节大小（`size`）、分片校验指纹（`etag`）与最后修改时间（`lastModified`），用于前端断点续传跳过已传分片。
+_Avoid_: UploadedPartDto, ChunkItem, SliceMeta
 
 **StorageTemplate**:
 面向业务开发者的受管高阶操作门面，负责参数防卫清洗、安全嗅探联动、多存储源路由调度、跨源流式复移、事务回滚防孤儿补偿、领域事件广播与异常统一转译。
@@ -37,7 +49,7 @@ _Avoid_: UploadParam, DirectUploadDto, SignRequest
 _Avoid_: DownloadParam, PresignGetOption, UrlSignRequest
 
 **StorageDriverFactory**:
-多存储源驱动注册表与生命周期管理器，负责多命名驱动实例的预热检索、主驱动定位与容器停机时的资源释放。
+多存储源驱动注册表与生命周期管理器，负责多命名驱动实例的动态注册（覆盖自动释放旧实例）、对称注销（`unregisterDriver`）、共享 S3 客户端复用与定制器装配、主驱动定位及容器停机时的资源释放。
 _Avoid_: DriverRegistry, DriverPool, StorageManager
 
 **StorageContextHolder**:
@@ -49,15 +61,15 @@ _Avoid_: StorageThreadLocal, DynamicStorageManager
 _Avoid_: SwitchStorage, DS
 
 **LocalStorageDownloadController**:
-Local 存储内置的预签名防盗链只读安全下载端点，支持多存储源 `source` 动态路由，校验签名合法性与有效期限并执行流式输出；支持通过 `download-endpoint-enabled` 独立启停，以及在引入 `ateng-boot-satoken` 时通过 `whitelist-presigned-download`（默认 `false`）按需向 `SaTokenWhitelistProvider` 注册免登录白名单。
+Local 存储内置的预签名防盗链只读安全下载端点，支持 `GET`/`HEAD`、多存储源 `source` 动态路由、强制 `X-Content-Type-Options: nosniff`、`Accept-Ranges: bytes`、`ETag`/`Last-Modified`、`If-None-Match` 304 协商与 HTTP Range 206/416 断点续传；支持通过 `download-endpoint-enabled` 独立启停及 `whitelist-presigned-download`（默认 `false`）按需注册 Sa-Token 免登录白名单。
 _Avoid_: FileDownloadServlet, StaticFileServer
 
 **LocalStorageUploadController**:
-Local 存储内置的预签名直传写入安全端点，支持多存储源 `source` 动态路由，接收客户端 HTTP PUT 直传或分片直传数据并执行签名、上限配额/精确字节长度与魔数校验；支持通过 `upload-endpoint-enabled` 独立关闭以便上层自建带自定义权限控制的上传 API，以及通过 `whitelist-presigned-upload`（默认 `false`）按需控制是否加入 Sa-Token 免登录白名单。
+Local 存储内置的预签名直传写入安全端点，支持多存储源 `source` 动态路由、`signedHeaders` 自定义头对称验签、全局 `guard.max-file-size` 叠加拦截与同文件系统 `.tmp` 非破坏式暂存原子提交（异常绝不删毁已有旧对象），并在落盘后联动 `StorageInterceptor` 与 `StorageUploadedEvent` 广播；支持通过 `upload-endpoint-enabled` 独立关闭及 `whitelist-presigned-upload`（默认 `false`）按需控制 Sa-Token 白名单。
 _Avoid_: FileUploadServlet, LocalUploadReceiver
 
 **StorageGuard**:
-文件安全防卫与真实内容特征嗅探器，基于头部魔数比对、扩展名白名单（`allowedExtensions`）与黑名单（`disallowedExtensions`）校验拦截伪装文件。
+文件安全防卫与真实内容特征嗅探器，基于 25+ 种现代二进制魔数比对、扩展名白名单（`allowedExtensions`）与黑名单（`disallowedExtensions`）、主动恶意 SVG 载荷扫描（超 `max-svg-inspect-size` Fail-Closed）、未知长度流运行时有界计数熔断（`40020`）以及分片合并落盘前/后安全复核（`inspect-chunked-complete`）拦截伪装与超限文件。
 _Avoid_: FileValidator, SecurityChecker, FileFilter
 
 **StorageFileType**:
@@ -97,8 +109,32 @@ _Avoid_: PathSecurityHelper, SafePathUtil
 _Avoid_: FileEvent, StorageMessage, StorageCallback
 
 **StorageHealthIndicator**:
-基于 Spring Boot Actuator 的存储健康状态探针，提供本地物理目录读写权限探测与云端存储桶可达性探查。
+基于 Spring Boot Actuator 的存储健康状态探针，提供本地物理目录读写权限探测与云端存储桶可达性探查，异常信息全面脱敏 URL 内嵌账密、`Authorization` 与 SigV4 参数，放行致命 `VirtualMachineError`，并支持独立模式可选 `ateng.boot.storage.health.cache-ttl` 防刷缓存。
 _Avoid_: StorageChecker, HealthProbe
+
+**StorageInterceptor**:
+存储核心操作可插拔横切拦截器 SPI（支持 `@Order` 排序，贯穿 `StorageTemplate` 与内置本地预签名端点），前置钩子（`beforeUpload`/`beforeDownload`/`beforeDelete`）遵循 Fail-Fast 阻断配额或安全越权，后置钩子（`after*`）遵循 Fail-Safe 隔离审计异常。
+_Avoid_: StorageHook, FileFilterChain, StoragePlugin
+
+**StorageOperationContext**:
+贯穿 `StorageInterceptor` 前置校验与后置回调的强类型操作上下文模型，承载存储源标识、动作类型、调用渠道（`TEMPLATE`/`PRESIGNED_DIRECT`）、归一化路径、元数据/标签、耗时、落盘结果与失败异常。
+_Avoid_: InterceptorParam, StorageCtx, OperationInfo
+
+**S3ClientCustomizer**:
+云原生 S3 底层 `S3ClientBuilder` 构建定制器 SPI，支持非侵入扩展私有 CA/自签名 TLS、代理、自定义重试策略或 SDK 观测拦截器。
+_Avoid_: S3BuilderHook, AwsClientModifier
+
+**S3PresignerCustomizer**:
+云原生 S3 底层 `S3Presigner.Builder` 构建定制器 SPI，支持定制预签名凭证提供器、签名选项或端点参数。
+_Avoid_: PresignerHook, S3SignerCustomizer
+
+**StorageMetricsRecorder**:
+存储基础设施零强依赖可观测指标抽象接口（未装配 Micrometer 时零开销回退 `NOOP`），定义核心操作耗时、传输字节吞吐、安全防线拦截与后台清理四项低基数指标上报契约。
+_Avoid_: MetricsCollector, StorageMonitor
+
+**StorageMetrics**:
+基于 Micrometer 的 `StorageMetricsRecorder` 标准低基数实现（由 `StorageMetricsConfiguration` 条件装配），将标签严格收敛至受控枚举（`op`/`driver`/`outcome`/`direction`/`reason`/`kind`），杜绝时间序列基数爆炸。
+_Avoid_: StoragePrometheusExporter, MeterHelper
 
 **StorageException**:
 存储模块受管业务异常，继承自 `BusinessException` 并绑定 `StorageResultCode` 承载存储错误码与异常因果链。

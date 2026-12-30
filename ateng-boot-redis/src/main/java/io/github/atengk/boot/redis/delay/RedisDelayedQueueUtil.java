@@ -6,12 +6,14 @@ import org.redisson.api.RDelayedQueue;
 import org.springframework.util.Assert;
 
 import java.time.Duration;
+import java.util.Collection;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
 
 /**
  * 企业级 Redis 延时队列全局静态操作门面工具类
- * 静态委托给受管单例 RedisDelayedQueue，提供无侵入快速投递、拉取、死信检视与受控重放能力
+ * 静态委托给受管单例 {@link RedisDelayedQueue}，提供无侵入快速投递、事务提交后投递、
+ * O(1) 任务逻辑取消、拉取、死信检视与受控重放能力；支持容器销毁期 {@link #reset()} 对称解绑。
  *
  * @author Ateng
  * @since 2026-11-10
@@ -31,6 +33,13 @@ public final class RedisDelayedQueueUtil {
     public static void init(RedisDelayedQueue queue) {
         Assert.notNull(queue, "RedisDelayedQueue must not be null");
         staticQueue = queue;
+    }
+
+    /**
+     * 容器销毁时重置静态受管实例引用，杜绝僵尸引用与跨测试上下文污染
+     */
+    public static void reset() {
+        staticQueue = null;
     }
 
     private static RedisDelayedQueue getQueue() {
@@ -54,6 +63,48 @@ public final class RedisDelayedQueueUtil {
     }
 
     /**
+     * 携带业务唯一 taskId 将消息加入延时队列（支持 O(1) 取消）
+     */
+    public static <T> void offer(String queueName, String taskId, T message, Duration delay) {
+        getQueue().offer(queueName, taskId, message, delay);
+    }
+
+    /**
+     * 批量将消息加入延时队列
+     */
+    public static <T> int offerBatch(String queueName, Collection<T> messages, Duration delay) {
+        return getQueue().offerBatch(queueName, messages, delay);
+    }
+
+    /**
+     * 在数据库物理事务提交后投递延时消息
+     */
+    public static <T> void offerAfterCommit(String queueName, T message, Duration delay) {
+        getQueue().offerAfterCommit(queueName, message, delay);
+    }
+
+    /**
+     * 在数据库物理事务提交后投递可取消的带 taskId 延时消息
+     */
+    public static <T> void offerAfterCommit(String queueName, String taskId, T message, Duration delay) {
+        getQueue().offerAfterCommit(queueName, taskId, message, delay);
+    }
+
+    /**
+     * 基于 O(1) 墓碑键逻辑取消指定 taskId 延时任务
+     */
+    public static boolean cancelByTaskId(String queueName, String taskId) {
+        return getQueue().cancelByTaskId(queueName, taskId);
+    }
+
+    /**
+     * 查询指定 taskId 是否已标记逻辑取消
+     */
+    public static boolean isTaskCancelled(String queueName, String taskId) {
+        return getQueue().isTaskCancelled(queueName, taskId);
+    }
+
+    /**
      * 非阻塞尝试从就绪队列拉取一条消息
      */
     public static <T> T poll(String queueName) {
@@ -72,6 +123,62 @@ public final class RedisDelayedQueueUtil {
      */
     public static <T> T poll(String queueName, long timeout, TimeUnit timeUnit) throws InterruptedException {
         return getQueue().poll(queueName, timeout, timeUnit);
+    }
+
+    /**
+     * 阻塞拉取就绪队列消息并自动转换为目标类型
+     */
+    public static <T> T poll(String queueName, long timeout, TimeUnit timeUnit, Class<T> clazz) throws InterruptedException {
+        return getQueue().poll(queueName, timeout, timeUnit, clazz);
+    }
+
+    /**
+     * 无限阻塞拉取就绪队列消息
+     */
+    public static <T> T take(String queueName) throws InterruptedException {
+        return getQueue().take(queueName);
+    }
+
+    /**
+     * 无限阻塞拉取就绪队列消息并转换为目标类型
+     */
+    public static <T> T take(String queueName, Class<T> clazz) throws InterruptedException {
+        return getQueue().take(queueName, clazz);
+    }
+
+    /**
+     * 查看就绪队列队头元素（不移除）
+     */
+    public static <T> T peek(String queueName) {
+        return getQueue().peek(queueName);
+    }
+
+    /**
+     * 查看就绪队列队头元素并转换为目标类型（不移除）
+     */
+    public static <T> T peek(String queueName, Class<T> clazz) {
+        return getQueue().peek(queueName, clazz);
+    }
+
+    /**
+     * 从队列中移除指定消息
+     */
+    public static boolean remove(String queueName, Object message) {
+        return getQueue().remove(queueName, message);
+    }
+
+    /**
+     * 清空指定队列（同时清空就绪队列与延时队列）
+     */
+    public static void clear(String queueName) {
+        getQueue().clear(queueName);
+    }
+
+    /**
+     * 销毁指定延时队列句柄
+     */
+    public static void destroy(String queueName) {
+        getQueue().destroy(queueName);
     }
 
     /**

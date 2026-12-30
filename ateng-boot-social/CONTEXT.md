@@ -1,6 +1,6 @@
 # Social Context
 
-`ateng-boot-social` 是基于 Spring 6 `RestClient` 与 JDK 17 纯原生构建的零臃肿第三方社会化登录与 OAuth2/OIDC 基础设施底座（零 `dromara-anduin`、Guava、Jackson 3.x 与 Caffeine 依赖），内置 7 类主流平台适配器并支持深 SPI 扩展。底座默认以非直签纯换码模式运行，亦可选提供多 `loginType` Sa-Token 会话治理与全生命周期账号绑定闭环。
+`ateng-boot-social` 是基于 Spring 6 `RestClient` 与 JDK 17 纯原生构建的零臃肿第三方社会化登录与 OAuth2/OIDC 基础设施底座（零 `dromara-anduin`、Guava、Jackson 3.x 与 Caffeine 依赖），内置 8 类主流平台适配器并支持深 SPI 扩展。底座默认以非直签纯换码模式运行，亦可选提供多 `loginType` Sa-Token 会话治理与全生命周期账号绑定闭环。
 
 ## Language
 
@@ -13,11 +13,11 @@ _Avoid_: OAuthService, SocialUtil, SocialManager, ThirdPartyLoginHelper
 _Avoid_: AuthRequest, AuthSource, OAuthAdapter, ThirdPartyClient
 
 **SocialProviderRegistry / SocialProviderType**:
-平台适配器注册中心与内置 7 类平台强类型枚举（`WECOM`、`DINGTALK`、`FEISHU`、`WECHAT_OPEN`、`GITHUB`、`GITEE`、`OIDC`，实现 `IBaseEnum<String>`），支持容器 Bean 自动发现与运行期对称注册或注销自定义 `SocialOAuthProvider`。
+平台适配器注册中心与内置 8 类平台强类型枚举（`WECOM`、`DINGTALK`、`FEISHU`、`WECHAT_OPEN`、`APPLE`、`GITHUB`、`GITEE`、`OIDC`，实现 `IBaseEnum<String>`），支持容器 Bean 自动发现与运行期对称注册或注销自定义 `SocialOAuthProvider`。
 _Avoid_: AuthRequestBuilder, AuthDefaultSource, SourceRegistry
 
 **SocialAppFactory**:
-多应用实例配置路由与网络客户端协同工厂，支持通过 `SocialAppConfigProvider` 动态多租户切源与静态 YAML 回退，并按代理与超时指纹热更新应用级专有客户端。
+多应用实例配置路由与网络客户端协同工厂，支持按 `@Order` 顺序链式遍历多个 `SocialAppConfigProvider` 动态切源（全部返回 `null` 时平滑回退本地 YAML 静态配置），并按代理与超时指纹热更新应用级专有客户端。
 _Avoid_: AuthRequestFactory, SocialClientBuilder, OAuthAppRegistry
 
 **SocialHttpClient**:
@@ -85,7 +85,7 @@ _Avoid_: TokenService, SessionIssuer, SaTokenBridge
 _Avoid_: DynamicSocialAppProvider, DynamicOAuthProvider, TenantSocialProvider
 
 **SocialAppConfig / SocialAppItemProperties**:
-社交应用实例领域配置与精简分组 YAML 属性载体，承载 `provider`、`clientId`、`clientSecret`、`redirectUri`、`scopes`、`pkce`、`loginType`（专指 Sa-Token 账号体系）、`proxy`、超时、`extra` 扩展字典及 `wecom`、`dingtalk`、`github`、`gitee`、`oidc` 平台专属配置块。
+社交应用实例领域配置与精简分组 YAML 属性载体，承载 `provider`、`clientId`、`clientSecret`、`redirectUri`、`scopes`、`pkce`、`loginType`（专指 Sa-Token 账号体系）、`proxy`、超时、`extra` 扩展字典及 `wecom`、`dingtalk`、`github`、`gitee`、`oidc`、`apple` 平台专属配置块。
 _Avoid_: AuthConfig, SocialAppProperties, OAuthClientConfig
 
 **SocialAuthController**:

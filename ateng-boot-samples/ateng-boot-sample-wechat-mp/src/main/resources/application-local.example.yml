@@ -1,0 +1,24 @@
+# ------------------------------------------------------------------
+# 本地真实微信小程序与 Redis 集群广播联调配置模板 (请勿提交包含真实密钥的 application-local.yml)
+# 复制本文件为 application-local.yml 并填入真实凭据，附加 -Dspring-boot.run.profiles=local 启动即可直连真实微信接口
+# ------------------------------------------------------------------
+
+spring:
+  data:
+    redis:
+      host: YOUR_REDIS_HOST
+      port: 6379
+      password: YOUR_REDIS_PASSWORD
+      database: 0
+
+ateng:
+  boot:
+    wechat:
+      mp:
+        api-base-url: https://api.weixin.qq.com
+        default-app-key: mall
+        apps:
+          mall:
+            app-id: YOUR_WECHAT_MP_APP_ID
+            app-secret: YOUR_WECHAT_MP_APP_SECRET
+            enabled: true

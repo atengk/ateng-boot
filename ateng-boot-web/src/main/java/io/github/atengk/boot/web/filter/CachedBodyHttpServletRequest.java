@@ -2,6 +2,7 @@ package io.github.atengk.boot.web.filter;
 
 import io.github.atengk.boot.core.code.CommonResultCode;
 import io.github.atengk.boot.core.exception.BusinessException;
+import io.github.atengk.boot.web.properties.WebProperties;
 import jakarta.servlet.ReadListener;
 import jakarta.servlet.ServletInputStream;
 import jakarta.servlet.http.HttpServletRequest;
@@ -19,7 +20,8 @@ import java.nio.charset.StandardCharsets;
 
 /**
  * 可重复读取请求体的 HttpServletRequest 包装器
- * 缓存请求原始输入流，确保切面、日志采样与 Controller 参数反序列化可安全并发复用请求体，内置载荷上限防爆防护
+ * 缓存请求原始输入流，确保切面、日志采样与 Controller 参数反序列化可安全并发复用请求体，
+ * 全程采用 {@code long} 长度防卫避免 >2GB 绕过与整数溢出，内置载荷上限快速失败防护
  *
  * @author Ateng
  * @since 2026-10-18
@@ -38,19 +40,28 @@ public class CachedBodyHttpServletRequest extends HttpServletRequestWrapper {
     }
 
     public CachedBodyHttpServletRequest(HttpServletRequest request, int maxBodySize) throws IOException {
+        this(request, (long) maxBodySize);
+    }
+
+    public CachedBodyHttpServletRequest(HttpServletRequest request, DataSize maxBodySize) throws IOException {
+        this(request, maxBodySize != null ? maxBodySize.toBytes() : (long) DEFAULT_MAX_BODY_SIZE);
+    }
+
+    public CachedBodyHttpServletRequest(HttpServletRequest request, long maxBodySize) throws IOException {
         super(request);
-        int limit = maxBodySize > 0 ? maxBodySize : DEFAULT_MAX_BODY_SIZE;
-        int contentLength = request.getContentLength();
+        long limit = resolveSafeLimit(maxBodySize);
+        long contentLength = request.getContentLengthLong();
         if (contentLength > limit) {
             throw new BusinessException(CommonResultCode.PAYLOAD_TOO_LARGE.getCode(),
                     "请求体大小超过允许的最大限制: " + limit + " 字节");
         }
 
         InputStream is = request.getInputStream();
-        ByteArrayOutputStream baos = new ByteArrayOutputStream(contentLength > 0 ? Math.min(contentLength, limit) : 1024);
+        int initialCap = (contentLength > 0L) ? (int) Math.min(Math.min(contentLength, limit), 65536L) : 1024;
+        ByteArrayOutputStream baos = new ByteArrayOutputStream(initialCap);
         byte[] buffer = new byte[4096];
         int bytesRead;
-        int totalBytes = 0;
+        long totalBytes = 0L;
         while ((bytesRead = is.read(buffer)) != -1) {
             totalBytes += bytesRead;
             if (totalBytes > limit) {
@@ -62,8 +73,12 @@ public class CachedBodyHttpServletRequest extends HttpServletRequestWrapper {
         this.cachedBody = baos.toByteArray();
     }
 
-    public CachedBodyHttpServletRequest(HttpServletRequest request, DataSize maxBodySize) throws IOException {
-        this(request, maxBodySize != null ? (int) maxBodySize.toBytes() : DEFAULT_MAX_BODY_SIZE);
+    static int resolveSafeLimit(long maxBodySize) {
+        if (maxBodySize <= 0L) {
+            return DEFAULT_MAX_BODY_SIZE;
+        }
+        long clamped = Math.min(maxBodySize, WebProperties.MAX_SAFE_BODY_CACHE_BYTES);
+        return (int) Math.min(clamped, Integer.MAX_VALUE - 8L);
     }
 
     @Override
@@ -82,6 +97,7 @@ public class CachedBodyHttpServletRequest extends HttpServletRequestWrapper {
 
             @Override
             public void setReadListener(ReadListener readListener) {
+                // 缓存流为同步内存字节数组，不支持非阻塞回调监听
             }
 
             @Override
@@ -98,8 +114,7 @@ public class CachedBodyHttpServletRequest extends HttpServletRequestWrapper {
 
     @Override
     public BufferedReader getReader() {
-        String encoding = getCharacterEncoding();
-        Charset charset = encoding != null ? Charset.forName(encoding) : StandardCharsets.UTF_8;
+        Charset charset = resolveSafeCharset(getCharacterEncoding());
         return new BufferedReader(new InputStreamReader(getInputStream(), charset));
     }
 
@@ -120,5 +135,16 @@ public class CachedBodyHttpServletRequest extends HttpServletRequestWrapper {
      */
     public byte[] getCachedBody() {
         return this.cachedBody.clone();
+    }
+
+    private static Charset resolveSafeCharset(String encoding) {
+        if (encoding == null || encoding.isBlank()) {
+            return StandardCharsets.UTF_8;
+        }
+        try {
+            return Charset.forName(encoding.trim());
+        } catch (Exception ignored) {
+            return StandardCharsets.UTF_8;
+        }
     }
 }

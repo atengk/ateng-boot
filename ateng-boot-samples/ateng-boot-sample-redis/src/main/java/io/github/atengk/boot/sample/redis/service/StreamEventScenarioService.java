@@ -7,6 +7,8 @@ import io.github.atengk.boot.redis.stream.annotation.RedisStreamListener;
 import io.github.atengk.boot.redis.stream.model.StreamDeadLetterMessage;
 import io.github.atengk.boot.sample.redis.handler.SampleStreamFailureHandler;
 import io.github.atengk.boot.sample.redis.model.OrderStreamEvent;
+import io.github.atengk.boot.sample.redis.model.stream.StreamDeadLetterRecordVO;
+import io.github.atengk.boot.sample.redis.model.stream.StreamInfoVO;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.data.domain.Range;
@@ -14,6 +16,7 @@ import org.springframework.data.redis.connection.stream.MapRecord;
 import org.springframework.data.redis.connection.stream.PendingMessages;
 import org.springframework.data.redis.connection.stream.PendingMessagesSummary;
 import org.springframework.data.redis.connection.stream.RecordId;
+import org.springframework.data.redis.connection.stream.StreamInfo;
 import org.springframework.stereotype.Service;
 
 import java.math.BigDecimal;
@@ -67,6 +70,54 @@ public class StreamEventScenarioService {
     public RecordId sendOrderEventStatic(OrderStreamEvent event) {
         log.info("[StreamEvent] 静态门面投递订单流事件: stream={}, event={}", STREAM_ORDER_EVENTS, event);
         return RedisStreamUtil.send(STREAM_ORDER_EVENTS, event);
+    }
+
+    /**
+     * 事务提交后投递订单流事件（防止事务回滚产生幽灵流消息）
+     *
+     * @param event 订单事件
+     */
+    public void sendOrderEventAfterCommit(OrderStreamEvent event) {
+        log.info("[StreamEvent] 注册事务提交后投递订单流事件: stream={}, orderId={}", STREAM_ORDER_EVENTS, event.getOrderId());
+        redisStreamTemplate.sendAfterCommit(STREAM_ORDER_EVENTS, event);
+    }
+
+    /**
+     * 注销并清理离线/僵尸消费者（XGROUP DELCONSUMER）
+     *
+     * @param consumerName 消费者名称
+     * @return 是否清理成功
+     */
+    public boolean deleteConsumer(String consumerName) {
+        boolean removed = redisStreamTemplate.deleteConsumer(STREAM_ORDER_EVENTS, GROUP_ORDER_PROCESSOR, consumerName);
+        log.info("[StreamEvent] 清理消费组消费者: stream={}, group={}, consumer={}, removed={}",
+                STREAM_ORDER_EVENTS, GROUP_ORDER_PROCESSOR, consumerName, removed);
+        return removed;
+    }
+
+    /**
+     * 获取 Stream 运维概览信息（XLEN + XINFO GROUPS）
+     *
+     * @return 运维概览 VO
+     */
+    public StreamInfoVO getStreamInfo() {
+        Long length = redisStreamTemplate.size(STREAM_ORDER_EVENTS);
+        List<String> groupNames = new ArrayList<>();
+        try {
+            StreamInfo.XInfoGroups groups = redisStreamTemplate.groups(STREAM_ORDER_EVENTS);
+            if (groups != null) {
+                for (StreamInfo.XInfoGroup group : groups) {
+                    groupNames.add(group.groupName());
+                }
+            }
+        } catch (Exception ex) {
+            log.debug("[StreamEvent] 读取 XINFO GROUPS 跳过: {}", ex.getMessage());
+        }
+        return StreamInfoVO.builder()
+                .stream(STREAM_ORDER_EVENTS)
+                .length(length != null ? length : 0L)
+                .groupNames(groupNames)
+                .build();
     }
 
     /**
@@ -163,9 +214,9 @@ public class StreamEventScenarioService {
     }
 
     /**
-     * 查询死信流消息列表（通过标准门面 peekDeadLetters，自动纳管全局 key-prefix）
+     * 查询死信流强类型记录列表（通过标准门面 peekDeadLetters，自动纳管全局 key-prefix，消除裸 Map 返回）
      */
-    public List<Map<String, Object>> getDeadLetterRecords(long count) {
+    public List<StreamDeadLetterRecordVO> getDeadLetterRecords(long count) {
         try {
             int effectiveCount = (int) Math.min(Math.max(1, count), Integer.MAX_VALUE);
             List<MapRecord<String, Object, Object>> records = redisStreamTemplate.peekDeadLetters(
@@ -173,15 +224,48 @@ public class StreamEventScenarioService {
             if (records == null || records.isEmpty()) {
                 return Collections.emptyList();
             }
-            List<Map<String, Object>> result = new ArrayList<>();
+            List<StreamDeadLetterRecordVO> result = new ArrayList<>();
             for (MapRecord<String, Object, Object> record : records) {
                 Map<Object, Object> valueMap = record.getValue();
-                Map<String, Object> item = new java.util.HashMap<>();
-                item.put("recordId", record.getId().getValue());
+                Map<String, Object> payload = new java.util.LinkedHashMap<>();
+                String originalStream = null;
+                String originalRecordId = null;
+                String group = null;
+                String consumer = null;
+                String errorMessage = null;
+                Integer replayCount = 0;
                 if (valueMap != null) {
-                    valueMap.forEach((k, v) -> item.put(String.valueOf(k), v));
+                    for (Map.Entry<Object, Object> entry : valueMap.entrySet()) {
+                        String k = String.valueOf(entry.getKey());
+                        Object v = entry.getValue();
+                        String vs = v != null ? String.valueOf(v) : null;
+                        switch (k) {
+                            case "originalStream" -> originalStream = vs;
+                            case "originalRecordId" -> originalRecordId = vs;
+                            case "group" -> group = vs;
+                            case "consumer" -> consumer = vs;
+                            case "errorMessage", "exceptionMessage" -> errorMessage = vs;
+                            case "__ateng_replay_count", "replayCount" -> {
+                                try {
+                                    replayCount = vs != null ? Integer.parseInt(vs) : 0;
+                                } catch (NumberFormatException ignored) {
+                                    replayCount = 0;
+                                }
+                            }
+                            default -> payload.put(k, v);
+                        }
+                    }
                 }
-                result.add(item);
+                result.add(StreamDeadLetterRecordVO.builder()
+                        .recordId(record.getId().getValue())
+                        .originalStream(originalStream)
+                        .originalRecordId(originalRecordId)
+                        .group(group)
+                        .consumer(consumer)
+                        .errorMessage(errorMessage)
+                        .replayCount(replayCount)
+                        .payload(payload)
+                        .build());
             }
             return result;
         } catch (Exception ex) {

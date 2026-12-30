@@ -34,7 +34,10 @@ import org.springframework.data.redis.core.StringRedisTemplate;
  */
 @AutoConfiguration(afterName = {
         "org.redisson.spring.starter.RedissonAutoConfiguration",
-        "org.springframework.boot.autoconfigure.data.redis.RedisAutoConfiguration"
+        "org.redisson.spring.starter.RedissonAutoConfigurationV2",
+        "org.springframework.boot.autoconfigure.data.redis.RedisAutoConfiguration",
+        "io.github.atengk.boot.redis.autoconfigure.AtengRedisAutoConfiguration",
+        "io.github.atengk.boot.core.autoconfigure.AtengAsyncAutoConfiguration"
 })
 @ConditionalOnClass({Aspect.class, ProceedingJoinPoint.class})
 @EnableConfigurationProperties(IdempotentProperties.class)
@@ -111,7 +114,8 @@ public class AtengIdempotentAutoConfiguration {
     @ConditionalOnMissingBean
     public IdempotentAspect idempotentAspect(IdempotentKeyStore keyStore,
                                             IdempotentProperties properties,
-                                            ObjectProvider<ObjectMapper> objectMapperProvider) {
-        return new IdempotentAspect(keyStore, properties, objectMapperProvider);
+                                            ObjectProvider<ObjectMapper> objectMapperProvider,
+                                            @Qualifier("taskExecutor") ObjectProvider<Executor> taskExecutorProvider) {
+        return new IdempotentAspect(keyStore, properties, objectMapperProvider, taskExecutorProvider);
     }
 }

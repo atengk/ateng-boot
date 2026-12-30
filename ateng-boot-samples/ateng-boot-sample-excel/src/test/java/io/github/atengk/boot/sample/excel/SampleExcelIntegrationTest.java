@@ -2033,6 +2033,145 @@ class SampleExcelIntegrationTest {
         }
     }
 
+    @Test
+    @DisplayName("花名册端点 6-8：CSV 安全流式导出/导入闭环与冻结筛选汇总报表导出")
+    void testRoster_CsvRoundTripAndSummaryReport() throws Exception {
+        // 1. 导出 CSV（UTF-8 + BOM）
+        MvcResult csvRes = mockMvc.perform(get("/sample/excel/roster/export-csv"))
+                .andExpect(request().asyncStarted())
+                .andReturn();
+        mockMvc.perform(asyncDispatch(csvRes))
+                .andExpect(status().isOk())
+                .andExpect(header().exists("Content-Disposition"));
+
+        byte[] csvBytes = csvRes.getResponse().getContentAsByteArray();
+        assertThat(csvBytes.length).isGreaterThan(3);
+        assertThat(csvBytes[0]).isEqualTo((byte) 0xEF);
+        assertThat(csvBytes[1]).isEqualTo((byte) 0xBB);
+        assertThat(csvBytes[2]).isEqualTo((byte) 0xBF);
+        String csvText = new String(csvBytes, 3, csvBytes.length - 3, StandardCharsets.UTF_8);
+        assertThat(csvText).contains("138****8000").contains("正式");
+
+        // 2. 上传 CSV 导入校验
+        MockMultipartFile csvFile = new MockMultipartFile("file", "roster.csv", "text/csv", csvBytes);
+        MvcResult importRes = mockMvc.perform(multipart("/sample/excel/roster/import-csv").file(csvFile))
+                .andExpect(status().isOk())
+                .andReturn();
+        JsonNode root = objectMapper.readTree(importRes.getResponse().getContentAsString(StandardCharsets.UTF_8));
+        assertThat(root.path("code").asInt()).isEqualTo(200);
+        assertThat(root.path("data").path("data").size()).isEqualTo(4);
+
+        // 3. 导出冻结 + 自动筛选 + 动态薪资合计公式报表
+        MvcResult summaryRes = mockMvc.perform(get("/sample/excel/roster/export-summary-report"))
+                .andExpect(request().asyncStarted())
+                .andReturn();
+        mockMvc.perform(asyncDispatch(summaryRes))
+                .andExpect(status().isOk());
+        try (XSSFWorkbook wb = new XSSFWorkbook(new ByteArrayInputStream(summaryRes.getResponse().getContentAsByteArray()))) {
+            assertThat(wb.getForceFormulaRecalculation()).isTrue();
+            var sheet = wb.getSheet("花名册汇总");
+            assertThat(sheet.getPaneInformation()).isNotNull();
+            assertThat(sheet.getCTWorksheet().isSetAutoFilter()).isTrue();
+            Row footerRow = sheet.getRow(5); // 0=表头, 1..4=4行数据, 5=汇总行
+            assertThat(footerRow.getCell(0).getStringCellValue()).isEqualTo("薪资合计");
+            assertThat(footerRow.getCell(7).getCellFormula()).startsWith("SUM(");
+        }
+    }
+
+    @Test
+    @DisplayName("报表端点 7：多列表复合模板填充 (FillWrapper) 应渲染双列表并启用公式重算")
+    void testReport_FillMultiLists() throws Exception {
+        MvcResult res = mockMvc.perform(get("/sample/excel/report/fill-multi"))
+                .andExpect(request().asyncStarted())
+                .andReturn();
+        mockMvc.perform(asyncDispatch(res))
+                .andExpect(status().isOk());
+        try (Workbook wb = WorkbookFactory.create(new ByteArrayInputStream(res.getResponse().getContentAsByteArray()))) {
+            assertThat(wb.getForceFormulaRecalculation()).isTrue();
+            Sheet sheet = wb.getSheetAt(0);
+            assertThat(sheet.getRow(0).getCell(0).getStringCellValue()).contains("2026 Q4");
+            assertThat(sheet.getRow(2).getCell(0).getStringCellValue()).isEqualTo("云主机集群扩容");
+            assertThat(sheet.getRow(3).getCell(0).getStringCellValue()).isEqualTo("对象存储流量包");
+        }
+    }
+
+    @Test
+    @DisplayName("报表端点 8：横向列表模板填充应按列横向展开并开启公式重算")
+    void testReport_FillHorizontalQuarters() throws Exception {
+        MvcResult res = mockMvc.perform(get("/sample/excel/report/fill-horizontal"))
+                .andExpect(request().asyncStarted())
+                .andReturn();
+        mockMvc.perform(asyncDispatch(res))
+                .andExpect(status().isOk());
+        try (Workbook wb = WorkbookFactory.create(new ByteArrayInputStream(res.getResponse().getContentAsByteArray()))) {
+            assertThat(wb.getForceFormulaRecalculation()).isTrue();
+            Sheet sheet = wb.getSheetAt(0);
+            assertThat(sheet.getRow(0).getCell(0).getStringCellValue()).contains("2026 年度分季度横向营收汇总");
+            assertThat(sheet.getRow(1).getCell(1).getStringCellValue()).isEqualTo("Q1");
+            assertThat(sheet.getRow(1).getCell(2).getStringCellValue()).isEqualTo("Q2");
+            assertThat(sheet.getRow(1).getCell(3).getStringCellValue()).isEqualTo("Q3");
+            assertThat(sheet.getRow(1).getCell(4).getStringCellValue()).isEqualTo("Q4");
+        }
+    }
+
+    @Test
+    @DisplayName("入职端点 10：高级组合校验（类型转换异常捕获 + RowValidator 文件内重复邮箱校验）")
+    void testOnboarding_ImportAdvancedValidation() throws Exception {
+        ByteArrayOutputStream raw = new ByteArrayOutputStream();
+        try (XSSFWorkbook wb = new XSSFWorkbook()) {
+            Sheet s = wb.createSheet("Sheet1");
+            Row h = s.createRow(0);
+            String[] cols = {"员工姓名", "手机号码", "电子邮箱", "性别", "所属部门", "在职状态", "期望月薪", "预计入职日期"};
+            for (int i = 0; i < cols.length; i++) {
+                h.createCell(i).setCellValue(cols[i]);
+            }
+            // 行 2：合法
+            Row r1 = s.createRow(1);
+            r1.createCell(0).setCellValue("张三");
+            r1.createCell(1).setCellValue("13800138000");
+            r1.createCell(2).setCellValue("dup@example.com");
+            r1.createCell(3).setCellValue("男");
+            r1.createCell(4).setCellValue("研发部");
+            r1.createCell(5).setCellValue("在职");
+            r1.createCell(6).setCellValue(18000);
+            r1.createCell(7).setCellValue("2026-11-01");
+
+            // 行 3：邮箱重复（触发自定义 RowValidator）
+            Row r2 = s.createRow(2);
+            r2.createCell(0).setCellValue("李四");
+            r2.createCell(1).setCellValue("13900139000");
+            r2.createCell(2).setCellValue("dup@example.com");
+            r2.createCell(3).setCellValue("女");
+            r2.createCell(4).setCellValue("市场部");
+            r2.createCell(5).setCellValue("在职");
+            r2.createCell(6).setCellValue(15000);
+            r2.createCell(7).setCellValue("2026-11-02");
+
+            // 行 4：期望月薪列填入非数字文本（触发 ExcelDataConvertException 捕获）
+            Row r3 = s.createRow(3);
+            r3.createCell(0).setCellValue("王五");
+            r3.createCell(1).setCellValue("13700137000");
+            r3.createCell(2).setCellValue("wangwu@example.com");
+            r3.createCell(3).setCellValue("男");
+            r3.createCell(4).setCellValue("研发部");
+            r3.createCell(5).setCellValue("在职");
+            r3.createCell(6).setCellValue("BAD_SALARY");
+            r3.createCell(7).setCellValue("2026-11-03");
+
+            wb.write(raw);
+        }
+
+        MockMultipartFile file = new MockMultipartFile("file", "advanced.xlsx",
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", raw.toByteArray());
+        MvcResult res = mockMvc.perform(multipart("/sample/excel/onboarding/import-advanced").file(file))
+                .andExpect(status().isOk())
+                .andReturn();
+        JsonNode root = objectMapper.readTree(res.getResponse().getContentAsString(StandardCharsets.UTF_8));
+        assertThat(root.path("code").asInt()).isEqualTo(200);
+        assertThat(root.path("data").path("validCount").asInt()).isEqualTo(1);
+        assertThat(root.path("data").path("errorCount").asInt()).isEqualTo(2);
+    }
+
     /**
      * 生成未经脱敏的原始用户上传 Excel 文件字节（模拟用户手工填写的真实明文表单）
      */

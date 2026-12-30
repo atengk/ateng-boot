@@ -1,24 +1,27 @@
 package io.github.atengk.boot.realtime.template;
 
-import io.github.atengk.boot.core.concurrent.NamedThreadFactory;
+import io.github.atengk.boot.core.autoconfigure.AsyncExecutorFactory;
 import io.github.atengk.boot.realtime.enums.CoalesceMode;
+import io.github.atengk.boot.realtime.enums.CoalesceOverflowPolicy;
+import io.github.atengk.boot.realtime.metrics.RealtimeMetricsRecorder;
 import io.github.atengk.boot.realtime.model.RealtimeMessage;
 import io.github.atengk.boot.realtime.properties.RealtimeProperties;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.context.SmartLifecycle;
 import org.springframework.scheduling.TaskScheduler;
+import org.springframework.scheduling.concurrent.ThreadPoolTaskScheduler;
 
 import java.time.Duration;
+import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.ScheduledFuture;
-import java.util.concurrent.ScheduledThreadPoolExecutor;
-import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.BiConsumer;
@@ -29,11 +32,12 @@ import java.util.function.BiConsumer;
  * 面向行情/大屏/高频传感器场景，按 {@code (groupId, coalesceKey, mode)} 在内存有界桶中聚合高频推送：
  * <ul>
  *     <li>{@link CoalesceMode#LATEST_ONLY}：同一时间窗口内执行 LWW（Last-Write-Wins）覆盖，仅推送最后一帧；</li>
- *     <li>{@link CoalesceMode#MICRO_BATCH}：收集同一窗口内的负载列表，达到 {@code maxBatchSize} 提前或到期合并为单帧 {@code List&lt;Object&gt;} 下发。</li>
+ *     <li>{@link CoalesceMode#MICRO_BATCH}：收集同一窗口内的负载列表（空安全容忍 {@code null} 载荷元素，且严格保留全可丢弃帧的 {@code droppable} 语义），
+ *         达到 {@code maxBatchSize} 提前或到期合并为单帧 {@code List&lt;Object&gt;} 下发。</li>
  * </ul>
  * 内部全程使用 {@link ReentrantLock} 杜绝虚拟线程 Carrier Pinning，
- * 优先复用容器现有 {@link TaskScheduler}（缺省启用受控单线程 {@link NamedThreadFactory} 生命周期管理），
- * 强制以 {@code maxPendingKeys} 执行最旧键驱逐防 OOM 并在停机前同步冲刷挂起数据。
+ * 优先复用容器现有 {@link TaskScheduler}（缺省收敛至 Core 受管 {@link AsyncExecutorFactory#createScheduledExecutor}），
+ * 支持 {@link CoalesceOverflowPolicy#DROP_OLDEST} / {@link CoalesceOverflowPolicy#FLUSH_OLDEST} 两种溢出治理策略并在停机前优雅排空。
  * </p>
  *
  * @author Ateng
@@ -47,32 +51,49 @@ public class RealtimeCoalescer implements SmartLifecycle {
     private final BiConsumer<String, RealtimeMessage<?>> explicitSender;
     private final ObjectProvider<TaskScheduler> schedulerProvider;
     private final TaskScheduler explicitScheduler;
+    private final RealtimeMetricsRecorder metricsRecorder;
 
     private final ReentrantLock lock = new ReentrantLock();
     private final LinkedHashMap<BucketKey, CoalesceBucket> buckets = new LinkedHashMap<>();
     private final AtomicBoolean running = new AtomicBoolean(false);
 
     private volatile ScheduledFuture<?> externalScheduledFuture;
-    private volatile ScheduledThreadPoolExecutor ownedExecutor;
+    private volatile ThreadPoolTaskScheduler ownedScheduler;
 
     public RealtimeCoalescer(RealtimeProperties properties,
                              ObjectProvider<RealtimeTemplate> templateProvider,
                              ObjectProvider<TaskScheduler> schedulerProvider) {
+        this(properties, templateProvider, schedulerProvider, RealtimeMetricsRecorder.NOOP);
+    }
+
+    public RealtimeCoalescer(RealtimeProperties properties,
+                             ObjectProvider<RealtimeTemplate> templateProvider,
+                             ObjectProvider<TaskScheduler> schedulerProvider,
+                             RealtimeMetricsRecorder metricsRecorder) {
         this.properties = properties != null ? properties : new RealtimeProperties();
         this.templateProvider = templateProvider;
         this.explicitSender = null;
         this.schedulerProvider = schedulerProvider;
         this.explicitScheduler = null;
+        this.metricsRecorder = metricsRecorder != null ? metricsRecorder : RealtimeMetricsRecorder.NOOP;
     }
 
     public RealtimeCoalescer(RealtimeProperties properties,
                              BiConsumer<String, RealtimeMessage<?>> groupSender,
                              TaskScheduler explicitScheduler) {
+        this(properties, groupSender, explicitScheduler, RealtimeMetricsRecorder.NOOP);
+    }
+
+    public RealtimeCoalescer(RealtimeProperties properties,
+                             BiConsumer<String, RealtimeMessage<?>> groupSender,
+                             TaskScheduler explicitScheduler,
+                             RealtimeMetricsRecorder metricsRecorder) {
         this.properties = properties != null ? properties : new RealtimeProperties();
         this.templateProvider = null;
         this.explicitSender = Objects.requireNonNull(groupSender, "groupSender must not be null");
         this.schedulerProvider = null;
         this.explicitScheduler = explicitScheduler;
+        this.metricsRecorder = metricsRecorder != null ? metricsRecorder : RealtimeMetricsRecorder.NOOP;
     }
 
     /**
@@ -98,9 +119,12 @@ public class RealtimeCoalescer implements SmartLifecycle {
         RealtimeProperties.CoalesceProperties cfg = resolveCoalesceProperties();
         int maxPendingKeys = Math.max(1, cfg.getMaxPendingKeys());
         int maxBatchSize = Math.max(1, cfg.getMaxBatchSize());
+        CoalesceOverflowPolicy overflowPolicy = cfg.getOverflowPolicy() != null
+                ? cfg.getOverflowPolicy()
+                : CoalesceOverflowPolicy.DROP_OLDEST;
 
         BucketKey bucketKey = new BucketKey(normalizedGroup, normalizedKey, mode);
-        CoalesceBucket earlyFlushBucket = null;
+        List<CoalesceBucket> toEmitOutsideLock = null;
 
         lock.lock();
         try {
@@ -113,8 +137,16 @@ public class RealtimeCoalescer implements SmartLifecycle {
                     }
                     Map.Entry<BucketKey, CoalesceBucket> eldest = it.next();
                     it.remove();
-                    log.warn("[Realtime] 合流队列已达上限 maxPendingKeys={}，强制逐出最旧待合流键: groupId={}, coalesceKey={}, mode={}",
-                            maxPendingKeys, eldest.getKey().groupId(), eldest.getKey().coalesceKey(), eldest.getKey().mode());
+                    metricsRecorder.recordCoalesceFlush(eldest.getKey().mode().getCode(), "evicted", 1L);
+                    if (overflowPolicy == CoalesceOverflowPolicy.FLUSH_OLDEST) {
+                        if (toEmitOutsideLock == null) {
+                            toEmitOutsideLock = new ArrayList<>(2);
+                        }
+                        toEmitOutsideLock.add(eldest.getValue());
+                    } else {
+                        log.warn("[Realtime] 合流队列已达上限 maxPendingKeys={}，按 DROP_OLDEST 逐出最旧待合流键: groupId={}, coalesceKey={}, mode={}",
+                                maxPendingKeys, eldest.getKey().groupId(), eldest.getKey().coalesceKey(), eldest.getKey().mode());
+                    }
                 }
                 bucket = new CoalesceBucket(normalizedGroup, mode);
                 buckets.put(bucketKey, bucket);
@@ -122,7 +154,10 @@ public class RealtimeCoalescer implements SmartLifecycle {
             bucket.append(message);
             if (mode == CoalesceMode.MICRO_BATCH && bucket.batchSize() >= maxBatchSize) {
                 buckets.remove(bucketKey);
-                earlyFlushBucket = bucket;
+                if (toEmitOutsideLock == null) {
+                    toEmitOutsideLock = new ArrayList<>(1);
+                }
+                toEmitOutsideLock.add(bucket);
             }
         } finally {
             if (lock.isHeldByCurrentThread()) {
@@ -130,8 +165,10 @@ public class RealtimeCoalescer implements SmartLifecycle {
             }
         }
 
-        if (earlyFlushBucket != null) {
-            emitBucket(earlyFlushBucket);
+        if (toEmitOutsideLock != null) {
+            for (CoalesceBucket b : toEmitOutsideLock) {
+                emitBucket(b);
+            }
         }
     }
 
@@ -190,25 +227,19 @@ public class RealtimeCoalescer implements SmartLifecycle {
 
         TaskScheduler scheduler = resolveExternalScheduler();
         if (scheduler != null) {
-            this.externalScheduledFuture = scheduler.scheduleAtFixedRate(this::flushAllSafely, effectiveWindow);
+            this.externalScheduledFuture = scheduler.scheduleAtFixedRate(
+                    this::flushAllSafely, Instant.now().plus(effectiveWindow), effectiveWindow);
             log.info("[Realtime] 有界推流合流器已启动（复用 Spring TaskScheduler）: window={}ms, maxBatchSize={}, maxPendingKeys={}",
                     windowMillis, cfg.getMaxBatchSize(), cfg.getMaxPendingKeys());
             return;
         }
 
-        ScheduledThreadPoolExecutor executor = new ScheduledThreadPoolExecutor(
-                1,
-                new NamedThreadFactory("realtime-coalescer-", true)
-        );
-        executor.setRemoveOnCancelPolicy(true);
-        this.ownedExecutor = executor;
-        this.ownedExecutor.scheduleAtFixedRate(
-                this::flushAllSafely,
-                windowMillis,
-                windowMillis,
-                TimeUnit.MILLISECONDS
-        );
-        log.info("[Realtime] 有界推流合流器已启动（受管单线程调度器）: window={}ms, maxBatchSize={}, maxPendingKeys={}",
+        ThreadPoolTaskScheduler owned = AsyncExecutorFactory.createScheduledExecutor(
+                "realtime-coalescer", 1, Duration.ofSeconds(3));
+        owned.initialize();
+        this.ownedScheduler = owned;
+        owned.scheduleAtFixedRate(this::flushAllSafely, Instant.now().plus(effectiveWindow), effectiveWindow);
+        log.info("[Realtime] 有界推流合流器已启动（Core 受管调度器）: window={}ms, maxBatchSize={}, maxPendingKeys={}",
                 windowMillis, cfg.getMaxBatchSize(), cfg.getMaxPendingKeys());
     }
 
@@ -222,10 +253,11 @@ public class RealtimeCoalescer implements SmartLifecycle {
         if (future != null) {
             future.cancel(false);
         }
-        ScheduledThreadPoolExecutor executor = this.ownedExecutor;
-        this.ownedExecutor = null;
-        if (executor != null) {
-            executor.shutdownNow();
+        ThreadPoolTaskScheduler owned = this.ownedScheduler;
+        this.ownedScheduler = null;
+        if (owned != null) {
+            // 优雅停机等待在途冲刷完成，避免 shutdownNow() 暴力中断正在发送的批次
+            owned.shutdown();
         }
         flushAllSafely();
         log.info("[Realtime] 有界推流合流器已安全停止并排空残留桶");
@@ -246,13 +278,17 @@ public class RealtimeCoalescer implements SmartLifecycle {
 
     @Override
     public int getPhase() {
-        return Integer.MAX_VALUE - 500;
+        // 晚于优雅停机处理器 (Integer.MAX_VALUE - 1000) 停机，确保停机流程先行主动 flushAll() 并在关闭会话前发完
+        return Integer.MAX_VALUE - 1050;
     }
 
     private void flushAllSafely() {
         try {
             flushAll();
         } catch (Throwable t) {
+            if (t instanceof VirtualMachineError err) {
+                throw err;
+            }
             log.warn("[Realtime] 合流定时冲刷任务执行异常: error={}", t.getMessage(), t);
         }
     }
@@ -266,10 +302,11 @@ public class RealtimeCoalescer implements SmartLifecycle {
             outMsg = bucket.latestMessage;
         } else {
             RealtimeMessage<?> base = bucket.latestMessage;
-            RealtimeMessage<List<Object>> merged = RealtimeMessage.of(
-                    base.getEvent(),
-                    List.copyOf(bucket.batchData)
-            );
+            // 允许列表包含 null 载荷元素，彻底根治 List.copyOf 抛 NPE 丢失整批消息缺陷
+            List<Object> safeBatch = Collections.unmodifiableList(new ArrayList<>(bucket.batchData));
+            RealtimeMessage<List<Object>> merged = bucket.allDroppable
+                    ? RealtimeMessage.ofDroppable(base.getEvent(), safeBatch)
+                    : RealtimeMessage.of(base.getEvent(), safeBatch);
             merged.setTenantId(base.getTenantId());
             merged.setTraceId(base.getTraceId());
             if (base.getTimestamp() != null) {
@@ -277,6 +314,7 @@ public class RealtimeCoalescer implements SmartLifecycle {
             }
             outMsg = merged;
         }
+        metricsRecorder.recordCoalesceFlush(bucket.mode.getCode(), "flushed", 1L);
         try {
             if (explicitSender != null) {
                 explicitSender.accept(bucket.groupId, outMsg);
@@ -287,6 +325,9 @@ public class RealtimeCoalescer implements SmartLifecycle {
                 template.sendToGroup(bucket.groupId, outMsg);
             }
         } catch (Throwable t) {
+            if (t instanceof VirtualMachineError err) {
+                throw err;
+            }
             log.warn("[Realtime] 合流消息发送群组失败: groupId={}, mode={}, error={}",
                     bucket.groupId, bucket.mode, t.getMessage());
         }
@@ -316,6 +357,7 @@ public class RealtimeCoalescer implements SmartLifecycle {
         private final CoalesceMode mode;
         private final List<Object> batchData;
         private RealtimeMessage<?> latestMessage;
+        private boolean allDroppable = true;
 
         private CoalesceBucket(String groupId, CoalesceMode mode) {
             this.groupId = groupId;
@@ -325,6 +367,9 @@ public class RealtimeCoalescer implements SmartLifecycle {
 
         private void append(RealtimeMessage<?> message) {
             this.latestMessage = message;
+            if (!message.isDroppableFlag()) {
+                this.allDroppable = false;
+            }
             if (this.batchData != null) {
                 this.batchData.add(message.getData());
             }

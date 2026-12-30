@@ -81,4 +81,24 @@ public class IdGenerateVO implements Serializable {
      * 21 位 URL 安全短代号 NanoId
      */
     private String nanoId;
+
+    /**
+     * RFC 9562 时间有序 36 位 UUIDv7
+     */
+    private String uuidV7;
+
+    /**
+     * RFC 9562 时间有序 32 位无横线 UUIDv7
+     */
+    private String simpleUuidV7;
+
+    /**
+     * 基于 CSPRNG SecureRandom 生成的 21 位安全高熵短码
+     */
+    private String secureNanoId;
+
+    /**
+     * 基于 CSPRNG SecureRandom 生成的 Base64Url 安全令牌
+     */
+    private String secureToken;
 }

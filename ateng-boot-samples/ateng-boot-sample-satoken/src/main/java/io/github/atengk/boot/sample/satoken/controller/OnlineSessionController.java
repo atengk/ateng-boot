@@ -1,12 +1,14 @@
 package io.github.atengk.boot.sample.satoken.controller;
 
 import cn.dev33.satoken.annotation.SaCheckDisable;
+import cn.dev33.satoken.session.SaTerminalInfo;
 import io.github.atengk.boot.core.model.PageResult;
 import io.github.atengk.boot.core.model.Result;
 import io.github.atengk.boot.sample.satoken.vo.DisableStatusVO;
 import io.github.atengk.boot.satoken.model.OnlineUser;
 import io.github.atengk.boot.satoken.model.OnlineUserQuery;
 import io.github.atengk.boot.satoken.util.LoginHelper;
+import jakarta.validation.constraints.Min;
 import jakarta.validation.constraints.NotBlank;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -18,6 +20,9 @@ import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 
 import java.time.Duration;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
 
 /**
  * 在线会话监控与安全治理控制器
@@ -56,7 +61,8 @@ public class OnlineSessionController {
      * @param userId               用户唯一标识（精确过滤）
      * @param userAccount          登录账号（模糊过滤）
      * @param userName             用户姓名（模糊过滤）
-     * @param loginDevice          终端设备类型（如 PC / APP）
+     * @param loginDevice          登录终端设备类型（如 PC / APP / WEB / DESKTOP）
+     * @param deviceId             终端设备唯一指纹标识（精确匹配，区分大小写）
      * @param loginIp              登录客户端 IP 或 CIDR 网段（如 10.10.5.0/24）
      * @param maxScanLimit         单次条件检索最大扫描上限覆盖值（可选）
      * @param sortByLoginTimeDesc  是否按登录时间倒序排列（可选，为空时跟随全局默认配置）
@@ -74,6 +80,7 @@ public class OnlineSessionController {
             @RequestParam(value = "userAccount", required = false) String userAccount,
             @RequestParam(value = "userName", required = false) String userName,
             @RequestParam(value = "loginDevice", required = false) String loginDevice,
+            @RequestParam(value = "deviceId", required = false) String deviceId,
             @RequestParam(value = "loginIp", required = false) String loginIp,
             @RequestParam(value = "maxScanLimit", required = false) Integer maxScanLimit,
             @RequestParam(value = "sortByLoginTimeDesc", required = false) Boolean sortByLoginTimeDesc,
@@ -88,6 +95,7 @@ public class OnlineSessionController {
                 .userAccount(userAccount)
                 .userName(userName)
                 .loginDevice(loginDevice)
+                .deviceId(deviceId)
                 .loginIp(loginIp)
                 .maxScanLimit(maxScanLimit)
                 .sortByLoginTimeDesc(sortByLoginTimeDesc)
@@ -249,5 +257,76 @@ public class OnlineSessionController {
     @SaCheckDisable
     public Result<String> checkRestrictedAction() {
         return Result.success("受限操作调用成功");
+    }
+
+    /**
+     * 按阶梯封禁等级封禁目标账号的指定业务服务（Sa-Token 1.46.0 多级阶梯封禁）
+     *
+     * @param userId          目标用户标识
+     * @param service         业务服务标识（默认 comment）
+     * @param level           封禁等级（>= 1）
+     * @param durationSeconds 封禁秒数
+     * @return 操作结果
+     */
+    @PostMapping("/disable-level")
+    public Result<Integer> disableLevel(
+            @NotBlank(message = "用户标识不能为空") @RequestParam("userId") String userId,
+            @RequestParam(value = "service", defaultValue = "comment") String service,
+            @Min(value = 1, message = "封禁等级必须 >= 1") @RequestParam(value = "level", defaultValue = "2") int level,
+            @RequestParam(value = "durationSeconds", defaultValue = "300") long durationSeconds) {
+        LoginHelper.disableLevel(userId, service, level, Duration.ofSeconds(durationSeconds));
+        return Result.success(LoginHelper.getDisableLevel(userId, service));
+    }
+
+    /**
+     * 查询目标账号指定业务服务的当前阶梯封禁等级（未封禁返回 -2）
+     *
+     * @param userId  目标用户标识
+     * @param service 业务服务标识
+     * @return 封禁等级
+     */
+    @GetMapping("/disable-level")
+    public Result<Integer> getDisableLevel(
+            @NotBlank(message = "用户标识不能为空") @RequestParam("userId") String userId,
+            @RequestParam(value = "service", defaultValue = "comment") String service) {
+        return Result.success(LoginHelper.getDisableLevel(userId, service));
+    }
+
+    /**
+     * 应急批量踢出指定租户下的所有活跃在线会话（SaaS 租户停服/欠费/安全处置）
+     *
+     * @param tenantId  目标租户标识
+     * @param loginType 可选账号体系标识
+     * @return 本次踢下线的活跃会话数量
+     */
+    @PostMapping("/kickout-tenant")
+    public Result<Integer> kickoutByTenant(
+            @NotBlank(message = "租户标识不能为空") @RequestParam("tenantId") String tenantId,
+            @RequestParam(value = "loginType", required = false) String loginType) {
+        int kicked = (loginType != null && !loginType.isBlank())
+                ? LoginHelper.kickoutByTenant(loginType, tenantId)
+                : LoginHelper.kickoutByTenant(tenantId);
+        return Result.success(kicked);
+    }
+
+    /**
+     * 查询指定账号的活跃终端明细与在线状态（Sa-Token 1.46.0 Terminal 治理）
+     *
+     * @param userId   目标登录标识
+     * @param deviceId 可选待校验可信设备指纹
+     * @return 在线状态、终端列表与可信设备判定结果
+     */
+    @GetMapping("/terminals")
+    public Result<Map<String, Object>> getTerminals(
+            @NotBlank(message = "用户标识不能为空") @RequestParam("userId") String userId,
+            @RequestParam(value = "deviceId", required = false) String deviceId) {
+        List<SaTerminalInfo> terminals = LoginHelper.getTerminalList(userId);
+        Map<String, Object> result = new LinkedHashMap<>();
+        result.put("online", LoginHelper.isOnline(userId));
+        result.put("terminalCount", terminals.size());
+        if (deviceId != null && !deviceId.isBlank()) {
+            result.put("trustedDevice", LoginHelper.isTrustDeviceId(userId, deviceId));
+        }
+        return Result.success(result);
     }
 }

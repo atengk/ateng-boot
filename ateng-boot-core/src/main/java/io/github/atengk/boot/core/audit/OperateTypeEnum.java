@@ -123,8 +123,27 @@ public enum OperateTypeEnum implements IBaseEnum<Integer> {
         if (value == null) {
             return OTHER;
         }
+        if (value instanceof Integer i) {
+            return of(i);
+        }
+        if (value instanceof Short s) {
+            return of(s.intValue());
+        }
+        if (value instanceof Byte b) {
+            return of(b.intValue());
+        }
+        if (value instanceof Long l) {
+            if (l < Integer.MIN_VALUE || l > Integer.MAX_VALUE) {
+                return OTHER;
+            }
+            return of(l.intValue());
+        }
         if (value instanceof Number number) {
-            return of(number.intValue());
+            double d = number.doubleValue();
+            if (!Double.isFinite(d) || Math.rint(d) != d || d < Integer.MIN_VALUE || d > Integer.MAX_VALUE) {
+                return OTHER;
+            }
+            return of((int) d);
         }
         String str = value.toString().trim();
         for (OperateTypeEnum type : values()) {

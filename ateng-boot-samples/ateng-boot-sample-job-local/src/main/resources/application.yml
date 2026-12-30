@@ -50,8 +50,19 @@ ateng:
           verify-from-repository: true
         actuator:
           enabled: true
+        health:
+          enabled: true
+          cache-ttl: 10s
+          probe-dependencies: true
+          probe-timeout: 1s
+        retry:
+          multiplier: 2.0
+          max-delay: 60s
+          jitter: true
+          skip-fatal-exceptions: false
         alert:
           enabled: true
+          slow-alert-enabled: true
           channel: ops-robot
           anti-storm:
             store-type: AUTO
@@ -66,3 +77,18 @@ logging:
     root: INFO
     io.github.atengk.boot.job.local: DEBUG
     io.github.atengk.boot.sample.job.local: DEBUG
+
+---
+# 默认与 CI 离线自洽配置（未激活 local Profile 时生效）：
+# 排除 Redis 与 DataSource/JDBC 自动装配，避免 /actuator/health 探测外部中间件，保证 100% 离线自洽
+spring:
+  config:
+    activate:
+      on-profile: "!local"
+  autoconfigure:
+    exclude:
+      - org.springframework.boot.autoconfigure.data.redis.RedisAutoConfiguration
+      - org.springframework.boot.autoconfigure.data.redis.RedisReactiveAutoConfiguration
+      - org.springframework.boot.autoconfigure.jdbc.DataSourceAutoConfiguration
+      - org.springframework.boot.autoconfigure.jdbc.JdbcTemplateAutoConfiguration
+      - org.springframework.boot.autoconfigure.jdbc.DataSourceTransactionManagerAutoConfiguration

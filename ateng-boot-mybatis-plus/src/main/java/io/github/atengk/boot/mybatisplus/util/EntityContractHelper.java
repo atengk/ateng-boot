@@ -2,6 +2,7 @@ package io.github.atengk.boot.mybatisplus.util;
 
 import com.baomidou.mybatisplus.annotation.IdType;
 import com.baomidou.mybatisplus.annotation.TableId;
+import com.baomidou.mybatisplus.core.incrementer.IdentifierGenerator;
 import io.github.atengk.boot.core.context.TenantContextHolder;
 import io.github.atengk.boot.core.util.IdUtil;
 import io.github.atengk.boot.mybatisplus.entity.Identifiable;
@@ -12,14 +13,14 @@ import org.springframework.util.ReflectionUtils;
 
 import java.io.Serializable;
 import java.lang.reflect.Field;
-import java.util.Map;
-import java.util.concurrent.ConcurrentHashMap;
+import java.util.UUID;
 
 /**
  * 持久层正交能力接口与主键策略元数据解析助手
  * <p>
- * 统一为 {@link BatchUtil} 与 {@code DefaultMetaObjectHandler} 提供带缓存的类型解析与防御性默认值装配，
- * 避免反射遍历与多租户类型校验逻辑在各组件间重复散落。
+ * 统一为 {@link BatchUtil} 与 {@code DefaultMetaObjectHandler} 提供基于 {@link ClassValue} 零内存泄漏缓存的
+ * 类型解析、受管 {@link IdentifierGenerator} 主键生成桥接、全局 {@link IdType} 策略回退与多租户 Fail-Fast 转换。
+ * </p>
  *
  * @author Ateng
  * @since 2026-11-20
@@ -29,16 +30,79 @@ public final class EntityContractHelper {
     private static final String FIELD_TENANT_ID = "tenantId";
     private static final String FIELD_DELETED = "deleted";
 
-    private static final Map<Class<?>, ContractMetadata> METADATA_CACHE = new ConcurrentHashMap<>();
+    /**
+     * 使用 JDK ClassValue 绑定实体元数据，确保动态代理或热重载场景下 ClassLoader 可被安全 GC 回收
+     */
+    private static final ClassValue<ContractMetadata> METADATA_CACHE = new ClassValue<>() {
+        @Override
+        protected ContractMetadata computeValue(Class<?> type) {
+            return resolveMetadata(type);
+        }
+    };
+
+    /**
+     * Spring 容器受管的分布式发号器桥接引用（确保批量写入与单条插入共享同一 workerId/datacenterId）
+     */
+    private static volatile IdentifierGenerator identifierGenerator;
+
+    /**
+     * MyBatis-Plus 全局主键策略回退值（仅在实体 @TableId 未显式指定或为 IdType.NONE 时生效，默认 ASSIGN_ID）
+     */
+    private static volatile IdType globalIdType = IdType.ASSIGN_ID;
 
     private EntityContractHelper() {
     }
 
     /**
+     * 绑定 Spring 容器受管的 {@link IdentifierGenerator} 实例
+     *
+     * @param generator 受管发号器实例（为 null 时回退至 {@link IdUtil} 默认雪花发号器）
+     */
+    public static void setIdentifierGenerator(IdentifierGenerator generator) {
+        identifierGenerator = generator;
+    }
+
+    /**
+     * 获取当前绑定的受管 {@link IdentifierGenerator} 实例
+     *
+     * @return 受管发号器，未绑定时返回 null
+     */
+    public static IdentifierGenerator getIdentifierGenerator() {
+        return identifierGenerator;
+    }
+
+    /**
+     * 设置全局回退主键策略（与 {@code mybatis-plus.global-config.db-config.id-type} 对齐）
+     *
+     * @param idType 全局主键策略（为 null 时默认 {@link IdType#ASSIGN_ID}）
+     */
+    public static void setGlobalIdType(IdType idType) {
+        globalIdType = (idType != null) ? idType : IdType.ASSIGN_ID;
+    }
+
+    /**
+     * 获取当前全局回退主键策略
+     *
+     * @return 全局回退主键策略
+     */
+    public static IdType getGlobalIdType() {
+        return globalIdType;
+    }
+
+    /**
+     * 对称重置全局发号器与主键策略绑定（容器销毁或单测 {@code @AfterEach} 复位用）
+     */
+    public static void reset() {
+        identifierGenerator = null;
+        globalIdType = IdType.ASSIGN_ID;
+    }
+
+    /**
      * 为实现 {@link Identifiable} 接口的实体自愈主键值
      * <p>
-     * 仅当主键当前为 {@code null} 且 {@code @TableId} 策略非 {@link IdType#AUTO} 与 {@link IdType#INPUT} 时分配：
-     * {@link IdType#ASSIGN_UUID} 分配无连字符 32 位 UUID，其余支持 {@code Long} 雪花 ID 或 {@code String} 雪花/UUID。
+     * 仅当主键当前为 {@code null} 且有效 {@code @TableId} 策略非 {@link IdType#AUTO}、{@link IdType#INPUT} 与 {@link IdType#NONE} 时分配：
+     * {@link IdType#ASSIGN_UUID} 分配无连字符 32 位 UUID，其余优先委托受管 {@link IdentifierGenerator} 生成雪花 ID。
+     * </p>
      *
      * @param entity 实现 {@link Identifiable} 的实体实例
      */
@@ -48,10 +112,11 @@ public final class EntityContractHelper {
             return;
         }
         ContractMetadata metadata = getMetadata(entity.getClass());
-        if (!metadata.shouldAutoAssignId()) {
+        IdType effectiveType = resolveEffectiveIdType(metadata.idType);
+        if (!isAutoAssignableIdType(effectiveType)) {
             return;
         }
-        Serializable generatedId = generateIdValue(metadata.idType, metadata.idValueType);
+        Serializable generatedId = generateIdValue(entity, effectiveType, metadata.idValueType);
         if (generatedId != null) {
             ((Identifiable<Serializable>) entity).setId(generatedId);
         }
@@ -67,7 +132,8 @@ public final class EntityContractHelper {
             return;
         }
         ContractMetadata metadata = getMetadata(entity.getClass());
-        if (metadata.idField == null || !metadata.shouldAutoAssignId()) {
+        IdType effectiveType = resolveEffectiveIdType(metadata.idType);
+        if (metadata.idField == null || !isAutoAssignableIdType(effectiveType)) {
             return;
         }
         ReflectionUtils.makeAccessible(metadata.idField);
@@ -75,7 +141,7 @@ public final class EntityContractHelper {
         if (current != null) {
             return;
         }
-        Object generatedId = generateIdValue(metadata.idType, metadata.idValueType);
+        Object generatedId = generateIdValue(entity, effectiveType, metadata.idValueType);
         if (generatedId != null) {
             ReflectionUtils.setField(metadata.idField, entity, generatedId);
         }
@@ -111,26 +177,26 @@ public final class EntityContractHelper {
     }
 
     /**
-     * 判断实体所属 {@code @TableId} 主键策略是否需要框架自动填充
+     * 判断实体所属 {@code @TableId} 主键策略（结合全局 {@link IdType} 回退）是否需要框架自动填充
      *
      * @param entityClass 实体类
-     * @return 当策略非 {@link IdType#AUTO} 且非 {@link IdType#INPUT} 时返回 {@code true}
+     * @return 当有效策略为 {@link IdType#ASSIGN_ID} 或 {@link IdType#ASSIGN_UUID} 时返回 {@code true}
      */
     public static boolean shouldAutoAssignId(Class<?> entityClass) {
         if (entityClass == null) {
             return false;
         }
-        return getMetadata(entityClass).shouldAutoAssignId();
+        return isAutoAssignableIdType(resolveEffectiveIdType(getMetadata(entityClass).idType));
     }
 
     /**
-     * 若实现 {@link TenantAware} 的实体尚未显式设置租户标识，则从 {@link TenantContextHolder} 注入
+     * 若实现 {@link TenantAware} 的实体尚未显式设置租户标识，且当前未处于忽略租户态，则从 {@link TenantContextHolder} 注入
      *
      * @param tenantAware 实现 {@link TenantAware} 的实体实例
      */
     @SuppressWarnings("unchecked")
     public static void fillTenantIdIfNull(TenantAware<?> tenantAware) {
-        if (tenantAware == null || tenantAware.getTenantId() != null) {
+        if (tenantAware == null || tenantAware.getTenantId() != null || TenantContextHolder.isIgnoreTenant()) {
             return;
         }
         String rawTenantId = TenantContextHolder.getTenantId();
@@ -147,17 +213,17 @@ public final class EntityContractHelper {
     /**
      * 将字符串租户标识按目标字段类型解析并执行 Fail-Fast 校验
      *
-     * @param targetType  目标字段类型（支持 {@code Long}/{@code long} 与 {@code String}）
+     * @param targetType  目标字段类型（支持 {@code Long}/{@code long}、{@code Integer}/{@code int}、{@code String}、{@link UUID}）
      * @param rawTenantId 原始租户上下文字符串
      * @return 转换后的租户标识，或当上下文为空/类型不支持时返回 {@code null}
-     * @throws IllegalArgumentException 当目标为 {@code Long} 类型但上下文非合法整数字符串时立即抛出
+     * @throws IllegalArgumentException 当目标为数值或 UUID 类型但上下文格式非法时立即抛出
      */
     public static Serializable convertTenantId(Class<?> targetType, String rawTenantId) {
         if (targetType == null || rawTenantId == null || rawTenantId.isBlank()) {
             return null;
         }
+        String trimmed = rawTenantId.trim();
         if (Long.class.equals(targetType) || long.class.equals(targetType)) {
-            String trimmed = rawTenantId.trim();
             try {
                 return Long.parseLong(trimmed);
             } catch (NumberFormatException ex) {
@@ -165,8 +231,24 @@ public final class EntityContractHelper {
                         "当前上下文租户标识 [" + rawTenantId + "] 非合法 Long 数字，拒绝静默写入 null", ex);
             }
         }
+        if (Integer.class.equals(targetType) || int.class.equals(targetType)) {
+            try {
+                return Integer.parseInt(trimmed);
+            } catch (NumberFormatException ex) {
+                throw new IllegalArgumentException(
+                        "当前上下文租户标识 [" + rawTenantId + "] 非合法 Integer 数字，拒绝静默写入 null", ex);
+            }
+        }
+        if (UUID.class.equals(targetType)) {
+            try {
+                return UUID.fromString(trimmed);
+            } catch (IllegalArgumentException ex) {
+                throw new IllegalArgumentException(
+                        "当前上下文租户标识 [" + rawTenantId + "] 非合法 UUID 格式，拒绝静默写入 null", ex);
+            }
+        }
         if (String.class.equals(targetType)) {
-            return rawTenantId;
+            return trimmed;
         }
         return null;
     }
@@ -213,24 +295,48 @@ public final class EntityContractHelper {
         return null;
     }
 
-    private static Serializable generateIdValue(IdType idType, Class<?> idValueType) {
+    private static IdType resolveEffectiveIdType(IdType declaredType) {
+        return (declaredType == null || declaredType == IdType.NONE) ? globalIdType : declaredType;
+    }
+
+    private static boolean isAutoAssignableIdType(IdType effectiveType) {
+        return effectiveType != IdType.AUTO && effectiveType != IdType.INPUT && effectiveType != IdType.NONE;
+    }
+
+    private static Serializable generateIdValue(Object entity, IdType idType, Class<?> idValueType) {
         if (idValueType == null) {
             return null;
         }
+        IdentifierGenerator generator = identifierGenerator;
         if (idType == IdType.ASSIGN_UUID) {
-            return String.class.equals(idValueType) ? IdUtil.fastSimpleUUID() : null;
+            if (String.class.equals(idValueType)) {
+                return generator != null ? generator.nextUUID(entity) : IdUtil.fastSimpleUUID();
+            }
+            return null;
         }
         if (Long.class.equals(idValueType) || long.class.equals(idValueType)) {
+            if (generator != null) {
+                Number nextId = generator.nextId(entity);
+                if (nextId != null) {
+                    return nextId.longValue();
+                }
+            }
             return IdUtil.getSnowflakeNextId();
         }
         if (String.class.equals(idValueType)) {
+            if (generator != null) {
+                Number nextId = generator.nextId(entity);
+                if (nextId != null) {
+                    return String.valueOf(nextId);
+                }
+            }
             return IdUtil.getSnowflakeNextIdStr();
         }
         return null;
     }
 
     private static ContractMetadata getMetadata(Class<?> clazz) {
-        return METADATA_CACHE.computeIfAbsent(clazz, EntityContractHelper::resolveMetadata);
+        return METADATA_CACHE.get(clazz);
     }
 
     private static ContractMetadata resolveMetadata(Class<?> clazz) {
@@ -287,9 +393,5 @@ public final class EntityContractHelper {
             Class<?> idValueType,
             Class<?> tenantIdType,
             Class<?> deletedType) {
-
-        boolean shouldAutoAssignId() {
-            return idType != IdType.AUTO && idType != IdType.INPUT;
-        }
     }
 }

@@ -1,5 +1,6 @@
 package io.github.atengk.boot.core.model;
 
+import com.fasterxml.jackson.annotation.JsonCreator;
 import com.fasterxml.jackson.annotation.JsonIgnore;
 import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.NotNull;
@@ -9,6 +10,7 @@ import lombok.Getter;
 import lombok.Setter;
 import lombok.ToString;
 
+import java.io.Serial;
 import java.io.Serializable;
 import java.util.Objects;
 
@@ -25,12 +27,13 @@ import java.util.Objects;
 @EqualsAndHashCode
 public class SortItem implements Serializable {
 
+    @Serial
     private static final long serialVersionUID = 1L;
 
     /**
-     * 排序字段安全白名单校验正则（仅允许字母、数字和下划线且长度不超过64位，防御注入）
+     * 排序字段安全白名单校验正则（必须以字母或下划线开头，后续允许字母、数字和下划线且总长不超过 64 位，防御 SQL 注入与序数列盲注）
      */
-    public static final String PROPERTY_REGEX = "^[a-zA-Z0-9_]{1,64}$";
+    public static final String PROPERTY_REGEX = "^[a-zA-Z_][a-zA-Z0-9_]{0,63}$";
 
     /**
      * 排序字段安全白名单预编译正则
@@ -41,7 +44,7 @@ public class SortItem implements Serializable {
      * 排序属性名称
      */
     @NotBlank(message = "排序属性名称不能为空")
-    @Pattern(regexp = PROPERTY_REGEX, message = "排序属性名称只能包含字母、数字和下划线")
+    @Pattern(regexp = PROPERTY_REGEX, message = "排序属性名称必须以字母或下划线开头，且只能包含字母、数字和下划线")
     private String property;
 
     /**
@@ -125,6 +128,9 @@ public class SortItem implements Serializable {
      */
     public static SortItem of(String property, Direction direction) {
         Objects.requireNonNull(property, "排序属性名称不能为 null");
+        if (property.isBlank()) {
+            throw new IllegalArgumentException("排序属性名称不能为空白字符串");
+        }
         return new SortItem(property, direction);
     }
 
@@ -137,6 +143,9 @@ public class SortItem implements Serializable {
      */
     public static SortItem of(String property, boolean asc) {
         Objects.requireNonNull(property, "排序属性名称不能为 null");
+        if (property.isBlank()) {
+            throw new IllegalArgumentException("排序属性名称不能为空白字符串");
+        }
         return new SortItem(property, asc);
     }
 
@@ -146,10 +155,24 @@ public class SortItem implements Serializable {
      * @param property 排序属性名称
      */
     public void setProperty(String property) {
-        if (property != null && !property.trim().isEmpty() && !isValidProperty(property.trim())) {
-            throw new IllegalArgumentException("排序属性名称格式非法，仅支持字母、数字和下划线且长度不超过64位: " + property);
+        if (property != null) {
+            String trimmed = property.trim();
+            if (!trimmed.isEmpty() && !isValidProperty(trimmed)) {
+                throw new IllegalArgumentException("排序属性名称格式非法，必须以字母或下划线开头，仅支持字母、数字和下划线且长度不超过 64 位: " + property);
+            }
+            this.property = trimmed;
+            return;
         }
-        this.property = property != null ? property.trim() : null;
+        this.property = null;
+    }
+
+    /**
+     * 设置排序方向（传入 null 时保底纠偏为 ASC）
+     *
+     * @param direction 排序方向
+     */
+    public void setDirection(Direction direction) {
+        this.direction = (direction != null) ? direction : Direction.ASC;
     }
 
     /**
@@ -168,6 +191,7 @@ public class SortItem implements Serializable {
      *
      * @param column 排序列或属性名称
      */
+    @JsonIgnore
     public void setColumn(String column) {
         setProperty(column);
     }
@@ -221,6 +245,7 @@ public class SortItem implements Serializable {
          * @param value 字符串值（如 "asc", "DESC"）
          * @return 对应的 Direction 枚举
          */
+        @JsonCreator
         public static Direction fromString(String value) {
             if (value == null || value.trim().isEmpty()) {
                 return ASC;

@@ -3,6 +3,8 @@
 ## 状态
 `Accepted`
 
+> **演进注记 (2026-12-25)**：本文确立的 Web 运行时载荷采样、慢请求观测、优雅停机与流量治理基线，已在 [ADR-0123](./0123-web-security-concurrency-protocol-and-governance-hardening-architecture.md) 中完成全面加固演进——包括 `PayloadLoggingFilter` 切换 `BoundedPayloadCaptureResponseWrapper` 直通旁路防 OOM/SSE 阻塞、`SlowRequestFilter` 发布 `SlowRequestEvent`、`PreStop` 端点引入 `PreStopAccessGuard` 直连 IP/Token 守卫与默认 GET 只读及 `CountDownLatch` 并发排空同步、以及限流/幂等/验证码全链路虚拟线程零 Pinning 与协议防卫增强。
+
 ---
 
 ## 背景与痛点 (Context & Problem Statement)

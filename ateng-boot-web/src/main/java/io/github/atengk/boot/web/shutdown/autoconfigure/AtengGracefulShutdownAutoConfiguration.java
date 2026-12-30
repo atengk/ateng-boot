@@ -13,6 +13,7 @@ import org.springframework.boot.actuate.endpoint.annotation.Endpoint;
 import org.springframework.boot.actuate.endpoint.web.PathMapper;
 import org.springframework.boot.autoconfigure.AutoConfiguration;
 import org.springframework.boot.autoconfigure.AutoConfigureAfter;
+import org.springframework.boot.autoconfigure.AutoConfigureBefore;
 import org.springframework.boot.autoconfigure.condition.ConditionOutcome;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnClass;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
@@ -46,10 +47,8 @@ import java.util.Map;
  * @since 2026-10-18
  */
 @AutoConfiguration
-@AutoConfigureAfter(
-        value = AtengWebAutoConfiguration.class,
-        name = "org.springframework.boot.actuate.autoconfigure.endpoint.web.WebEndpointAutoConfiguration"
-)
+@AutoConfigureAfter(AtengWebAutoConfiguration.class)
+@AutoConfigureBefore(name = "org.springframework.boot.actuate.autoconfigure.endpoint.web.WebEndpointAutoConfiguration")
 @ConditionalOnWebApplication(type = ConditionalOnWebApplication.Type.SERVLET)
 @ConditionalOnProperty(prefix = "ateng.boot.web.shutdown", name = "enabled", havingValue = "true", matchIfMissing = true)
 @EnableConfigurationProperties(WebProperties.class)

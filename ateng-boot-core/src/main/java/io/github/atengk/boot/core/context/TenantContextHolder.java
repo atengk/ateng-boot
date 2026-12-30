@@ -59,15 +59,15 @@ public final class TenantContextHolder {
      * @return 当前租户标识，若无则返回 null
      */
     public static String getTenantId() {
-        String tenantId = ContextStackSupport.peekExplicit(TENANT_ID_STACK);
-        if (tenantId != null && !tenantId.isBlank()) {
-            return tenantId;
+        // 显式栈非空时严格以栈顶为准（包含 runWithTenant(null) 显式置空遮蔽语义，不穿透回退外部 SPI）
+        if (ContextStackSupport.hasExplicitFrame(TENANT_ID_STACK)) {
+            return ContextStackSupport.peekExplicit(TENANT_ID_STACK);
         }
         CurrentTenantProvider provider = tenantProvider;
         if (provider != null) {
             try {
                 return provider.getCurrentTenantId();
-            } catch (Throwable ignored) {
+            } catch (Exception | LinkageError ignored) {
                 return null;
             }
         }
@@ -115,10 +115,28 @@ public final class TenantContextHolder {
             return null;
         }
         try {
-            return Long.parseLong(tenantId);
+            return Long.parseLong(tenantId.trim());
         } catch (NumberFormatException ignored) {
             return null;
         }
+    }
+
+    /**
+     * 设置当前线程租户标识（{@link #setTenantId(String)} 镜像别名）
+     *
+     * @param tenantId 租户标识
+     */
+    public static void set(String tenantId) {
+        setTenantId(tenantId);
+    }
+
+    /**
+     * 设置当前线程租户标识（{@link #setTenantId(Long)} 镜像别名）
+     *
+     * @param tenantId 长整型租户标识
+     */
+    public static void set(Long tenantId) {
+        setTenantId(tenantId);
     }
 
     /**
@@ -149,13 +167,15 @@ public final class TenantContextHolder {
     }
 
     /**
-     * 显式设置当前线程是否忽略租户过滤
+     * 显式幂等设置当前线程是否忽略租户过滤（重复传入 true 不会叠加嵌套深度，避免破坏外层嵌套状态）
      *
      * @param ignore true 表示忽略租户过滤；false 表示不忽略
      */
     public static void setIgnoreTenant(boolean ignore) {
         if (ignore) {
-            IGNORE_DEPTH.set(Math.max(1, currentIgnoreDepth() + 1));
+            if (currentIgnoreDepth() == 0) {
+                IGNORE_DEPTH.set(1);
+            }
         } else {
             IGNORE_DEPTH.remove();
         }

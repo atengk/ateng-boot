@@ -34,4 +34,16 @@
             </if>
         </where>
     </select>
+
+    <!-- 3. 声明 XML 级数据权限属性（自动桥接 AtengDataPermissionInnerInterceptor 执行 AST 过滤） -->
+    <select id="user.findUsersScoped"
+            resultType="io.github.atengk.boot.sample.mybatisplus.model.UserDynamicVO"
+            description="带 XML dataScope 声明的外部动态 SQL 用户查询"
+            dataScopeAlias="u"
+            dataScopeDeptColumn="dept_id"
+            dataScopeUserColumn="create_by">
+        SELECT u.id, u.name, u.age, u.email, u.phone, u.dept_id, u.create_time, u.update_time
+        FROM sys_user u
+        ORDER BY u.id ASC
+    </select>
 </dynamic-sql>

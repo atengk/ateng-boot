@@ -79,18 +79,46 @@ public final class StorageContextHolder {
     }
 
     /**
+     * 内部已包装存储上下文的 Runnable 标记接口（继承 Core 标记，杜绝与 TaskDecorator 叠加重复包装）
+     */
+    @FunctionalInterface
+    private interface StorageWrappedRunnable extends AsyncContext.WrappedRunnable {
+    }
+
+    /**
+     * 内部已包装存储上下文的 Callable 标记接口
+     */
+    @FunctionalInterface
+    private interface StorageWrappedCallable<V> extends AsyncContext.WrappedCallable<V> {
+    }
+
+    /**
+     * 内部已包装存储上下文的 Supplier 标记接口
+     */
+    @FunctionalInterface
+    private interface StorageWrappedSupplier<T> extends AsyncContext.WrappedSupplier<T> {
+    }
+
+    /**
      * 包装 Runnable 任务以实现存储上下文与 Core 四维上下文的跨线程异步透传与自恢复
+     * <p>
+     * 内置幂等防卫与单次捕获收敛：若 {@link StorageAsyncContextSnapshotProvider} 已注册于 {@link AsyncContext}，
+     * 直接委派单次五维快照捕获并复用 Core 幂等标记；在脱离 Spring 容器的无注册场景下，通过内部标记接口保证仅包装一次且不丢存储上下文。
+     * </p>
      *
      * @param task 原始 Runnable 任务
      * @return 增强上下文透传能力的 Runnable 任务
      */
     public static Runnable wrap(Runnable task) {
-        if (task == null) {
-            return null;
+        if (task == null || task instanceof StorageWrappedRunnable) {
+            return task;
+        }
+        if (isStorageProviderRegistered()) {
+            return AsyncContext.wrap(task);
         }
         String parentStorage = capture();
         Runnable wrappedByAsync = AsyncContext.wrap(task);
-        return () -> {
+        return (StorageWrappedRunnable) () -> {
             String previousStorage = capture();
             try {
                 restore(parentStorage);
@@ -109,12 +137,15 @@ public final class StorageContextHolder {
      * @return 增强上下文透传能力的 Callable 任务
      */
     public static <V> Callable<V> wrap(Callable<V> task) {
-        if (task == null) {
-            return null;
+        if (task == null || task instanceof StorageWrappedCallable) {
+            return task;
+        }
+        if (isStorageProviderRegistered()) {
+            return AsyncContext.wrap(task);
         }
         String parentStorage = capture();
         Callable<V> wrappedByAsync = AsyncContext.wrap(task);
-        return () -> {
+        return (StorageWrappedCallable<V>) () -> {
             String previousStorage = capture();
             try {
                 restore(parentStorage);
@@ -134,12 +165,15 @@ public final class StorageContextHolder {
      * @return 增强上下文透传能力的 Supplier 任务
      */
     public static <T> Supplier<T> wrapSupplier(Supplier<T> task) {
-        if (task == null) {
-            return null;
+        if (task == null || task instanceof StorageWrappedSupplier) {
+            return task;
+        }
+        if (isStorageProviderRegistered()) {
+            return AsyncContext.wrapSupplier(task);
         }
         String parentStorage = capture();
         Supplier<T> wrappedByAsync = AsyncContext.wrapSupplier(task);
-        return () -> {
+        return (StorageWrappedSupplier<T>) () -> {
             String previousStorage = capture();
             try {
                 restore(parentStorage);
@@ -148,6 +182,18 @@ public final class StorageContextHolder {
                 restore(previousStorage);
             }
         };
+    }
+
+    /**
+     * 判断存储源快照提供者是否已接入 Core {@link AsyncContext} 全局注册表
+     */
+    private static boolean isStorageProviderRegistered() {
+        for (AsyncContextSnapshotProvider provider : AsyncContext.getSnapshotProviders()) {
+            if (provider instanceof StorageAsyncContextSnapshotProvider) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**

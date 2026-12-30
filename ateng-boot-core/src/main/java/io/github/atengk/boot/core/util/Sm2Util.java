@@ -45,6 +45,31 @@ public final class Sm2Util {
     private static final BigInteger THREE = BigInteger.valueOf(3);
     private static final BigInteger N_MINUS_TWO = N.subtract(BigInteger.TWO);
     private static final SecureRandom SECURE_RANDOM = new SecureRandom();
+    private static final int MAX_KEY_TEXT_LENGTH = 8_192;
+    private static final int MAX_USER_ID_BYTES = 8_191;
+
+    /**
+     * OID id-ecPublicKey (1.2.840.10045.2.1) DER 编码值字节
+     */
+    private static final byte[] OID_EC_PUBLIC_KEY = new byte[]{
+            0x2A, (byte) 0x86, 0x48, (byte) 0xCE, 0x3D, 0x02, 0x01
+    };
+
+    /**
+     * OID sm2p256v1 (1.2.156.10197.1.301) DER 编码值字节
+     */
+    private static final byte[] OID_SM2_P256V1 = new byte[]{
+            0x2A, (byte) 0x81, 0x1C, (byte) 0xCF, 0x55, 0x01, (byte) 0x82, 0x2D
+    };
+
+    /**
+     * 标准 SM2 AlgorithmIdentifier DER 序列: SEQUENCE { id-ecPublicKey, sm2p256v1 }
+     */
+    private static final byte[] SM2_ALGORITHM_IDENTIFIER_DER = new byte[]{
+            0x30, 0x13,
+            0x06, 0x07, 0x2A, (byte) 0x86, 0x48, (byte) 0xCE, 0x3D, 0x02, 0x01,
+            0x06, 0x08, 0x2A, (byte) 0x81, 0x1C, (byte) 0xCF, 0x55, 0x01, (byte) 0x82, 0x2D
+    };
 
     private Sm2Util() {
     }
@@ -72,12 +97,12 @@ public final class Sm2Util {
         public static final Sm2Point INFINITY = new Sm2Point(null, null);
 
         public Sm2Point {
-            if (x == null || y == null) {
-                x = null;
-                y = null;
-            } else {
-                x = x.mod(P);
-                y = y.mod(P);
+            if (x == null && y == null) {
+                // 无穷远点合法
+            } else if (x == null || y == null) {
+                throw new IllegalArgumentException("SM2 仿射坐标点 x 与 y 必须同时为 null 或同时非 null");
+            } else if (x.signum() < 0 || x.compareTo(P) >= 0 || y.signum() < 0 || y.compareTo(P) >= 0) {
+                throw new IllegalArgumentException("SM2 仿射坐标点超出有限素数域 [0, P-1]");
             }
         }
 
@@ -149,6 +174,10 @@ public final class Sm2Util {
             String privateKeyBase64,
             String publicKeyBase64
     ) {
+        @Override
+        public String toString() {
+            return "Sm2KeyPair[privateKey=******, publicKeyHex=" + publicKeyHex + "]";
+        }
     }
 
     /**
@@ -222,37 +251,42 @@ public final class Sm2Util {
     }
 
     /**
-     * 基于雅可比投影坐标系执行高效标量乘法 {@code [k]P}
+     * 基于雅可比投影坐标系执行标量乘法 {@code [k]P}（对曲线合法点自动启用恒定轮次蒙哥马利阶梯防时序侧信道）
      *
      * @param k 标量乘数
      * @param p 基点
      * @return 结果仿射坐标点
      */
     public static Sm2Point multiply(BigInteger k, Sm2Point p) {
-        return multiplyJacobian(p, k).toAffine();
+        return multiplyConstantTime(p, k).toAffine();
     }
 
     /**
-     * 将 BigInteger 导出为定长无符号大端字节数组
+     * 将非负 BigInteger 导出为定长无符号大端字节数组（严格校验非负与位宽，禁止静默截断）
      *
-     * @param value 大整数
-     * @param len   目标字节长度
+     * @param value 非负大整数
+     * @param len   目标字节长度（必须大于 0）
      * @return 定长字节数组
+     * @throws IllegalArgumentException 入参为 null、负数、len <= 0 或数值位宽超出 len 字节时抛出
      */
     public static byte[] toFixedBytes(BigInteger value, int len) {
         if (value == null) {
             throw new IllegalArgumentException("待转换数值不能为 null");
         }
+        if (len <= 0) {
+            throw new IllegalArgumentException("目标字节长度 len 必须大于 0");
+        }
+        if (value.signum() < 0) {
+            throw new IllegalArgumentException("SM2 无符号大端字节转换不支持负数");
+        }
         byte[] raw = value.toByteArray();
-        if (raw.length == len) {
-            return raw;
+        int srcOffset = (raw.length > 1 && raw[0] == 0x00) ? 1 : 0;
+        int unsignedLen = raw.length - srcOffset;
+        if (unsignedLen > len) {
+            throw new IllegalArgumentException("数值字节长度 (" + unsignedLen + ") 超出目标定长 (" + len + ")");
         }
         byte[] res = new byte[len];
-        if (raw.length > len) {
-            System.arraycopy(raw, raw.length - len, res, 0, len);
-        } else {
-            System.arraycopy(raw, 0, res, len - raw.length, raw.length);
-        }
+        System.arraycopy(raw, srcOffset, res, len - unsignedLen, unsignedLen);
         return res;
     }
 
@@ -303,18 +337,21 @@ public final class Sm2Util {
     }
 
     /**
-     * 解析多格式 SM2 私钥（兼容 64 位 Hex、32 字节 Base64、PEM 及 PKCS#8 / SEC1 DER）
+     * 解析多格式 SM2 私钥（兼容 64 位 Hex、32 字节 Base64/历史裸 PEM，以及严格校验 sm2p256v1 OID 的标准 PKCS#8 / SEC1 DER）
      *
      * @param privateKeyStr 私钥字符串
      * @return 经严格区间校验 {@code [1, N-2]} 的私钥标量
-     * @throws IllegalArgumentException 格式非法或私钥标量越界时抛出
+     * @throws IllegalArgumentException 格式非法、非 SM2 曲线 OID 或私钥标量越界时抛出
      */
     public static BigInteger parsePrivateKey(String privateKeyStr) {
         if (privateKeyStr == null || privateKeyStr.isBlank()) {
             throw new IllegalArgumentException("SM2 私钥不能为空");
         }
+        if (privateKeyStr.length() > MAX_KEY_TEXT_LENGTH) {
+            throw new IllegalArgumentException("SM2 私钥文本长度超出安全上限");
+        }
         String clean = cleanKey(privateKeyStr);
-        BigInteger d = null;
+        BigInteger d;
         if (clean.length() == 64 && isHex(clean)) {
             d = new BigInteger(clean, 16);
         } else {
@@ -327,22 +364,10 @@ public final class Sm2Util {
             try {
                 if (bytes.length == 32) {
                     d = new BigInteger(1, bytes);
+                } else if (bytes.length > 0 && bytes[0] == 0x30) {
+                    d = parsePrivateKeyDer(bytes);
                 } else {
-                    for (int i = 0; i <= bytes.length - 34; i++) {
-                        if (bytes[i] == 0x04 && bytes[i + 1] == 0x20) {
-                            byte[] dBytes = new byte[32];
-                            try {
-                                System.arraycopy(bytes, i + 2, dBytes, 0, 32);
-                                d = new BigInteger(1, dBytes);
-                                break;
-                            } finally {
-                                Arrays.fill(dBytes, (byte) 0);
-                            }
-                        }
-                    }
-                    if (d == null) {
-                        throw new IllegalArgumentException("不支持的 SM2 私钥字节长度: " + bytes.length);
-                    }
+                    throw new IllegalArgumentException("不支持的 SM2 私钥字节长度: " + bytes.length);
                 }
             } finally {
                 Arrays.fill(bytes, (byte) 0);
@@ -355,15 +380,19 @@ public final class Sm2Util {
     }
 
     /**
-     * 解析多格式 SM2 公钥（兼容 130 位非压缩 Hex、128 位裸 Hex、66 位压缩 Hex、65/64/33B Base64、PEM 及 X.509 DER）
+     * 解析多格式 SM2 公钥（兼容 130 位非压缩 Hex、128 位裸 Hex、66 位压缩 Hex、65/64/33B Base64/历史裸 PEM，
+     * 以及严格校验 sm2p256v1 OID 的标准 X.509 SubjectPublicKeyInfo DER）
      *
      * @param publicKeyStr 公钥字符串
      * @return 校验过 {@link #isOnCurve} 的曲线公钥点
-     * @throws IllegalArgumentException 格式非法或点不在曲线上时抛出
+     * @throws IllegalArgumentException 格式非法、非 SM2 曲线 OID 或点不在曲线上时抛出
      */
     public static Sm2Point parsePublicKey(String publicKeyStr) {
         if (publicKeyStr == null || publicKeyStr.isBlank()) {
             throw new IllegalArgumentException("SM2 公钥不能为空");
+        }
+        if (publicKeyStr.length() > MAX_KEY_TEXT_LENGTH) {
+            throw new IllegalArgumentException("SM2 公钥文本长度超出安全上限");
         }
         String clean = cleanKey(publicKeyStr);
         Sm2Point point = null;
@@ -394,16 +423,8 @@ public final class Sm2Util {
                 point = readUncompressedPoint(bytes, 0);
             } else if (bytes.length == 33 && (bytes[0] == 0x02 || bytes[0] == 0x03)) {
                 point = decompressPoint(HexFormat.of().formatHex(bytes));
-            } else {
-                for (int i = 0; i <= bytes.length - 65; i++) {
-                    if (bytes[i] == 0x04) {
-                        Sm2Point candidate = readUncompressedPoint(bytes, i + 1);
-                        if (isOnCurve(candidate)) {
-                            point = candidate;
-                            break;
-                        }
-                    }
-                }
+            } else if (bytes.length > 0 && bytes[0] == 0x30) {
+                point = parsePublicKeySpkiDer(bytes);
             }
         }
 
@@ -414,10 +435,10 @@ public final class Sm2Util {
     }
 
     /**
-     * 将 SM2 公钥点编码为 PEM 格式字符串
+     * 将 SM2 公钥点编码为标准 X.509 SubjectPublicKeyInfo (SPKI) PEM 格式（含 id-ecPublicKey 与 sm2p256v1 OID）
      *
      * @param publicKey SM2 公钥点
-     * @return PEM 公钥；入参为 {@code null} 时返回 {@code null}
+     * @return 标准 X.509 PEM 公钥；入参为 {@code null} 时返回 {@code null}
      */
     public static String encodePublicKeyToPem(Sm2Point publicKey) {
         if (publicKey == null) {
@@ -426,15 +447,16 @@ public final class Sm2Util {
         if (!isOnCurve(publicKey)) {
             throw new IllegalArgumentException("SM2 公钥点不在标准椭圆曲线上");
         }
-        String base64 = Base64.getEncoder().encodeToString(publicKey.toUncompressedBytes());
+        byte[] spkiDer = encodePublicKeySpkiDer(publicKey);
+        String base64 = Base64.getEncoder().encodeToString(spkiDer);
         return formatAsPem("PUBLIC KEY", base64);
     }
 
     /**
-     * 将 SM2 私钥标量编码为 PEM 格式字符串
+     * 将 SM2 私钥标量编码为标准 PKCS#8 PrivateKeyInfo PEM 格式（含 id-ecPublicKey 与 sm2p256v1 OID）
      *
      * @param privateKey 私钥标量
-     * @return PEM 私钥；入参为 {@code null} 时返回 {@code null}
+     * @return 标准 PKCS#8 PEM 私钥；入参为 {@code null} 时返回 {@code null}
      */
     public static String encodePrivateKeyToPem(BigInteger privateKey) {
         if (privateKey == null) {
@@ -443,12 +465,12 @@ public final class Sm2Util {
         if (!isValidPrivateKey(privateKey)) {
             throw new IllegalArgumentException("SM2 私钥标量超出有效定义域 [1, n-2]");
         }
-        byte[] dBytes = toBytes32(privateKey);
+        byte[] pkcs8Der = encodePrivateKeyPkcs8Der(privateKey);
         try {
-            String base64 = Base64.getEncoder().encodeToString(dBytes);
+            String base64 = Base64.getEncoder().encodeToString(pkcs8Der);
             return formatAsPem("PRIVATE KEY", base64);
         } finally {
-            Arrays.fill(dBytes, (byte) 0);
+            Arrays.fill(pkcs8Der, (byte) 0);
         }
     }
 
@@ -644,25 +666,28 @@ public final class Sm2Util {
     }
 
     private static byte[] decryptC1C3C2(byte[] ciphertext, BigInteger privateKey) {
-        int offset = ciphertext[0] == 0x04 ? 1 : 0;
-        int c1Len = offset == 1 ? 65 : 64;
-        if (ciphertext.length <= c1Len + 32) {
+        if (ciphertext.length <= 64 + 32) {
             throw new IllegalArgumentException("SM2 密文长度非法，不足以包含完整的 C1/C3/C2");
         }
 
-        Sm2Point c1 = readUncompressedPoint(ciphertext, offset);
-        if (!isOnCurve(c1)) {
-            if (offset == 1 && ciphertext.length > 64 + 32) {
-                Sm2Point altC1 = readUncompressedPoint(ciphertext, 0);
-                if (isOnCurve(altC1)) {
-                    c1 = altC1;
-                    c1Len = 64;
-                } else {
-                    throw new IllegalArgumentException("SM2 密文 C1 曲线点不合法 (NotInCurve)");
-                }
-            } else {
-                throw new IllegalArgumentException("SM2 密文 C1 曲线点不合法 (NotInCurve)");
+        Sm2Point c1 = null;
+        int c1Len = 0;
+        if (ciphertext[0] == 0x04 && ciphertext.length > 65 + 32) {
+            Sm2Point candidate = tryReadUncompressedPointOnCurve(ciphertext, 1);
+            if (candidate != null) {
+                c1 = candidate;
+                c1Len = 65;
             }
+        }
+        if (c1 == null) {
+            Sm2Point rawCandidate = tryReadUncompressedPointOnCurve(ciphertext, 0);
+            if (rawCandidate != null) {
+                c1 = rawCandidate;
+                c1Len = 64;
+            }
+        }
+        if (c1 == null) {
+            throw new IllegalArgumentException("SM2 密文 C1 曲线点不合法 (NotInCurve)");
         }
 
         Sm2Point s = multiply(privateKey, c1);
@@ -722,23 +747,30 @@ public final class Sm2Util {
 
         int[] cursor = new int[]{1};
         int seqLen = readDerLength(der, cursor);
-        if (seqLen > der.length - cursor[0]) {
-            throw new IllegalArgumentException("ASN.1 SEQUENCE 声明长度 (" + seqLen + ") 超出实际数据流长度 (" + (der.length - cursor[0]) + ")");
+        int actualRemaining = der.length - cursor[0];
+        if (seqLen > actualRemaining) {
+            throw new IllegalArgumentException("ASN.1 SEQUENCE 声明长度 (" + seqLen + ") 超出实际数据流长度 (" + actualRemaining + ")");
+        }
+        if (seqLen < actualRemaining) {
+            throw new IllegalArgumentException("ASN.1 SEQUENCE 声明长度 (" + seqLen + ") 小于实际数据流长度 (" + actualRemaining + ")，存在非法尾随字节");
         }
 
-        int seqEnd = cursor[0] + seqLen;
-        byte[] x1 = readDerField(der, cursor, seqEnd, (byte) 0x02, "x1", "INTEGER");
-        byte[] y1 = readDerField(der, cursor, seqEnd, (byte) 0x02, "y1", "INTEGER");
+        int seqEnd = der.length;
+        BigInteger x1 = readDerPositiveInteger(der, cursor, seqEnd, "x1");
+        BigInteger y1 = readDerPositiveInteger(der, cursor, seqEnd, "y1");
         byte[] c3 = readDerField(der, cursor, seqEnd, (byte) 0x04, "c3", "OCTET STRING");
         byte[] c2 = readDerField(der, cursor, seqEnd, (byte) 0x04, "c2", "OCTET STRING");
-        if (cursor[0] != seqEnd || c3.length != 32) {
+        if (cursor[0] != seqEnd || c3.length != 32 || c2.length == 0) {
             throw new IllegalArgumentException("SM2 ASN.1 DER 密文字段结构非法");
+        }
+        if (x1.compareTo(P) >= 0 || y1.compareTo(P) >= 0) {
+            throw new IllegalArgumentException("SM2 ASN.1 DER 密文坐标超出有限域 [0, P-1]");
         }
 
         byte[] assembled = new byte[65 + 32 + c2.length];
         assembled[0] = 0x04;
-        System.arraycopy(toBytes32(new BigInteger(1, x1)), 0, assembled, 1, 32);
-        System.arraycopy(toBytes32(new BigInteger(1, y1)), 0, assembled, 33, 32);
+        System.arraycopy(toBytes32(x1), 0, assembled, 1, 32);
+        System.arraycopy(toBytes32(y1), 0, assembled, 33, 32);
         System.arraycopy(c3, 0, assembled, 65, 32);
         System.arraycopy(c2, 0, assembled, 97, c2.length);
         return assembled;
@@ -749,21 +781,40 @@ public final class Sm2Util {
      *
      * @param c1c3c2 标准 {@code C1C3C2} 密文字节流 (兼容 65 字节带 {@code 0x04} 头或 64 字节裸 {@code C1})
      * @return ASN.1 DER 编码密文字节流
-     * @throws IllegalArgumentException 长度非法或已为 ASN.1 DER 时抛出
+     * @throws IllegalArgumentException 长度非法、曲线点非法或已为 ASN.1 DER 时抛出
      */
     public static byte[] c1c3c2ToDer(byte[] c1c3c2) {
         if (c1c3c2 == null) {
             throw new IllegalArgumentException("SM2 C1C3C2 密文数组不能为空");
         }
-        if (c1c3c2.length > 0 && c1c3c2[0] == 0x30) {
+        if (c1c3c2.length > 0 && c1c3c2[0] == 0x30
+                && (c1c3c2.length < 64 + 32 || isValidDerCiphertext(c1c3c2))) {
             throw new IllegalArgumentException("入参密文已为 ASN.1 DER 格式 (0x30 起始)，无需重复转译");
         }
-        int offset = (c1c3c2.length > 0 && c1c3c2[0] == 0x04) ? 1 : 0;
-        int c1Len = (offset == 1) ? 65 : 64;
-        int minLen = c1Len + 32;
-        if (c1c3c2.length < minLen) {
-            throw new IllegalArgumentException("SM2 C1C3C2 密文长度非法，不足以包含 C1 与 C3 (期望至少 "
-                    + minLen + " 字节，实际 " + c1c3c2.length + " 字节)");
+        if (c1c3c2.length < 64 + 32) {
+            throw new IllegalArgumentException("SM2 C1C3C2 密文长度非法，不足以包含 C1 与 C3 (期望至少 96 字节，实际 "
+                    + c1c3c2.length + " 字节)");
+        }
+
+        int offset = -1;
+        int c1Len = 0;
+        if (c1c3c2[0] == 0x04 && c1c3c2.length >= 65 + 32
+                && tryReadUncompressedPointOnCurve(c1c3c2, 1) != null) {
+            offset = 1;
+            c1Len = 65;
+        } else if (tryReadUncompressedPointOnCurve(c1c3c2, 0) != null) {
+            offset = 0;
+            c1Len = 64;
+        }
+        if (offset < 0) {
+            // 若调用方传入无曲线校验的合成 C1 测试向量（如固定坐标转换测试），回退传统偏移判断并校验长度
+            offset = (c1c3c2[0] == 0x04) ? 1 : 0;
+            c1Len = (offset == 1) ? 65 : 64;
+            int minLen = c1Len + 32;
+            if (c1c3c2.length < minLen) {
+                throw new IllegalArgumentException("SM2 C1C3C2 密文长度非法，不足以包含 C1 与 C3 (期望至少 "
+                        + minLen + " 字节，实际 " + c1c3c2.length + " 字节)");
+            }
         }
 
         byte[] x1 = Arrays.copyOfRange(c1c3c2, offset, offset + 32);
@@ -998,7 +1049,14 @@ public final class Sm2Util {
      * @return 32 字节 {@code Z_A}
      */
     public static byte[] computeZa(byte[] userId, Sm2Point publicKey) {
+        if (publicKey == null || publicKey.isInfinity()) {
+            throw new IllegalArgumentException("SM2 公钥点不能为空或无穷远点");
+        }
         byte[] effectiveUserId = (userId != null && userId.length > 0) ? userId : DEFAULT_USER_ID_BYTES;
+        if (effectiveUserId.length > MAX_USER_ID_BYTES) {
+            throw new IllegalArgumentException(
+                    "SM2 用户标识 userId 长度不能超过 " + MAX_USER_ID_BYTES + " 字节，实际为: " + effectiveUserId.length);
+        }
         int entla = effectiveUserId.length * 8;
         byte[] entlaBytes = new byte[]{(byte) ((entla >>> 8) & 0xFF), (byte) (entla & 0xFF)};
         return DigestUtil.sm3(
@@ -1053,8 +1111,19 @@ public final class Sm2Util {
 
     private static byte[] decodeSignatureString(String signature) {
         String clean = cleanKey(signature);
-        if (isHex(clean) && (clean.length() == 128 || clean.startsWith("30"))) {
-            return HexFormat.of().parseHex(clean);
+        if ((clean.length() & 1) == 0 && isHex(clean)) {
+            if (clean.length() == 128) {
+                return HexFormat.of().parseHex(clean);
+            }
+            if (clean.length() >= 16 && clean.startsWith("30")) {
+                byte[] hexCandidate = HexFormat.of().parseHex(clean);
+                try {
+                    decodeSignatureDer(hexCandidate);
+                    return hexCandidate;
+                } catch (IllegalArgumentException ignored) {
+                    // 若 Base64 文本恰好由纯十六进制字符组成且以 "30" 开头，回退 Base64 解码
+                }
+            }
         }
         return Base64.getDecoder().decode(clean);
     }
@@ -1088,12 +1157,12 @@ public final class Sm2Util {
             throw new IllegalArgumentException("非法的 ASN.1 DER 签名: 序列长度不匹配");
         }
         int seqEnd = bytes.length;
-        byte[] rb = readDerField(bytes, cursor, seqEnd, (byte) 0x02, "r", "INTEGER");
-        byte[] sb = readDerField(bytes, cursor, seqEnd, (byte) 0x02, "s", "INTEGER");
+        BigInteger r = readDerPositiveInteger(bytes, cursor, seqEnd, "r");
+        BigInteger s = readDerPositiveInteger(bytes, cursor, seqEnd, "s");
         if (cursor[0] != bytes.length) {
             throw new IllegalArgumentException("非法的 ASN.1 DER 签名: 包含非法尾部冗余字节");
         }
-        return new BigInteger[]{new BigInteger(1, rb), new BigInteger(1, sb)};
+        return new BigInteger[]{r, s};
     }
 
     private static byte[] encodeSignatureDer(BigInteger r, BigInteger s) {
@@ -1111,6 +1180,9 @@ public final class Sm2Util {
     private static Sm2Point decompressPoint(String hex) {
         int yTilde = Integer.parseInt(hex.substring(0, 2), 16) & 1;
         BigInteger x = new BigInteger(hex.substring(2), 16);
+        if (x.compareTo(P) >= 0) {
+            throw new IllegalArgumentException("SM2 压缩公钥横坐标 x 超出有限域 [0, P-1]");
+        }
         BigInteger alpha = x.modPow(THREE, P).add(A.multiply(x)).add(B).mod(P);
         BigInteger pPlus1Div4 = P.add(BigInteger.ONE).shiftRight(2);
         BigInteger y = alpha.modPow(pPlus1Div4, P);
@@ -1126,11 +1198,226 @@ public final class Sm2Util {
         return new Sm2Point(new BigInteger(1, xb), new BigInteger(1, yb));
     }
 
+    private static Sm2Point tryReadUncompressedPointOnCurve(byte[] bytes, int offset) {
+        if (offset < 0 || offset + 64 > bytes.length) {
+            return null;
+        }
+        BigInteger x = new BigInteger(1, Arrays.copyOfRange(bytes, offset, offset + 32));
+        BigInteger y = new BigInteger(1, Arrays.copyOfRange(bytes, offset + 32, offset + 64));
+        if (x.compareTo(P) >= 0 || y.compareTo(P) >= 0) {
+            return null;
+        }
+        Sm2Point point = new Sm2Point(x, y);
+        return isOnCurve(point) ? point : null;
+    }
+
+    private static boolean isValidDerCiphertext(byte[] der) {
+        try {
+            derToC1c3c2(der);
+            return true;
+        } catch (IllegalArgumentException ignored) {
+            return false;
+        }
+    }
+
+    private static byte[] encodePublicKeySpkiDer(Sm2Point publicKey) {
+        byte[] uncompressed = publicKey.toUncompressedBytes();
+        byte[] out = new byte[2 + SM2_ALGORITHM_IDENTIFIER_DER.length + 3 + uncompressed.length];
+        int pos = 0;
+        out[pos++] = 0x30;
+        out[pos++] = (byte) (SM2_ALGORITHM_IDENTIFIER_DER.length + 3 + uncompressed.length);
+        System.arraycopy(SM2_ALGORITHM_IDENTIFIER_DER, 0, out, pos, SM2_ALGORITHM_IDENTIFIER_DER.length);
+        pos += SM2_ALGORITHM_IDENTIFIER_DER.length;
+        out[pos++] = 0x03;
+        out[pos++] = (byte) (uncompressed.length + 1);
+        out[pos++] = 0x00;
+        System.arraycopy(uncompressed, 0, out, pos, uncompressed.length);
+        return out;
+    }
+
+    private static byte[] encodePrivateKeyPkcs8Der(BigInteger privateKey) {
+        byte[] dBytes = toBytes32(privateKey);
+        try {
+            // SEC1 ECPrivateKey: SEQUENCE { INTEGER 1, OCTET STRING (32B d) }
+            byte[] sec1 = new byte[2 + 3 + 2 + 32];
+            int p = 0;
+            sec1[p++] = 0x30;
+            sec1[p++] = (byte) (3 + 2 + 32);
+            sec1[p++] = 0x02;
+            sec1[p++] = 0x01;
+            sec1[p++] = 0x01;
+            sec1[p++] = 0x04;
+            sec1[p++] = 0x20;
+            System.arraycopy(dBytes, 0, sec1, p, 32);
+
+            // PKCS#8 PrivateKeyInfo: SEQUENCE { INTEGER 0, AlgorithmIdentifier, OCTET STRING(sec1) }
+            int contentLen = 3 + SM2_ALGORITHM_IDENTIFIER_DER.length + 2 + sec1.length;
+            byte[] pkcs8 = new byte[2 + contentLen];
+            int pos = 0;
+            pkcs8[pos++] = 0x30;
+            pkcs8[pos++] = (byte) contentLen;
+            pkcs8[pos++] = 0x02;
+            pkcs8[pos++] = 0x01;
+            pkcs8[pos++] = 0x00;
+            System.arraycopy(SM2_ALGORITHM_IDENTIFIER_DER, 0, pkcs8, pos, SM2_ALGORITHM_IDENTIFIER_DER.length);
+            pos += SM2_ALGORITHM_IDENTIFIER_DER.length;
+            pkcs8[pos++] = 0x04;
+            pkcs8[pos++] = (byte) sec1.length;
+            System.arraycopy(sec1, 0, pkcs8, pos, sec1.length);
+            Arrays.fill(sec1, (byte) 0);
+            return pkcs8;
+        } finally {
+            Arrays.fill(dBytes, (byte) 0);
+        }
+    }
+
+    private static Sm2Point parsePublicKeySpkiDer(byte[] der) {
+        int[] cursor = new int[]{1};
+        int seqLen = readDerLength(der, cursor);
+        if (cursor[0] + seqLen != der.length) {
+            throw new IllegalArgumentException("SM2 X.509 公钥 DER 长度不匹配");
+        }
+        int seqEnd = der.length;
+        validateSm2AlgorithmIdentifier(der, cursor, seqEnd);
+        byte[] bitString = readDerField(der, cursor, seqEnd, (byte) 0x03, "subjectPublicKey", "BIT STRING");
+        if (cursor[0] != seqEnd || bitString.length < 2 || bitString[0] != 0x00) {
+            throw new IllegalArgumentException("SM2 X.509 公钥 BIT STRING 结构非法");
+        }
+        int keyLen = bitString.length - 1;
+        if (keyLen == 65 && bitString[1] == 0x04) {
+            return readUncompressedPoint(bitString, 2);
+        }
+        if (keyLen == 33 && (bitString[1] == 0x02 || bitString[1] == 0x03)) {
+            return decompressPoint(HexFormat.of().formatHex(bitString, 1, bitString.length));
+        }
+        throw new IllegalArgumentException("SM2 X.509 公钥点编码格式非法");
+    }
+
+    private static BigInteger parsePrivateKeyDer(byte[] der) {
+        int[] cursor = new int[]{1};
+        int seqLen = readDerLength(der, cursor);
+        if (cursor[0] + seqLen != der.length) {
+            throw new IllegalArgumentException("SM2 私钥 DER 长度不匹配");
+        }
+        int seqEnd = der.length;
+        BigInteger version = readDerPositiveInteger(der, cursor, seqEnd, "version");
+        if (BigInteger.ZERO.equals(version)) {
+            // PKCS#8 PrivateKeyInfo
+            validateSm2AlgorithmIdentifier(der, cursor, seqEnd);
+            byte[] inner = readDerField(der, cursor, seqEnd, (byte) 0x04, "privateKey", "OCTET STRING");
+            try {
+                // 允许 PKCS#8 尾部出现 RFC 5958 可选属性 [0] 或公钥 [1]
+                while (cursor[0] < seqEnd) {
+                    int tag = der[cursor[0]++] & 0xff;
+                    if (tag != 0xA0 && tag != 0xA1 && tag != 0x81) {
+                        throw new IllegalArgumentException("SM2 PKCS#8 私钥包含非法扩展标记: 0x" + Integer.toHexString(tag));
+                    }
+                    int optLen = readDerLength(der, cursor);
+                    if (optLen > seqEnd - cursor[0]) {
+                        throw new IllegalArgumentException("SM2 PKCS#8 私钥扩展字段越界");
+                    }
+                    cursor[0] += optLen;
+                }
+                if (inner.length == 32) {
+                    return new BigInteger(1, inner);
+                }
+                if (inner.length > 0 && inner[0] == 0x30) {
+                    return parseSec1EcPrivateKeyDer(inner);
+                }
+                throw new IllegalArgumentException("SM2 PKCS#8 私钥内层结构非法");
+            } finally {
+                Arrays.fill(inner, (byte) 0);
+            }
+        }
+        if (BigInteger.ONE.equals(version)) {
+            return parseSec1EcPrivateKeyBody(der, cursor, seqEnd);
+        }
+        throw new IllegalArgumentException("不支持的 SM2 私钥 DER 版本号: " + version);
+    }
+
+    private static BigInteger parseSec1EcPrivateKeyDer(byte[] der) {
+        int[] cursor = new int[]{1};
+        int seqLen = readDerLength(der, cursor);
+        if (cursor[0] + seqLen != der.length) {
+            throw new IllegalArgumentException("SM2 SEC1 私钥 DER 长度不匹配");
+        }
+        int seqEnd = der.length;
+        BigInteger version = readDerPositiveInteger(der, cursor, seqEnd, "sec1Version");
+        if (!BigInteger.ONE.equals(version)) {
+            throw new IllegalArgumentException("不支持的 SEC1 ECPrivateKey 版本号: " + version);
+        }
+        return parseSec1EcPrivateKeyBody(der, cursor, seqEnd);
+    }
+
+    private static BigInteger parseSec1EcPrivateKeyBody(byte[] der, int[] cursor, int seqEnd) {
+        byte[] dBytes = readDerField(der, cursor, seqEnd, (byte) 0x04, "privateKey", "OCTET STRING");
+        try {
+            if (dBytes.length != 32) {
+                throw new IllegalArgumentException("SM2 私钥标量长度必须为 32 字节，实际: " + dBytes.length);
+            }
+            while (cursor[0] < seqEnd) {
+                int tag = der[cursor[0]++] & 0xff;
+                int optLen = readDerLength(der, cursor);
+                if (optLen > seqEnd - cursor[0]) {
+                    throw new IllegalArgumentException("SM2 SEC1 私钥可选字段长度越界");
+                }
+                int optEnd = cursor[0] + optLen;
+                if (tag == 0xA0) {
+                    // [0] EXPLICIT parameters -> 必须为 sm2p256v1 OID
+                    byte[] curveOid = readDerField(der, cursor, optEnd, (byte) 0x06, "namedCurve", "OBJECT IDENTIFIER");
+                    if (cursor[0] != optEnd || !Arrays.equals(OID_SM2_P256V1, curveOid)) {
+                        throw new IllegalArgumentException("SM2 SEC1 私钥曲线 OID 不匹配（期望 sm2p256v1 1.2.156.10197.1.301）");
+                    }
+                } else if (tag == 0xA1) {
+                    cursor[0] = optEnd;
+                } else {
+                    throw new IllegalArgumentException("SM2 SEC1 私钥包含非法标记: 0x" + Integer.toHexString(tag));
+                }
+            }
+            return new BigInteger(1, dBytes);
+        } finally {
+            Arrays.fill(dBytes, (byte) 0);
+        }
+    }
+
+    private static void validateSm2AlgorithmIdentifier(byte[] der, int[] cursor, int seqEnd) {
+        if (cursor[0] >= seqEnd || der[cursor[0]++] != 0x30) {
+            throw new IllegalArgumentException("ASN.1 解析错误: 缺少 AlgorithmIdentifier SEQUENCE (0x30)");
+        }
+        int algLen = readDerLength(der, cursor);
+        if (algLen > seqEnd - cursor[0]) {
+            throw new IllegalArgumentException("ASN.1 AlgorithmIdentifier 长度越界");
+        }
+        int algEnd = cursor[0] + algLen;
+        byte[] algOid = readDerField(der, cursor, algEnd, (byte) 0x06, "algorithm", "OBJECT IDENTIFIER");
+        if (!Arrays.equals(OID_EC_PUBLIC_KEY, algOid)) {
+            throw new IllegalArgumentException("SM2 密钥算法 OID 不匹配（期望 id-ecPublicKey 1.2.840.10045.2.1）");
+        }
+        byte[] curveOid = readDerField(der, cursor, algEnd, (byte) 0x06, "parameters", "OBJECT IDENTIFIER");
+        if (cursor[0] != algEnd || !Arrays.equals(OID_SM2_P256V1, curveOid)) {
+            throw new IllegalArgumentException("SM2 密钥曲线 OID 不匹配（期望 sm2p256v1 1.2.156.10197.1.301）");
+        }
+    }
+
+    private static BigInteger readDerPositiveInteger(byte[] der, int[] cursor, int seqEnd, String fieldName) {
+        byte[] raw = readDerField(der, cursor, seqEnd, (byte) 0x02, fieldName, "INTEGER");
+        if (raw.length == 0) {
+            throw new IllegalArgumentException("ASN.1 DER INTEGER 不能为空: " + fieldName);
+        }
+        if ((raw[0] & 0x80) != 0) {
+            throw new IllegalArgumentException("ASN.1 DER INTEGER 不能为负数: " + fieldName);
+        }
+        if (raw.length > 1 && raw[0] == 0x00 && (raw[1] & 0x80) == 0) {
+            throw new IllegalArgumentException("ASN.1 DER INTEGER 包含非法冗余前导零: " + fieldName);
+        }
+        return new BigInteger(raw);
+    }
+
     private static byte[] readDerField(byte[] der, int[] cursor, int seqEnd, byte expectedTag,
                                        String fieldName, String typeDesc) {
         int idx = cursor[0];
         if (idx >= seqEnd || der[idx++] != expectedTag) {
-            String tagHex = (expectedTag < 0x10 ? "0" : "") + Integer.toHexString(expectedTag & 0xff);
+            String tagHex = ((expectedTag & 0xff) < 0x10 ? "0" : "") + Integer.toHexString(expectedTag & 0xff);
             throw new IllegalArgumentException("ASN.1 解析错误: 缺少 " + fieldName + " " + typeDesc + " 标记 (0x" + tagHex + ")");
         }
         cursor[0] = idx;
@@ -1158,12 +1445,16 @@ public final class Sm2Util {
         if (cursor[0] + numBytes > der.length) {
             throw new IllegalArgumentException("ASN.1 解析错误: 长度字段字节不足");
         }
+        // X.690 §8.1.3 最短编码约束：长形式首字节不得为 0x00，且总长度必须 >= 128
+        if (der[cursor[0]] == 0x00) {
+            throw new IllegalArgumentException("ASN.1 DER 长度字段包含非法冗余前导零");
+        }
         int length = 0;
         for (int i = 0; i < numBytes; i++) {
             length = (length << 8) | (der[cursor[0]++] & 0xff);
         }
-        if (length < 0) {
-            throw new IllegalArgumentException("ASN.1 解析错误: 长度溢出负数: " + length);
+        if (length < 128) {
+            throw new IllegalArgumentException("ASN.1 DER 长度字段未采用最短编码形式: " + length);
         }
         return length;
     }
@@ -1268,6 +1559,42 @@ public final class Sm2Util {
 
     // ==================== 雅可比投影坐标系点乘实现 ====================
 
+    /**
+     * 固定 256 轮雅可比投影蒙哥马利阶梯标量乘法（抗时序/SPA 侧信道，专用于私钥与临时随机数路径）
+     * 通过标量补齐至固定 257 位（k + N 或 k + 2N），每轮无条件执行一次点加与一次倍点运算
+     */
+    private static JacobianPoint multiplyConstantTime(Sm2Point p, BigInteger k) {
+        if (p == null || p.isInfinity() || k == null || k.signum() == 0) {
+            return JacobianPoint.INFINITY;
+        }
+        BigInteger scalar = k.mod(N);
+        if (scalar.signum() == 0) {
+            return JacobianPoint.INFINITY;
+        }
+        if (!isOnCurve(p)) {
+            return multiplyJacobian(p, scalar);
+        }
+        // 在 SM2 素数阶曲线上 [N]P = O，故将标量规范化到固定 257 位（最高位 bit 256 恒为 1）
+        BigInteger k1 = scalar.add(N);
+        BigInteger kPad = k1.testBit(256) ? k1 : k1.add(N);
+        JacobianPoint r0 = new JacobianPoint(p.x(), p.y(), BigInteger.ONE);
+        JacobianPoint r1 = r0.doublePoint();
+        for (int i = 255; i >= 0; i--) {
+            JacobianPoint sum = r0.add(r1);
+            if (kPad.testBit(i)) {
+                r0 = sum;
+                r1 = r1.doublePoint();
+            } else {
+                r1 = sum;
+                r0 = r0.doublePoint();
+            }
+        }
+        return r0;
+    }
+
+    /**
+     * 快速雅可比标量乘法（仅用于无秘密信息的公开验签路径）
+     */
     private static JacobianPoint multiplyJacobian(Sm2Point p, BigInteger k) {
         if (p == null || p.isInfinity() || k == null || k.signum() == 0) {
             return JacobianPoint.INFINITY;

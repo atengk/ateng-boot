@@ -123,4 +123,42 @@ public class ScriptExecutionScenarioService {
         log.info("[ScriptExecution] 游标扫描完成: pattern={}, count={}, matchedSize={}", pattern, count, keys.size());
         return keys;
     }
+
+    /**
+     * 基于 RedisAtomicUtil 获取当前精确原子长整型值（自动与写入时的全局/原子键前缀对齐）
+     *
+     * @param key 原子键
+     * @return 当前长整型值（不存在返回 null）
+     */
+    public Long getAtomicLong(String key) {
+        return redisAtomicUtil.get(key);
+    }
+
+    /**
+     * 基于 RedisUtil 执行非阻塞 SCAN + UNLINK 按模式安全批量清理
+     *
+     * @param pattern 模式串
+     * @param count   单批扫描数
+     * @return 实际删除键总数
+     */
+    public long deleteByPattern(String pattern, long count) {
+        long deleted = RedisUtil.deleteByPattern(pattern, count);
+        log.info("[ScriptExecution] 非阻塞模式清理完成: pattern={}, count={}, deleted={}", pattern, count, deleted);
+        return deleted;
+    }
+
+    /**
+     * 以纯 UTF-8 字符串参数执行受管内联 Lua 脚本（防 JSON 双引号包裹污染 tonumber）
+     *
+     * @param script     Lua 源码
+     * @param resultType 返回强类型
+     * @param keys       键列表
+     * @param args       实参列表
+     * @param <T>        泛型
+     * @return 执行结果
+     */
+    public <T> T executeInlineWithStringArgs(String script, Class<T> resultType, List<String> keys, Object... args) {
+        log.info("[ScriptExecution] 执行纯字符串参数 Lua 脚本: keys={}", keys);
+        return redisScriptExecutor.executeWithStringArgs(script, resultType, keys, args);
+    }
 }

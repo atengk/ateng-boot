@@ -47,6 +47,20 @@ public class RedisIdempotentController {
     }
 
     /**
+     * 重复请求结果重放防重演练（DuplicateStrategy.REPLAY_RESULT + 两阶段 lockExpire/expire）
+     *
+     * @param request 支付回调入参
+     * @return 首次处理或安全缓存重放的结果 VO
+     */
+    @PostMapping("/payment/replay-notify")
+    public Result<PaymentCallbackVO> handlePaymentReplay(@Valid @RequestBody PaymentCallbackRequest request) {
+        log.info("[RedisIdempotentController] 接收 REPLAY_RESULT 幂等支付回调: paymentNo={}, amount={}",
+                request.getPaymentNo(), request.getAmount());
+        PaymentCallbackVO vo = idempotentScenarioService.handlePaymentReplay(request);
+        return Result.success(vo);
+    }
+
+    /**
      * 模拟瞬时异常触发自动释放防重凭据，支持二次重试自愈
      *
      * @param request 模拟异常重试请求

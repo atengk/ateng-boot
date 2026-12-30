@@ -2,14 +2,19 @@ package io.github.atengk.boot.core.jackson;
 
 import com.fasterxml.jackson.core.JsonGenerator;
 import com.fasterxml.jackson.core.JsonParser;
+import com.fasterxml.jackson.core.JsonToken;
+import com.fasterxml.jackson.core.type.WritableTypeId;
 import com.fasterxml.jackson.databind.JavaType;
 import com.fasterxml.jackson.databind.JsonMappingException;
 import com.fasterxml.jackson.databind.SerializerProvider;
 import com.fasterxml.jackson.databind.jsonFormatVisitors.JsonFormatVisitorWrapper;
+import com.fasterxml.jackson.databind.jsontype.TypeSerializer;
 import com.fasterxml.jackson.databind.ser.std.NumberSerializer;
 import com.fasterxml.jackson.databind.ser.std.StdScalarSerializer;
 
 import java.io.IOException;
+import java.io.Serial;
+import java.math.BigDecimal;
 import java.math.BigInteger;
 
 /**
@@ -22,6 +27,7 @@ import java.math.BigInteger;
  */
 public class NumericLongSerializer extends StdScalarSerializer<Number> {
 
+    @Serial
     private static final long serialVersionUID = 1L;
 
     /**
@@ -54,17 +60,30 @@ public class NumericLongSerializer extends StdScalarSerializer<Number> {
     }
 
     @Override
+    public void serializeWithType(Number value, JsonGenerator gen, SerializerProvider provider, TypeSerializer typeSer) throws IOException {
+        JsonToken shape = (value instanceof Double || value instanceof Float || value instanceof BigDecimal)
+                ? JsonToken.VALUE_NUMBER_FLOAT
+                : JsonToken.VALUE_NUMBER_INT;
+        WritableTypeId typeIdDef = typeSer.writeTypePrefix(gen, typeSer.typeId(value, shape));
+        serialize(value, gen, provider);
+        typeSer.writeTypeSuffix(gen, typeIdDef);
+    }
+
+    @Override
     public void acceptJsonFormatVisitor(JsonFormatVisitorWrapper visitor, JavaType typeHint) throws JsonMappingException {
         Class<?> rawClass = typeHint != null ? typeHint.getRawClass() : null;
         if (BigInteger.class.equals(rawClass)) {
             visitIntFormat(visitor, typeHint, JsonParser.NumberType.BIG_INTEGER);
             return;
         }
-        if (Long.class.equals(rawClass) || long.class.equals(rawClass)
-                || Integer.class.equals(rawClass) || int.class.equals(rawClass)
+        if (Long.class.equals(rawClass) || long.class.equals(rawClass)) {
+            visitIntFormat(visitor, typeHint, JsonParser.NumberType.LONG);
+            return;
+        }
+        if (Integer.class.equals(rawClass) || int.class.equals(rawClass)
                 || Short.class.equals(rawClass) || short.class.equals(rawClass)
                 || Byte.class.equals(rawClass) || byte.class.equals(rawClass)) {
-            visitIntFormat(visitor, typeHint, JsonParser.NumberType.LONG);
+            visitIntFormat(visitor, typeHint, JsonParser.NumberType.INT);
             return;
         }
         NumberSerializer.instance.acceptJsonFormatVisitor(visitor, typeHint);

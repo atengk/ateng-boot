@@ -1,6 +1,6 @@
 # LocalJob 单体与微服务轻量定时调度底座
 
-面向单体多实例与微服务多副本共用的无中心（Zero-Coordinator）生产级轻量定时调度基础设施，坚持纯原生无重依赖哲学，基于 Spring `ThreadPoolTaskScheduler` 时钟调度池与可配双模 Worker 执行池（支持平台线程池与 JDK 21+ 虚拟线程）非阻塞隔离体系，提供声明式 `@LocalJob` 注解（支持 `${...}` 占位符、显式时区 `zone` 与纯手动任务 `manual`）与对称编程式门面 `LocalJobTemplate`（含 `triggerAsync` 与节点运行态自省 `getRuntimeInfo`）、三层配置仲裁（数据库持久化 > YAML 任务级覆写 > 注解静态默认）、应用级命名空间隔离（`JobNamespace`）与统一实例标识（`JobNodeId`）、四阶重叠并发防卫策略（`OverlappingStrategy`）、硬超时熔断与两级降级补偿（`fallbackMethod` / `LocalJobTimeoutFallbackHandler`）、指数退避重试、三阶段切面责任链拦截器（`LocalJobInterceptor`）、SaaS 多租户全模态与信号量受管并发遍历（`JobTenantMode`）、32 位无锁 MDC `traceId` 全链路追踪与入参上下文覆写安全防护、固定 64 条带任务级 `ReentrantLock` 生命周期串行化、全 `ReentrantLock` 有界环形淘汰防 OOM（`JobLogStorageProvider`）、防死锁租约与防时钟漂移最小持有及 Watchdog 自动续期的三模轻量集群互斥锁（`JobClusterLockProvider`：内存 / Redis / 可选纯 ANSI JDBC，含 `REDIS`/`JDBC` 锁启动期 Fail-Fast 与 `ClusterLockFailurePolicy` 异常治理）、轻量 Redis Pub/Sub 集群动态同步 SPI（`LocalJobClusterSyncProvider` / `LocalJobDynamicReloadHandler`）、`SmartLifecycle` 优雅停机排空、`/actuator/localjobs` 运维管控端点、Spring 领域事件总线及单机/分布式共享群机器人防风暴告警桥接设施。
+面向单体多实例与微服务多副本共用的无中心（Zero-Coordinator）生产级轻量定时调度基础设施，坚持纯原生无重依赖哲学，基于 Spring `ThreadPoolTaskScheduler` 时钟调度池与可配双模 Worker 执行池（支持平台线程池与 JDK 21+ 虚拟线程）非阻塞隔离体系，提供声明式 `@LocalJob` 注解（支持组合元注解、`${...}` 占位符、显式时区 `zone`、纯手动任务 `manual` 与软慢任务预警 `slowThreshold`）与对称编程式门面 `LocalJobTemplate`（含 `triggerAsync`、`registerManual`、协作式运行中任务中止 `interrupt` 与节点运行态自省 `getRuntimeInfo`）、纯 Spring 原生 `Validator` 配置启动期 Fail-Fast 校验、三层配置仲裁（数据库持久化 > YAML 任务级覆写 > 注解静态默认）、应用级命名空间隔离（`JobNamespace`）与统一实例标识（`JobNodeId`）、四阶重叠并发防卫策略（`OverlappingStrategy` 与按执行隔离的 `ExecutionHandle`/`AttemptGuard` 防误杀看门狗）、硬超时熔断与两级降级补偿（`fallbackMethod` / `LocalJobTimeoutFallbackHandler`）、可配退避抖动与致命异常短路重试（`RetryProperties`）、三阶段切面责任链拦截器（`LocalJobInterceptor`）、SaaS 多租户去重与有界日志信号量受管并发遍历（`JobTenantMode`）、32 位无锁 MDC `traceId` 全链路追踪与入参上下文覆写安全防护、固定 64 条带任务级 `ReentrantLock` 生命周期串行化、全 `ReentrantLock` 有界环形淘汰防 OOM（`JobLogStorageProvider`）、防死锁租约与防时钟漂移最小持有及 Watchdog 自动续期的三模轻量集群互斥锁（`JobClusterLockProvider`：内存 / Redis / 可选纯 ANSI `PROPAGATION_REQUIRES_NEW` 独立事务 JDBC 锁，含 `REDIS`/`JDBC` 锁启动期 Fail-Fast 与 `ClusterLockFailurePolicy` 异常治理）、轻量 Redis Pub/Sub 集群动态同步 SPI（`LocalJobClusterSyncProvider` / `LocalJobDynamicReloadHandler` / `RELOAD` / `INTERRUPT`）、`SmartLifecycle` 协作式优雅停机排空与孤儿活跃任务追踪、`/actuator/localjobs` 结构化运维管控端点、`/actuator/health` 专属缓存探针 `LocalJobHealthIndicator`、Spring 领域事件总线及单机/分布式隔离桶防风暴告警桥接设施。
 
 ## Language
 
@@ -9,15 +9,15 @@
 _Avoid_: 定时器, 后台线程, 轮询器, Timer, WorkerThread, CronTask
 
 **LocalJobTemplate (定时任务操作门面)**:
-为应用提供对受管定时任务动态增删、启停、周期变更、按需重建与集群同步广播（`reload`）、同步/异步手动触发（`trigger` / `triggerAsync`）、状态与节点运行态巡检（`getRuntimeInfo`）及带时区预演的统一对称操作门面。
+为应用提供对受管定时任务动态增删（含 `registerManual`）、启停、周期变更、按需重建与集群同步广播（`reload`）、主动协作式中止运行中任务（`interrupt`）、同步/异步手动触发（`trigger` / `triggerAsync`）、状态与节点运行态巡检（`getRuntimeInfo`）及带时区预演的统一对称操作门面。
 _Avoid_: 任务管理器, 调度中心, JobManager, SchedulerCenter
 
 **ScheduledJobTask (受管调度任务实例)**:
-单机任务在运行时的受管执行包装类，内聚重叠并发锁、Worker 执行池调度、超时强中断、指数退避重试、MDC 注入与领域事件广播。
+单机任务在运行时的受管执行包装类，内聚重叠并发锁、按次隔离的 `ExecutionHandle`/`AttemptGuard` 防误杀看门狗、Worker 执行池调度、超时强中断、软慢任务预警计时器、可配指数退避重试、MDC 注入与领域事件广播。
 _Avoid_: 运行线程, 任务封装, Runner, TaskWrapper
 
 **JobContext (任务执行上下文)**:
-注入到任务执行方法内部的运行时上下文句柄，提供当前调度的 `traceId`、`jobName`、`fireTime`、自定义入参及结构化日志追加能力（`log(...)`）。
+注入到任务执行方法内部的运行时上下文句柄，提供当前调度的 `traceId`、`jobName`、`fireTime`、自定义入参、结构化日志追加（`log(msg)` 与 SLF4J `log(format, args)`）、协作式取消感知（`isCancelled()` / `getCancelReason()`）及当前 1-based 重试尝试序号（`getAttempt()`）。
 _Avoid_: 全局环境, 线程变量, TaskEnv, ThreadLocalContext
 
 **JobResult (任务执行结果产物)**:
@@ -73,8 +73,20 @@ _Avoid_: 日志库, 审计表, LogDAO, HistoryStorage
 _Avoid_: 告警机, 报错监听, AlertSender, ErrorDispatcher
 
 **LocalJobEndpoint (Actuator 运维管控端点)**:
-暴露于 `/actuator/localjobs` 的 Spring Boot Actuator 运维端点，提供标准化 HTTP 接口进行全量巡检（含统一 `runtimeInfo` 与 `clusterSync` 摘要）、单任务详情查询、同步/异步手动触发（`trigger` / `triggerAsync`）、暂停、恢复及 `reload` 动态重建。
+暴露于 `/actuator/localjobs` 的 Spring Boot Actuator 运维端点，提供标准化 HTTP 接口进行全量巡检（含统一 `runtimeInfo` 与 `clusterSync` 摘要）、单任务详情查询、同步/异步手动触发（`trigger` / `triggerAsync`）、暂停、恢复、主动中止（`interrupt`）、动态周期变更（`updateCron` / `updateFixedRate` / `updateFixedDelay`）及 `reload` 动态重建，所有异常结构化封装杜绝裸 HTTP 500。
 _Avoid_: 运维接口, 控制台API, OpsController, AdminAPI
+
+**LocalJobHealthIndicator (调度引擎健康探针)**:
+接入 `/actuator/health` 的 `localJob` 组件探针，依据引擎生命周期及已启用集群锁/集群同步依赖探活结果输出 `UP` / `OUT_OF_SERVICE` / `DOWN`（及 `degraded` 降级标记），内置 `ReentrantLock` 缓存防刷（`cache-ttl`）与有界异步探活超时（`probe-timeout`）。
+_Avoid_: 健康检查类, 存活脚本, JobPing, HealthCheck
+
+**JobSlowEvent (慢任务软预警领域事件)**:
+受管任务单次执行耗时超过声明的 `slowThreshold` 时发布的非中断软预警领域事件（携带 `elapsedMs`、`slowThreshold` 与 `inFlight`），驱动 `ateng.job.local.slow` 指标与独立 `#SLOW` 桶防风暴告警而不强杀正在执行的业务事务。
+_Avoid_: 慢日志事件, 耗时告警对象, SlowLogEvent, SlowWarningDTO
+
+**CooperativeCancellation (协作式任务取消信号)**:
+由运维主动 `interrupt(jobName)`、重叠 `INTERRUPT`、集群锁续期失败或容器停机排空向活跃执行句柄下发的统一取消契约，业务方法可通过 `JobContext.isCancelled()` / `getCancelReason()` 优雅收口，其中人工中止落 `CANCELLED` 终态且不触发故障告警误报。
+_Avoid_: 强杀信号, 线程终止标志, KillFlag, ForceStopSignal
 
 **JobTenantMode (多租户调度隔离模态)**:
 定义受管定时任务在 SaaS 多租户架构下的执行隔离策略：`IGNORE`（忽略租户全局运行）、`PARAM`（指定入参租户运行）、`ITERATE`（全租户轮询隔离运行）。
@@ -85,7 +97,7 @@ _Avoid_: 租户类型, 隔离级别, TenantType, TenantLevel
 _Avoid_: 租户仓储, 租户服务, TenantService, TenantRepository
 
 **AntiStormJobAlertAggregator (三阶告警防风暴聚合器)**:
-高频任务持续失败时，实施“首次即刻通知、滑动静默窗口期内聚合错误计数、自愈闭环发送恢复通知”的三阶告警抑制与自愈管理设施，支持依托 `JobAlertStateStore` 在单机内存与多副本共享态间自适应切换。
+高频任务持续失败时，实施“首次即刻通知、滑动静默窗口期内聚合错误计数、自愈闭环发送恢复通知”的三阶告警抑制与自愈管理设施，对 `FAILED`/`TIMEOUT` 主桶与 `#SLOW`、`#LOCK_RENEW` 预警桶实施物理隔离防止假恢复与误压制，并依托 `JobAlertStateStore` 在有界单机内存与多副本 Redis 共享态间自适应切换。
 _Avoid_: 告警拦截器, 限流器, AlertFilter, AlertLimiter
 
 **JobAlertStateStore (任务防风暴告警状态存储 SPI)**:
@@ -97,7 +109,7 @@ _Avoid_: 告警缓存, 报警仓库, AlertCache, AlertStateDAO
 _Avoid_: Redisson锁, Redis加锁器, RedisLocker, LockService
 
 **JdbcJobClusterLockProvider (JDBC 轻量集群互斥锁提供者)**:
-基于 Spring 原生 `JdbcTemplate` 与纯 ANSI 极简锁表实现的无 Redis 集群互斥锁提供者，面向仅具备关系型数据库的单体双活或轻量微服务场景（仅在显式指定 `JDBC` 驱动时装配）。
+基于 Spring 原生 `JdbcTemplate` 与纯 ANSI 极简锁表实现的无 Redis 集群互斥锁提供者，所有锁 SQL 在 `PROPAGATION_REQUIRES_NEW` 独立事务内使用 UTC 时间戳执行，支持 `lock_owner ≤ 128` 保尾截断、超长键 SHA-256 折叠为 200 字符与严格表名正则校验（仅在显式指定 `JDBC` 驱动时装配）。
 _Avoid_: 数据库锁表服务, ShedLockAdapter, DbLocker, TableLockService
 
 **ClusterLockAutoRenew (集群锁看门狗自动续期)**:
@@ -109,7 +121,7 @@ _Avoid_: 锁续命线程, 看门狗线程, LockDaemon, WatchdogThread
 _Avoid_: 丢锁异常事件, 锁超时通知, LockLostNotice, RenewErrorEvent
 
 **LocalJobMetricsBinder (Micrometer 云原生指标采集器)**:
-将受管定时任务的执行次数、成功失败状态、耗时直方图（P95/P99）、并发丢弃、活跃执行、集群锁存储异常（`ateng.job.local.cluster.lock.error`）与集群动态同步（`ateng.job.local.cluster.sync`）等低基数指标桥接导出至 Micrometer 与 Prometheus 的监控采集设施。
+将受管定时任务的执行次数与耗时直方图（`ateng.job.local.execution`）、严格白名单丢弃计数（`ateng.job.local.discarded`，含 `WORKER_POOL_SATURATED`）、软慢任务预警（`ateng.job.local.slow`）、重试计数（`ateng.job.local.retry`）、活跃执行与已注册任务数（`active`/`registered`）、集群锁异常/续期失锁及集群动态同步等低基数指标桥接导出至 Micrometer 与 Prometheus 的监控采集设施。
 _Avoid_: 监控打点器, 指标统计, MetricsCollector, JobTracker
 
 **LocalJobInterceptor (任务执行切面责任链拦截器 SPI)**:
@@ -137,7 +149,7 @@ _Avoid_: 假同步器, 占位同步, MockSync, DummySyncProvider
 _Avoid_: 同步报文, 广播DTO, SyncPayload, ClusterEventDTO
 
 **LocalJobSyncEventType (集群同步事件类型)**:
-标识集群动态同步广播语义的离散枚举，涵盖 `PAUSE`、`RESUME`、`UPDATE_CRON`、`UPDATE_FIXED_RATE`、`UPDATE_FIXED_DELAY`、`REMOVE` 与 `RELOAD`。
+标识集群动态同步广播语义的离散枚举，涵盖 `PAUSE`、`RESUME`、`UPDATE_CRON`、`UPDATE_FIXED_RATE`、`UPDATE_FIXED_DELAY`、`REMOVE`、`RELOAD` 与 `INTERRUPT`。
 _Avoid_: 同步动作, 广播类型, SyncAction, BroadcastType
 
 **ClusterSyncType (集群同步驱动类型)**:

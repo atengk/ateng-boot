@@ -5,6 +5,7 @@ import io.github.atengk.boot.storage.driver.StorageDriver;
 import io.github.atengk.boot.storage.exception.StorageException;
 import io.github.atengk.boot.storage.exception.StorageResultCode;
 import io.github.atengk.boot.storage.properties.LocalStorageProperties;
+import io.github.atengk.boot.storage.properties.S3StorageProperties;
 import io.github.atengk.boot.storage.properties.StorageSourceProperties;
 import io.github.atengk.boot.storage.util.StorageSecurityUtil;
 import lombok.Getter;
@@ -13,13 +14,16 @@ import org.springframework.beans.factory.DisposableBean;
 import org.springframework.util.unit.DataSize;
 
 import java.util.Collections;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * 存储驱动单例注册表与生命周期受管工厂
- * 统一纳管全部命名存储驱动（Local/S3 等），提供动态查找与 primary 缺省保底，
- * 并在 Spring 容器下线销毁时自动释放驱动持有的 HTTP 连接池与系统资源
+ * <p>
+ * 统一纳管全部命名存储驱动（Local / S3 等），提供动态注册、覆盖释放旧资源、对称注销（{@link #unregisterDriver}）
+ * 与 {@code primary} 缺省保底，并在 Spring 容器下线销毁时优雅释放全部驱动持有的连接池与系统句柄。
+ * </p>
  *
  * @author Ateng
  * @since 2026-10-17
@@ -32,21 +36,10 @@ public class StorageDriverFactory implements DisposableBean, AutoCloseable {
     @Getter
     private final String primary;
 
-    /**
-     * 基础构造函数
-     *
-     * @param primary 默认主存储源名称
-     */
     public StorageDriverFactory(String primary) {
         this(primary, Collections.emptyMap());
     }
 
-    /**
-     * 完整构造函数
-     *
-     * @param primary        默认主存储源名称
-     * @param initialDrivers 初始驱动字典
-     */
     public StorageDriverFactory(String primary, Map<String, StorageDriver> initialDrivers) {
         this.primary = (primary != null && !primary.isBlank()) ? primary.trim() : "primary";
         if (initialDrivers != null && !initialDrivers.isEmpty()) {
@@ -55,9 +48,9 @@ public class StorageDriverFactory implements DisposableBean, AutoCloseable {
     }
 
     /**
-     * 注册命名存储驱动
+     * 注册命名存储驱动；若同一 {@code sourceKey} 已存在不同实例，自动优雅释放被替换的旧驱动防连接池泄漏
      *
-     * @param sourceKey 存储源标识（如 "local", "oss-public", "minio-secure"）
+     * @param sourceKey 存储源标识（如 {@code "local"}、{@code "oss-public"}、{@code "minio-secure"}）
      * @param driver    驱动实例
      */
     public void registerDriver(String sourceKey, StorageDriver driver) {
@@ -67,15 +60,34 @@ public class StorageDriverFactory implements DisposableBean, AutoCloseable {
         if (driver == null) {
             throw new StorageException(StorageResultCode.OPERATION_FAILED, "注册存储驱动 driver 不能为空: " + sourceKey);
         }
-        this.driverMap.put(sourceKey.trim(), driver);
+        String trimmedKey = sourceKey.trim();
+        StorageDriver previous = this.driverMap.put(trimmedKey, driver);
+        if (previous != null && previous != driver) {
+            closeDriverQuietly(trimmedKey, previous);
+        }
     }
 
     /**
-     * 根据存储源名称获取目标存储驱动
-     * 若名称为空或为 primary/default 则返回主驱动
+     * 对称注销指定命名存储驱动并优雅释放其持有的连接池与系统资源
      *
-     * @param sourceKey 存储源标识
-     * @return 匹配的 StorageDriver 实例
+     * @param sourceKey 待注销的存储源标识
+     * @return {@code true} 成功注销并关闭；{@code false} 标识为空或对应驱动不存在
+     */
+    public boolean unregisterDriver(String sourceKey) {
+        if (sourceKey == null || sourceKey.isBlank()) {
+            return false;
+        }
+        String trimmedKey = sourceKey.trim();
+        StorageDriver removed = this.driverMap.remove(trimmedKey);
+        if (removed == null) {
+            return false;
+        }
+        closeDriverQuietly(trimmedKey, removed);
+        return true;
+    }
+
+    /**
+     * 根据存储源名称获取目标存储驱动（空或 primary/default 回退主驱动）
      */
     public StorageDriver getDriver(String sourceKey) {
         if (sourceKey == null || sourceKey.isBlank()
@@ -92,8 +104,6 @@ public class StorageDriverFactory implements DisposableBean, AutoCloseable {
 
     /**
      * 获取默认主存储驱动（primary）
-     *
-     * @return 主驱动实例
      */
     public StorageDriver getPrimaryDriver() {
         StorageDriver driver = this.driverMap.get(this.primary);
@@ -109,9 +119,6 @@ public class StorageDriverFactory implements DisposableBean, AutoCloseable {
 
     /**
      * 检查是否包含指定的存储驱动
-     *
-     * @param sourceKey 存储源标识
-     * @return true 包含，false 不包含
      */
     public boolean containsDriver(String sourceKey) {
         if (sourceKey == null || sourceKey.isBlank()) {
@@ -125,52 +132,58 @@ public class StorageDriverFactory implements DisposableBean, AutoCloseable {
 
     /**
      * 获取所有已注册的存储驱动不可变只读视图
-     *
-     * @return 不可变驱动映射
      */
     public Map<String, StorageDriver> getAllDrivers() {
         return Collections.unmodifiableMap(this.driverMap);
     }
 
-    /**
-     * 根据 StorageSourceProperties 快速构建存储驱动
-     *
-     * @param properties 存储源配置属性
-     * @return 对应的 StorageDriver 实例
-     */
+    // ==========================================
+    // 静态构建工厂方法（严格隔离 AWS SDK 类加载）
+    // ==========================================
+
     public static StorageDriver createDriver(StorageSourceProperties properties) {
         return createDriver(null, properties);
     }
 
-    /**
-     * 根据 StorageSourceProperties 与存储源标识快速构建存储驱动
-     *
-     * @param sourceKey  存储源标识（如 "backup"）
-     * @param properties 存储源配置属性
-     * @return 对应的 StorageDriver 实例
-     */
     public static StorageDriver createDriver(String sourceKey, StorageSourceProperties properties) {
         return createDriver(sourceKey, properties, null);
     }
 
-    /**
-     * 根据 StorageSourceProperties、存储源标识与分片容量上限快速构建存储驱动
-     *
-     * @param sourceKey    存储源标识（如 "backup"）
-     * @param properties   存储源配置属性
-     * @param maxChunkSize 单分片最大允许容量（为空时回退默认 100MB）
-     * @return 对应的 StorageDriver 实例
-     */
     public static StorageDriver createDriver(String sourceKey, StorageSourceProperties properties, DataSize maxChunkSize) {
+        return createDriver(sourceKey, properties, maxChunkSize, LocalDriver.DEFAULT_MAX_LIST_KEYS, null, null, null, null);
+    }
+
+    /**
+     * 全量生产级存储驱动构建方法（支持顶层单源复用 Spring 容器 S3Client/S3Presigner 与 Customizer 扩展）
+     *
+     * @param sourceKey             存储源标识（如 {@code "backup"}；顶层主源传 {@code null}）
+     * @param properties            存储源配置属性
+     * @param maxChunkSize          单分片最大允许容量
+     * @param maxListKeys           全量 list() 安全上限（<= 0 关闭）
+     * @param sharedS3Client        可选外部共享 {@code S3Client}（非空时直接复用且驱动关闭时不越权关闭）
+     * @param sharedS3Presigner     可选外部共享 {@code S3Presigner}（非空时直接复用且驱动关闭时不越权关闭）
+     * @param s3ClientCustomizers   可选 {@code S3ClientCustomizer} 列表
+     * @param s3PresignerCustomizers 可选 {@code S3PresignerCustomizer} 列表
+     * @return 构造完成的 {@link StorageDriver} 实例
+     */
+    public static StorageDriver createDriver(String sourceKey,
+                                             StorageSourceProperties properties,
+                                             DataSize maxChunkSize,
+                                             int maxListKeys,
+                                             Object sharedS3Client,
+                                             Object sharedS3Presigner,
+                                             List<?> s3ClientCustomizers,
+                                             List<?> s3PresignerCustomizers) {
         if (properties == null) {
             throw new StorageException(StorageResultCode.OPERATION_FAILED, "存储源配置属性不能为空");
         }
         String type = properties.getType();
         if ("s3".equalsIgnoreCase(type)) {
-            return createS3DriverSafely(properties, maxChunkSize);
+            return createS3DriverSafely(properties, maxChunkSize, maxListKeys,
+                    sharedS3Client, sharedS3Presigner, s3ClientCustomizers, s3PresignerCustomizers);
         }
         // 默认 local
-        LocalStorageProperties local = properties.getLocal();
+        LocalStorageProperties local = properties.getLocal() != null ? properties.getLocal() : new LocalStorageProperties();
         String basePath = local.getBasePath();
         if (basePath == null || basePath.isBlank()) {
             basePath = System.getProperty("java.io.tmpdir") + "/ateng-storage";
@@ -183,17 +196,32 @@ public class StorageDriverFactory implements DisposableBean, AutoCloseable {
         String sourceName = (sourceKey != null && !"primary".equalsIgnoreCase(sourceKey) && !"default".equalsIgnoreCase(sourceKey))
                 ? sourceKey.trim()
                 : null;
-        return new LocalDriver(basePath, local.getDomain(), secretKey,
-                local.getDownloadEndpoint(), local.getUploadEndpoint(), sourceName, maxChunkSize);
+        return new LocalDriver(
+                basePath,
+                local.getDomain(),
+                secretKey,
+                local.getDownloadEndpoint(),
+                local.getUploadEndpoint(),
+                sourceName,
+                maxChunkSize,
+                local.isMetadataPersistenceEnabled(),
+                local.getMetadataCacheMaxSize(),
+                local.getListEtagMaxFileSize(),
+                maxListKeys
+        );
     }
 
-    /**
-     * 安全反射创建 S3Driver，防御类路径缺失 AWS SDK
-     */
-    private static StorageDriver createS3DriverSafely(StorageSourceProperties properties, DataSize maxChunkSize) {
+    private static StorageDriver createS3DriverSafely(StorageSourceProperties properties,
+                                                      DataSize maxChunkSize,
+                                                      int maxListKeys,
+                                                      Object sharedS3Client,
+                                                      Object sharedS3Presigner,
+                                                      List<?> s3ClientCustomizers,
+                                                      List<?> s3PresignerCustomizers) {
         try {
             Class.forName("software.amazon.awssdk.services.s3.S3Client");
-            return S3DriverHelper.createS3Driver(properties, maxChunkSize);
+            return S3DriverHelper.createS3Driver(properties, maxChunkSize, maxListKeys,
+                    sharedS3Client, sharedS3Presigner, s3ClientCustomizers, s3PresignerCustomizers);
         } catch (ClassNotFoundException e) {
             throw new StorageException(StorageResultCode.OPERATION_FAILED,
                     "当前类路径中未引入 software.amazon.awssdk:s3 依赖，无法装配 S3 存储源", e);
@@ -201,27 +229,66 @@ public class StorageDriverFactory implements DisposableBean, AutoCloseable {
     }
 
     /**
-     * 内部类加载隔离辅助类，防止在没有 AWS SDK 时直接内省引发 NoClassDefFoundError
+     * 内部类加载隔离辅助类，防止在无 AWS SDK 类路径下直接内省引发 NoClassDefFoundError
      */
-    private static class S3DriverHelper {
-        private static StorageDriver createS3Driver(StorageSourceProperties properties, DataSize maxChunkSize) {
-            software.amazon.awssdk.services.s3.S3Client s3Client =
-                    io.github.atengk.boot.storage.driver.S3Driver.createS3Client(properties.getS3());
-            software.amazon.awssdk.services.s3.presigner.S3Presigner s3Presigner =
-                    io.github.atengk.boot.storage.driver.S3Driver.createS3Presigner(properties.getS3());
+    private static final class S3DriverHelper {
+
+        @SuppressWarnings("unchecked")
+        private static StorageDriver createS3Driver(StorageSourceProperties properties,
+                                                    DataSize maxChunkSize,
+                                                    int maxListKeys,
+                                                    Object sharedS3Client,
+                                                    Object sharedS3Presigner,
+                                                    List<?> clientCustomizersObj,
+                                                    List<?> presignerCustomizersObj) {
+            S3StorageProperties s3Props = properties.getS3();
+            List<io.github.atengk.boot.storage.driver.S3ClientCustomizer> clientCustomizers =
+                    (List<io.github.atengk.boot.storage.driver.S3ClientCustomizer>) clientCustomizersObj;
+            List<io.github.atengk.boot.storage.driver.S3PresignerCustomizer> presignerCustomizers =
+                    (List<io.github.atengk.boot.storage.driver.S3PresignerCustomizer>) presignerCustomizersObj;
+
+            software.amazon.awssdk.services.s3.S3Client s3Client;
+            boolean ownsClient;
+            if (sharedS3Client instanceof software.amazon.awssdk.services.s3.S3Client existingClient) {
+                s3Client = existingClient;
+                ownsClient = false;
+            } else {
+                s3Client = io.github.atengk.boot.storage.driver.S3Driver.createS3Client(s3Props, clientCustomizers);
+                ownsClient = true;
+            }
+
+            software.amazon.awssdk.services.s3.presigner.S3Presigner s3Presigner;
+            boolean ownsPresigner;
+            if (sharedS3Presigner instanceof software.amazon.awssdk.services.s3.presigner.S3Presigner existingPresigner) {
+                s3Presigner = existingPresigner;
+                ownsPresigner = false;
+            } else {
+                s3Presigner = io.github.atengk.boot.storage.driver.S3Driver.createS3Presigner(s3Props, presignerCustomizers);
+                ownsPresigner = true;
+            }
+
             io.github.atengk.boot.storage.driver.S3Driver s3Driver = new io.github.atengk.boot.storage.driver.S3Driver(
-                    s3Client, s3Presigner, properties.getS3().getBucket(), properties.getS3().getDomain(), properties.getS3().getSecretKey(),
-                    properties.getS3().getEndpoint(), properties.getS3().getPresignEndpoint(), properties.getS3().isPathStyle(),
-                    properties.getS3().isAutoCreateBucket(), properties.getS3().getDefaultStorageClass(),
-                    properties.getS3().getDefaultServerSideEncryption(), maxChunkSize);
-            if (properties.getS3().isAutoCreateBucket()) {
+                    s3Client, s3Presigner, ownsClient, ownsPresigner, s3Props, maxChunkSize, maxListKeys);
+
+            if (s3Props != null && s3Props.isAutoCreateBucket()) {
                 try {
                     s3Driver.ping();
                 } catch (Exception e) {
-                    log.warn("S3 驱动初始化存储桶自愈探测跳过: bucket={}, cause={}", properties.getS3().getBucket(), e.getMessage());
+                    log.warn("S3 驱动初始化存储桶自愈探测跳过: bucket={}, cause={}", s3Props.getBucket(), e.getMessage());
                 }
             }
             return s3Driver;
+        }
+    }
+
+    private void closeDriverQuietly(String sourceKey, StorageDriver driver) {
+        if (driver == null) {
+            return;
+        }
+        try {
+            driver.close();
+        } catch (Exception e) {
+            log.warn("释放存储驱动资源异常: sourceKey={}, cause={}", sourceKey, e.getMessage());
         }
     }
 
@@ -233,10 +300,7 @@ public class StorageDriverFactory implements DisposableBean, AutoCloseable {
     @Override
     public void close() {
         for (Map.Entry<String, StorageDriver> entry : this.driverMap.entrySet()) {
-            try {
-                entry.getValue().close();
-            } catch (Exception ignored) {
-            }
+            closeDriverQuietly(entry.getKey(), entry.getValue());
         }
         this.driverMap.clear();
     }

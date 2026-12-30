@@ -6,18 +6,23 @@ import io.github.atengk.boot.core.model.PageResult;
 import io.github.atengk.boot.core.model.Result;
 import io.github.atengk.boot.core.util.EnumUtil;
 import io.github.atengk.boot.core.validation.ValidList;
+import io.github.atengk.boot.core.validation.ValidationGroups;
 import io.github.atengk.boot.sample.core.dto.CustomerOnboardingRequest;
+import io.github.atengk.boot.sample.core.dto.GroupedCustomerRequest;
 import io.github.atengk.boot.sample.core.dto.OrderCheckRequest;
 import io.github.atengk.boot.sample.core.enums.OrderStatusEnum;
 import io.github.atengk.boot.sample.core.service.CoreDataProcessingScenarioService;
 import io.github.atengk.boot.sample.core.service.CoreResilienceScenarioService;
+import io.github.atengk.boot.sample.core.vo.NumericLongContractVO;
 import io.github.atengk.boot.sample.core.vo.OrderCheckVO;
 import io.github.atengk.boot.sample.core.vo.OrderSummaryVO;
 import io.github.atengk.boot.sample.core.vo.PageNormalizeVO;
 import io.github.atengk.boot.sample.core.vo.RemoteTraceUnpackVO;
 import jakarta.validation.Valid;
+import jakarta.validation.groups.Default;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.validation.annotation.Validated;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
@@ -150,5 +155,42 @@ public class CoreContractController {
             @RequestParam(required = false, defaultValue = "ORD-20261119-001") String orderNo,
             @RequestParam(required = false, defaultValue = "rpc-inventory-trace-001") String remoteTraceId) {
         return Result.success(resilienceScenarioService.unpackRemoteFailureWithTraceId(orderNo, remoteTraceId));
+    }
+
+    /**
+     * 7. 创建客户分组校验（ValidationGroups.Create：customerId 须为空）
+     *
+     * @param request 客户请求体
+     * @return 校验通过的客户名称
+     */
+    @PostMapping("/customers/create")
+    public Result<String> createCustomerGrouped(
+            @RequestBody @Validated({ValidationGroups.Create.class, Default.class}) GroupedCustomerRequest request) {
+        return Result.success("CREATED:" + request.getCustomerName());
+    }
+
+    /**
+     * 8. 更新客户分组校验（ValidationGroups.Update：customerId 必填）
+     *
+     * @param request 客户请求体
+     * @return 校验通过的客户主键与名称
+     */
+    @PostMapping("/customers/update")
+    public Result<String> updateCustomerGrouped(
+            @RequestBody @Validated({ValidationGroups.Update.class, Default.class}) GroupedCustomerRequest request) {
+        return Result.success("UPDATED:" + request.getCustomerId() + ":" + request.getCustomerName());
+    }
+
+    /**
+     * 9. 64 位长整型序列化双轨契约演示（默认 Long 转 String 与 @JsonSerialize(using = NumericLongSerializer.class) 豁免并存）
+     *
+     * @return 包含雪花订单号（字符串输出）与商品件数（原生数值输出）的视图对象
+     */
+    @GetMapping("/numeric-long-demo")
+    public Result<NumericLongContractVO> getNumericLongContractDemo() {
+        return Result.success(NumericLongContractVO.builder()
+                .snowflakeOrderId(104485532445560832L)
+                .itemQuantity(128L)
+                .build());
     }
 }

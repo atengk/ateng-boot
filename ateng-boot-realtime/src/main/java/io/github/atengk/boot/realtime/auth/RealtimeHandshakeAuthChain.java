@@ -3,20 +3,18 @@ package io.github.atengk.boot.realtime.auth;
 import io.github.atengk.boot.realtime.websocket.AtengWebSocketHandler;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.ObjectProvider;
-import org.springframework.core.Ordered;
-import org.springframework.core.annotation.OrderUtils;
 import org.springframework.http.HttpStatus;
 
 import java.util.ArrayList;
-import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
 
 /**
  * 实时通信有序复合握手鉴权链执行器
  * <p>
- * 统一服务于 WebSocket 握手拦截器与 SSE 建连控制器：按 {@link RealtimeAuthHandshakeProvider#getOrder()}
- * （兼容 {@link Ordered} 与 {@code @Order}）升序遍历支持当前请求的提供者；返回 {@code null} 时自动回落至下一提供者，
+ * 统一服务于 WebSocket 握手拦截器与 SSE 建连控制器：依托 Spring {@link ObjectProvider#orderedStream()}
+ * （完整兼容 {@code @Bean @Order}、类级 {@code @Order} 与 {@link org.springframework.core.Ordered}）
+ * 升序遍历支持当前请求的提供者；返回 {@code null} 时自动回落至下一提供者，
  * 抛出 {@link RealtimeAuthRejectedException} 时立即熔断阻断，认证成功后校验端点 {@code allowedAuthTypes} 白名单。
  * </p>
  *
@@ -25,6 +23,11 @@ import java.util.Map;
  */
 @Slf4j
 public final class RealtimeHandshakeAuthChain {
+
+    /**
+     * 受保护的系统保留会话属性前缀，禁止外部 {@code extraAttributes} 越权覆写
+     */
+    public static final String RESERVED_ATTR_PREFIX = "ateng.boot.realtime.";
 
     private RealtimeHandshakeAuthChain() {
     }
@@ -39,6 +42,9 @@ public final class RealtimeHandshakeAuthChain {
         try {
             return providerObjectProvider.orderedStream().findAny().isPresent();
         } catch (Throwable ex) {
+            if (ex instanceof VirtualMachineError err) {
+                throw err;
+            }
             log.debug("[Realtime] 探测握手鉴权提供者可用性失败，按未装配处理: reason={}", ex.getMessage());
             return false;
         }
@@ -74,6 +80,9 @@ public final class RealtimeHandshakeAuthChain {
             } catch (RealtimeAuthRejectedException ex) {
                 throw ex;
             } catch (Throwable t) {
+                if (t instanceof VirtualMachineError err) {
+                    throw err;
+                }
                 log.warn("[Realtime] 鉴权提供者 supports() 探测异常，跳过该提供者: provider={}, error={}",
                         provider.getClass().getSimpleName(), t.getMessage());
                 continue;
@@ -100,19 +109,26 @@ public final class RealtimeHandshakeAuthChain {
     }
 
     private static RealtimeAuthPayload invokeAuthenticate(RealtimeAuthHandshakeProvider provider,
-                                                      RealtimeHandshakeContext context,
-                                                      String token) {
+                                                          RealtimeHandshakeContext context,
+                                                          String token) {
         try {
             return provider.authenticate(context, token);
         } catch (RealtimeAuthRejectedException ex) {
             throw ex;
         } catch (Throwable t) {
+            if (t instanceof VirtualMachineError err) {
+                throw err;
+            }
             log.warn("[Realtime] 鉴权提供者执行异常: provider={}, error={}",
                     provider.getClass().getSimpleName(), t.getMessage());
             return null;
         }
     }
 
+    /**
+     * 严格信任 Spring {@link ObjectProvider#orderedStream()} 的顺序（已综合 {@code @Bean @Order}、类注解与 {@code Ordered}），
+     * 不再对实例二次重排覆盖工厂方法级 {@code @Order}。
+     */
     static List<RealtimeAuthHandshakeProvider> resolveOrderedProviders(
             ObjectProvider<RealtimeAuthHandshakeProvider> providerObjectProvider) {
         List<RealtimeAuthHandshakeProvider> list = new ArrayList<>();
@@ -121,27 +137,15 @@ public final class RealtimeHandshakeAuthChain {
                 list.add(p);
             }
         });
-        if (list.size() <= 1) {
-            return list;
-        }
-        list.sort(Comparator.comparingInt(RealtimeHandshakeAuthChain::resolveOrder));
         return list;
     }
 
-    private static int resolveOrder(RealtimeAuthHandshakeProvider provider) {
-        int customOrder = provider.getOrder();
-        if (customOrder != 0) {
-            return customOrder;
-        }
-        if (provider instanceof Ordered ordered) {
-            return ordered.getOrder();
-        }
-        Integer annoOrder = OrderUtils.getOrder(provider.getClass());
-        return annoOrder != null ? annoOrder : 0;
-    }
-
     /**
-     * 将鉴权载荷中的租户、只读、作用域与扩展属性统一映射到会谈属性容器
+     * 将鉴权载荷中的扩展属性与受信任系统安全属性写入会话属性容器
+     * <p>
+     * 安全防线：先过滤并写入非保留键的 {@code extraAttributes}（严禁任何 {@code ateng.boot.realtime.*} 前缀键），
+     * 最后写入服务端受信任系统安全属性（租户、只读、角色、权限、账号体系、令牌指纹），杜绝外部扩展属性提权覆写。
+     * </p>
      *
      * @param payload         握手鉴权载荷
      * @param forceReadOnly   端点或上下文是否强制只读
@@ -155,6 +159,22 @@ public final class RealtimeHandshakeAuthChain {
         if (payload == null || attributes == null) {
             return;
         }
+        // 1. 先写入经过前缀过滤的业务扩展属性，拦截企图覆盖系统保留键的提权攻击
+        Map<String, Object> extra = payload.getExtraAttributes();
+        if (extra != null && !extra.isEmpty()) {
+            for (Map.Entry<String, Object> entry : extra.entrySet()) {
+                String key = entry.getKey();
+                if (key == null || key.isBlank()) {
+                    continue;
+                }
+                if (key.startsWith(RESERVED_ATTR_PREFIX)) {
+                    log.warn("[Realtime-Security] 拦截并丢弃 extraAttributes 中非法系统保留键: key={}", key);
+                    continue;
+                }
+                attributes.put(key, entry.getValue());
+            }
+        }
+        // 2. 最后写入受信任的系统级安全属性，确保绝对权威
         if (includeTenantId && payload.getTenantId() != null) {
             attributes.put(AtengWebSocketHandler.TENANT_ID_ATTR, payload.getTenantId());
         }
@@ -176,8 +196,11 @@ public final class RealtimeHandshakeAuthChain {
         if (!payload.getPermissions().isEmpty()) {
             attributes.put(AtengWebSocketHandler.PERMISSIONS_ATTR, payload.getPermissions());
         }
-        if (payload.getExtraAttributes() != null && !payload.getExtraAttributes().isEmpty()) {
-            attributes.putAll(payload.getExtraAttributes());
+        if (payload.getLoginType() != null && !payload.getLoginType().isBlank()) {
+            attributes.put(AtengWebSocketHandler.LOGIN_TYPE_ATTR, payload.getLoginType().trim());
+        }
+        if (payload.getTokenFingerprint() != null && !payload.getTokenFingerprint().isBlank()) {
+            attributes.put(AtengWebSocketHandler.TOKEN_FINGERPRINT_ATTR, payload.getTokenFingerprint().trim());
         }
     }
 }

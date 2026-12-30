@@ -78,7 +78,7 @@ class DesensitizeUtilTest {
         assertEquals("", DesensitizeUtil.email(""));
         assertEquals("z******n@example.com", DesensitizeUtil.email("zhangsan@example.com"));
         assertEquals("a*@example.com", DesensitizeUtil.email("ab@example.com"));
-        assertEquals("a@example.com", DesensitizeUtil.email("a@example.com"));
+        assertEquals("*@example.com", DesensitizeUtil.email("a@example.com"));
         assertEquals("invalid-email", DesensitizeUtil.email("invalid-email"));
     }
 
@@ -165,8 +165,8 @@ class DesensitizeUtilTest {
         assertNull(DesensitizeUtil.socialCreditCode(null));
         assertEquals("", DesensitizeUtil.socialCreditCode(""));
         assertEquals("91************BC12", DesensitizeUtil.socialCreditCode("91110000MA001ABC12"));
-        // 短代码/非18位防御
-        assertEquals("12345", DesensitizeUtil.socialCreditCode("12345"));
+        // 短代码/非18位防御性掩码（禁止原样泄露）
+        assertEquals("1***5", DesensitizeUtil.socialCreditCode("12345"));
         assertEquals("91*********1234", DesensitizeUtil.socialCreditCode("910000000001234"));
     }
 

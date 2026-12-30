@@ -57,4 +57,14 @@ public class OrderPipelineVO implements Serializable {
      * 实际走过的阶段审计足迹
      */
     private List<String> auditTrail;
+
+    /**
+     * 是否触发了 PipelineErrorHandler 自定义异常回调
+     */
+    private boolean errorHandlerInvoked;
+
+    /**
+     * PipelineErrorHandler 捕获的异常摘要信息
+     */
+    private String handledErrorMessage;
 }

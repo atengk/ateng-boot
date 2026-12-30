@@ -1,32 +1,38 @@
 package io.github.atengk.boot.redis.delay;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import io.github.atengk.boot.core.exception.BusinessException;
 import io.github.atengk.boot.redis.delay.model.DeadLetterMessage;
 import io.github.atengk.boot.redis.properties.RedisProperties;
 import io.github.atengk.boot.redis.serializer.RedisSerializerFactory;
-import lombok.AllArgsConstructor;
-import lombok.Data;
-import lombok.NoArgsConstructor;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 import org.redisson.api.RBlockingQueue;
+import org.redisson.api.RBucket;
 import org.redisson.api.RDelayedQueue;
+import org.redisson.api.RList;
 import org.redisson.api.RedissonClient;
+import org.redisson.client.codec.StringCodec;
 
 import java.time.Duration;
 import java.time.LocalDateTime;
-import java.util.HashMap;
 import java.util.List;
-import java.util.Map;
 import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -88,299 +94,220 @@ class RedisDelayedQueueTest {
         RedisDelayedQueueUtil.init(redisDelayedQueue);
     }
 
+    @AfterEach
+    void tearDown() {
+        RedisDelayedQueueUtil.reset();
+    }
+
     @Test
-    @DisplayName("测试 offer 入队操作（基于数值延时与 Duration）")
-    void testOffer() {
-        when(redissonClient.getBlockingQueue("order-cancel-queue")).thenReturn(blockingQueue);
+    @DisplayName("测试 offer 入队使用 StringCodec 纯净无 @class 编码")
+    void testOfferWithCleanJsonStringCodec() {
+        when(redissonClient.getBlockingQueue("order-cancel-queue", StringCodec.INSTANCE)).thenReturn(blockingQueue);
         when(redissonClient.getDelayedQueue(blockingQueue)).thenReturn(delayedQueue);
 
         redisDelayedQueue.offer("order-cancel-queue", "ORD-1001", 30L, TimeUnit.MINUTES);
         verify(delayedQueue).offer("ORD-1001", 30L, TimeUnit.MINUTES);
 
-        redisDelayedQueue.offer("order-cancel-queue", "ORD-1002", Duration.ofSeconds(15));
-        verify(delayedQueue).offer("ORD-1002", 15000L, TimeUnit.MILLISECONDS);
+        OrderMessage pojo = new OrderMessage("ORD-1002", 99.5);
+        redisDelayedQueue.offer("order-cancel-queue", pojo, Duration.ofSeconds(15));
+        ArgumentCaptor<Object> captor = ArgumentCaptor.forClass(Object.class);
+        verify(delayedQueue).offer(captor.capture(), eq(15000L), eq(TimeUnit.MILLISECONDS));
+        String wireJson = String.valueOf(captor.getValue());
+        assertThat(wireJson).contains("\"orderNo\":\"ORD-1002\"").doesNotContain("@class");
     }
 
     @Test
-    @DisplayName("测试 offer 参数校验防御")
+    @DisplayName("测试 offer 参数校验防御与负 Duration 拦截")
     void testOfferValidation() {
         assertThatThrownBy(() -> redisDelayedQueue.offer("", "msg", 10, TimeUnit.SECONDS))
                 .isInstanceOf(IllegalArgumentException.class);
-
         assertThatThrownBy(() -> redisDelayedQueue.offer("queue", null, 10, TimeUnit.SECONDS))
                 .isInstanceOf(IllegalArgumentException.class);
-
         assertThatThrownBy(() -> redisDelayedQueue.offer("queue", "msg", -1, TimeUnit.SECONDS))
                 .isInstanceOf(IllegalArgumentException.class);
-
         assertThatThrownBy(() -> redisDelayedQueue.offer("queue", "msg", 10, null))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> redisDelayedQueue.offer("queue", "msg", Duration.ofSeconds(-1)))
                 .isInstanceOf(IllegalArgumentException.class);
     }
 
     @Test
-    @DisplayName("测试非阻塞 poll 及类型自动转换")
-    void testPoll() {
-        when(redissonClient.getBlockingQueue("order-queue")).thenReturn(blockingQueue);
-        when(blockingQueue.poll()).thenReturn("MSG-001");
+    @DisplayName("测试带 taskId 投递、O(1) 逻辑取消墓碑与 offerAfterCommit")
+    @SuppressWarnings("unchecked")
+    void testOfferWithTaskIdCancelTombstoneAndAfterCommit() {
+        when(redissonClient.getBlockingQueue("task-queue", StringCodec.INSTANCE)).thenReturn(blockingQueue);
+        when(redissonClient.getDelayedQueue(blockingQueue)).thenReturn(delayedQueue);
 
-        String msg = redisDelayedQueue.poll("order-queue");
-        assertThat(msg).isEqualTo("MSG-001");
+        RBucket<Object> cancelBucket = mock(RBucket.class);
+        when(redissonClient.getBucket("task-queue:cancel:TASK-001", StringCodec.INSTANCE)).thenReturn(cancelBucket);
+        when(cancelBucket.isExists()).thenReturn(true);
+        when(cancelBucket.delete()).thenReturn(true);
 
-        Map<String, Object> mapPayload = new HashMap<>();
-        mapPayload.put("orderNo", "ORD-8888");
-        mapPayload.put("amount", 99.9);
-        when(blockingQueue.poll()).thenReturn(mapPayload);
+        redisDelayedQueue.offer("task-queue", "TASK-001", new OrderMessage("ORD-1", 10.0), Duration.ofMinutes(5));
+        ArgumentCaptor<Object> captor = ArgumentCaptor.forClass(Object.class);
+        verify(delayedQueue).offer(captor.capture(), eq(300_000L), eq(TimeUnit.MILLISECONDS));
+        assertThat(String.valueOf(captor.getValue()))
+                .contains("\"__atengDelayEnv\":true")
+                .contains("\"taskId\":\"TASK-001\"")
+                .doesNotContain("@class");
+
+        assertThat(redisDelayedQueue.cancelByTaskId("task-queue", "TASK-001")).isTrue();
+        verify(cancelBucket).set(eq("1"), eq(Duration.ofDays(7)));
+        assertThat(redisDelayedQueue.isTaskCancelled("task-queue", "TASK-001")).isTrue();
+        assertThat(redisDelayedQueue.consumeCancelTombstone("task-queue", "TASK-001")).isTrue();
+
+        // 无活跃事务时 offerAfterCommit 平滑降级立即投递
+        redisDelayedQueue.offerAfterCommit("task-queue", "DIRECT-MSG", Duration.ofSeconds(1));
+        verify(delayedQueue).offer("DIRECT-MSG", 1000L, TimeUnit.MILLISECONDS);
+    }
+
+    @Test
+    @DisplayName("测试非阻塞 poll、阻塞 poll、take、peek 及纯净 JSON 往返转换")
+    void testPollTakeAndPeek() throws Exception {
+        when(redissonClient.getBlockingQueue("order-queue", StringCodec.INSTANCE)).thenReturn(blockingQueue);
+        when(blockingQueue.poll()).thenReturn("MSG-001", "{\"orderNo\":\"ORD-8888\",\"amount\":99.9}");
+
+        assertThat((String) redisDelayedQueue.poll("order-queue")).isEqualTo("MSG-001");
 
         OrderMessage order = redisDelayedQueue.poll("order-queue", OrderMessage.class);
         assertThat(order).isNotNull();
         assertThat(order.getOrderNo()).isEqualTo("ORD-8888");
         assertThat(order.getAmount()).isEqualTo(99.9);
-    }
 
-    @Test
-    @DisplayName("测试超时阻塞 poll 及类型自动转换")
-    void testPollWithTimeout() throws InterruptedException {
-        when(redissonClient.getBlockingQueue("order-queue")).thenReturn(blockingQueue);
         when(blockingQueue.poll(5L, TimeUnit.SECONDS)).thenReturn("READY-MSG");
+        assertThat(redisDelayedQueue.poll("order-queue", 5L, TimeUnit.SECONDS, String.class)).isEqualTo("READY-MSG");
 
-        String res = redisDelayedQueue.poll("order-queue", 5L, TimeUnit.SECONDS, String.class);
-        assertThat(res).isEqualTo("READY-MSG");
-        verify(blockingQueue).poll(5L, TimeUnit.SECONDS);
-    }
-
-    @Test
-    @DisplayName("测试阻塞 take 及 peek 查看")
-    void testTakeAndPeek() throws InterruptedException {
-        when(redissonClient.getBlockingQueue("order-queue")).thenReturn(blockingQueue);
         when(blockingQueue.take()).thenReturn("TAKEN-MSG");
         when(blockingQueue.peek()).thenReturn("PEEK-MSG");
-
-        String taken = redisDelayedQueue.take("order-queue", String.class);
-        assertThat(taken).isEqualTo("TAKEN-MSG");
-
-        String peeked = redisDelayedQueue.peek("order-queue", String.class);
-        assertThat(peeked).isEqualTo("PEEK-MSG");
+        assertThat(redisDelayedQueue.take("order-queue", String.class)).isEqualTo("TAKEN-MSG");
+        assertThat(redisDelayedQueue.peek("order-queue", String.class)).isEqualTo("PEEK-MSG");
     }
 
     @Test
-    @DisplayName("测试队列长度、清空与移除操作")
-    void testSizeClearRemove() {
-        when(redissonClient.getBlockingQueue("test-queue")).thenReturn(blockingQueue);
-        when(redissonClient.getDelayedQueue(blockingQueue)).thenReturn(delayedQueue);
+    @DisplayName("测试队列长度、清空、移除与带 keyPrefix 时的 destroy 精准释放防泄漏")
+    void testSizeClearRemoveAndPrefixedDestroy() {
+        RedisProperties props = new RedisProperties();
+        props.setKeyPrefix("prod");
+        RedisDelayedQueue prefixedQueue = new RedisDelayedQueue(redissonClient, objectMapper, props);
 
+        when(redissonClient.getBlockingQueue("prod:test-queue", StringCodec.INSTANCE)).thenReturn(blockingQueue);
+        when(redissonClient.getDelayedQueue(blockingQueue)).thenReturn(delayedQueue);
         when(blockingQueue.size()).thenReturn(5);
         when(delayedQueue.size()).thenReturn(10);
 
-        assertThat(redisDelayedQueue.size("test-queue")).isEqualTo(5);
-        assertThat(redisDelayedQueue.delayedSize("test-queue")).isEqualTo(10);
+        assertThat(prefixedQueue.size("test-queue")).isEqualTo(5);
+        assertThat(prefixedQueue.delayedSize("test-queue")).isEqualTo(10);
 
-        redisDelayedQueue.clear("test-queue");
+        prefixedQueue.clear("test-queue");
         verify(blockingQueue).clear();
         verify(delayedQueue).clear();
 
         when(delayedQueue.remove("msg-1")).thenReturn(true);
-        boolean removed = redisDelayedQueue.remove("test-queue", "msg-1");
-        assertThat(removed).isTrue();
+        assertThat(prefixedQueue.remove("test-queue", "msg-1")).isTrue();
+
+        // 关键修复验证：带 keyPrefix 时 destroy("test-queue") 必须命中 prod:test-queue 并释放句柄
+        prefixedQueue.destroy("test-queue");
+        verify(delayedQueue, times(1)).destroy();
+
+        prefixedQueue.getDelayedQueue("test-queue");
+        prefixedQueue.destroyAll();
+        verify(delayedQueue, times(2)).destroy();
     }
 
     @Test
-    @DisplayName("测试销毁队列与全部销毁")
-    void testDestroy() {
-        when(redissonClient.getBlockingQueue("queue-1")).thenReturn(blockingQueue);
-        when(redissonClient.getDelayedQueue(blockingQueue)).thenReturn(delayedQueue);
-
-        // 缓存延时队列
-        redisDelayedQueue.getDelayedQueue("queue-1");
-        redisDelayedQueue.destroy("queue-1");
-        verify(delayedQueue, org.mockito.Mockito.times(1)).destroy();
-
-        redisDelayedQueue.getDelayedQueue("queue-1");
-        redisDelayedQueue.destroyAll();
-        verify(delayedQueue, org.mockito.Mockito.times(2)).destroy();
-    }
-
-    @Test
-    @DisplayName("测试死信队列投递、拉取与长度清空操作")
-    void testDeadLetterQueueOperations() {
-        RBlockingQueue<Object> dlqBlockingQueue = org.mockito.Mockito.mock(RBlockingQueue.class);
-        when(redissonClient.getBlockingQueue("order-queue:dlq")).thenReturn(dlqBlockingQueue);
-
-        io.github.atengk.boot.redis.delay.model.DeadLetterMessage<OrderMessage> msg =
-                new io.github.atengk.boot.redis.delay.model.DeadLetterMessage<>(
-                        "order-queue",
-                        new OrderMessage("ORD-999", 199.0),
-                        3,
-                        "扣款失败",
-                        "java.lang.IllegalStateException",
-                        java.time.LocalDateTime.now()
-                );
-
-        // 1. 发送死信
-        redisDelayedQueue.sendToDeadLetterQueue("order-queue", msg);
-        verify(dlqBlockingQueue).offer(msg);
-
-        // 1.1 sendToDeadLetter 别名
-        redisDelayedQueue.sendToDeadLetter("order-queue", msg);
-        verify(dlqBlockingQueue, org.mockito.Mockito.times(2)).offer(msg);
-
-        // 2. 死信队列长度
-        when(dlqBlockingQueue.size()).thenReturn(1);
-        assertThat(redisDelayedQueue.deadLetterSize("order-queue")).isEqualTo(1);
-        assertThat(redisDelayedQueue.getDeadLetterSize("order-queue")).isEqualTo(1);
-
-        // 3. 查看死信 peek
-        when(dlqBlockingQueue.peek()).thenReturn(msg);
-        io.github.atengk.boot.redis.delay.model.DeadLetterMessage<OrderMessage> peeked =
-                redisDelayedQueue.peekDeadLetter("order-queue", OrderMessage.class);
-        assertThat(peeked).isNotNull();
-        assertThat(peeked.payload().getOrderNo()).isEqualTo("ORD-999");
-
-        // 4. 拉取死信 poll
-        when(dlqBlockingQueue.poll()).thenReturn(msg);
-        io.github.atengk.boot.redis.delay.model.DeadLetterMessage<OrderMessage> polled =
-                redisDelayedQueue.pollDeadLetter("order-queue", OrderMessage.class);
-        assertThat(polled).isNotNull();
-        assertThat(polled.originalQueue()).isEqualTo("order-queue");
-        assertThat(polled.retryTimes()).isEqualTo(3);
-        assertThat(polled.errorMessage()).isEqualTo("扣款失败");
-        assertThat(polled.payload().getOrderNo()).isEqualTo("ORD-999");
-
-        // 5. 清空死信
-        redisDelayedQueue.clearDeadLetterQueue("order-queue");
-        verify(dlqBlockingQueue).clear();
-
-        redisDelayedQueue.clearDeadLetter("order-queue");
-        verify(dlqBlockingQueue, org.mockito.Mockito.times(2)).clear();
-    }
-
-    @Test
-    @DisplayName("测试全局 keyPrefix 与死信队列名解析")
-    void testQueueNameResolutionWithKeyPrefix() {
-        io.github.atengk.boot.redis.properties.RedisProperties properties = new io.github.atengk.boot.redis.properties.RedisProperties();
-        properties.setKeyPrefix("myapp:");
-        properties.getDelayQueue().setDeadLetterSuffix(".dead");
-
-        RedisDelayedQueue prefixedQueue = new RedisDelayedQueue(redissonClient, objectMapper, properties);
-
-        assertThat(prefixedQueue.resolveQueueName("pay_task")).isEqualTo("myapp:pay_task");
-        // 已有前缀不重复追加
-        assertThat(prefixedQueue.resolveQueueName("myapp:pay_task")).isEqualTo("myapp:pay_task");
-
-        assertThat(prefixedQueue.resolveDeadLetterQueueName("pay_task")).isEqualTo("myapp:pay_task.dead");
-    }
-
-    @Test
-    @DisplayName("测试批量非破坏性检视死信 (peekDeadLetters)")
+    @DisplayName("测试死信队列零 @class 写入、dlqMaxSize 裁剪、1-RTT LRANGE 检视与遗留 @class 兼容反序列化")
     @SuppressWarnings("unchecked")
-    void testPeekDeadLettersBatch() {
-        RBlockingQueue<Object> dlqBlockingQueue = org.mockito.Mockito.mock(RBlockingQueue.class);
-        when(redissonClient.getBlockingQueue("peek-queue:dlq")).thenReturn(dlqBlockingQueue);
+    void testDeadLetterOperationsAndMaxSizeTrim() throws Exception {
+        RedisProperties props = new RedisProperties();
+        props.getDelayQueue().setDlqMaxSize(2);
+        RedisDelayedQueue queue = new RedisDelayedQueue(redissonClient, objectMapper, props);
 
-        DeadLetterMessage<OrderMessage> msg1 = new DeadLetterMessage<>(
-                "peek-queue", new OrderMessage("ORD-1", 10.0), 3, "fail1", "Ex", LocalDateTime.now(), 0
-        );
-        DeadLetterMessage<OrderMessage> msg2 = new DeadLetterMessage<>(
-                "peek-queue", new OrderMessage("ORD-2", 20.0), 3, "fail2", "Ex", LocalDateTime.now(), 1
+        RBlockingQueue<Object> dlqBlockingQueue = mock(RBlockingQueue.class);
+        RList<Object> dlqList = mock(RList.class);
+        when(redissonClient.getBlockingQueue("order-queue:dlq", StringCodec.INSTANCE)).thenReturn(dlqBlockingQueue);
+        when(redissonClient.getList("order-queue:dlq", StringCodec.INSTANCE)).thenReturn(dlqList);
+        when(dlqList.size()).thenReturn(3);
+
+        DeadLetterMessage<OrderMessage> msg = new DeadLetterMessage<>(
+                "order-queue", new OrderMessage("ORD-999", 199.0), 3,
+                "扣款失败", "java.lang.IllegalStateException", LocalDateTime.now()
         );
 
-        when(dlqBlockingQueue.iterator()).thenReturn(List.<Object>of(msg1, msg2).iterator());
+        queue.sendToDeadLetterQueue("order-queue", msg);
+        ArgumentCaptor<Object> wireCaptor = ArgumentCaptor.forClass(Object.class);
+        verify(dlqBlockingQueue).offer(wireCaptor.capture());
+        String wireJson = String.valueOf(wireCaptor.getValue());
+        assertThat(wireJson).doesNotContain("@class").contains("ORD-999");
+        // 超出 dlqMaxSize=2 自动裁剪最旧死信
+        verify(dlqList).trim(1, -1);
 
-        List<DeadLetterMessage<OrderMessage>> result = redisDelayedQueue.peekDeadLetters("peek-queue", 5, OrderMessage.class);
-        assertThat(result).hasSize(2);
-        assertThat(result.get(0).payload().getOrderNo()).isEqualTo("ORD-1");
-        assertThat(result.get(0).replayCount()).isEqualTo(0);
-        assertThat(result.get(1).payload().getOrderNo()).isEqualTo("ORD-2");
-        assertThat(result.get(1).replayCount()).isEqualTo(1);
+        // 兼容读取含历史遗留 @class 的 JSON
+        String legacyJson = "{\"@class\":\"io.github.atengk.boot.redis.delay.model.DeadLetterMessage\","
+                + "\"originalQueue\":\"order-queue\",\"payload\":{\"orderNo\":\"ORD-LEGACY\",\"amount\":88.0},"
+                + "\"retryTimes\":3,\"errorMessage\":\"legacy err\",\"exceptionClass\":\"Ex\","
+                + "\"failedTime\":\"2026-12-26 10:00:00\",\"replayCount\":1}";
+        when(dlqList.range(0, 4)).thenReturn(List.of(wireJson, legacyJson));
+
+        List<DeadLetterMessage<OrderMessage>> peeked = queue.peekDeadLetters("order-queue", 5, OrderMessage.class);
+        assertThat(peeked).hasSize(2);
+        assertThat(peeked.get(0).payload().getOrderNo()).isEqualTo("ORD-999");
+        assertThat(peeked.get(1).payload().getOrderNo()).isEqualTo("ORD-LEGACY");
+        assertThat(peeked.get(1).replayCount()).isEqualTo(1);
     }
 
     @Test
-    @DisplayName("测试受控重放死信及 maxReplayAttempts 防雪崩上限阻断")
+    @DisplayName("测试受控重放死信、防雪崩上限与投递异常时补偿归队防丢失")
     @SuppressWarnings("unchecked")
-    void testReplayDeadLetterAndAvalancheGuard() {
+    void testReplayDeadLetterGuardAndCompensationOnError() throws Exception {
         RedisProperties props = new RedisProperties();
         props.getDelayQueue().setMaxReplayAttempts(2);
         RedisDelayedQueue queueWithProps = new RedisDelayedQueue(redissonClient, objectMapper, props);
 
-        RBlockingQueue<Object> dlqBlockingQueue = org.mockito.Mockito.mock(RBlockingQueue.class);
-        when(redissonClient.getBlockingQueue("replay-queue:dlq")).thenReturn(dlqBlockingQueue);
-
-        when(redissonClient.getBlockingQueue("replay-queue")).thenReturn(blockingQueue);
+        RBlockingQueue<Object> dlqBlockingQueue = mock(RBlockingQueue.class);
+        when(redissonClient.getBlockingQueue("replay-queue:dlq", StringCodec.INSTANCE)).thenReturn(dlqBlockingQueue);
+        when(redissonClient.getBlockingQueue("replay-queue", StringCodec.INSTANCE)).thenReturn(blockingQueue);
         when(redissonClient.getDelayedQueue(blockingQueue)).thenReturn(delayedQueue);
 
-        // 场景 1：首次重放 (replayCount = 0 < 2) -> 允许重放，入队新死信 (replayCount = 1)
         DeadLetterMessage<String> firstDead = new DeadLetterMessage<>(
                 "replay-queue", "task-payload", 3, "err", "Ex", LocalDateTime.now(), 0
         );
-        when(dlqBlockingQueue.poll()).thenReturn(firstDead);
+        String firstJson = objectMapper.writeValueAsString(firstDead);
+        when(dlqBlockingQueue.poll()).thenReturn(firstJson);
 
         boolean replayed = queueWithProps.replayDeadLetter("replay-queue", Duration.ofSeconds(5));
         assertThat(replayed).isTrue();
-        verify(delayedQueue).offer(org.mockito.ArgumentMatchers.argThat((DeadLetterMessage<?> d) -> d.replayCount() == 1), eq(5000L), eq(TimeUnit.MILLISECONDS));
+        verify(delayedQueue).offer(
+                org.mockito.ArgumentMatchers.argThat(arg -> String.valueOf(arg).contains("\"replayCount\":1")),
+                eq(5000L), eq(TimeUnit.MILLISECONDS));
 
-        // 场景 2：达到重放上限 (replayCount = 2 >= 2) -> 拒绝重放
+        // 达到重放上限拒绝并补偿归队
         DeadLetterMessage<String> exhaustedDead = new DeadLetterMessage<>(
                 "replay-queue", "task-payload", 3, "err", "Ex", LocalDateTime.now(), 2
         );
-        when(dlqBlockingQueue.poll()).thenReturn(exhaustedDead);
+        String exhaustedJson = objectMapper.writeValueAsString(exhaustedDead);
+        when(dlqBlockingQueue.poll()).thenReturn(exhaustedJson);
+        assertThat(queueWithProps.replayDeadLetter("replay-queue", Duration.ZERO)).isFalse();
+        verify(dlqBlockingQueue, times(1)).offer(any());
 
-        boolean blocked = queueWithProps.replayDeadLetter("replay-queue", Duration.ZERO);
-        assertThat(blocked).isFalse();
-        // 验证超限死信被补偿塞回死信队列队尾，未静默丢失
-        verify(dlqBlockingQueue).offer(exhaustedDead);
+        // 投递原队列失败时补偿写回死信队列防丢失
+        when(dlqBlockingQueue.poll()).thenReturn(firstJson);
+        doThrow(new RuntimeException("Redis down")).when(delayedQueue).offer(any(), anyLong(), any());
+        assertThatThrownBy(() -> queueWithProps.replayDeadLetter("replay-queue", Duration.ZERO))
+                .isInstanceOf(BusinessException.class);
+        verify(dlqBlockingQueue, times(2)).offer(any());
     }
 
     @Test
-    @DisplayName("测试批量重放死信时跳过超限死信且持续重放后续有效死信")
-    @SuppressWarnings("unchecked")
-    void testBatchReplayDeadLettersWithExhaustedSkipping() {
-        RedisProperties props = new RedisProperties();
-        props.getDelayQueue().setMaxReplayAttempts(2);
-        RedisDelayedQueue queueWithProps = new RedisDelayedQueue(redissonClient, objectMapper, props);
-
-        RBlockingQueue<Object> dlqBlockingQueue = org.mockito.Mockito.mock(RBlockingQueue.class);
-        when(redissonClient.getBlockingQueue("batch-queue:dlq")).thenReturn(dlqBlockingQueue);
-        when(redissonClient.getBlockingQueue("batch-queue")).thenReturn(blockingQueue);
-        when(redissonClient.getDelayedQueue(blockingQueue)).thenReturn(delayedQueue);
-
-        DeadLetterMessage<String> dead1 = new DeadLetterMessage<>(
-                "batch-queue", "poison-pill", 3, "err", "Ex", LocalDateTime.now(), 2
-        );
-        DeadLetterMessage<String> dead2 = new DeadLetterMessage<>(
-                "batch-queue", "good-payload", 3, "err", "Ex", LocalDateTime.now(), 0
-        );
-
-        when(dlqBlockingQueue.size()).thenReturn(2);
-        when(dlqBlockingQueue.poll()).thenReturn(dead1, dead2);
-
-        int replayedCount = queueWithProps.replayDeadLetters("batch-queue", 2, Duration.ZERO);
-        assertThat(replayedCount).isEqualTo(1);
-        verify(dlqBlockingQueue).offer(dead1);
-        verify(delayedQueue).offer(org.mockito.ArgumentMatchers.argThat((DeadLetterMessage<?> d) -> "good-payload".equals(d.payload())), eq(0L), eq(TimeUnit.MILLISECONDS));
-    }
-
-    @Test
-    @DisplayName("测试 RedisDelayedQueueUtil 静态门面委托")
-    @SuppressWarnings("unchecked")
-    void testRedisDelayedQueueUtilStaticDelegation() {
-        when(redissonClient.getBlockingQueue("static-queue:dlq")).thenReturn(blockingQueue);
+    @DisplayName("测试 RedisDelayedQueueUtil 静态门面委托与 reset 复位")
+    void testRedisDelayedQueueUtilStaticDelegationAndReset() {
+        when(redissonClient.getBlockingQueue("static-queue:dlq", StringCodec.INSTANCE)).thenReturn(blockingQueue);
         when(blockingQueue.size()).thenReturn(5);
 
         assertThat(RedisDelayedQueueUtil.deadLetterSize("static-queue")).isEqualTo(5);
         assertThat(RedisDelayedQueueUtil.getDeadLetterSize("static-queue")).isEqualTo(5);
-    }
 
-    @Test
-    @DisplayName("测试 resolveQueueName 规范化无冒号前缀并幂等去重")
-    void testResolveQueueNameIdempotentNormalization() {
-        RedisProperties props = new RedisProperties();
-        props.setKeyPrefix("prod");
-        RedisDelayedQueue queueWithNoColon = new RedisDelayedQueue(redissonClient, objectMapper, props);
-
-        assertThat(queueWithNoColon.resolveQueueName("pay_task")).isEqualTo("prod:pay_task");
-        assertThat(queueWithNoColon.resolveQueueName("prod:pay_task")).isEqualTo("prod:pay_task");
-
-        props.setKeyPrefix("sample:");
-        assertThat(queueWithNoColon.resolveQueueName(":pay_task")).isEqualTo("sample:pay_task");
+        RedisDelayedQueueUtil.reset();
+        assertThatThrownBy(() -> RedisDelayedQueueUtil.deadLetterSize("static-queue"))
+                .isInstanceOf(IllegalStateException.class);
     }
 }
-

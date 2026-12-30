@@ -67,6 +67,11 @@ public class JobInfoVO implements Serializable {
     private String timeout;
 
     /**
+     * 单次任务软慢任务预警阈值文本
+     */
+    private String slowThreshold;
+
+    /**
      * 失败最大重试次数
      */
     private int maxRetries;
@@ -166,6 +171,7 @@ public class JobInfoVO implements Serializable {
                 .initialDelay(info.getInitialDelay() != null ? info.getInitialDelay().toString() : null)
                 .strategy(info.getStrategy() != null ? info.getStrategy().name() : null)
                 .timeout(info.getTimeout() != null ? info.getTimeout().toString() : null)
+                .slowThreshold(info.getSlowThreshold() != null ? info.getSlowThreshold().toString() : null)
                 .maxRetries(info.getMaxRetries())
                 .clusterLock(info.isClusterLock())
                 .clusterLockMinHoldTime(info.getClusterLockMinHoldTime() != null ? info.getClusterLockMinHoldTime().toString() : null)

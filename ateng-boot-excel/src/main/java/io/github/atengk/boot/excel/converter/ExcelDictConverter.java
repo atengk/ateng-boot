@@ -2,6 +2,7 @@ package io.github.atengk.boot.excel.converter;
 
 import io.github.atengk.boot.excel.annotation.ExcelDict;
 import io.github.atengk.boot.excel.spi.DictProviderHolder;
+import io.github.atengk.boot.excel.util.TypeConvertUtil;
 import org.apache.fesod.sheet.converters.Converter;
 import org.apache.fesod.sheet.enums.CellDataTypeEnum;
 import org.apache.fesod.sheet.metadata.GlobalConfiguration;
@@ -15,12 +16,24 @@ import java.lang.reflect.Field;
  * 通用字典双向转义转换器
  * <p>
  * 配合 {@link ExcelDict} 注解与 {@code DictProvider} SPI，实现字典编码与中文标签的无缝互转。
- * 可在 {@code @ExcelProperty(converter = ExcelDictConverter.class)} 中显式配置。
+ * 支持零配置自动装配以及 {@code @ExcelProperty(converter = ExcelDictConverter.class)} 显式配置，
+ * 同时兼容文本（{@code STRING}）与数值（{@code NUMBER}）单元格读取。
+ * </p>
  *
  * @author Ateng
  * @since 2026-10-16
  */
 public class ExcelDictConverter implements Converter<Object> {
+
+    private final CellDataTypeEnum boundExcelTypeKey;
+
+    public ExcelDictConverter() {
+        this(null);
+    }
+
+    public ExcelDictConverter(CellDataTypeEnum excelTypeKey) {
+        this.boundExcelTypeKey = excelTypeKey;
+    }
 
     @Override
     public Class<?> supportJavaTypeKey() {
@@ -29,7 +42,7 @@ public class ExcelDictConverter implements Converter<Object> {
 
     @Override
     public CellDataTypeEnum supportExcelTypeKey() {
-        return CellDataTypeEnum.STRING;
+        return boundExcelTypeKey;
     }
 
     @Override
@@ -37,7 +50,7 @@ public class ExcelDictConverter implements Converter<Object> {
         if (cellData == null) {
             return null;
         }
-        String text = cellData.getStringValue();
+        String text = ExcelEnumConverter.extractCellText(cellData);
         if (text == null || text.trim().isEmpty()) {
             return null;
         }
@@ -50,7 +63,7 @@ public class ExcelDictConverter implements Converter<Object> {
         ExcelDict excelDict = field.getAnnotation(ExcelDict.class);
         String dictType = resolveDictType(excelDict);
         if (dictType.isEmpty()) {
-            return io.github.atengk.boot.excel.util.TypeConvertUtil.convertStringToTargetType(text, field.getType());
+            return TypeConvertUtil.convertStringToTargetType(text, field.getType());
         }
 
         return DictProviderHolder.toCode(dictType, text, field.getType(), excelDict.keepOriginalIfUnmapped());
@@ -77,7 +90,13 @@ public class ExcelDictConverter implements Converter<Object> {
         return new WriteCellData<>(label != null ? label : "");
     }
 
-    private static String resolveDictType(ExcelDict excelDict) {
+    /**
+     * 从 {@link ExcelDict} 注解解析有效字典类型编码
+     *
+     * @param excelDict 字典注解
+     * @return 字典类型编码（未配置时返回空字符串）
+     */
+    public static String resolveDictType(ExcelDict excelDict) {
         if (excelDict == null) {
             return "";
         }

@@ -39,6 +39,10 @@ ateng:
         allowed-origins:
           - "http://localhost:3000"
           - "http://127.0.0.1:5173"
+          # 桌面壳/混合壳场景可按需配合 allowed-custom-schemes 显式放行：
+          # - "tauri://localhost"
+        # Opt-in 非 HTTP/HTTPS 自定义协议白名单（默认空集合 Fail-Closed，严禁配置 javascript/file/data 等黑名单协议）
+        allowed-custom-schemes: []
 
       # 4. XSS 安全清洗模式调优（ESCAPE 实体转义 | STRIP 标签剔除）
       xss:

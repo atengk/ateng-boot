@@ -4,6 +4,9 @@ import io.github.atengk.boot.core.code.CommonResultCode;
 import io.github.atengk.boot.core.code.IResultCode;
 import lombok.Getter;
 
+import java.io.IOException;
+import java.io.ObjectInputStream;
+import java.io.Serial;
 import java.util.Arrays;
 
 /**
@@ -15,9 +18,8 @@ import java.util.Arrays;
 @Getter
 public class BusinessException extends RuntimeException {
 
+    @Serial
     private static final long serialVersionUID = 1L;
-
-    private static final StackTraceElement[] EMPTY_STACK_TRACE = new StackTraceElement[0];
 
     /**
      * 业务状态码
@@ -55,6 +57,11 @@ public class BusinessException extends RuntimeException {
      * 是否由调用方显式传入自定义覆写文案（true 表示显式自定义拼接文案，false 表示基于 IResultCode 默认文案）
      */
     private final boolean customMessage;
+
+    /**
+     * 标识构造阶段是否已完成（确保 super() 期间允许采集可写堆栈，构造完成后轻量模式零锁短路返回 this）
+     */
+    private transient boolean initialized;
 
     /**
      * 基于预置状态码契约构造（默认无堆栈轻量模式）
@@ -135,7 +142,12 @@ public class BusinessException extends RuntimeException {
                 msg != null,
                 cause,
                 writableStackTrace);
-        withMessageKey(messageKey, args);
+        // 仅当调用方显式传入非空 messageKey 时覆盖推导值，避免传入 null 时意外抹除由 IResultCode 推导出的默认键
+        if (messageKey != null) {
+            withMessageKey(messageKey, args);
+        } else if (args != null && args.length > 0) {
+            withArgs(args);
+        }
     }
 
     /**
@@ -197,17 +209,32 @@ public class BusinessException extends RuntimeException {
                               Throwable cause,
                               boolean writableStackTrace) {
         super(msg, cause, true, writableStackTrace);
-        this.code = code;
+        this.code = code != null ? code : CommonResultCode.INTERNAL_SERVER_ERROR.getCode();
         this.msg = msg;
         this.resultCode = resultCode;
         this.customMessage = customMessage;
         this.messageKey = (!customMessage && resultCode != null) ? normalizeText(resultCode.getMessageKey()) : null;
         this.writableStackTrace = writableStackTrace;
-        if (writableStackTrace) {
-            super.fillInStackTrace();
-        } else {
-            setStackTrace(EMPTY_STACK_TRACE);
+        this.initialized = true;
+    }
+
+    /**
+     * 覆写堆栈采集且显式不声明 {@code synchronized}，轻量业务中断模式下直接返回自身，杜绝 JDK 21+ 虚拟线程 Carrier Pinning
+     *
+     * @return 当前异常实例
+     */
+    @Override
+    public Throwable fillInStackTrace() {
+        if (!this.initialized || this.writableStackTrace) {
+            return super.fillInStackTrace();
         }
+        return this;
+    }
+
+    @Serial
+    private void readObject(ObjectInputStream in) throws IOException, ClassNotFoundException {
+        in.defaultReadObject();
+        this.initialized = true;
     }
 
     private static String resolveMessage(IResultCode resultCode, String customMsg) {
@@ -267,15 +294,5 @@ public class BusinessException extends RuntimeException {
     public BusinessException withArgs(Object... args) {
         this.args = copyArgs(args);
         return this;
-    }
-
-    /**
-     * 依据可写堆栈标志决定是否抑制或填充堆栈采集
-     *
-     * @return 当前异常实例
-     */
-    @Override
-    public Throwable fillInStackTrace() {
-        return this.writableStackTrace ? super.fillInStackTrace() : this;
     }
 }

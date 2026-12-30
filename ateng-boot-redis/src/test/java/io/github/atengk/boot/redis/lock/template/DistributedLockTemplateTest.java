@@ -438,4 +438,111 @@ class DistributedLockTemplateTest {
         verify(redissonClient).getLock("prod:lock:order:3");
         verify(redissonClient).getLock("prod:lock:order:4");
     }
+
+    @Test
+    @DisplayName("修复单位降级：亚秒全局 waitTime(500ms) + 显式秒级 leaseTime(10s) 均精确换算为毫秒")
+    void execute_mixedSubSecondWaitAndSecondLeaseNoUnitDowngrade() throws Throwable {
+        RedisProperties props = new RedisProperties();
+        props.getLock().setWaitTime(Duration.ofMillis(500));
+        DistributedLockTemplate template = new DistributedLockTemplate(redissonClient, props);
+
+        when(redissonClient.getLock("lock:order:mix")).thenReturn(rLock);
+        when(rLock.tryLock(500L, 10000L, TimeUnit.MILLISECONDS)).thenReturn(true);
+        when(rLock.isHeldByCurrentThread()).thenReturn(true);
+
+        String result = template.execute(List.of("order:mix"), LockMode.REENTRANT, -1L, 10L, TimeUnit.SECONDS, () -> "OK");
+        assertThat(result).isEqualTo("OK");
+        verify(rLock).tryLock(500L, 10000L, TimeUnit.MILLISECONDS);
+        verify(rLock).unlock();
+    }
+
+    @Test
+    @DisplayName("FENCED 栅栏锁、SPIN 自旋锁、Optional tryExecute 与锁状态运维查询")
+    void execute_fencedSpinOptionalAndStatusQueries() throws Throwable {
+        org.redisson.api.RFencedLock fencedLock = mock(org.redisson.api.RFencedLock.class);
+        when(redissonClient.getFencedLock("lock:fenced:1")).thenReturn(fencedLock);
+        when(fencedLock.tryLockAndGetToken(3000L, TimeUnit.MILLISECONDS)).thenReturn(9001L);
+        when(fencedLock.isHeldByCurrentThread()).thenReturn(true);
+
+        String fencedRes = lockTemplate.executeFenced("fenced:1", token -> "token:" + token);
+        assertThat(fencedRes).isEqualTo("token:9001");
+        verify(fencedLock).unlock();
+
+        RLock spinLock = mock(RLock.class);
+        when(redissonClient.getSpinLock("lock:spin:1")).thenReturn(spinLock);
+        when(spinLock.tryLock(3000L, TimeUnit.MILLISECONDS)).thenReturn(true);
+        when(spinLock.isHeldByCurrentThread()).thenReturn(true);
+
+        assertThat(lockTemplate.execute("spin:1", LockMode.SPIN, -1L, -1L, null, () -> "SPIN_OK")).isEqualTo("SPIN_OK");
+        verify(spinLock).unlock();
+
+        when(redissonClient.getLock("lock:opt:1")).thenReturn(rLock);
+        when(rLock.tryLock(0L, TimeUnit.MILLISECONDS)).thenReturn(true, false);
+        when(rLock.isHeldByCurrentThread()).thenReturn(true);
+        assertThat(lockTemplate.tryExecute("opt:1", () -> "VAL")).contains("VAL");
+        assertThat(lockTemplate.tryExecute("opt:1", () -> "VAL")).isEmpty();
+
+        when(redissonClient.getLock("lock:ops:1")).thenReturn(rLock);
+        when(rLock.isLocked()).thenReturn(true);
+        when(rLock.remainTimeToLive()).thenReturn(15000L);
+        when(rLock.forceUnlock()).thenReturn(true);
+        assertThat(lockTemplate.isLocked("ops:1")).isTrue();
+        assertThat(lockTemplate.isHeldByCurrentThread("ops:1")).isTrue();
+        assertThat(lockTemplate.remainTimeToLive("ops:1")).isEqualTo(Duration.ofSeconds(15));
+        assertThat(lockTemplate.forceUnlock("ops:1")).isTrue();
+    }
+
+    @Test
+    @DisplayName("MultiLock 逆序独立隔离释放：首子锁过期抛异常时不阻碍其余子锁释放；超上限键数 Fail-Fast")
+    void execute_multiLockIsolatedUnlockAndKeyLimitGuard() throws Throwable {
+        RLock lockA = mock(RLock.class);
+        RLock lockB = mock(RLock.class);
+        org.redisson.RedissonMultiLock realMultiLock = mock(org.redisson.RedissonMultiLock.class);
+        when(redissonClient.getLock("lock:a")).thenReturn(lockA);
+        when(redissonClient.getLock("lock:b")).thenReturn(lockB);
+        when(redissonClient.getMultiLock(lockA, lockB)).thenReturn(realMultiLock);
+        when(realMultiLock.tryLock(3000L, TimeUnit.MILLISECONDS)).thenReturn(true);
+        // 模拟逆序先释放 lockB 时发生异常，lockA 必须依然成功释放
+        when(lockB.isHeldByCurrentThread()).thenReturn(true);
+        org.mockito.Mockito.doThrow(new IllegalMonitorStateException("lockB expired")).when(lockB).unlock();
+        when(lockA.isHeldByCurrentThread()).thenReturn(true);
+
+        assertThat(lockTemplate.execute(List.of("b", "a"), LockMode.REENTRANT, 3000L, -1L, TimeUnit.MILLISECONDS, () -> "OK"))
+                .isEqualTo("OK");
+        verify(lockB).unlock();
+        verify(lockA).unlock();
+
+        // MultiLock 键数超限与空白元素 Fail-Fast
+        redisProperties.getLock().setMaxMultiLockKeys(2);
+        assertThatThrownBy(() -> lockTemplate.execute(List.of("k1", "k2", "k3"), LockMode.REENTRANT,
+                Duration.ofSeconds(1), Duration.ZERO, () -> "FAIL"))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("上限");
+        assertThatThrownBy(() -> lockTemplate.execute(List.of("k1", " "), LockMode.REENTRANT,
+                Duration.ofSeconds(1), Duration.ZERO, () -> "FAIL"))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
+    @DisplayName("底层 Redisson 异常因果转译与 429 超时保留 CommonResultCode 枚举 i18n messageKey")
+    void execute_sdkExceptionTranslatedAndTimeoutPreservesMessageKey() throws Throwable {
+        RuntimeException sdkErr = new RuntimeException("redis timeout");
+        when(redissonClient.getLock("lock:err:1")).thenReturn(rLock);
+        when(rLock.tryLock(3000L, TimeUnit.MILLISECONDS)).thenThrow(sdkErr);
+
+        assertThatThrownBy(() -> lockTemplate.execute("err:1", () -> "OK"))
+                .isInstanceOf(BusinessException.class)
+                .hasCause(sdkErr);
+
+        RLock busyLock = mock(RLock.class);
+        when(redissonClient.getLock("lock:busy:1")).thenReturn(busyLock);
+        when(busyLock.tryLock(3000L, TimeUnit.MILLISECONDS)).thenReturn(false);
+        assertThatThrownBy(() -> lockTemplate.execute("busy:1", () -> "OK"))
+                .isInstanceOf(BusinessException.class)
+                .satisfies(ex -> {
+                    BusinessException be = (BusinessException) ex;
+                    assertThat(be.getCode()).isEqualTo(CommonResultCode.TOO_MANY_REQUESTS.getCode());
+                    assertThat(be.getResultCode()).isEqualTo(CommonResultCode.TOO_MANY_REQUESTS);
+                });
+    }
 }

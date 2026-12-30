@@ -22,6 +22,12 @@ import static org.junit.jupiter.api.Assertions.*;
 @DisplayName("FatalExceptionClassifier 单元测试")
 class FatalExceptionClassifierTest {
 
+    @org.junit.jupiter.api.AfterEach
+    void cleanUp() {
+        FatalExceptionClassifier.clearCustomFatals();
+        FatalExceptionClassifier.clearCustomTransients();
+    }
+
     @Test
     @DisplayName("直接致命异常判定")
     void testDirectFatalExceptions() {

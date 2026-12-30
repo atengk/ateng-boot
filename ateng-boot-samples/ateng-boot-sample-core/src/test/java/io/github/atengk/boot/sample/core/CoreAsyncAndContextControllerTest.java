@@ -158,7 +158,11 @@ class CoreAsyncAndContextControllerTest {
                 .andExpect(jsonPath("$.data.messageContextActivated", is(true)))
                 .andExpect(jsonPath("$.data.messageContextRestored", is(true)))
                 .andExpect(jsonPath("$.data.consumedTraceId", notNullValue()))
-                .andExpect(jsonPath("$.data.restoredTraceId", notNullValue()));
+                .andExpect(jsonPath("$.data.restoredTraceId", notNullValue()))
+                .andExpect(jsonPath("$.data.inboundIgnoreTenantBlocked", is(true)))
+                .andExpect(jsonPath("$.data.trustedIgnoreTenantActivated", is(true)))
+                .andExpect(jsonPath("$.data.transientWhitelistOverridden", is(true)))
+                .andExpect(jsonPath("$.data.deliveryExceptionCode", is(500)));
     }
 
     @Test
@@ -195,9 +199,9 @@ class CoreAsyncAndContextControllerTest {
                 .andExpect(jsonPath("$.code", is(200)))
                 .andExpect(jsonPath("$.success", is(true)))
                 .andExpect(jsonPath("$.data.totalTasks", is(3)))
-                .andExpect(jsonPath("$.data.results[0]", is("METRIC_VALUE_REVENUE")))
-                .andExpect(jsonPath("$.data.results[1]", is("METRIC_VALUE_GMV")))
-                .andExpect(jsonPath("$.data.results[2]", is("METRIC_VALUE_COST")));
+                .andExpect(jsonPath("$.data.results[0]", is("FINANCE_METRIC_REVENUE")))
+                .andExpect(jsonPath("$.data.results[1]", is("FINANCE_METRIC_GMV")))
+                .andExpect(jsonPath("$.data.results[2]", is("FINANCE_METRIC_COST")));
     }
 
     @Test
@@ -234,5 +238,22 @@ class CoreAsyncAndContextControllerTest {
                 .andExpect(jsonPath("$.success", is(true)))
                 .andExpect(jsonPath("$.data.allPassed", is(false)))
                 .andExpect(jsonPath("$.data.totalRules", is(3)));
+    }
+
+    @Test
+    @DisplayName("测试 AsyncContext.openScope、嵌套 RunAs、Locale SPI 透传与上下文感知定时调度器")
+    void testGovernContextAndScheduler_Success() throws Exception {
+        mockMvc.perform(post("/sample/core/async/context-governance"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code", is(200)))
+                .andExpect(jsonPath("$.success", is(true)))
+                .andExpect(jsonPath("$.data.asyncScopeRestored", is(true)))
+                .andExpect(jsonPath("$.data.runAsRestored", is(true)))
+                .andExpect(jsonPath("$.data.nestedRunAsUser", is("auditor-proxy-02")))
+                .andExpect(jsonPath("$.data.restoredOuterUser", is("ops-admin-01")))
+                .andExpect(jsonPath("$.data.propagatedLocaleTag", is("ja-JP")))
+                .andExpect(jsonPath("$.data.scheduledThreadName", containsString("ateng-sched-order-timeout-")))
+                .andExpect(jsonPath("$.data.scheduledTraceId", containsString("TRACE-GOV-")))
+                .andExpect(jsonPath("$.data.scheduledTenantId", is("tenant-governance-01")));
     }
 }

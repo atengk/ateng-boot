@@ -65,6 +65,10 @@ public class LocalJobAnnotationBeanPostProcessor implements BeanPostProcessor, S
     public Object postProcessAfterInitialization(Object bean, String beanName) throws BeansException {
         Class<?> targetClass = AopUtils.getTargetClass(bean);
         ReflectionUtils.doWithMethods(targetClass, method -> {
+            // 跳过编译器生成的桥接/合成方法，避免泛型接口实现类触发重复扫描注册
+            if (method.isBridge() || method.isSynthetic()) {
+                return;
+            }
             LocalJob localJob = AnnotatedElementUtils.findMergedAnnotation(method, LocalJob.class);
             if (localJob != null) {
                 processMethod(bean, targetClass, method, localJob);
@@ -80,6 +84,7 @@ public class LocalJobAnnotationBeanPostProcessor implements BeanPostProcessor, S
         String resolvedFixedDelay = resolveText(annotation.fixedDelay());
         String resolvedInitialDelay = resolveText(annotation.initialDelay());
         String resolvedTimeout = resolveText(annotation.timeout());
+        String resolvedSlowThreshold = resolveText(annotation.slowThreshold());
         String resolvedRetryInterval = resolveText(annotation.retryInterval());
         String resolvedLeaseTime = resolveText(annotation.clusterLockLeaseTime());
         String resolvedMinHoldTime = resolveText(annotation.clusterLockMinHoldTime());
@@ -91,21 +96,34 @@ public class LocalJobAnnotationBeanPostProcessor implements BeanPostProcessor, S
         TriggerType triggerType = resolveTriggerType(
                 jobName, resolvedCron, resolvedFixedRate, resolvedFixedDelay, annotation.manual());
 
+        Duration fixedRate = DurationParser.parse(resolvedFixedRate);
+        Duration fixedDelay = DurationParser.parse(resolvedFixedDelay);
+        Duration initialDelay = DurationParser.parse(resolvedInitialDelay);
+        Duration timeout = DurationParser.parse(resolvedTimeout);
+        Duration slowThreshold = DurationParser.parse(resolvedSlowThreshold);
+        Duration retryInterval = DurationParser.parse(resolvedRetryInterval, Duration.ofSeconds(1));
+        Duration leaseTime = DurationParser.parse(resolvedLeaseTime);
+        Duration minHoldTime = DurationParser.parse(resolvedMinHoldTime);
+
+        validateAnnotationDurationsAndRetries(jobName, annotation.maxRetries(), fixedRate, fixedDelay,
+                initialDelay, timeout, slowThreshold, retryInterval, leaseTime, minHoldTime);
+
         JobDefinition definition = JobDefinition.builder()
                 .jobName(jobName)
                 .triggerType(triggerType)
                 .cron(StringUtils.hasText(resolvedCron) ? resolvedCron : null)
-                .fixedRate(DurationParser.parse(resolvedFixedRate))
-                .fixedDelay(DurationParser.parse(resolvedFixedDelay))
-                .initialDelay(DurationParser.parse(resolvedInitialDelay))
+                .fixedRate(fixedRate)
+                .fixedDelay(fixedDelay)
+                .initialDelay(initialDelay)
                 .zone(resolvedZone)
                 .strategy(annotation.strategy())
-                .timeout(DurationParser.parse(resolvedTimeout))
+                .timeout(timeout)
+                .slowThreshold(slowThreshold)
                 .maxRetries(annotation.maxRetries())
-                .retryInterval(DurationParser.parse(resolvedRetryInterval, Duration.ofSeconds(1)))
+                .retryInterval(retryInterval)
                 .clusterLock(annotation.clusterLock())
-                .clusterLockLeaseTime(DurationParser.parse(resolvedLeaseTime, Duration.ofMinutes(5)))
-                .clusterLockMinHoldTime(DurationParser.parse(resolvedMinHoldTime))
+                .clusterLockLeaseTime(leaseTime)
+                .clusterLockMinHoldTime(minHoldTime)
                 .clusterLockAutoRenew(resolvedAutoRenew)
                 .fallbackMethod(StringUtils.hasText(resolvedFallback) ? resolvedFallback : null)
                 .tenantConcurrency(annotation.tenantConcurrency() > 0 ? annotation.tenantConcurrency() : 1)
@@ -138,14 +156,14 @@ public class LocalJobAnnotationBeanPostProcessor implements BeanPostProcessor, S
             LocalJobRegistry registry = registryProvider != null ? registryProvider.getIfAvailable() : null;
             if (registry != null) {
                 log.info("Flushing {} queued @LocalJob registrations to LocalJobRegistry", pendingRegistrations.size());
-                for (Consumer<LocalJobRegistry> action : pendingRegistrations) {
-                    try {
+                try {
+                    for (Consumer<LocalJobRegistry> action : pendingRegistrations) {
+                        // 与即时注册路径保持一致的 Fail-Fast 语义，不再吞咽重名/非法 Cron 等致命配置错误
                         action.accept(registry);
-                    } catch (Throwable t) {
-                        log.error("Failed to register queued @LocalJob: {}", t.getMessage(), t);
                     }
+                } finally {
+                    pendingRegistrations.clear();
                 }
-                pendingRegistrations.clear();
             } else {
                 log.warn("LocalJobRegistry is still unavailable after all singletons instantiated!");
             }
@@ -175,17 +193,31 @@ public class LocalJobAnnotationBeanPostProcessor implements BeanPostProcessor, S
     }
 
     private TriggerType resolveTriggerType(String jobName, String cron, String fixedRate, String fixedDelay, boolean manual) {
+        int declaredTriggers = 0;
+        TriggerType selected = null;
         if (StringUtils.hasText(cron)) {
-            return TriggerType.CRON;
+            declaredTriggers++;
+            selected = TriggerType.CRON;
         }
         if (StringUtils.hasText(fixedRate)) {
-            return TriggerType.FIXED_RATE;
+            declaredTriggers++;
+            selected = TriggerType.FIXED_RATE;
         }
         if (StringUtils.hasText(fixedDelay)) {
-            return TriggerType.FIXED_DELAY;
+            declaredTriggers++;
+            selected = TriggerType.FIXED_DELAY;
         }
         if (manual) {
-            return TriggerType.MANUAL;
+            declaredTriggers++;
+            selected = TriggerType.MANUAL;
+        }
+        if (declaredTriggers > 1) {
+            throw new IllegalArgumentException(
+                    "Job [" + jobName + "] must declare at most one trigger source among [cron], [fixedRate], [fixedDelay], and [manual = true]"
+            );
+        }
+        if (selected != null) {
+            return selected;
         }
         JobLocalProperties props = propertiesProvider != null ? propertiesProvider.getIfAvailable() : null;
         JobLocalProperties.JobOverrideProperties override = (props != null && props.getJobs() != null)
@@ -205,6 +237,53 @@ public class LocalJobAnnotationBeanPostProcessor implements BeanPostProcessor, S
         throw new IllegalArgumentException(
                 "Job [" + jobName + "] must specify at least one of [cron], [fixedRate], or [fixedDelay], or declare manual = true"
         );
+    }
+
+    private void validateAnnotationDurationsAndRetries(String jobName,
+                                                       int maxRetries,
+                                                       Duration fixedRate,
+                                                       Duration fixedDelay,
+                                                       Duration initialDelay,
+                                                       Duration timeout,
+                                                       Duration slowThreshold,
+                                                       Duration retryInterval,
+                                                       Duration leaseTime,
+                                                       Duration minHoldTime) {
+        if (maxRetries < 0) {
+            throw new IllegalArgumentException("Job [" + jobName + "] maxRetries must be >= 0, got: " + maxRetries);
+        }
+        if (fixedRate != null && (fixedRate.isZero() || fixedRate.isNegative())) {
+            throw new IllegalArgumentException("Job [" + jobName + "] fixedRate must be positive, got: " + fixedRate);
+        }
+        if (fixedDelay != null && (fixedDelay.isZero() || fixedDelay.isNegative())) {
+            throw new IllegalArgumentException("Job [" + jobName + "] fixedDelay must be positive, got: " + fixedDelay);
+        }
+        if (initialDelay != null && initialDelay.isNegative()) {
+            throw new IllegalArgumentException("Job [" + jobName + "] initialDelay must not be negative, got: " + initialDelay);
+        }
+        if (timeout != null && (timeout.isZero() || timeout.isNegative())) {
+            throw new IllegalArgumentException("Job [" + jobName + "] timeout must be positive, got: " + timeout);
+        }
+        if (slowThreshold != null && (slowThreshold.isZero() || slowThreshold.isNegative())) {
+            throw new IllegalArgumentException("Job [" + jobName + "] slowThreshold must be positive, got: " + slowThreshold);
+        }
+        if (slowThreshold != null && timeout != null && slowThreshold.compareTo(timeout) >= 0) {
+            throw new IllegalArgumentException(
+                    "Job [" + jobName + "] slowThreshold (" + slowThreshold + ") must be strictly less than timeout (" + timeout + ")");
+        }
+        if (retryInterval != null && retryInterval.isNegative()) {
+            throw new IllegalArgumentException("Job [" + jobName + "] retryInterval must not be negative, got: " + retryInterval);
+        }
+        if (leaseTime != null && (leaseTime.isZero() || leaseTime.isNegative())) {
+            throw new IllegalArgumentException("Job [" + jobName + "] clusterLockLeaseTime must be positive, got: " + leaseTime);
+        }
+        if (minHoldTime != null && minHoldTime.isNegative()) {
+            throw new IllegalArgumentException("Job [" + jobName + "] clusterLockMinHoldTime must not be negative, got: " + minHoldTime);
+        }
+        if (minHoldTime != null && leaseTime != null && minHoldTime.compareTo(leaseTime) > 0) {
+            throw new IllegalArgumentException(
+                    "Job [" + jobName + "] clusterLockMinHoldTime (" + minHoldTime + ") must not exceed clusterLockLeaseTime (" + leaseTime + ")");
+        }
     }
 
     private Boolean parseOptionalBoolean(String jobName, String rawValue) {

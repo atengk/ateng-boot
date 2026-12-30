@@ -19,18 +19,32 @@ public class LoggingJobAlertHandler implements JobAlertHandler {
             return;
         }
         if (JobAlertContext.ALERT_TYPE_RECOVERY.equalsIgnoreCase(context.getAlertType())) {
-            log.info("[JOB_ALERT_RECOVERY] Local Job [{}] RECOVERED! Trigger: [{}], TraceId: [{}], Duration: [{}ms], Detail: [{}]",
+            log.info("[JOB_ALERT_RECOVERY] Local Job [{}] RECOVERED! Node: [{}], Trigger: [{}], TraceId: [{}], Duration: [{}ms], Detail: [{}]",
                     context.getJobName(),
+                    context.getNodeId(),
                     context.getTriggerType(),
                     context.getTraceId(),
                     context.getDurationMs(),
                     context.getErrorMsg());
             return;
         }
-        log.error("[JOB_ALERT] [{}] Local Job [{}] {}! Trigger: [{}], TraceId: [{}], Duration: [{}ms], Retries: [{}], Error: [{}]",
+        if (JobAlertContext.ALERT_TYPE_SLOW.equalsIgnoreCase(context.getAlertType())) {
+            log.warn("[JOB_ALERT_SLOW] Local Job [{}] SLOW! Node: [{}], Trigger: [{}], TraceId: [{}], Elapsed: [{}ms], Detail: [{}]",
+                    context.getJobName(),
+                    context.getNodeId(),
+                    context.getTriggerType(),
+                    context.getTraceId(),
+                    context.getDurationMs(),
+                    context.getErrorMsg());
+            return;
+        }
+        log.error("[JOB_ALERT] [{}] Local Job [{}] {}! Node: [{}], Trigger: [{}], TraceId: [{}], Duration: [{}ms], Retries: [{}], Error: [{}]",
                 context.getAlertType(),
                 context.getJobName(),
-                "TIMEOUT".equals(context.getAlertType()) ? "TIMED OUT" : "FAILED",
+                JobAlertContext.ALERT_TYPE_TIMEOUT.equals(context.getAlertType())
+                        ? "TIMED OUT"
+                        : (JobAlertContext.ALERT_TYPE_LOCK_RENEW_FAILED.equals(context.getAlertType()) ? "LOCK RENEW FAILED" : "FAILED"),
+                context.getNodeId(),
                 context.getTriggerType(),
                 context.getTraceId(),
                 context.getDurationMs(),

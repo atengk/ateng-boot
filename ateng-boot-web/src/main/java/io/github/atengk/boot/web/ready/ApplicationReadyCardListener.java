@@ -56,7 +56,7 @@ public class ApplicationReadyCardListener implements ApplicationListener<Applica
             Duration timeTaken = event.getTimeTaken();
             String card = buildCard(context, environment, timeTaken);
             log.info("\n{}", card);
-        } catch (Throwable ex) {
+        } catch (Exception ex) {
             log.debug("Failed to render application ready card", ex);
         }
     }
@@ -84,11 +84,10 @@ public class ApplicationReadyCardListener implements ApplicationListener<Applica
             startupDurationStr = String.format("%.2f s", uptime / 1000.0);
         }
 
-        // 端口与网络地址解析
+        // 端口与网络地址解析（尊重显式 server.ssl.enabled=false，并兼容 Spring Boot 3.1+ server.ssl.bundle）
         int port = resolvePort(context, environment);
         String contextPath = resolveContextPath(environment);
-        boolean sslEnabled = environment.getProperty("server.ssl.enabled", Boolean.class, false)
-                || environment.containsProperty("server.ssl.key-store");
+        boolean sslEnabled = resolveSslEnabled(environment);
         String protocol = sslEnabled ? "https" : "http";
 
         String localUrl = protocol + "://localhost:" + port + contextPath;
@@ -109,54 +108,84 @@ public class ApplicationReadyCardListener implements ApplicationListener<Applica
 
         String version = resolveFrameworkVersion();
 
-        StringBuilder sb = new StringBuilder();
-        // 顶部边框
-        appendBorder(sb, '╔', '═', '╗');
-
-        // ASCII 艺术标头与版本
         String versionBadge = (version != null && !version.isBlank()
                 && !VersionUtil.UNKNOWN_VERSION.equalsIgnoreCase(version))
                 ? "   :: Ateng Boot :: (v" + version + ")"
                 : "   :: Ateng Boot ::";
-        appendContentLine(sb, "    ___  _____ _____ _   _  ____");
-        appendContentLine(sb, "   / _ \\_   _| ____| \\ | |/ ___|" + versionBadge);
-        appendContentLine(sb, "  / /_\\ \\| | |  _| |  \\| | |  _");
-        appendContentLine(sb, " / /   \\ \\ | | |___| |\\  | |_| |");
-        appendContentLine(sb, "/_/     \\_\\_| |_____|_| \\_|\\____|");
 
-        // 分割线
-        appendBorder(sb, '╠', '═', '╣');
+        List<String> headerLines = List.of(
+                "    ___  _____ _____ _   _  ____",
+                "   / _ \\_   _| ____| \\ | |/ ___|" + versionBadge,
+                "  / /_\\ \\| | |  _| |  \\| | |  _",
+                " / /   \\ \\ | | |___| |\\  | |_| |",
+                "/_/     \\_\\_| |_____|_| \\_|\\____|"
+        );
 
-        // 应用与网络概览
-        appendContentLine(sb, "Application   : " + appName);
-        appendContentLine(sb, "Active Profile: " + profileStr);
-        appendContentLine(sb, "Startup Time  : " + startupDurationStr);
-        appendContentLine(sb, "Local URL     : " + localUrl);
-        appendContentLine(sb, "Network URL   : " + networkUrl);
+        java.util.ArrayList<String> overviewLines = new java.util.ArrayList<>(6);
+        overviewLines.add("Application   : " + appName);
+        overviewLines.add("Active Profile: " + profileStr);
+        overviewLines.add("Startup Time  : " + startupDurationStr);
+        overviewLines.add("Local URL     : " + localUrl);
+        overviewLines.add("Network URL   : " + networkUrl);
         if (docUrl != null) {
-            appendContentLine(sb, "Doc URL       : " + docUrl);
+            overviewLines.add("Doc URL       : " + docUrl);
         }
 
-        // 分割线
-        appendBorder(sb, '╠', '═', '╣');
-
-        // 运行时与环境信息
-        appendContentLine(sb, "Process PID   : " + pid);
-        appendContentLine(sb, "OS / Arch     : " + osInfo);
-        appendContentLine(sb, "Java Runtime  : " + javaInfo);
-        appendContentLine(sb, "Heap Memory   : " + heapInfo);
-
-        // 慢 Bean 诊断（若存在）
+        java.util.ArrayList<String> runtimeLines = new java.util.ArrayList<>(5);
+        runtimeLines.add("Process PID   : " + pid);
+        runtimeLines.add("OS / Arch     : " + osInfo);
+        runtimeLines.add("Java Runtime  : " + javaInfo);
+        runtimeLines.add("Heap Memory   : " + heapInfo);
         List<SlowBeanDiagnosticPostProcessor.SlowBeanInfo> slowBeans = SlowBeanDiagnosticPostProcessor.getSlowBeans();
         if (slowBeans != null && !slowBeans.isEmpty()) {
             SlowBeanDiagnosticPostProcessor.SlowBeanInfo first = slowBeans.get(0);
-            appendContentLine(sb, "Slow Beans    : " + slowBeans.size() + " detected (e.g. '" + first.beanName() + "' [" + first.costMillis() + "ms])");
+            runtimeLines.add("Slow Beans    : " + slowBeans.size() + " detected (e.g. '" + first.beanName() + "' [" + first.costMillis() + "ms])");
         }
 
-        // 底部边框
-        appendBorder(sb, '╚', '═', '╝');
+        // 动态自适应边框宽度：默认 74 列，遇超长 URL 或慢 Bean 名时自动拓宽，防止右边框错位撕裂
+        int boxWidth = BORDER_CONTENT_WIDTH;
+        for (String line : headerLines) {
+            boxWidth = Math.max(boxWidth, getDisplayWidth(line));
+        }
+        for (String line : overviewLines) {
+            boxWidth = Math.max(boxWidth, getDisplayWidth(line));
+        }
+        for (String line : runtimeLines) {
+            boxWidth = Math.max(boxWidth, getDisplayWidth(line));
+        }
+
+        StringBuilder sb = new StringBuilder();
+        appendBorder(sb, '╔', '═', '╗', boxWidth);
+        for (String line : headerLines) {
+            appendContentLine(sb, line, boxWidth);
+        }
+        appendBorder(sb, '╠', '═', '╣', boxWidth);
+        for (String line : overviewLines) {
+            appendContentLine(sb, line, boxWidth);
+        }
+        appendBorder(sb, '╠', '═', '╣', boxWidth);
+        for (String line : runtimeLines) {
+            appendContentLine(sb, line, boxWidth);
+        }
+        appendBorder(sb, '╚', '═', '╝', boxWidth);
 
         return sb.toString();
+    }
+
+    static boolean resolveSslEnabled(Environment environment) {
+        if (environment == null) {
+            return false;
+        }
+        Boolean explicitSsl = environment.getProperty("server.ssl.enabled", Boolean.class);
+        if (explicitSsl != null) {
+            return explicitSsl;
+        }
+        String keyStore = environment.getProperty("server.ssl.key-store");
+        if (keyStore != null && !keyStore.isBlank()) {
+            return true;
+        }
+        String bundle = environment.getProperty("server.ssl.bundle");
+        return bundle != null && !bundle.isBlank();
     }
 
     /**
@@ -227,16 +256,16 @@ public class ApplicationReadyCardListener implements ApplicationListener<Applica
         return VersionUtil.getVersionOrDefault(VersionUtil.class, GROUP_ID, CORE_ARTIFACT_ID, VersionUtil.UNKNOWN_VERSION);
     }
 
-    private void appendBorder(StringBuilder sb, char left, char mid, char right) {
+    private void appendBorder(StringBuilder sb, char left, char mid, char right, int width) {
         sb.append(left);
-        for (int i = 0; i < BORDER_CONTENT_WIDTH + 2; i++) {
+        for (int i = 0; i < width + 2; i++) {
             sb.append(mid);
         }
         sb.append(right).append("\n");
     }
 
-    private void appendContentLine(StringBuilder sb, String line) {
-        sb.append("║ ").append(padRight(line, BORDER_CONTENT_WIDTH)).append(" ║\n");
+    private void appendContentLine(StringBuilder sb, String line, int width) {
+        sb.append("║ ").append(padRight(line, width)).append(" ║\n");
     }
 
     private String padRight(String str, int targetDisplayWidth) {

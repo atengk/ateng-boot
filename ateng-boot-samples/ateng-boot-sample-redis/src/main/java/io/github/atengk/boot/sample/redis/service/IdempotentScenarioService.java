@@ -5,6 +5,7 @@ import io.github.atengk.boot.redis.idempotent.IdempotentSupplier;
 import io.github.atengk.boot.redis.idempotent.RedisIdempotentTemplate;
 import io.github.atengk.boot.redis.idempotent.RedisIdempotentUtil;
 import io.github.atengk.boot.redis.idempotent.annotation.RedisIdempotent;
+import io.github.atengk.boot.redis.idempotent.enums.DuplicateStrategy;
 import io.github.atengk.boot.sample.redis.model.idempotent.*;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -48,6 +49,34 @@ public class IdempotentScenarioService {
                 .orderId(request.getOrderId())
                 .processed(true)
                 .message("支付回调处理成功，账务已入账")
+                .build();
+    }
+
+    /**
+     * 重复请求结果重放防重演练（DuplicateStrategy.REPLAY_RESULT + 两阶段 lockExpire/expire）
+     * <p>
+     * 首次调用执行账务入账并将返回 VO 经 SafeCacheEnvelopeSerializer 安全落盘；
+     * 后续相同 paymentNo 重放时直接返回首次结果且不重复执行业务逻辑。
+     * </p>
+     *
+     * @param request 支付回调请求
+     * @return 首次计算或安全重放的支付结果 VO
+     */
+    @RedisIdempotent(
+            key = "'idemp:replay:' + #request.paymentNo",
+            lockExpire = "10s",
+            expire = "60s",
+            strategy = DuplicateStrategy.REPLAY_RESULT
+    )
+    public PaymentCallbackVO handlePaymentReplay(PaymentCallbackRequest request) {
+        int seq = successProcessCount.incrementAndGet();
+        log.info("[IdempotentScenario] 首次执行 REPLAY_RESULT 支付入账: paymentNo={}, execSeq={}",
+                request.getPaymentNo(), seq);
+        return PaymentCallbackVO.builder()
+                .paymentNo(request.getPaymentNo())
+                .orderId(request.getOrderId())
+                .processed(true)
+                .message("首次入账成功（执行序号 #" + seq + "，后续重复请求将安全重放本结果）")
                 .build();
     }
 

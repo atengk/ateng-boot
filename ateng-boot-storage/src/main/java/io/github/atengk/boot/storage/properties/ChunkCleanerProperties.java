@@ -28,4 +28,9 @@ public class ChunkCleanerProperties {
      * 分片碎片最大存活保留寿命（默认 24 小时，超出此寿命视为孤儿碎片执行物理清理）
      */
     private Duration maxAge = Duration.ofHours(24);
+
+    /**
+     * 协同分布式锁 SPI（{@code StorageLifecycleLockProvider}）时的锁租约时长（默认 10 分钟）
+     */
+    private Duration lockLeaseTime = Duration.ofMinutes(10);
 }

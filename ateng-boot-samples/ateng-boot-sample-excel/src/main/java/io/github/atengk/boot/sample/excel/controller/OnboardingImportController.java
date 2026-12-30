@@ -491,6 +491,44 @@ public class OnboardingImportController {
         }
     }
 
+    /**
+     * 端点 10：高级组合校验导入（捕获单元格类型转换异常 + 自定义 RowValidator 邮箱去重与业务规则 + 可选合并单元格自动回填）
+     */
+    @PostMapping(value = "/import-advanced", consumes = MediaType.MULTIPART_FORM_DATA_VALUE)
+    @WebLog(value = "入职数据高级组合校验导入", printParams = false, printResult = true, printCostTime = true)
+    public Result<Map<String, Object>> importAdvancedValidation(
+            @RequestParam("file") MultipartFile file,
+            @RequestParam(value = "autoFillMerged", defaultValue = "false") boolean autoFillMerged) throws IOException {
+        Set<String> seenEmails = new HashSet<>();
+        try (InputStream in = file.getInputStream()) {
+            var multiResult = ExcelUtil.reader(in)
+                    .validate()
+                    .headerStrategy(HeaderValidationStrategy.LOOSE)
+                    .captureConvertException(true)
+                    .autoFillMergedRegion(autoFillMerged)
+                    .sheetWithRowValidator(0, OnboardingImportVO.class, (rowData, errorCollector) -> {
+                        OnboardingImportVO vo = rowData.data();
+                        if (vo.getEmail() != null && !vo.getEmail().isBlank() && !seenEmails.add(vo.getEmail().toLowerCase())) {
+                            errorCollector.accept(ExcelErrorRow.builder()
+                                    .rowIndex(rowData.rowIndex())
+                                    .fieldName("email")
+                                    .columnName("电子邮箱")
+                                    .invalidValue(vo.getEmail())
+                                    .message("文件中存在重复电子邮箱: " + vo.getEmail())
+                                    .rowData(vo)
+                                    .build());
+                        }
+                    })
+                    .read();
+
+            Map<String, Object> summary = new LinkedHashMap<>();
+            summary.put("validCount", multiResult.getSheetData(0, OnboardingImportVO.class).size());
+            summary.put("errorCount", multiResult.getAllErrors().size());
+            summary.put("errors", multiResult.getAllErrors());
+            return Result.success(summary);
+        }
+    }
+
     // ==================== 业务模拟数据生成 ====================
 
     private List<OnboardingImportVO> createValidSampleList() {

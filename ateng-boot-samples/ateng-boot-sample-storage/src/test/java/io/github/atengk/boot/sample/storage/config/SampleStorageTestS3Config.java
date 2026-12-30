@@ -4,12 +4,17 @@ import io.github.atengk.boot.storage.driver.StorageDriver;
 import io.github.atengk.boot.storage.exception.StorageException;
 import io.github.atengk.boot.storage.exception.StorageResultCode;
 import io.github.atengk.boot.storage.factory.StorageDriverFactory;
+import io.github.atengk.boot.storage.model.PrefixCleanupResult;
 import io.github.atengk.boot.storage.model.PresignedDownloadRequest;
 import io.github.atengk.boot.storage.model.PresignedUploadRequest;
 import io.github.atengk.boot.storage.model.PresignedUrl;
+import io.github.atengk.boot.storage.model.StorageChunkPart;
+import io.github.atengk.boot.storage.model.StorageCursorPage;
 import io.github.atengk.boot.storage.model.StorageObject;
+import io.github.atengk.boot.storage.model.StorageUploadRequest;
 import io.github.atengk.boot.storage.properties.StorageProperties;
 import io.github.atengk.boot.storage.properties.StorageSourceProperties;
+import io.github.atengk.boot.storage.util.StorageHashUtil;
 import io.github.atengk.boot.storage.util.StorageSecurityUtil;
 import org.springframework.boot.test.context.TestConfiguration;
 import org.springframework.context.annotation.Bean;
@@ -17,14 +22,20 @@ import org.springframework.context.annotation.Primary;
 import org.springframework.context.annotation.Profile;
 
 import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Base64;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.TreeMap;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
@@ -68,63 +79,99 @@ public class SampleStorageTestS3Config {
     }
 
     /**
-     * 离线内存模拟 S3 驱动实现
+     * 离线内存模拟 S3 驱动实现（与 S3Driver 完整契约对称，支撑单套双模测试全量断言）
      */
     public static class MockS3StorageDriver implements StorageDriver {
 
         private final Map<String, byte[]> storage = new ConcurrentHashMap<>();
         private final Map<String, StorageObject> metadata = new ConcurrentHashMap<>();
         private final Map<String, Map<String, String>> tags = new ConcurrentHashMap<>();
+        private final Map<String, Map<Integer, byte[]>> chunkSessions = new ConcurrentHashMap<>();
 
         @Override
         public StorageObject upload(String path, InputStream in, String contentType, long size) {
+            return upload(StorageUploadRequest.builder()
+                    .path(path)
+                    .inputStream(in)
+                    .contentType(contentType)
+                    .size(size)
+                    .build());
+        }
+
+        @Override
+        public StorageObject upload(String path, InputStream in, String contentType, long size, Map<String, String> userMetadata, boolean publicRead) {
+            return upload(StorageUploadRequest.builder()
+                    .path(path)
+                    .inputStream(in)
+                    .contentType(contentType)
+                    .size(size)
+                    .userMetadata(userMetadata)
+                    .publicRead(publicRead)
+                    .build());
+        }
+
+        @Override
+        public StorageObject upload(StorageUploadRequest request) {
+            if (request == null) {
+                throw new StorageException(StorageResultCode.UPLOAD_FAILED, "上传请求不能为空");
+            }
+            String cleanPath = StorageSecurityUtil.normalizePath(request.getPath());
+            if (!request.isOverwrite() && storage.containsKey(cleanPath)) {
+                throw new StorageException(StorageResultCode.STORAGE_OBJECT_ALREADY_EXISTS,
+                        "目标存储对象已存在，禁止覆盖写入: " + cleanPath);
+            }
             try {
-                byte[] bytes = in.readAllBytes();
-                storage.put(path, bytes);
+                byte[] bytes = request.getInputStream().readAllBytes();
+                storage.put(cleanPath, bytes);
+                String etag = StorageHashUtil.md5Hex(new ByteArrayInputStream(bytes));
                 StorageObject obj = StorageObject.builder()
-                        .path(path)
-                        .filename(path.substring(path.lastIndexOf('/') + 1))
+                        .path(cleanPath)
+                        .filename(cleanPath.contains("/") ? cleanPath.substring(cleanPath.lastIndexOf('/') + 1) : cleanPath)
                         .size((long) bytes.length)
-                        .contentType(contentType != null ? contentType : "application/octet-stream")
-                        .storageClass("STANDARD")
-                        .serverSideEncryption("AES256")
+                        .etag(etag)
+                        .contentType(request.getContentType() != null && !request.getContentType().isBlank()
+                                ? request.getContentType()
+                                : StorageSecurityUtil.determineContentType(cleanPath))
+                        .storageClass(request.getStorageClass() != null ? request.getStorageClass() : "STANDARD")
+                        .serverSideEncryption(request.getServerSideEncryption() != null ? request.getServerSideEncryption() : "AES256")
+                        .userMetadata(request.getUserMetadata() != null && !request.getUserMetadata().isEmpty()
+                                ? new ConcurrentHashMap<>(request.getUserMetadata())
+                                : Collections.emptyMap())
                         .lastModified(Instant.now())
                         .build();
-                metadata.put(path, obj);
+                metadata.put(cleanPath, obj);
+                if (request.getTags() != null && !request.getTags().isEmpty()) {
+                    tags.put(cleanPath, new ConcurrentHashMap<>(request.getTags()));
+                }
                 return obj;
+            } catch (StorageException e) {
+                throw e;
             } catch (Exception e) {
                 throw new StorageException(StorageResultCode.OPERATION_FAILED, "Mock 上传失败", e);
             }
         }
 
         @Override
-        public StorageObject upload(String path, InputStream in, String contentType, long size, Map<String, String> userMetadata, boolean publicRead) {
-            StorageObject uploaded = upload(path, in, contentType, size);
-            if (userMetadata != null && !userMetadata.isEmpty()) {
-                uploaded.setUserMetadata(new ConcurrentHashMap<>(userMetadata));
-            }
-            return uploaded;
-        }
-
-        @Override
         public String getUrl(String path) {
-            return "http://localhost:9000/ateng-test/" + path;
+            return "http://localhost:9000/ateng-test/" + StorageSecurityUtil.normalizePath(path);
         }
 
         @Override
         public InputStream download(String path) {
-            byte[] data = storage.get(path);
+            String cleanPath = StorageSecurityUtil.normalizePath(path);
+            byte[] data = storage.get(cleanPath);
             if (data == null) {
-                throw new StorageException(StorageResultCode.OBJECT_NOT_FOUND, "Mock 对象不存在: " + path);
+                throw new StorageException(StorageResultCode.OBJECT_NOT_FOUND, "Mock 对象不存在: " + cleanPath);
             }
             return new ByteArrayInputStream(data);
         }
 
         @Override
         public InputStream download(String path, long startOffset, long length) {
-            byte[] data = storage.get(path);
+            String cleanPath = StorageSecurityUtil.normalizePath(path);
+            byte[] data = storage.get(cleanPath);
             if (data == null) {
-                throw new StorageException(StorageResultCode.OBJECT_NOT_FOUND, "Mock 对象不存在: " + path);
+                throw new StorageException(StorageResultCode.OBJECT_NOT_FOUND, "Mock 对象不存在: " + cleanPath);
             }
             int from = (int) Math.min(startOffset, data.length);
             int to = (int) Math.min(startOffset + length, data.length);
@@ -134,38 +181,49 @@ public class SampleStorageTestS3Config {
 
         @Override
         public StorageObject getMetadata(String path) {
-            StorageObject obj = metadata.get(path);
+            String cleanPath = StorageSecurityUtil.normalizePath(path);
+            StorageObject obj = metadata.get(cleanPath);
             if (obj == null) {
-                throw new StorageException(StorageResultCode.OBJECT_NOT_FOUND, "Mock 对象不存在: " + path);
+                throw new StorageException(StorageResultCode.OBJECT_NOT_FOUND, "Mock 对象不存在: " + cleanPath);
             }
             return obj;
         }
 
         @Override
         public Map<String, String> getObjectTags(String path) {
-            return tags.getOrDefault(path, Collections.emptyMap());
+            String cleanPath = StorageSecurityUtil.normalizePath(path);
+            return tags.getOrDefault(cleanPath, Collections.emptyMap());
         }
 
         @Override
         public void setObjectTags(String path, Map<String, String> newTags) {
-            tags.put(path, new ConcurrentHashMap<>(newTags != null ? newTags : Collections.emptyMap()));
+            String cleanPath = StorageSecurityUtil.normalizePath(path);
+            tags.put(cleanPath, new ConcurrentHashMap<>(newTags != null ? newTags : Collections.emptyMap()));
         }
 
         @Override
         public void deleteObjectTags(String path) {
-            tags.remove(path);
+            String cleanPath = StorageSecurityUtil.normalizePath(path);
+            tags.remove(cleanPath);
         }
 
         @Override
         public boolean exists(String path) {
-            return storage.containsKey(path);
+            if (path == null || path.isBlank()) {
+                return false;
+            }
+            return storage.containsKey(StorageSecurityUtil.normalizePath(path));
         }
 
         @Override
         public boolean delete(String path) {
-            storage.remove(path);
-            metadata.remove(path);
-            tags.remove(path);
+            if (path == null || path.isBlank()) {
+                return true;
+            }
+            String cleanPath = StorageSecurityUtil.normalizePath(path);
+            storage.remove(cleanPath);
+            metadata.remove(cleanPath);
+            tags.remove(cleanPath);
             return true;
         }
 
@@ -179,42 +237,61 @@ public class SampleStorageTestS3Config {
 
         @Override
         public boolean deletePrefix(String prefix) {
-            storage.keySet().removeIf(k -> k.startsWith(prefix));
-            metadata.keySet().removeIf(k -> k.startsWith(prefix));
-            tags.keySet().removeIf(k -> k.startsWith(prefix));
+            String clean = StorageSecurityUtil.validatePrefixForDeletion(prefix);
+            storage.keySet().removeIf(k -> k.startsWith(clean));
+            metadata.keySet().removeIf(k -> k.startsWith(clean));
+            tags.keySet().removeIf(k -> k.startsWith(clean));
             return true;
         }
 
         @Override
         public boolean copy(String sourcePath, String targetPath) {
-            byte[] data = storage.get(sourcePath);
-            if (data != null) {
-                storage.put(targetPath, Arrays.copyOf(data, data.length));
-                StorageObject srcMeta = metadata.get(sourcePath);
-                if (srcMeta != null) {
-                    Map<String, String> copiedUserMeta = srcMeta.getUserMetadata() != null
-                            ? new ConcurrentHashMap<>(srcMeta.getUserMetadata())
-                            : Collections.emptyMap();
-                    metadata.put(targetPath, StorageObject.builder()
-                            .path(targetPath)
-                            .filename(targetPath.contains("/") ? targetPath.substring(targetPath.lastIndexOf('/') + 1) : targetPath)
-                            .size(srcMeta.getSize())
-                            .contentType(srcMeta.getContentType())
-                            .storageClass(srcMeta.getStorageClass())
-                            .serverSideEncryption(srcMeta.getServerSideEncryption())
-                            .userMetadata(copiedUserMeta)
-                            .lastModified(Instant.now())
-                            .build());
-                }
+            String cleanSource = StorageSecurityUtil.normalizePath(sourcePath);
+            String cleanTarget = StorageSecurityUtil.normalizePath(targetPath);
+            byte[] data = storage.get(cleanSource);
+            if (data == null) {
+                return false;
+            }
+            if (cleanSource.equals(cleanTarget)) {
                 return true;
             }
-            return false;
+            storage.put(cleanTarget, Arrays.copyOf(data, data.length));
+            StorageObject srcMeta = metadata.get(cleanSource);
+            if (srcMeta != null) {
+                Map<String, String> copiedUserMeta = srcMeta.getUserMetadata() != null
+                        ? new ConcurrentHashMap<>(srcMeta.getUserMetadata())
+                        : Collections.emptyMap();
+                metadata.put(cleanTarget, StorageObject.builder()
+                        .path(cleanTarget)
+                        .filename(cleanTarget.contains("/") ? cleanTarget.substring(cleanTarget.lastIndexOf('/') + 1) : cleanTarget)
+                        .size(srcMeta.getSize())
+                        .etag(srcMeta.getEtag())
+                        .contentType(srcMeta.getContentType())
+                        .storageClass(srcMeta.getStorageClass())
+                        .serverSideEncryption(srcMeta.getServerSideEncryption())
+                        .userMetadata(copiedUserMeta)
+                        .lastModified(Instant.now())
+                        .build());
+            }
+            Map<String, String> srcTags = tags.get(cleanSource);
+            if (srcTags != null) {
+                tags.put(cleanTarget, new ConcurrentHashMap<>(srcTags));
+            }
+            return true;
         }
 
         @Override
         public boolean move(String sourcePath, String targetPath) {
-            if (copy(sourcePath, targetPath)) {
-                delete(sourcePath);
+            String cleanSource = StorageSecurityUtil.normalizePath(sourcePath);
+            String cleanTarget = StorageSecurityUtil.normalizePath(targetPath);
+            if (!storage.containsKey(cleanSource)) {
+                return false;
+            }
+            if (cleanSource.equals(cleanTarget)) {
+                return true;
+            }
+            if (copy(cleanSource, cleanTarget)) {
+                delete(cleanSource);
                 return true;
             }
             return false;
@@ -222,9 +299,79 @@ public class SampleStorageTestS3Config {
 
         @Override
         public List<StorageObject> list(String prefix, boolean recursive) {
+            String cleanPrefix = (prefix != null && !prefix.isBlank()) ? StorageSecurityUtil.normalizePath(prefix) : "";
             return metadata.values().stream()
-                    .filter(o -> prefix == null || prefix.isBlank() || o.getPath().startsWith(prefix))
+                    .filter(o -> cleanPrefix.isEmpty() || o.getPath().startsWith(cleanPrefix))
+                    .sorted(Comparator.comparing(StorageObject::getPath))
                     .toList();
+        }
+
+        @Override
+        public StorageCursorPage listCursor(String prefix, String continuationToken, int maxKeys, boolean recursive) {
+            int limit = maxKeys > 0 ? Math.min(maxKeys, 1000) : 1000;
+            String afterPath = (continuationToken != null && !continuationToken.isBlank())
+                    ? new String(Base64.getUrlDecoder().decode(continuationToken.trim()), StandardCharsets.UTF_8)
+                    : null;
+            List<StorageObject> all = list(prefix, recursive);
+            List<StorageObject> page = new ArrayList<>();
+            boolean truncated = false;
+            String lastPath = null;
+            for (StorageObject item : all) {
+                if (afterPath != null && item.getPath().compareTo(afterPath) <= 0) {
+                    continue;
+                }
+                if (page.size() >= limit) {
+                    truncated = true;
+                    break;
+                }
+                page.add(item);
+                lastPath = item.getPath();
+            }
+            String nextToken = (truncated && lastPath != null)
+                    ? Base64.getUrlEncoder().withoutPadding().encodeToString(lastPath.getBytes(StandardCharsets.UTF_8))
+                    : null;
+            return StorageCursorPage.builder()
+                    .objects(Collections.unmodifiableList(page))
+                    .nextContinuationToken(nextToken)
+                    .truncated(truncated)
+                    .maxKeys(limit)
+                    .build();
+        }
+
+        @Override
+        public PrefixCleanupResult cleanExpiredObjects(
+                String prefix, Duration maxAge, int batchSize, int maxDeletePerRun, boolean pruneEmptyDirectories, Instant now) {
+            String safePrefix = StorageSecurityUtil.validateLifecyclePrefix(prefix);
+            Instant effectiveNow = now != null ? now : Instant.now();
+            Instant cutoff = effectiveNow.minus(maxAge);
+            long scanned = 0;
+            long expired = 0;
+            long deleted = 0;
+            boolean truncated = false;
+            List<StorageObject> candidates = list(safePrefix, true);
+            for (StorageObject obj : candidates) {
+                scanned++;
+                if (obj.getLastModified() != null && obj.getLastModified().isBefore(cutoff)) {
+                    if (maxDeletePerRun > 0 && expired >= maxDeletePerRun) {
+                        truncated = true;
+                        break;
+                    }
+                    expired++;
+                    if (delete(obj.getPath())) {
+                        deleted++;
+                    }
+                }
+            }
+            return PrefixCleanupResult.builder()
+                    .prefix(safePrefix)
+                    .scannedCount(scanned)
+                    .expiredCount(expired)
+                    .deletedCount(deleted)
+                    .failedCount(0L)
+                    .prunedDirectoryCount(0L)
+                    .truncated(truncated)
+                    .elapsedMillis(1L)
+                    .build();
         }
 
         @Override
@@ -288,20 +435,71 @@ public class SampleStorageTestS3Config {
 
         @Override
         public String initiateChunkedUpload(String path) {
-            return "mock-upload-id-" + System.currentTimeMillis();
+            return initiateChunkedUpload(path, null, null, false);
+        }
+
+        @Override
+        public String initiateChunkedUpload(String path, String contentType, Map<String, String> userMetadata, boolean publicRead) {
+            StorageSecurityUtil.normalizePath(path);
+            String uploadId = "mock-upload-id-" + System.nanoTime();
+            chunkSessions.put(uploadId, new ConcurrentHashMap<>());
+            return uploadId;
         }
 
         @Override
         public void uploadChunk(String uploadId, int chunkIndex, InputStream in, long size) {
+            Map<Integer, byte[]> session = chunkSessions.get(uploadId);
+            if (session == null) {
+                throw new StorageException(StorageResultCode.STORAGE_CHUNK_EXPIRED, "Mock 分片会话不存在或已中止: " + uploadId);
+            }
+            try {
+                session.put(chunkIndex, in.readAllBytes());
+            } catch (Exception e) {
+                throw new StorageException(StorageResultCode.UPLOAD_FAILED, "Mock 分片写入失败", e);
+            }
+        }
+
+        @Override
+        public List<StorageChunkPart> listUploadedChunks(String uploadId) {
+            Map<Integer, byte[]> session = chunkSessions.get(uploadId);
+            if (session == null) {
+                throw new StorageException(StorageResultCode.STORAGE_CHUNK_EXPIRED, "Mock 分片会话不存在: " + uploadId);
+            }
+            Map<Integer, byte[]> sorted = new TreeMap<>(session);
+            List<StorageChunkPart> result = new ArrayList<>(sorted.size());
+            for (Map.Entry<Integer, byte[]> entry : sorted.entrySet()) {
+                byte[] chunkBytes = entry.getValue();
+                result.add(StorageChunkPart.builder()
+                        .chunkIndex(entry.getKey())
+                        .size((long) chunkBytes.length)
+                        .etag(StorageHashUtil.md5Hex(new ByteArrayInputStream(chunkBytes)))
+                        .lastModified(Instant.now())
+                        .build());
+            }
+            return Collections.unmodifiableList(result);
         }
 
         @Override
         public StorageObject completeChunkedUpload(String uploadId, String targetPath, int totalChunks) {
-            return upload(targetPath, new ByteArrayInputStream(new byte[0]), "application/octet-stream", 0);
+            Map<Integer, byte[]> session = chunkSessions.remove(uploadId);
+            if (session == null) {
+                throw new StorageException(StorageResultCode.STORAGE_CHUNK_EXPIRED, "Mock 分片会话不存在: " + uploadId);
+            }
+            ByteArrayOutputStream merged = new ByteArrayOutputStream();
+            for (int i = 1; i <= totalChunks; i++) {
+                byte[] part = session.get(i);
+                if (part == null) {
+                    throw new StorageException(StorageResultCode.STORAGE_CHUNK_MISSING, "缺失分片: " + i);
+                }
+                merged.writeBytes(part);
+            }
+            byte[] all = merged.toByteArray();
+            return upload(targetPath, new ByteArrayInputStream(all), StorageSecurityUtil.determineContentType(targetPath), all.length);
         }
 
         @Override
         public void abortChunkedUpload(String uploadId) {
+            chunkSessions.remove(uploadId);
         }
     }
 }

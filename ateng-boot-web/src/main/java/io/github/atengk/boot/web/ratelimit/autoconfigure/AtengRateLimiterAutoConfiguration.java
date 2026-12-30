@@ -32,7 +32,10 @@ import org.springframework.data.redis.core.StringRedisTemplate;
  */
 @AutoConfiguration(afterName = {
         "org.redisson.spring.starter.RedissonAutoConfiguration",
-        "org.springframework.boot.autoconfigure.data.redis.RedisAutoConfiguration"
+        "org.redisson.spring.starter.RedissonAutoConfigurationV2",
+        "org.springframework.boot.autoconfigure.data.redis.RedisAutoConfiguration",
+        "io.github.atengk.boot.redis.autoconfigure.AtengRedisAutoConfiguration",
+        "io.github.atengk.boot.core.autoconfigure.AtengAsyncAutoConfiguration"
 })
 @ConditionalOnClass({Aspect.class, ProceedingJoinPoint.class})
 @EnableConfigurationProperties(RateLimiterProperties.class)
@@ -70,8 +73,8 @@ public class AtengRateLimiterAutoConfiguration {
     static class RedisRateLimiterConfiguration {
 
         @Bean
-        public RateLimiterStore redisRateLimiterStore(StringRedisTemplate redisTemplate) {
-            return new RedisRateLimiterStore(redisTemplate);
+        public RateLimiterStore redisRateLimiterStore(StringRedisTemplate redisTemplate, RateLimiterProperties properties) {
+            return new RedisRateLimiterStore(redisTemplate, properties);
         }
     }
 
@@ -106,7 +109,9 @@ public class AtengRateLimiterAutoConfiguration {
      */
     @Bean
     @ConditionalOnMissingBean
-    public RateLimiterAspect rateLimiterAspect(RateLimiterStore rateLimiterStore, RateLimiterProperties properties) {
-        return new RateLimiterAspect(rateLimiterStore, properties);
+    public RateLimiterAspect rateLimiterAspect(RateLimiterStore rateLimiterStore,
+                                               RateLimiterProperties properties,
+                                               @Qualifier("taskExecutor") ObjectProvider<Executor> taskExecutorProvider) {
+        return new RateLimiterAspect(rateLimiterStore, properties, taskExecutorProvider);
     }
 }

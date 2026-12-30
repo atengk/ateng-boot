@@ -124,4 +124,35 @@ class AtengLogicDeleteInnerInterceptorTest {
 
         assertThat(LogicDeleteContextHolder.isWithDeleted()).isFalse();
     }
+
+    @Test
+    @DisplayName("测试 JSqlParser 5.4 括号内嵌、OR/NOT 语义保护、UNION / CTE / 子查询与 JOIN ON 精准穿透")
+    void testJsParser54ParenthesesOrNotProtectionAndComplexSelects() {
+        // 1. 括号内嵌的逻辑删除合取条件（JSqlParser 5.4 解析为 ParenthesedExpressionList）
+        String nestedParen = "SELECT id FROM sys_user WHERE (id = 1 AND deleted = 0) AND status = 1";
+        assertThat(AtengLogicDeleteInnerInterceptor.stripLogicDeleteFromSql(nestedParen, COLUMNS))
+                .isEqualToIgnoringWhitespace("SELECT id FROM sys_user WHERE (id = 1) AND status = 1");
+
+        // 2. OR 分支与 NOT 分支中的 deleted = 0 绝对不能被剥离（防止语义突变）
+        String orSql = "SELECT id FROM sys_user WHERE status = 1 OR deleted = 0";
+        assertThat(AtengLogicDeleteInnerInterceptor.stripLogicDeleteFromSql(orSql, COLUMNS))
+                .isEqualToIgnoringWhitespace(orSql);
+
+        String notSql = "SELECT id FROM sys_user WHERE NOT (deleted = 0)";
+        assertThat(AtengLogicDeleteInnerInterceptor.stripLogicDeleteFromSql(notSql, COLUMNS))
+                .isEqualToIgnoringWhitespace(notSql);
+
+        // 3. UNION 集合查询双侧穿透
+        String unionSql = "SELECT id FROM t_a WHERE deleted = 0 UNION ALL SELECT id FROM t_b WHERE status = 1 AND deleted = 0";
+        assertThat(AtengLogicDeleteInnerInterceptor.stripLogicDeleteFromSql(unionSql, COLUMNS))
+                .isEqualToIgnoringWhitespace("SELECT id FROM t_a UNION ALL SELECT id FROM t_b WHERE status = 1");
+
+        // 4. WITH CTE + JOIN ON + IN 子查询全面穿透
+        String complexSql = "WITH active_dept AS (SELECT id FROM sys_dept WHERE deleted = 0) "
+                + "SELECT u.id FROM sys_user u JOIN active_dept d ON u.dept_id = d.id AND d.deleted = 0 "
+                + "WHERE u.deleted = 0 AND u.id IN (SELECT user_id FROM biz_order WHERE deleted = 0)";
+        String strippedComplex = AtengLogicDeleteInnerInterceptor.stripLogicDeleteFromSql(complexSql, COLUMNS);
+        assertThat(strippedComplex).doesNotContain("deleted = 0");
+        assertThat(strippedComplex).contains("u.dept_id = d.id");
+    }
 }

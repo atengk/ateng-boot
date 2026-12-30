@@ -6,9 +6,15 @@ import io.github.atengk.boot.core.model.Result;
 import io.github.atengk.boot.sample.storage.model.ContractAuditSnapshot;
 import io.github.atengk.boot.storage.exception.StorageException;
 import io.github.atengk.boot.storage.exception.StorageResultCode;
+import io.github.atengk.boot.storage.model.HashAlgorithm;
+import io.github.atengk.boot.storage.model.StorageCursorPage;
 import io.github.atengk.boot.storage.model.StorageObject;
+import io.github.atengk.boot.storage.model.StorageUploadRequest;
+import io.github.atengk.boot.storage.template.StorageOperations;
 import io.github.atengk.boot.storage.template.StorageTemplate;
 import jakarta.validation.Valid;
+import jakarta.validation.constraints.Max;
+import jakarta.validation.constraints.Min;
 import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.NotEmpty;
 import jakarta.validation.constraints.NotNull;
@@ -25,7 +31,10 @@ import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 import org.springframework.web.multipart.MultipartFile;
 
+import java.io.IOException;
+import java.io.InputStream;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
@@ -380,5 +389,76 @@ public class StorageObjectController {
             return object;
         });
         return Result.success(uploaded);
+    }
+
+    /**
+     * 高级对象级上传电子合同（支持单次流式 SHA-256 完整性校验 40021、单 RTT 原生业务标签与 Cache-Control 响应头配置）
+     *
+     * @param file               上传的合同文件
+     * @param path               目标存储相对路径
+     * @param expectedHash       预期十六进制散列指纹（可选，校验不匹配抛出 40021 且绝不污染目标）
+     * @param hashAlgorithm      散列摘要算法（默认 SHA256）
+     * @param cacheControl       HTTP Cache-Control 策略（可选）
+     * @param contentDisposition HTTP Content-Disposition 策略（可选）
+     * @param tagKey             可选单对标签键（演示对象级单 RTT 标签写入）
+     * @param tagValue           可选单对标签值
+     * @param source             目标存储源标识（可选，默认当前活动源）
+     * @return 存储元数据契约
+     * @throws IOException IO 读取异常
+     */
+    @PostMapping("/upload-advanced")
+    public Result<StorageObject> uploadAdvanced(
+            @RequestParam("file") @NotNull(message = "上传文件不能为空") MultipartFile file,
+            @RequestParam("path") @NotBlank(message = "目标路径不能为空") String path,
+            @RequestParam(value = "expectedHash", required = false) String expectedHash,
+            @RequestParam(value = "hashAlgorithm", defaultValue = "SHA256") HashAlgorithm hashAlgorithm,
+            @RequestParam(value = "cacheControl", required = false) String cacheControl,
+            @RequestParam(value = "contentDisposition", required = false) String contentDisposition,
+            @RequestParam(value = "tagKey", required = false) String tagKey,
+            @RequestParam(value = "tagValue", required = false) String tagValue,
+            @RequestParam(value = "source", required = false) String source) throws IOException {
+        StorageOperations ops = (source != null && !source.isBlank()) ? storageTemplate.use(source) : storageTemplate;
+        Map<String, String> tags = null;
+        if (tagKey != null && !tagKey.isBlank() && tagValue != null) {
+            tags = new LinkedHashMap<>();
+            tags.put(tagKey.trim(), tagValue.trim());
+        }
+        try (InputStream in = file.getInputStream()) {
+            StorageUploadRequest request = StorageUploadRequest.builder()
+                    .path(path)
+                    .inputStream(in)
+                    .contentType(file.getContentType())
+                    .size(file.getSize())
+                    .expectedHash(expectedHash)
+                    .hashAlgorithm(hashAlgorithm)
+                    .cacheControl(cacheControl)
+                    .contentDisposition(contentDisposition)
+                    .tags(tags)
+                    .build();
+            StorageObject uploaded = ops.upload(request);
+            return Result.success(uploaded);
+        }
+    }
+
+    /**
+     * 海量归档目录原生游标真分页检索（突破全量 listPage 内存上限，按 continuationToken 逐页游标遍历）
+     *
+     * @param prefix            目录路径前缀（可选）
+     * @param continuationToken 上一页返回的游标令牌（首页留空）
+     * @param maxKeys           单页最大返回条数（默认 100，最大 1000）
+     * @param recursive         是否深度递归遍历（默认 true）
+     * @param source            目标存储源标识（可选）
+     * @return 游标分页响应契约（含 objects、nextContinuationToken 与 truncated 标记）
+     */
+    @GetMapping("/list-cursor")
+    public Result<StorageCursorPage> listCursor(
+            @RequestParam(value = "prefix", required = false) String prefix,
+            @RequestParam(value = "continuationToken", required = false) String continuationToken,
+            @RequestParam(value = "maxKeys", defaultValue = "100") @Min(1) @Max(1000) int maxKeys,
+            @RequestParam(value = "recursive", defaultValue = "true") boolean recursive,
+            @RequestParam(value = "source", required = false) String source) {
+        StorageOperations ops = (source != null && !source.isBlank()) ? storageTemplate.use(source) : storageTemplate;
+        StorageCursorPage page = ops.listCursor(prefix, continuationToken, maxKeys, recursive);
+        return Result.success(page);
     }
 }

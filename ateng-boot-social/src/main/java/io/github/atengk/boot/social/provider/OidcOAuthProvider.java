@@ -64,11 +64,27 @@ public class OidcOAuthProvider extends AbstractOAuth2Provider {
                              AtengSocialProperties.OidcGlobalConfig oidcGlobalConfig,
                              long maxCacheSize,
                              Clock clock) {
+        this(httpClient,
+                oidcGlobalConfig,
+                new OidcMetadataManager(httpClient,
+                        oidcGlobalConfig != null ? oidcGlobalConfig : new AtengSocialProperties.OidcGlobalConfig(),
+                        maxCacheSize,
+                        clock != null ? clock : Clock.systemUTC()),
+                clock);
+    }
+
+    public OidcOAuthProvider(SocialHttpClient httpClient,
+                             AtengSocialProperties.OidcGlobalConfig oidcGlobalConfig,
+                             OidcMetadataManager metadataManager,
+                             Clock clock) {
         super(httpClient);
         this.globalOidcConfig = oidcGlobalConfig != null
                 ? oidcGlobalConfig : new AtengSocialProperties.OidcGlobalConfig();
         this.clock = clock != null ? clock : Clock.systemUTC();
-        this.metadataManager = new OidcMetadataManager(httpClient, this.globalOidcConfig, maxCacheSize, this.clock);
+        if (metadataManager == null) {
+            throw new IllegalArgumentException("OidcMetadataManager 不能为空");
+        }
+        this.metadataManager = metadataManager;
         this.jwsVerifier = new OidcJwsVerifier();
     }
 

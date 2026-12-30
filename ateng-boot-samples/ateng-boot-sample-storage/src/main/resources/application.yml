@@ -11,9 +11,14 @@ ateng:
   boot:
     storage:
       primary: default
+      max-presign-duration: 7d
+      max-list-keys: 10000
       guard:
         enabled: true
         strict-magic-check: true
+        block-active-svg: true
+        max-svg-inspect-size: 2MB
+        inspect-chunked-complete: true
         disallowed-extensions:
           - exe
           - sh
@@ -24,6 +29,21 @@ ateng:
         enabled: true
         interval: 1h
         max-age: 24h
+      lifecycle-cleaner:
+        enabled: true
+        interval: 30m
+        default-batch-size: 500
+        max-delete-per-run: 2000
+        prune-empty-directories: true
+        rules:
+          - name: temp-export-cleanup
+            source: default
+            prefix: temp/exports/
+            max-age: 24h
+      metrics:
+        enabled: true
+      health:
+        cache-ttl: 0s
       sources:
         default:
           type: local
@@ -33,6 +53,9 @@ ateng:
             secret-key: sample-test-secret-key-32-bytes-minimum!
             download-endpoint: /storage/local/download
             upload-endpoint: /storage/local/upload
+            metadata-persistence-enabled: true
+            metadata-cache-max-size: 10000
+            list-etag-max-file-size: 4MB
         backup:
           type: local
           local:
@@ -41,6 +64,7 @@ ateng:
             secret-key: sample-test-secret-key-32-bytes-minimum!
             download-endpoint: /storage/local/download
             upload-endpoint: /storage/local/upload
+            metadata-persistence-enabled: true
         s3:
           type: s3
           s3:
@@ -54,6 +78,12 @@ ateng:
             socket-timeout: 30s
             api-call-timeout: 60s
             max-connections: 50
+            connection-max-idle-time: 60s
+            connection-time-to-live: 5m
+            tcp-keep-alive: true
+            multipart-part-size: 5MB
+            multipart-copy-threshold: 5GB
+            multipart-copy-part-size: 100MB
             auto-create-bucket: false
             default-storage-class: STANDARD
             # default-server-side-encryption: AES256

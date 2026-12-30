@@ -1,5 +1,7 @@
 # 18. 基于 JSqlParser AST 的声明式细粒度数据权限引擎架构决策
 
+> **演进注记 (Evolution Note)**：插件链顺序（`DynamicTableName` 置于 `DataPermission` 之后）、`@DataScopes` 多策略、引号别名归一、`XorExpression` 括号防卫、外部动态 SQL XML `dataScope*` 桥接及消除异步快照双重注册，详见 [ADR-0124](./0124-mybatis-plus-security-concurrency-dialect-and-governance-hardening-architecture.md)。
+
 ## 背景与痛点
 
 在企业级管理系统、政企协同与大型 SaaS 平台中，根据当前登录用户的组织架构、行政归属或角色策略对数据实施行级细粒度访问控制（如“仅看本人”、“仅看本部门”、“本部门及下属部门”、“自定义部门列表”），是持久层安全防护的核心基石。传统实现方案普遍存在以下严重痛点：

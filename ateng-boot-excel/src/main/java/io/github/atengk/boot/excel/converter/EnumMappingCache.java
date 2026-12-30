@@ -1,30 +1,51 @@
 package io.github.atengk.boot.excel.converter;
 
+import io.github.atengk.boot.core.enums.IBaseEnum;
+import io.github.atengk.boot.excel.annotation.ExcelDict;
 import io.github.atengk.boot.excel.annotation.ExcelEnum;
 
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Map;
-import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
- * 枚举双向映射元数据与解析缓存
+ * 枚举与字典双向映射元数据解析缓存
  * <p>
- * 提供高性能反射解析与双向查找字典，确保导出与导入阶段 $O(1)$ 高速命中。
+ * 基于 {@link ClassValue} 提供抗 ClassLoader 泄漏的 $O(1)$ 元数据缓存：
+ * <ul>
+ *     <li>对实现 Core {@link IBaseEnum} 契约的枚举走零反射直连快路径（ADR-0060）；</li>
+ *     <li>同时兼容常规自定义枚举反射解析与 {@link ExcelEnum} 自定义属性名映射；</li>
+ *     <li>按实体类缓存需自动挂载零样板转换器的枚举类型与标注了 {@link ExcelEnum} / {@link ExcelDict} 的基础编码字段类型。</li>
+ * </ul>
+ * </p>
  *
  * @author Ateng
  * @since 2026-10-16
  */
 public final class EnumMappingCache {
 
-    private static final Map<CacheKey, EnumMeta> CACHE = new ConcurrentHashMap<>();
-    private static final Map<Class<?>, Set<Class<?>>> ENTITY_ENUMS_CACHE = new ConcurrentHashMap<>();
+    private static final ClassValue<Map<VariantKey, EnumMeta>> ENUM_META_CACHE = new ClassValue<>() {
+        @Override
+        protected Map<VariantKey, EnumMeta> computeValue(Class<?> type) {
+            return new ConcurrentHashMap<>(4);
+        }
+    };
+
+    private static final ClassValue<EntityConverterProfile> ENTITY_PROFILE_CACHE = new ClassValue<>() {
+        @Override
+        protected EntityConverterProfile computeValue(Class<?> type) {
+            return scanEntityConverterProfile(type);
+        }
+    };
 
     private EnumMappingCache() {
     }
@@ -37,18 +58,35 @@ public final class EnumMappingCache {
      * @return 枚举双向映射元数据
      */
     public static EnumMeta getEnumMeta(Class<?> enumClass, ExcelEnum excelEnum) {
-        if (enumClass == null || !enumClass.isEnum()) {
+        Class<?> targetEnum = normalizeEnumClass(enumClass);
+        if (targetEnum == null) {
             return null;
         }
         if (excelEnum == null) {
-            excelEnum = enumClass.getAnnotation(ExcelEnum.class);
+            excelEnum = targetEnum.getAnnotation(ExcelEnum.class);
         }
         String codeField = (excelEnum != null && !excelEnum.codeField().isEmpty()) ? excelEnum.codeField() : "code";
         String textField = (excelEnum != null && !excelEnum.textField().isEmpty()) ? excelEnum.textField() : "text";
         boolean ignoreUnmapped = (excelEnum == null || excelEnum.ignoreUnmapped());
 
-        CacheKey key = new CacheKey(enumClass, codeField, textField, ignoreUnmapped);
-        return CACHE.computeIfAbsent(key, k -> parseEnumMeta(enumClass, codeField, textField, ignoreUnmapped));
+        VariantKey key = new VariantKey(codeField, textField, ignoreUnmapped);
+        return ENUM_META_CACHE.get(targetEnum)
+                .computeIfAbsent(key, k -> parseEnumMeta(targetEnum, codeField, textField, ignoreUnmapped));
+    }
+
+    /**
+     * 提取目标枚举全部展示标签数组（按声明顺序去重，供 {@code @ExcelDropdown} 自动派生下拉选项）
+     *
+     * @param enumClass 枚举 Class
+     * @param excelEnum 可选 {@link ExcelEnum} 注解（可为 null）
+     * @return 有序展示标签数组（非法或空枚举返回空数组）
+     */
+    public static String[] getDisplayLabels(Class<?> enumClass, ExcelEnum excelEnum) {
+        EnumMeta meta = getEnumMeta(enumClass, excelEnum);
+        if (meta == null || meta.displayLabels().isEmpty()) {
+            return new String[0];
+        }
+        return meta.displayLabels().toArray(new String[0]);
     }
 
     /**
@@ -63,10 +101,10 @@ public final class EnumMappingCache {
         }
         ExcelEnum excelEnum = field.getAnnotation(ExcelEnum.class);
         if (excelEnum != null && excelEnum.value() != ExcelEnum.VoidEnum.class) {
-            return excelEnum.value();
+            return normalizeEnumClass(excelEnum.value());
         }
         if (field.getType().isEnum()) {
-            return field.getType();
+            return normalizeEnumClass(field.getType());
         }
         return null;
     }
@@ -82,7 +120,7 @@ public final class EnumMappingCache {
     }
 
     /**
-     * 扫描实体类继承树中包含的全部枚举 Class（带并发缓存保护）
+     * 扫描实体类继承树中包含的全部枚举 Class（抗类加载器泄漏缓存）
      *
      * @param entityClass 实体类 Class
      * @return 实体类引用的枚举类型集合
@@ -91,42 +129,126 @@ public final class EnumMappingCache {
         if (entityClass == null || entityClass == Object.class) {
             return Collections.emptySet();
         }
-        return ENTITY_ENUMS_CACHE.computeIfAbsent(entityClass, EnumMappingCache::scanEntityEnumClasses);
+        return ENTITY_PROFILE_CACHE.get(entityClass).enumClasses();
     }
 
-    private static Set<Class<?>> scanEntityEnumClasses(Class<?> entityClass) {
-        Set<Class<?>> result = new HashSet<>();
+    /**
+     * 获取实体类的枚举与字典自动转换器画像（抗类加载器泄漏缓存）
+     *
+     * @param entityClass 实体类 Class
+     * @return 转换器画像
+     */
+    public static EntityConverterProfile getEntityConverterProfile(Class<?> entityClass) {
+        if (entityClass == null || entityClass == Object.class) {
+            return EntityConverterProfile.EMPTY;
+        }
+        return ENTITY_PROFILE_CACHE.get(entityClass);
+    }
+
+    private static Class<?> normalizeEnumClass(Class<?> enumClass) {
+        if (enumClass == null) {
+            return null;
+        }
+        if (enumClass.isEnum()) {
+            return enumClass;
+        }
+        Class<?> superClass = enumClass.getSuperclass();
+        if (superClass != null && superClass.isEnum()) {
+            return superClass;
+        }
+        return null;
+    }
+
+    private static EntityConverterProfile scanEntityConverterProfile(Class<?> entityClass) {
+        Set<Class<?>> enumClasses = new HashSet<>();
+        Set<Class<?>> scalarTypes = new HashSet<>();
         Class<?> current = entityClass;
         while (current != null && current != Object.class) {
-            Field[] declaredFields = current.getDeclaredFields();
-            for (Field field : declaredFields) {
-                if (Modifier.isStatic(field.getModifiers()) || Modifier.isTransient(field.getModifiers())) {
+            for (Field field : current.getDeclaredFields()) {
+                if (Modifier.isStatic(field.getModifiers()) || field.isSynthetic()) {
                     continue;
                 }
+                Class<?> fieldType = field.getType();
                 Class<?> enumClass = resolveEnumClass(field);
                 if (enumClass != null && enumClass.isEnum()) {
-                    result.add(enumClass);
+                    enumClasses.add(enumClass);
+                }
+                boolean hasEnumOrDictOnScalar = !fieldType.isEnum()
+                        && (field.isAnnotationPresent(ExcelEnum.class) || field.isAnnotationPresent(ExcelDict.class));
+                if (hasEnumOrDictOnScalar) {
+                    Class<?> boxed = boxPrimitive(fieldType);
+                    if (isSupportedDelegatingScalar(boxed)) {
+                        scalarTypes.add(boxed);
+                    }
                 }
             }
             current = current.getSuperclass();
         }
-        return Collections.unmodifiableSet(result);
+        return new EntityConverterProfile(
+                Collections.unmodifiableSet(enumClasses),
+                Collections.unmodifiableSet(scalarTypes)
+        );
+    }
+
+    private static Class<?> boxPrimitive(Class<?> type) {
+        if (type == int.class) {
+            return Integer.class;
+        }
+        if (type == long.class) {
+            return Long.class;
+        }
+        if (type == short.class) {
+            return Short.class;
+        }
+        if (type == byte.class) {
+            return Byte.class;
+        }
+        return type;
+    }
+
+    private static boolean isSupportedDelegatingScalar(Class<?> type) {
+        return type == String.class
+                || type == Integer.class
+                || type == Long.class
+                || type == Short.class
+                || type == Byte.class;
     }
 
     @SuppressWarnings("unchecked")
     private static EnumMeta parseEnumMeta(Class<?> enumClass, String codeField, String textField, boolean ignoreUnmapped) {
         Enum<?>[] constants = ((Class<Enum<?>>) enumClass).getEnumConstants();
         if (constants == null || constants.length == 0) {
-            return new EnumMeta(enumClass, Collections.emptyMap(), Collections.emptyMap(), Collections.emptyMap(), ignoreUnmapped);
+            return new EnumMeta(enumClass, Collections.emptyMap(), Collections.emptyMap(), Collections.emptyMap(),
+                    Collections.emptyList(), ignoreUnmapped);
         }
+
+        boolean isBaseEnum = IBaseEnum.class.isAssignableFrom(enumClass);
+        boolean defaultCodeField = "code".equals(codeField);
+        boolean defaultTextField = "text".equals(textField) || "label".equals(textField);
 
         Map<Object, String> valueToTextMap = new HashMap<>(constants.length * 4);
         Map<String, Enum<?>> textToEnumMap = new HashMap<>(constants.length * 4);
         Map<String, Object> textToCodeMap = new HashMap<>(constants.length * 4);
+        Set<String> orderedLabels = new LinkedHashSet<>(constants.length * 2);
 
         for (Enum<?> constant : constants) {
-            Object codeVal = extractValue(constant, codeField, true);
-            String textVal = extractText(constant, textField);
+            Object codeVal;
+            String textVal;
+            if (isBaseEnum && defaultCodeField && defaultTextField) {
+                // Core IBaseEnum 零反射直连快路径 (ADR-0060)
+                IBaseEnum<?> baseEnum = (IBaseEnum<?>) constant;
+                codeVal = baseEnum.getCode() != null ? baseEnum.getCode() : constant.name();
+                textVal = (baseEnum.getLabel() != null && !baseEnum.getLabel().isEmpty())
+                        ? baseEnum.getLabel()
+                        : constant.name();
+            } else {
+                codeVal = extractValue(constant, codeField, true);
+                textVal = extractText(constant, textField);
+            }
+
+            if (textVal != null && !textVal.isEmpty()) {
+                orderedLabels.add(textVal);
+            }
 
             // 1. 实例与原始 code 均能映射到 text
             valueToTextMap.put(constant, textVal);
@@ -149,42 +271,51 @@ public final class EnumMappingCache {
             }
         }
 
-        return new EnumMeta(enumClass,
+        return new EnumMeta(
+                enumClass,
                 Collections.unmodifiableMap(valueToTextMap),
                 Collections.unmodifiableMap(textToEnumMap),
                 Collections.unmodifiableMap(textToCodeMap),
-                ignoreUnmapped);
+                Collections.unmodifiableList(new ArrayList<>(orderedLabels)),
+                ignoreUnmapped
+        );
     }
 
     private static Object extractValue(Enum<?> constant, String customField, boolean fallbackToName) {
-        // 1. 尝试自定义属性与对应 getter
+        if (constant instanceof IBaseEnum<?> baseEnum && "code".equals(customField)) {
+            Object code = baseEnum.getCode();
+            if (code != null) {
+                return code;
+            }
+        }
         Object val = invokeGetterOrField(constant, customField);
         if (val != null) {
             return val;
         }
-        // 2. 尝试 getValue()
         val = invokeGetterOrField(constant, "value");
         if (val != null) {
             return val;
         }
-        // 3. 回退
         return fallbackToName ? constant.name() : null;
     }
 
     private static String extractText(Enum<?> constant, String customField) {
-        // 1. 尝试自定义文本属性
+        if (constant instanceof IBaseEnum<?> baseEnum && ("text".equals(customField) || "label".equals(customField))) {
+            String label = baseEnum.getLabel();
+            if (label != null && !label.isEmpty()) {
+                return label;
+            }
+        }
         Object val = invokeGetterOrField(constant, customField);
         if (val != null) {
             return String.valueOf(val);
         }
-        // 2. 常见候选尝试: desc, label, message, text
-        for (String candidate : new String[]{"desc", "label", "message", "text"}) {
+        for (String candidate : new String[]{"label", "desc", "message", "text"}) {
             val = invokeGetterOrField(constant, candidate);
             if (val != null) {
                 return String.valueOf(val);
             }
         }
-        // 3. 最终回退至常量名
         return constant.name();
     }
 
@@ -193,7 +324,6 @@ public final class EnumMappingCache {
             return null;
         }
         Class<?> clazz = constant.getClass();
-        // 优先尝试 getter (如 getCode() 或 code())
         String getterName = "get" + Character.toUpperCase(propertyName.charAt(0)) + propertyName.substring(1);
         try {
             Method method = clazz.getMethod(getterName);
@@ -205,7 +335,6 @@ public final class EnumMappingCache {
             return method.invoke(constant);
         } catch (ReflectiveOperationException ignored) {
         }
-        // 尝试直接读取属性
         try {
             Field field = clazz.getDeclaredField(propertyName);
             field.setAccessible(true);
@@ -216,6 +345,21 @@ public final class EnumMappingCache {
     }
 
     /**
+     * 实体类转换器自动装配画像
+     *
+     * @param enumClasses          实体中引用的全部枚举类型
+     * @param annotatedScalarTypes 实体中标注了 {@link ExcelEnum} 或 {@link ExcelDict} 的基础标量编码类型
+     */
+    public record EntityConverterProfile(
+            Set<Class<?>> enumClasses,
+            Set<Class<?>> annotatedScalarTypes
+    ) {
+        static final EntityConverterProfile EMPTY = new EntityConverterProfile(
+                Collections.emptySet(), Collections.emptySet()
+        );
+    }
+
+    /**
      * 枚举双向元数据包装对象
      */
     public record EnumMeta(
@@ -223,6 +367,7 @@ public final class EnumMappingCache {
             Map<Object, String> valueToTextMap,
             Map<String, Enum<?>> textToEnumMap,
             Map<String, Object> textToCodeMap,
+            List<String> displayLabels,
             boolean ignoreUnmapped
     ) {
         public String toText(Object value) {
@@ -263,21 +408,6 @@ public final class EnumMappingCache {
         }
     }
 
-    private record CacheKey(Class<?> enumClass, String codeField, String textField, boolean ignoreUnmapped) {
-        @Override
-        public boolean equals(Object o) {
-            if (this == o) return true;
-            if (o == null || getClass() != o.getClass()) return false;
-            CacheKey cacheKey = (CacheKey) o;
-            return ignoreUnmapped == cacheKey.ignoreUnmapped
-                    && Objects.equals(enumClass, cacheKey.enumClass)
-                    && Objects.equals(codeField, cacheKey.codeField)
-                    && Objects.equals(textField, cacheKey.textField);
-        }
-
-        @Override
-        public int hashCode() {
-            return Objects.hash(enumClass, codeField, textField, ignoreUnmapped);
-        }
+    private record VariantKey(String codeField, String textField, boolean ignoreUnmapped) {
     }
 }

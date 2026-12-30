@@ -39,6 +39,8 @@
 | **合同正式归档移动** | `StorageObjectController` | `POST /sample/storage/object/move` | `curl -X POST "http://localhost:8080/sample/storage/object/move?sourcePath=contracts/copy/procurement-ht001-bak.txt&targetPath=contracts/archive/2026/procurement-ht001.txt"` |
 | **归档目录平铺/递归列举** | `StorageObjectController` | `GET /sample/storage/object/list` | `curl "http://localhost:8080/sample/storage/object/list?prefix=contracts/2026/&recursive=false"` |
 | **归档目录标准分页检索** | `StorageObjectController` | `GET /sample/storage/object/list-page` | `curl "http://localhost:8080/sample/storage/object/list-page?prefix=contracts/&current=1&size=10&recursive=true"` |
+| **海量目录原生游标真分页 (`listCursor`)** | `StorageObjectController` | `GET /sample/storage/object/list-cursor` | `curl "http://localhost:8080/sample/storage/object/list-cursor?prefix=contracts/&maxKeys=50&recursive=true"` |
+| **高级对象上传（哈希校验 40021 与单 RTT 标签）** | `StorageObjectController` | `POST /sample/storage/object/upload-advanced` | `curl -X POST "http://localhost:8080/sample/storage/object/upload-advanced" -F "file=@README.md" -F "path=contracts/verified/doc.txt" -F "expectedHash=YOUR_SHA256_HASH" -F "tagKey=dept" -F "tagValue=legal"` |
 | **单对象天然幂等删除** | `StorageObjectController` | `POST /sample/storage/object/delete` | `curl -X POST "http://localhost:8080/sample/storage/object/delete?path=contracts/archive/2026/procurement-ht001.txt"` |
 | **按前缀流式批删 (含防误删熔断)** | `StorageObjectController` | `POST /sample/storage/object/delete-prefix` | `curl -X POST "http://localhost:8080/sample/storage/object/delete-prefix?prefix=logs/audit/2026/"` |
 | **级联删除整个目录** | `StorageObjectController` | `POST /sample/storage/object/delete-directory` | `curl -X POST "http://localhost:8080/sample/storage/object/delete-directory?dirPath=logs/audit"` |
@@ -51,6 +53,7 @@
 | **事务提交后批量延迟删除 (`deleteBatchAfterCommit`)** | `StorageObjectController` | `POST /sample/storage/object/delete-batch-after-commit` | `curl -X POST "http://localhost:8080/sample/storage/object/delete-batch-after-commit?paths=tx/a.txt,tx/b.txt&simulateFailure=false"` |
 | **显式登记事务回滚补偿 (`registerRollbackDelete`)** | `StorageObjectController` | `POST /sample/storage/object/register-rollback-delete` | `curl -X POST "http://localhost:8080/sample/storage/object/register-rollback-delete" -F "file=@README.md" -F "path=tx/reg.txt" -F "simulateFailure=false"` |
 | **流式下载与 HTTP 206 断点续传** | `StorageTransferController` | `GET /sample/storage/transfer/download` | `curl -i -H "Range: bytes=0-15" "http://localhost:8080/sample/storage/transfer/download?path=contracts/2026/procurement-ht001.txt"` |
+| **零样板流式响应直出 (`downloadToResponse`)** | `StorageTransferController` | `GET /sample/storage/transfer/download-response` | `curl -i "http://localhost:8080/sample/storage/transfer/download-response?path=contracts/2026/procurement-ht001.txt&filename=采购合同.txt"` |
 | **分段字节范围读取 (Byte-Range)** | `StorageTransferController` | `GET /sample/storage/transfer/download-range` | `curl "http://localhost:8080/sample/storage/transfer/download-range?path=contracts/2026/procurement-ht001.txt&startOffset=0&length=12&source=default"` |
 | **未知流长双阶自适应上传防 OOM** | `StorageTransferController` | `POST /sample/storage/transfer/upload-adaptive` | `curl -X POST "http://localhost:8080/sample/storage/transfer/upload-adaptive" --data-urlencode "path=reports/2026-dynamic-report.txt" --data-urlencode "content=2026年度经营大报表实时动态生成流数据" --data-urlencode "source=s3"` |
 | **多份凭证纯流式打包 ZIP 下载** | `StorageTransferController` | `GET /sample/storage/transfer/download-zip` | `curl -i "http://localhost:8080/sample/storage/transfer/download-zip?paths=contracts/2026/procurement-ht001.txt&zipFilename=2026Q1_vouchers.zip" -o 2026Q1_vouchers.zip` |
@@ -65,6 +68,7 @@
 | **初始化分片会话** | `StorageChunkController` | `POST /sample/storage/chunk/initiate` | `curl -X POST "http://localhost:8080/sample/storage/chunk/initiate?path=chunked/large.bin"` |
 | **服务端分片上传** | `StorageChunkController` | `POST /sample/storage/chunk/upload` | `curl -X POST "http://localhost:8080/sample/storage/chunk/upload" -F "file=@chunk1.part" -F "uploadId=YOUR_UPLOAD_ID" -F "chunkIndex=1"` |
 | **分片直传预签名外链** | `StorageChunkController` | `GET /sample/storage/chunk/presigned-part-url` | `curl "http://localhost:8080/sample/storage/chunk/presigned-part-url?path=chunked/large.bin&uploadId=YOUR_UPLOAD_ID&chunkIndex=1"` |
+| **查询已传分片清单 (`listUploadedChunks`)** | `StorageChunkController` | `GET /sample/storage/chunk/parts` | `curl "http://localhost:8080/sample/storage/chunk/parts?uploadId=YOUR_UPLOAD_ID"` |
 | **分片合并落盘** | `StorageChunkController` | `POST /sample/storage/chunk/complete` | `curl -X POST "http://localhost:8080/sample/storage/chunk/complete?uploadId=YOUR_UPLOAD_ID&path=chunked/large.bin&totalChunks=2"` |
 | **中止分片清理会话** | `StorageChunkController` | `POST /sample/storage/chunk/abort` | `curl -X POST "http://localhost:8080/sample/storage/chunk/abort?uploadId=YOUR_UPLOAD_ID"` |
 | **手动触发孤儿碎片清理** | `StorageChunkController` | `POST /sample/storage/chunk/clean-expired` | `curl -X POST "http://localhost:8080/sample/storage/chunk/clean-expired"` |
@@ -80,7 +84,9 @@
 | **存储连接池/配置诊断** | `StorageGovernanceController` | `GET /sample/storage/governance/diagnostics` | `curl "http://localhost:8080/sample/storage/governance/diagnostics?source=s3"` |
 | **函数式作用域切源与自恢复 (`executeWith`)** | `StorageGovernanceController` | `GET /sample/storage/governance/execute-with` | `curl "http://localhost:8080/sample/storage/governance/execute-with?source=backup&path=archive/procurement-ht001.txt"` |
 | **函数式作用域异步透传 (`runWith` + `wrapSupplier`)** | `StorageGovernanceController` | `GET /sample/storage/governance/run-with-async` | `curl "http://localhost:8080/sample/storage/governance/run-with-async?source=backup&path=archive/procurement-ht001.txt"` |
-| **扩展名黑名单安全防卫演示 (40011)** | `StorageGovernanceController` | `POST /sample/storage/governance/upload-guarded` | `curl -X POST "http://localhost:8080/sample/storage/governance/upload-guarded" -F "file=@README.md" -F "path=guard/policy.txt"` |
+| **扩展名黑名单与主动 SVG 安全防卫演示 (40011)** | `StorageGovernanceController` | `POST /sample/storage/governance/upload-guarded` | `curl -X POST "http://localhost:8080/sample/storage/governance/upload-guarded" -F "file=@README.md" -F "path=guard/policy.txt"` |
+| **触发后台前缀 TTL 生命周期清理 (`StorageLifecycleCleaner`)** | `StorageGovernanceController` | `POST /sample/storage/governance/lifecycle/clean-expired` | `curl -X POST "http://localhost:8080/sample/storage/governance/lifecycle/clean-expired"` |
+| **编程式单前缀过期清理 (`cleanExpiredObjects`)** | `StorageGovernanceController` | `POST /sample/storage/governance/lifecycle/clean-prefix` | `curl -X POST "http://localhost:8080/sample/storage/governance/lifecycle/clean-prefix?prefix=temp/exports/&maxAgeSeconds=86400"` |
 
 ---
 

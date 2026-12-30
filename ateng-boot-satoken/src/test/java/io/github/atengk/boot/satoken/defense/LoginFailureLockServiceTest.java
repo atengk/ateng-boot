@@ -291,35 +291,60 @@ class LoginFailureLockServiceTest {
     }
 
     @Test
-    @DisplayName("透明自动嗅探：从 SaRequest 中提取 X-Forwarded-For 与 X-Real-IP 客户端真实 IP")
+    @DisplayName("透明自动嗅探：授信反向代理下提取真实客户端 IP，非授信直连拒绝伪造代理头 (Fail-Closed)")
     void testClientIpAutoSniffing() {
         SaTokenContext mockContext = mock(SaTokenContext.class);
         when(mockContext.isValid()).thenReturn(true);
         when(mockContext.getRequest()).thenReturn(saRequest);
         SaManager.setSaTokenContext(mockContext);
 
-        // 1. 优先从 X-Forwarded-For 提取首个合法 IP
-        when(saRequest.getHeader("X-Forwarded-For")).thenReturn("203.0.113.195, 10.0.0.1");
+        // 1. 授信反向代理（127.0.0.1）转发：从 X-Forwarded-For 逆向剔除授信代理并提取真实客户端 IP
+        org.springframework.mock.web.MockHttpServletRequest req1 = new org.springframework.mock.web.MockHttpServletRequest();
+        req1.setRemoteAddr("127.0.0.1");
+        req1.addHeader("X-Forwarded-For", "203.0.113.195, 127.0.0.1");
+        when(saRequest.getSource()).thenReturn(req1);
         assertThat(memoryService.sniffClientIp()).isEqualTo("203.0.113.195");
 
-        // 2. 当 X-Forwarded-For 包含 unknown 或恶意注入时跳过并识别有效 IP
-        when(saRequest.getHeader("X-Forwarded-For")).thenReturn("unknown, <script>alert(1)</script>, 203.0.113.196");
+        // 2. X-Forwarded-For 包含 unknown 或恶意注入时跳过并识别有效 IP
+        org.springframework.mock.web.MockHttpServletRequest req2 = new org.springframework.mock.web.MockHttpServletRequest();
+        req2.setRemoteAddr("127.0.0.1");
+        req2.addHeader("X-Forwarded-For", "unknown, <script>alert(1)</script>, 203.0.113.196");
+        when(saRequest.getSource()).thenReturn(req2);
         assertThat(memoryService.sniffClientIp()).isEqualTo("203.0.113.196");
 
-        // 3. 当 X-Forwarded-For 为空时回退到 X-Real-IP
-        when(saRequest.getHeader("X-Forwarded-For")).thenReturn(null);
-        when(saRequest.getHeader("X-Real-IP")).thenReturn("203.0.113.197");
+        // 3. X-Forwarded-For 为空时回退到 X-Real-IP
+        org.springframework.mock.web.MockHttpServletRequest req3 = new org.springframework.mock.web.MockHttpServletRequest();
+        req3.setRemoteAddr("127.0.0.1");
+        req3.addHeader("X-Real-IP", "203.0.113.197");
+        when(saRequest.getSource()).thenReturn(req3);
         assertThat(memoryService.sniffClientIp()).isEqualTo("203.0.113.197");
 
         // 4. IPv6 本地环回地址规整为 127.0.0.1
-        when(saRequest.getHeader("X-Real-IP")).thenReturn("0:0:0:0:0:0:0:1");
+        org.springframework.mock.web.MockHttpServletRequest req4 = new org.springframework.mock.web.MockHttpServletRequest();
+        req4.setRemoteAddr("127.0.0.1");
+        req4.addHeader("X-Real-IP", "0:0:0:0:0:0:0:1");
+        when(saRequest.getSource()).thenReturn(req4);
         assertThat(memoryService.sniffClientIp()).isEqualTo("127.0.0.1");
 
-        when(saRequest.getHeader("X-Real-IP")).thenReturn("::1");
+        org.springframework.mock.web.MockHttpServletRequest req5 = new org.springframework.mock.web.MockHttpServletRequest();
+        req5.setRemoteAddr("127.0.0.1");
+        req5.addHeader("X-Real-IP", "::1");
+        when(saRequest.getSource()).thenReturn(req5);
         assertThat(memoryService.sniffClientIp()).isEqualTo("127.0.0.1");
 
-        // 5. 无显式传参时，recordFailure 自动关联嗅探到的客户端 IP
-        when(saRequest.getHeader("X-Real-IP")).thenReturn("198.51.100.77");
+        // 5. 防伪造对抗：攻击者直连公网 IP 伪造 X-Forwarded-For 企图绕过 IP 熔断，严格忽略伪造头并锁定真实 remoteAddr
+        org.springframework.mock.web.MockHttpServletRequest spoofedReq = new org.springframework.mock.web.MockHttpServletRequest();
+        spoofedReq.setRemoteAddr("198.51.100.200");
+        spoofedReq.addHeader("X-Forwarded-For", "127.0.0.1");
+        spoofedReq.addHeader("X-Real-IP", "1.1.1.1");
+        when(saRequest.getSource()).thenReturn(spoofedReq);
+        assertThat(memoryService.sniffClientIp()).isEqualTo("198.51.100.200");
+
+        // 6. 无显式传参时，recordFailure 自动关联嗅探到的真实客户端 IP
+        org.springframework.mock.web.MockHttpServletRequest req6 = new org.springframework.mock.web.MockHttpServletRequest();
+        req6.setRemoteAddr("127.0.0.1");
+        req6.addHeader("X-Real-IP", "198.51.100.77");
+        when(saRequest.getSource()).thenReturn(req6);
         memoryService.recordFailure("sniff_user");
         assertThat(memoryService.getIpFailureCount("198.51.100.77")).isEqualTo(1);
     }

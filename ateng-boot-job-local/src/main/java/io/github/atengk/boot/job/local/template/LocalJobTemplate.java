@@ -154,6 +154,49 @@ public interface LocalJobTemplate {
     boolean registerFixedDelay(String jobName, Duration fixedDelay, Runnable runnable);
 
     /**
+     * 极简便捷注册一个纯手动触发任务（不挂载周期调度，仅通过 {@link #trigger} / {@link #triggerAsync} 或 Actuator 手动执行）
+     *
+     * @param jobName  任务名称
+     * @param runnable 任务逻辑
+     * @return 是否注册成功
+     */
+    default boolean registerManual(String jobName, Runnable runnable) {
+        if (runnable == null) {
+            throw new IllegalArgumentException("runnable must not be null");
+        }
+        return registerManual(jobName, context -> {
+            runnable.run();
+            return null;
+        });
+    }
+
+    /**
+     * 极简便捷注册一个纯手动触发任务（支持注入 {@link io.github.atengk.boot.job.local.model.JobContext} 与返回自定义产物）
+     *
+     * @param jobName 任务名称
+     * @param handler 任务执行处理器
+     * @return 是否注册成功
+     */
+    default boolean registerManual(String jobName, JobHandler handler) {
+        JobDefinition definition = JobDefinition.builder()
+                .jobName(jobName)
+                .triggerType(io.github.atengk.boot.job.local.enums.TriggerType.MANUAL)
+                .enabled(true)
+                .build();
+        return register(definition, handler);
+    }
+
+    /**
+     * 协作式取消并主动中断指定任务当前正在运行中的全部在途执行实例（开启集群同步时自动向集群广播 {@code INTERRUPT} 止血指令）
+     *
+     * @param jobName 任务名称
+     * @return 若任务存在且成功发出中断信号（本机存在活跃执行或已广播集群中断）返回 true，否则返回 false
+     */
+    default boolean interrupt(String jobName) {
+        return false;
+    }
+
+    /**
      * 注销并移除指定任务
      *
      * @param jobName 任务名称

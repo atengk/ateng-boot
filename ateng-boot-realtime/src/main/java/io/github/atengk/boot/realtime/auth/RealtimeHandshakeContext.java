@@ -37,6 +37,7 @@ public class RealtimeHandshakeContext {
     private final Map<String, String> queryParams;
     private final boolean readOnly;
     private final Set<String> allowedAuthTypes;
+    private final String loginType;
     private final Map<String, Object> attributes;
 
     private RealtimeHandshakeContext(ServerHttpRequest request,
@@ -47,6 +48,7 @@ public class RealtimeHandshakeContext {
                                      Map<String, String> queryParams,
                                      boolean readOnly,
                                      Set<String> allowedAuthTypes,
+                                     String loginType,
                                      Map<String, Object> attributes) {
         this.request = request;
         this.servletRequest = servletRequest;
@@ -60,6 +62,7 @@ public class RealtimeHandshakeContext {
                 : Collections.emptyMap();
         this.readOnly = readOnly;
         this.allowedAuthTypes = sanitizeStringSet(allowedAuthTypes);
+        this.loginType = (loginType != null && !loginType.isBlank()) ? loginType.trim() : null;
         this.attributes = attributes != null ? attributes : new LinkedHashMap<>();
     }
 
@@ -73,10 +76,24 @@ public class RealtimeHandshakeContext {
                                                        boolean readOnly,
                                                        Set<String> allowedAuthTypes,
                                                        Map<String, Object> attributes) {
+        return ofWebSocket(request, endpointId, endpointPath, queryParams, readOnly, allowedAuthTypes, null, attributes);
+    }
+
+    /**
+     * 构建 WebSocket 握手上下文（支持端点级 loginType 账号体系覆盖）
+     */
+    public static RealtimeHandshakeContext ofWebSocket(ServerHttpRequest request,
+                                                       String endpointId,
+                                                       String endpointPath,
+                                                       Map<String, String> queryParams,
+                                                       boolean readOnly,
+                                                       Set<String> allowedAuthTypes,
+                                                       String loginType,
+                                                       Map<String, Object> attributes) {
         HttpServletRequest servletReq = (request instanceof ServletServerHttpRequest ssr) ? ssr.getServletRequest() : null;
         return new RealtimeHandshakeContext(
                 request, servletReq, ChannelType.WEBSOCKET, endpointId, endpointPath,
-                queryParams, readOnly, allowedAuthTypes, attributes);
+                queryParams, readOnly, allowedAuthTypes, loginType, attributes);
     }
 
     /**
@@ -90,7 +107,7 @@ public class RealtimeHandshakeContext {
         ServerHttpRequest adapted = servletRequest != null ? new ServletServerHttpRequest(servletRequest) : null;
         return new RealtimeHandshakeContext(
                 adapted, servletRequest, ChannelType.SSE, DEFAULT_SSE_ENDPOINT_ID, endpointPath,
-                queryParams, false, allowedAuthTypes, attributes);
+                queryParams, false, allowedAuthTypes, null, attributes);
     }
 
     /**

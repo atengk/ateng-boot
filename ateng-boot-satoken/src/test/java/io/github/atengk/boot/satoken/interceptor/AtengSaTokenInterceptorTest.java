@@ -4,12 +4,15 @@ import cn.dev33.satoken.annotation.SaMode;
 import cn.dev33.satoken.exception.NotPermissionException;
 import cn.dev33.satoken.stp.StpLogic;
 import cn.dev33.satoken.stp.StpUtil;
+import io.github.atengk.boot.core.code.CommonResultCode;
 import io.github.atengk.boot.core.context.TenantContextHolder;
 import io.github.atengk.boot.core.context.UserContextHolder;
+import io.github.atengk.boot.core.exception.BusinessException;
 import io.github.atengk.boot.satoken.model.LoginUser;
 import io.github.atengk.boot.satoken.model.PathPermissionRule;
 import io.github.atengk.boot.satoken.properties.SaTokenProperties;
 import io.github.atengk.boot.satoken.spi.DynamicPathPermissionProvider;
+import io.github.atengk.boot.satoken.spi.TenantHeaderSwitchValidator;
 import io.github.atengk.boot.satoken.util.LoginHelper;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
@@ -769,6 +772,166 @@ class AtengSaTokenInterceptorTest {
         } finally {
             io.github.atengk.boot.satoken.strategy.SaTokenAnnotationAutoRouteRegistrar.restoreDefaultsIfManaged();
             LoginHelper.setPrimaryLoginType(StpUtil.TYPE);
+        }
+    }
+
+    @Test
+    @DisplayName("测试 allowAnonymousHeaderPaths 精准放行命中路径匿名 X-Tenant-Id 并对未命中路径 Fail-Closed 忽略")
+    void testAllowAnonymousHeaderPathsPermitsMatchedPathAndIgnoresUnmatchedPath() throws Exception {
+        SaTokenProperties props = new SaTokenProperties();
+        props.getTenant().setAllowAnonymousHeader(false);
+        props.getTenant().setAllowAnonymousHeaderPaths(List.of("/app/**"));
+        props.getInterceptor().setLoginTypeRoutes(Map.of(
+                "admin", List.of("/admin/**"),
+                "member", List.of("/app/**")
+        ));
+
+        TenantHeaderSwitchValidator validator = mock(TenantHeaderSwitchValidator.class);
+        when(validator.validate("tenant-store-01", null, "member", true)).thenReturn(true);
+
+        AtengSaTokenInterceptor pathInterceptor = new AtengSaTokenInterceptor(props);
+        pathInterceptor.isAnnotation(false);
+        pathInterceptor.setTenantHeaderSwitchValidator(validator);
+        pathInterceptor.setWhitelist(List.of("/app/**", "/admin/login"));
+
+        try (MockedStatic<LoginHelper> loginHelperMock = mockStatic(LoginHelper.class)) {
+            loginHelperMock.when(LoginHelper::isLogin).thenReturn(false);
+            loginHelperMock.when(() -> LoginHelper.isLogin(anyString())).thenReturn(false);
+
+            // 1. 命中 allowAnonymousHeaderPaths 的匿名路径 -> 回调校验器并写入租户上下文
+            when(request.getRequestURI()).thenReturn("/app/catalog");
+            when(request.getHeader("X-Tenant-Id")).thenReturn("tenant-store-01");
+            assertThat(pathInterceptor.preHandle(request, response, new Object())).isTrue();
+            verify(validator).validate("tenant-store-01", null, "member", true);
+            assertThat(TenantContextHolder.getTenantId()).isEqualTo("tenant-store-01");
+            pathInterceptor.afterCompletion(request, response, new Object(), null);
+            assertThat(TenantContextHolder.getTenantId()).isNull();
+
+            // 2. 未命中 allowAnonymousHeaderPaths 的匿名路径（含非法格式头）-> Fail-Closed 直接忽略
+            when(request.getRequestURI()).thenReturn("/admin/login");
+            when(request.getHeader("X-Tenant-Id")).thenReturn("tenant-store-01");
+            assertThat(pathInterceptor.preHandle(request, response, new Object())).isTrue();
+            assertThat(TenantContextHolder.getTenantId()).isNull();
+            pathInterceptor.afterCompletion(request, response, new Object(), null);
+
+            when(request.getHeader("X-Tenant-Id")).thenReturn("../invalid-tenant");
+            assertThat(pathInterceptor.preHandle(request, response, new Object())).isTrue();
+            assertThat(TenantContextHolder.getTenantId()).isNull();
+            pathInterceptor.afterCompletion(request, response, new Object(), null);
+
+            verify(validator, times(1)).validate(any(), any(), any(), anyBoolean());
+        }
+    }
+
+    @Test
+    @DisplayName("测试命中 allowAnonymousHeaderPaths 时仍执行格式校验(400)与 SPI 校验(403)并清理上下文")
+    void testAllowAnonymousHeaderPathsEnforcesFormatAndValidatorChecks() {
+        SaTokenProperties props = new SaTokenProperties();
+        props.getTenant().setAllowAnonymousHeader(false);
+        props.getTenant().setAllowAnonymousHeaderPaths(List.of("/app/**"));
+
+        TenantHeaderSwitchValidator validator = (targetTenantId, currentTenantId, loginType, anonymous) ->
+                anonymous && "tenant-open".equals(targetTenantId);
+
+        AtengSaTokenInterceptor pathInterceptor = new AtengSaTokenInterceptor(props);
+        pathInterceptor.isAnnotation(false);
+        pathInterceptor.setTenantHeaderSwitchValidator(validator);
+        pathInterceptor.setWhitelist(List.of("/app/**"));
+
+        when(request.getRequestURI()).thenReturn("/app/catalog");
+        try (MockedStatic<LoginHelper> loginHelperMock = mockStatic(LoginHelper.class)) {
+            loginHelperMock.when(LoginHelper::isLogin).thenReturn(false);
+
+            // 1. 非法格式 -> 400
+            when(request.getHeader("X-Tenant-Id")).thenReturn("../etc/passwd");
+            assertThatThrownBy(() -> pathInterceptor.preHandle(request, response, new Object()))
+                    .isInstanceOf(BusinessException.class)
+                    .satisfies(ex -> assertThat(((BusinessException) ex).getCode())
+                            .isEqualTo(CommonResultCode.BAD_REQUEST.getCode()));
+            assertThat(TenantContextHolder.getTenantId()).isNull();
+
+            // 2. 校验器拒绝 -> 403
+            when(request.getHeader("X-Tenant-Id")).thenReturn("tenant-disabled");
+            assertThatThrownBy(() -> pathInterceptor.preHandle(request, response, new Object()))
+                    .isInstanceOf(BusinessException.class)
+                    .satisfies(ex -> assertThat(((BusinessException) ex).getCode())
+                            .isEqualTo(CommonResultCode.FORBIDDEN.getCode()));
+            assertThat(TenantContextHolder.getTenantId()).isNull();
+        }
+    }
+
+    @Test
+    @DisplayName("测试命中 allowAnonymousHeaderPaths 且存在任意活跃登录态时拒绝走匿名租户头分支")
+    void testAllowAnonymousHeaderPathsRejectsWhenAnyLoginSessionActive() throws Exception {
+        SaTokenProperties props = new SaTokenProperties();
+        props.getTenant().setAllowAnonymousHeader(false);
+        props.getTenant().setAllowAnonymousHeaderPaths(List.of("/app/**"));
+        props.getInterceptor().setLoginTypeRoutes(Map.of(
+                "admin", List.of("/admin/**"),
+                "member", List.of("/app/**")
+        ));
+
+        TenantHeaderSwitchValidator validator = mock(TenantHeaderSwitchValidator.class);
+        AtengSaTokenInterceptor pathInterceptor = new AtengSaTokenInterceptor(props);
+        pathInterceptor.isAnnotation(false);
+        pathInterceptor.setTenantHeaderSwitchValidator(validator);
+        pathInterceptor.setWhitelist(List.of("/app/**"));
+
+        when(request.getRequestURI()).thenReturn("/app/catalog");
+        when(request.getHeader("X-Tenant-Id")).thenReturn("tenant-spoofed");
+
+        try (MockedStatic<LoginHelper> loginHelperMock = mockStatic(LoginHelper.class)) {
+            // 1. 跨端登录态（admin 已登录、member 未登录）-> 拒绝走匿名分支
+            loginHelperMock.when(() -> LoginHelper.isLogin("member")).thenReturn(false);
+            loginHelperMock.when(() -> LoginHelper.isLogin("admin")).thenReturn(true);
+            loginHelperMock.when(() -> LoginHelper.getActiveLoginType(any())).thenReturn("admin");
+
+            assertThat(pathInterceptor.preHandle(request, response, new Object())).isTrue();
+            assertThat(TenantContextHolder.getTenantId()).isNull();
+            assertThat(UserContextHolder.get()).isNull();
+            verify(validator, never()).validate(any(), any(), any(), anyBoolean());
+            pathInterceptor.afterCompletion(request, response, new Object(), null);
+
+            // 2. 本端普通用户已登录（member）-> 强制锁定会话归属租户，忽略请求头
+            loginHelperMock.when(() -> LoginHelper.isLogin("member")).thenReturn(true);
+            loginHelperMock.when(() -> LoginHelper.getTenantId("member")).thenReturn("tenant-member-own");
+            loginHelperMock.when(() -> LoginHelper.getUserId("member")).thenReturn("mem-100");
+            loginHelperMock.when(() -> LoginHelper.isSuperAdmin("member")).thenReturn(false);
+
+            assertThat(pathInterceptor.preHandle(request, response, new Object())).isTrue();
+            assertThat(TenantContextHolder.getTenantId()).isEqualTo("tenant-member-own");
+            assertThat(UserContextHolder.get()).isEqualTo("mem-100");
+            verify(validator, never()).validate(any(), any(), any(), anyBoolean());
+            pathInterceptor.afterCompletion(request, response, new Object(), null);
+        }
+    }
+
+    @Test
+    @DisplayName("测试 allowAnonymousHeader=true 保持既有全路径向后兼容放行")
+    void testAllowAnonymousHeaderTrueRemainsBackwardCompatibleForAllPaths() throws Exception {
+        SaTokenProperties props = new SaTokenProperties();
+        props.getTenant().setAllowAnonymousHeader(true);
+        props.getTenant().setAllowAnonymousHeaderPaths(List.of());
+
+        TenantHeaderSwitchValidator validator = mock(TenantHeaderSwitchValidator.class);
+        when(validator.validate("tenant-global", null, null, true)).thenReturn(true);
+
+        AtengSaTokenInterceptor globalInterceptor = new AtengSaTokenInterceptor(props);
+        globalInterceptor.isAnnotation(false);
+        globalInterceptor.setTenantHeaderSwitchValidator(validator);
+        globalInterceptor.setWhitelist(List.of("/admin/login"));
+
+        when(request.getRequestURI()).thenReturn("/admin/login");
+        when(request.getHeader("X-Tenant-Id")).thenReturn("tenant-global");
+
+        try (MockedStatic<LoginHelper> loginHelperMock = mockStatic(LoginHelper.class)) {
+            loginHelperMock.when(LoginHelper::isLogin).thenReturn(false);
+
+            assertThat(globalInterceptor.preHandle(request, response, new Object())).isTrue();
+            verify(validator).validate("tenant-global", null, null, true);
+            assertThat(TenantContextHolder.getTenantId()).isEqualTo("tenant-global");
+            globalInterceptor.afterCompletion(request, response, new Object(), null);
+            assertThat(TenantContextHolder.getTenantId()).isNull();
         }
     }
 }

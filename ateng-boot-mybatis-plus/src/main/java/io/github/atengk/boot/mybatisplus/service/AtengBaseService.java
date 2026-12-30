@@ -7,7 +7,6 @@ import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
 import com.baomidou.mybatisplus.spring.service.IService;
 import io.github.atengk.boot.core.model.PageQuery;
 import io.github.atengk.boot.core.model.PageResult;
-import io.github.atengk.boot.core.util.JsonUtil;
 import io.github.atengk.boot.mybatisplus.context.LogicDeleteContextHolder;
 import io.github.atengk.boot.mybatisplus.dynamicquery.DynamicLambdaHelper;
 import io.github.atengk.boot.mybatisplus.dynamicquery.DynamicMapperListMethod;
@@ -18,6 +17,7 @@ import io.github.atengk.boot.mybatisplus.dynamicquery.DynamicQueryTemplate;
 import io.github.atengk.boot.mybatisplus.enums.LockMode;
 import io.github.atengk.boot.mybatisplus.util.OptimisticLockTemplate;
 import io.github.atengk.boot.mybatisplus.util.PageUtil;
+import io.github.atengk.boot.mybatisplus.util.PersistenceJsonSupport;
 import io.github.atengk.boot.mybatisplus.util.StreamingQueryTemplate;
 
 import java.io.Serializable;
@@ -58,7 +58,7 @@ public interface AtengBaseService<T> extends IService<T> {
             return null;
         }
         T entity = getById(id);
-        return entity != null ? JsonUtil.convertValue(entity, voClass) : null;
+        return entity != null ? PersistenceJsonSupport.convertEntityToVo(entity, voClass) : null;
     }
 
     /**
@@ -80,7 +80,7 @@ public interface AtengBaseService<T> extends IService<T> {
             return Collections.emptyList();
         }
         return entityList.stream()
-                .map(item -> JsonUtil.convertValue(item, voClass))
+                .map(item -> PersistenceJsonSupport.convertEntityToVo(item, voClass))
                 .toList();
     }
 
@@ -110,7 +110,7 @@ public interface AtengBaseService<T> extends IService<T> {
             return Collections.emptyList();
         }
         return entityList.stream()
-                .map(item -> JsonUtil.convertValue(item, voClass))
+                .map(item -> PersistenceJsonSupport.convertEntityToVo(item, voClass))
                 .toList();
     }
 
@@ -138,7 +138,7 @@ public interface AtengBaseService<T> extends IService<T> {
     default <V> V getOne(Wrapper<T> queryWrapper, Class<V> voClass, boolean throwEx) {
         Objects.requireNonNull(voClass, "目标视图类型 voClass 不能为 null");
         T entity = getOne(queryWrapper, throwEx);
-        return entity != null ? JsonUtil.convertValue(entity, voClass) : null;
+        return entity != null ? PersistenceJsonSupport.convertEntityToVo(entity, voClass) : null;
     }
 
     // ==========================================
@@ -170,7 +170,7 @@ public interface AtengBaseService<T> extends IService<T> {
     default <V> PageResult<V> pageDynamic(DynamicQueryRequest request, Class<V> voClass) {
         Objects.requireNonNull(voClass, "目标视图类型 voClass 不能为 null");
         PageResult<T> entityPage = pageDynamic(request);
-        return entityPage.map(item -> JsonUtil.convertValue(item, voClass));
+        return entityPage.map(item -> PersistenceJsonSupport.convertEntityToVo(item, voClass));
     }
 
     /**
@@ -204,7 +204,7 @@ public interface AtengBaseService<T> extends IService<T> {
             return pageDynamic(request, voClass);
         }
         PageResult<T> entityPage = pageDynamic(queryDto);
-        return entityPage.map(item -> JsonUtil.convertValue(item, voClass));
+        return entityPage.map(item -> PersistenceJsonSupport.convertEntityToVo(item, voClass));
     }
 
     /**
@@ -235,7 +235,7 @@ public interface AtengBaseService<T> extends IService<T> {
             return Collections.emptyList();
         }
         return entityList.stream()
-                .map(item -> JsonUtil.convertValue(item, voClass))
+                .map(item -> PersistenceJsonSupport.convertEntityToVo(item, voClass))
                 .toList();
     }
 
@@ -273,7 +273,7 @@ public interface AtengBaseService<T> extends IService<T> {
             return Collections.emptyList();
         }
         return entityList.stream()
-                .map(item -> JsonUtil.convertValue(item, voClass))
+                .map(item -> PersistenceJsonSupport.convertEntityToVo(item, voClass))
                 .toList();
     }
 
@@ -315,7 +315,7 @@ public interface AtengBaseService<T> extends IService<T> {
     default <V> V getOneDynamic(DynamicQueryRequest request, Class<V> voClass, boolean throwEx) {
         Objects.requireNonNull(voClass, "目标视图类型 voClass 不能为 null");
         T entity = getOneDynamic(request, throwEx);
-        return entity != null ? JsonUtil.convertValue(entity, voClass) : null;
+        return entity != null ? PersistenceJsonSupport.convertEntityToVo(entity, voClass) : null;
     }
 
     /**
@@ -374,7 +374,7 @@ public interface AtengBaseService<T> extends IService<T> {
             return getOneDynamic(request, voClass, throwEx);
         }
         T entity = getOneDynamic(queryDto, throwEx);
-        return entity != null ? JsonUtil.convertValue(entity, voClass) : null;
+        return entity != null ? PersistenceJsonSupport.convertEntityToVo(entity, voClass) : null;
     }
 
     /**
@@ -559,9 +559,15 @@ public interface AtengBaseService<T> extends IService<T> {
             return Collections.emptyList();
         }
         Map<String, String> mapping = resolveMethodMapping(mapperMethod);
-        QueryWrapper<V> wrapper = (voClass != null)
-                ? DynamicQueryHelper.buildWrapper(request, voClass, mapping)
-                : (mapping != null ? DynamicQueryHelper.buildWrapper(request, mapping) : new QueryWrapper<>());
+        QueryWrapper<V> wrapper;
+        if (voClass != null) {
+            wrapper = DynamicQueryHelper.buildWrapper(request, voClass, mapping);
+        } else if (mapping != null) {
+            wrapper = DynamicQueryHelper.buildWrapper(request, mapping);
+        } else {
+            throw new IllegalArgumentException(
+                    "listDynamic 未能解析联表投影元数据且未指定 voClass，已 Fail-Fast 阻断无过滤条件的全表检索");
+        }
         List<V> list = mapperMethod.select(wrapper);
         return list != null ? list : Collections.emptyList();
     }
@@ -622,12 +628,20 @@ public interface AtengBaseService<T> extends IService<T> {
     }
 
     private Map<String, String> resolveMethodMapping(Serializable mapperMethod) {
+        DynamicQueryTemplate template = getDynamicQueryTemplate();
+        if (template == null) {
+            return null;
+        }
+        String statementId = DynamicLambdaHelper.resolveStatementId(mapperMethod);
+        if (statementId != null && !statementId.isEmpty()) {
+            Map<String, String> mapping = template.resolveProjections(statementId);
+            if (mapping != null && !mapping.isEmpty()) {
+                return mapping;
+            }
+        }
         String methodName = DynamicLambdaHelper.resolveMethodName(mapperMethod);
         if (methodName != null && !methodName.isEmpty()) {
-            DynamicQueryTemplate template = getDynamicQueryTemplate();
-            if (template != null) {
-                return template.resolveProjections(methodName);
-            }
+            return template.resolveProjections(methodName);
         }
         return null;
     }
@@ -953,7 +967,7 @@ public interface AtengBaseService<T> extends IService<T> {
     default <V> void stream(Wrapper<T> queryWrapper, Class<V> voClass, Consumer<V> consumer) {
         Objects.requireNonNull(voClass, "目标视图类型 voClass 不能为 null");
         Objects.requireNonNull(consumer, "Consumer 不能为 null");
-        stream(queryWrapper, entity -> consumer.accept(JsonUtil.convertValue(entity, voClass)));
+        stream(queryWrapper, entity -> consumer.accept(PersistenceJsonSupport.convertEntityToVo(entity, voClass)));
     }
 
     /**
@@ -989,7 +1003,7 @@ public interface AtengBaseService<T> extends IService<T> {
         Objects.requireNonNull(batchConsumer, "Batch consumer 不能为 null");
         streamBatch(queryWrapper, batchSize, entityList -> {
             List<V> voList = entityList.stream()
-                    .map(entity -> JsonUtil.convertValue(entity, voClass))
+                    .map(entity -> PersistenceJsonSupport.convertEntityToVo(entity, voClass))
                     .toList();
             batchConsumer.accept(voList);
         });
@@ -1027,7 +1041,7 @@ public interface AtengBaseService<T> extends IService<T> {
     default <V> void streamWhile(Wrapper<T> queryWrapper, Class<V> voClass, Predicate<V> predicate) {
         Objects.requireNonNull(voClass, "目标视图类型 voClass 不能为 null");
         Objects.requireNonNull(predicate, "Predicate 不能为 null");
-        streamWhile(queryWrapper, entity -> predicate.test(JsonUtil.convertValue(entity, voClass)));
+        streamWhile(queryWrapper, entity -> predicate.test(PersistenceJsonSupport.convertEntityToVo(entity, voClass)));
     }
 
     /**
@@ -1272,7 +1286,12 @@ public interface AtengBaseService<T> extends IService<T> {
      * @throws io.github.atengk.boot.mybatisplus.util.OptimisticLockTemplate.OptimisticLockConflictException 当重试达到上限仍未成功时抛出
      */
     default T updateWithOptimisticRetry(Serializable id, Consumer<T> updater) {
-        return updateWithOptimisticRetry(id, updater, OptimisticLockTemplate.DEFAULT_MAX_ATTEMPTS, OptimisticLockTemplate.DEFAULT_INITIAL_DELAY);
+        return updateWithOptimisticRetry(
+                id,
+                updater,
+                OptimisticLockTemplate.getDefaultMaxAttempts(),
+                OptimisticLockTemplate.getDefaultInitialDelay()
+        );
     }
 
     /**
@@ -1339,7 +1358,7 @@ public interface AtengBaseService<T> extends IService<T> {
     default <V> V getByIdForUpdate(Serializable id, LockMode lockMode, Class<V> voClass) {
         Objects.requireNonNull(voClass, "voClass 不能为 null");
         T entity = getByIdForUpdate(id, lockMode);
-        return entity != null ? JsonUtil.convertValue(entity, voClass) : null;
+        return entity != null ? PersistenceJsonSupport.convertEntityToVo(entity, voClass) : null;
     }
 
     /**
@@ -1399,13 +1418,25 @@ public interface AtengBaseService<T> extends IService<T> {
     }
 
     /**
-     * 根据条件封装器与指定悲观锁模式加锁查询单条实体记录
+     * 根据条件封装器与指定悲观锁模式加锁查询单条实体记录（宽松模式：自动限行 LIMIT 1 防全表加锁）
      *
      * @param queryWrapper 查询条件封装器（可为 null）
      * @param lockMode     悲观锁模式（FOR_UPDATE, NOWAIT, SKIP_LOCKED, FOR_SHARE）
      * @return 实体对象，无匹配记录时返回 null
      */
-    T getOneForUpdate(Wrapper<T> queryWrapper, LockMode lockMode);
+    default T getOneForUpdate(Wrapper<T> queryWrapper, LockMode lockMode) {
+        return getOneForUpdate(queryWrapper, lockMode, false);
+    }
+
+    /**
+     * 根据条件封装器与指定悲观锁模式加锁查询单条实体记录（支持严格多记录快速失败控制）
+     *
+     * @param queryWrapper 查询条件封装器（可为 null）
+     * @param lockMode     悲观锁模式（FOR_UPDATE, NOWAIT, SKIP_LOCKED, FOR_SHARE）
+     * @param throwEx      是否对多于一条的匹配结果抛出 {@code TooManyResultsException}（false 时自动追加单行限制防过度加锁）
+     * @return 实体对象，无匹配记录时返回 null
+     */
+    T getOneForUpdate(Wrapper<T> queryWrapper, LockMode lockMode, boolean throwEx);
 
     /**
      * 根据条件封装器加悲观排他锁（默认 FOR_UPDATE）查询单条记录并投影为强类型 VO（零实体泄露）
@@ -1416,7 +1447,7 @@ public interface AtengBaseService<T> extends IService<T> {
      * @return 视图对象，无匹配记录时返回 null
      */
     default <V> V getOneForUpdate(Wrapper<T> queryWrapper, Class<V> voClass) {
-        return getOneForUpdate(queryWrapper, LockMode.FOR_UPDATE, voClass);
+        return getOneForUpdate(queryWrapper, LockMode.FOR_UPDATE, voClass, false);
     }
 
     /**
@@ -1429,9 +1460,23 @@ public interface AtengBaseService<T> extends IService<T> {
      * @return 视图对象，无匹配记录时返回 null
      */
     default <V> V getOneForUpdate(Wrapper<T> queryWrapper, LockMode lockMode, Class<V> voClass) {
+        return getOneForUpdate(queryWrapper, lockMode, voClass, false);
+    }
+
+    /**
+     * 根据条件封装器与指定悲观锁模式加锁查询单条实体记录并投影为强类型 VO（支持严格多记录快速失败控制）
+     *
+     * @param queryWrapper 查询条件封装器（可为 null）
+     * @param lockMode     悲观锁模式（FOR_UPDATE, NOWAIT, SKIP_LOCKED, FOR_SHARE）
+     * @param voClass      目标 VO 类型
+     * @param throwEx      是否对多于一条的匹配结果抛出 {@code TooManyResultsException}
+     * @param <V>          目标 VO 泛型
+     * @return 视图对象，无匹配记录时返回 null
+     */
+    default <V> V getOneForUpdate(Wrapper<T> queryWrapper, LockMode lockMode, Class<V> voClass, boolean throwEx) {
         Objects.requireNonNull(voClass, "voClass 不能为 null");
-        T entity = getOneForUpdate(queryWrapper, lockMode);
-        return entity != null ? JsonUtil.convertValue(entity, voClass) : null;
+        T entity = getOneForUpdate(queryWrapper, lockMode, throwEx);
+        return entity != null ? PersistenceJsonSupport.convertEntityToVo(entity, voClass) : null;
     }
 
     // ==========================================
@@ -1473,7 +1518,7 @@ public interface AtengBaseService<T> extends IService<T> {
     }
 
     /**
-     * 穿透逻辑删除，根据主键 ID 查询实体并投影为强类型 VO（零持久层实体泄露）
+     * 穿透逻辑删除，根据主键 ID 查询实体并投影为强类型 VO（零持久层实体泄露，保留回收站 {@code deleted} 字段映射）
      *
      * @param id      实体主键 ID
      * @param voClass 目标 VO 类型
@@ -1481,7 +1526,12 @@ public interface AtengBaseService<T> extends IService<T> {
      * @return VO 对象，无记录时返回 null
      */
     default <V> V getByIdWithDeleted(Serializable id, Class<V> voClass) {
-        return LogicDeleteContextHolder.callWithDeleted(() -> getById(id, voClass));
+        Objects.requireNonNull(voClass, "目标视图类型 voClass 不能为 null");
+        if (id == null) {
+            return null;
+        }
+        T entity = getByIdWithDeleted(id);
+        return entity != null ? PersistenceJsonSupport.convertEntityToVoWithDeleted(entity, voClass) : null;
     }
 
     /**
@@ -1495,7 +1545,7 @@ public interface AtengBaseService<T> extends IService<T> {
     }
 
     /**
-     * 穿透逻辑删除，根据条件封装器查询实体列表并投影为强类型 VO 列表（零持久层实体泄露）
+     * 穿透逻辑删除，根据条件封装器查询实体列表并投影为强类型 VO 列表（零持久层实体泄露，保留回收站 {@code deleted} 字段映射）
      *
      * @param queryWrapper 查询条件构造器
      * @param voClass      目标 VO 类型
@@ -1503,7 +1553,14 @@ public interface AtengBaseService<T> extends IService<T> {
      * @return VO 列表（保底空集合，严禁返回 null）
      */
     default <V> List<V> listWithDeleted(Wrapper<T> queryWrapper, Class<V> voClass) {
-        return LogicDeleteContextHolder.callWithDeleted(() -> list(queryWrapper, voClass));
+        Objects.requireNonNull(voClass, "目标视图类型 voClass 不能为 null");
+        List<T> entityList = listWithDeleted(queryWrapper);
+        if (entityList == null || entityList.isEmpty()) {
+            return Collections.emptyList();
+        }
+        return entityList.stream()
+                .map(item -> PersistenceJsonSupport.convertEntityToVoWithDeleted(item, voClass))
+                .toList();
     }
 
     /**
@@ -1529,7 +1586,7 @@ public interface AtengBaseService<T> extends IService<T> {
     }
 
     /**
-     * 穿透逻辑删除，执行单条记录查询并投影为强类型 VO
+     * 穿透逻辑删除，执行单条记录查询并投影为强类型 VO（保留回收站 {@code deleted} 字段映射）
      *
      * @param queryWrapper 查询条件构造器
      * @param voClass      目标 VO 类型
@@ -1537,7 +1594,9 @@ public interface AtengBaseService<T> extends IService<T> {
      * @return VO 实例，无匹配记录时返回 null
      */
     default <V> V getOneWithDeleted(Wrapper<T> queryWrapper, Class<V> voClass) {
-        return LogicDeleteContextHolder.callWithDeleted(() -> getOne(queryWrapper, voClass, false));
+        Objects.requireNonNull(voClass, "目标视图类型 voClass 不能为 null");
+        T entity = getOneWithDeleted(queryWrapper);
+        return entity != null ? PersistenceJsonSupport.convertEntityToVoWithDeleted(entity, voClass) : null;
     }
 
     /**
@@ -1575,12 +1634,12 @@ public interface AtengBaseService<T> extends IService<T> {
             Page<T> page = PageUtil.toPage(pageQuery, getEntityClass());
             IPage<T> resultPage = page(page, queryWrapper);
             PageResult<T> entityPageResult = PageUtil.toPageResult(resultPage);
-            return entityPageResult.map(item -> JsonUtil.convertValue(item, voClass));
+            return entityPageResult.map(item -> PersistenceJsonSupport.convertEntityToVoWithDeleted(item, voClass));
         });
     }
 
     /**
-     * 穿透逻辑删除，基于 IPage 与条件构造器执行分页查询并投影转换为强类型 PageResult<V>（零实体泄露）
+     * 穿透逻辑删除，基于 IPage 与条件构造器执行分页查询并投影转换为强类型 PageResult<V>（零实体泄露，保留回收站 {@code deleted} 字段映射）
      *
      * @param page        MyBatis-Plus IPage 分页参数
      * @param queryWrapper 查询条件构造器
@@ -1594,7 +1653,7 @@ public interface AtengBaseService<T> extends IService<T> {
         return LogicDeleteContextHolder.callWithDeleted(() -> {
             IPage<T> resultPage = page(page, queryWrapper);
             PageResult<T> entityPageResult = PageUtil.toPageResult(resultPage);
-            return entityPageResult.map(item -> JsonUtil.convertValue(item, voClass));
+            return entityPageResult.map(item -> PersistenceJsonSupport.convertEntityToVoWithDeleted(item, voClass));
         });
     }
 

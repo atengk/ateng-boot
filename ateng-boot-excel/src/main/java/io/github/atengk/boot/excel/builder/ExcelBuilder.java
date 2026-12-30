@@ -4,20 +4,28 @@ import io.github.atengk.boot.core.code.CommonResultCode;
 import io.github.atengk.boot.core.exception.BusinessException;
 import io.github.atengk.boot.excel.annotation.ExcelTheme;
 import io.github.atengk.boot.excel.enums.ExcelThemeEnum;
+import io.github.atengk.boot.excel.enums.SummaryAggregationType;
 import io.github.atengk.boot.excel.converter.SmartImageConverter;
+import io.github.atengk.boot.excel.handler.AutoFilterSheetWriteHandler;
 import io.github.atengk.boot.excel.handler.ColumnLockSheetWriteHandler;
+import io.github.atengk.boot.excel.handler.DropdownSheetWriteHandler;
 import io.github.atengk.boot.excel.handler.ExcelThemeWriteHandler;
 import io.github.atengk.boot.excel.handler.FormulaProtectionCellWriteHandler;
+import io.github.atengk.boot.excel.handler.FreezePaneSheetWriteHandler;
 import io.github.atengk.boot.excel.handler.I18nHeadWriteHandler;
 import io.github.atengk.boot.excel.handler.ImageRowHeightWriteHandler;
 import io.github.atengk.boot.excel.handler.MergeCellWriteHandler;
 import io.github.atengk.boot.excel.handler.PromptHeadWriteHandler;
 import io.github.atengk.boot.excel.handler.SensitiveCellWriteHandler;
 import io.github.atengk.boot.excel.handler.SmartAutoColumnWidthWriteHandler;
+import io.github.atengk.boot.excel.handler.SummaryRowWriteHandler;
 import io.github.atengk.boot.excel.handler.WatermarkSheetWriteHandler;
+import io.github.atengk.boot.excel.metrics.ExcelMetricsRecorder;
+import io.github.atengk.boot.excel.streaming.SheetNameFormatter;
 import io.github.atengk.boot.core.model.PageResult;
 import io.github.atengk.boot.excel.properties.ExcelStyleProperties;
 import io.github.atengk.boot.excel.util.ExcelSecurityUtil;
+import io.github.atengk.boot.excel.util.ExcelWatermarkUtil;
 import io.github.atengk.boot.excel.util.ExcelUtil;
 import org.apache.fesod.sheet.ExcelWriter;
 import org.apache.fesod.sheet.FesodSheet;
@@ -29,10 +37,13 @@ import org.springframework.util.Assert;
 
 import java.io.Closeable;
 import java.io.OutputStream;
+import java.time.Duration;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.function.BiConsumer;
 import java.util.function.BiFunction;
 import java.util.function.Function;
@@ -60,8 +71,10 @@ public class ExcelBuilder implements AutoCloseable, Closeable {
     private int currentSheetNo = 0;
     private boolean finished = false;
     private boolean hasWriteFailure = false;
+    private final long startNanos = System.nanoTime();
+    private long totalWrittenRows = 0L;
 
-    // 链式自定义样式状态
+    // 链式自定义样式与视图状态（单 Sheet 生效后重置）
     private ExcelThemeEnum theme;
     private Boolean zebraStripe;
     private Boolean autoColumnWidth;
@@ -70,7 +83,20 @@ public class ExcelBuilder implements AutoCloseable, Closeable {
     private String fontName;
     private boolean styleDisabled = false;
     private String watermarkText;
+    private double watermarkAngle = ExcelWatermarkUtil.DEFAULT_ANGLE;
     private String protectionPassword;
+    private boolean freezePaneEnabled = false;
+    private int freezeColSplit = 0;
+    private int freezeRowSplit = -1;
+    private boolean autoFilterEnabled = false;
+    private Integer autoFilterFirstCol;
+    private Integer autoFilterLastCol;
+    private String summaryLabel = SummaryRowWriteHandler.DEFAULT_LABEL;
+    private int summaryLabelColIndex = 0;
+    private Map<Integer, SummaryAggregationType> summaryFormulaByCol;
+    private Map<String, SummaryAggregationType> summaryFormulaByField;
+    private Map<Integer, Object> summaryStaticByCol;
+    private Map<String, Object> summaryStaticByField;
 
     // 动态列投影状态
     private Collection<String> includeColumnFieldNames;
@@ -200,6 +226,18 @@ public class ExcelBuilder implements AutoCloseable, Closeable {
     }
 
     /**
+     * 流式指定后续 Sheet 的水印旋转倾斜角度（度数，默认 -30.0）
+     *
+     * @param angle 倾斜角度
+     * @return 当前构建器实例
+     */
+    public ExcelBuilder watermarkAngle(double angle) {
+        Assert.isTrue(Double.isFinite(angle), "水印倾斜角度必须为有限数值");
+        this.watermarkAngle = angle;
+        return this;
+    }
+
+    /**
      * 流式指定后续 Sheet 的只读锁定保护密码
      *
      * @param protectionPassword 只读锁定保护密码
@@ -207,6 +245,124 @@ public class ExcelBuilder implements AutoCloseable, Closeable {
      */
     public ExcelBuilder protect(String protectionPassword) {
         this.protectionPassword = protectionPassword;
+        return this;
+    }
+
+    /**
+     * 自动冻结后续 Sheet 的完整表头行（默认不冻结列）
+     *
+     * @return 当前构建器实例
+     */
+    public ExcelBuilder freezePane() {
+        return freezePane(0, -1);
+    }
+
+    /**
+     * 冻结后续 Sheet 的指定左侧列数与顶部行数
+     *
+     * @param colSplit 左侧冻结列数（>= 0）
+     * @param rowSplit 顶部冻结行数（{@code < 0} 表示自动冻结全部表头行）
+     * @return 当前构建器实例
+     */
+    public ExcelBuilder freezePane(int colSplit, int rowSplit) {
+        Assert.isTrue(colSplit >= 0, "colSplit 不能为负数");
+        this.freezePaneEnabled = true;
+        this.freezeColSplit = colSplit;
+        this.freezeRowSplit = rowSplit;
+        return this;
+    }
+
+    /**
+     * 为后续 Sheet 自动开启表头全列自动筛选（AutoFilter）
+     *
+     * @return 当前构建器实例
+     */
+    public ExcelBuilder autoFilter() {
+        this.autoFilterEnabled = true;
+        this.autoFilterFirstCol = null;
+        this.autoFilterLastCol = null;
+        return this;
+    }
+
+    /**
+     * 为后续 Sheet 指定起止列范围开启表头自动筛选（AutoFilter）
+     *
+     * @param firstCol 起始列索引（0-based）
+     * @param lastCol  结束列索引（0-based）
+     * @return 当前构建器实例
+     */
+    public ExcelBuilder autoFilter(int firstCol, int lastCol) {
+        Assert.isTrue(firstCol >= 0 && lastCol >= firstCol, "自动筛选起止列范围非法");
+        this.autoFilterEnabled = true;
+        this.autoFilterFirstCol = firstCol;
+        this.autoFilterLastCol = lastCol;
+        return this;
+    }
+
+    /**
+     * 自定义后续 Sheet 页脚汇总行的首列标题文案（默认 "合计"）
+     */
+    public ExcelBuilder summaryLabel(String label) {
+        return summaryLabel(label, 0);
+    }
+
+    /**
+     * 自定义后续 Sheet 页脚汇总行的标题文案与所在列索引
+     */
+    public ExcelBuilder summaryLabel(String label, int labelColIndex) {
+        Assert.isTrue(labelColIndex >= 0, "labelColIndex 不能为负数");
+        this.summaryLabel = (label != null && !label.isBlank()) ? label : SummaryRowWriteHandler.DEFAULT_LABEL;
+        this.summaryLabelColIndex = labelColIndex;
+        return this;
+    }
+
+    /**
+     * 为后续 Sheet 指定列索引挂载页脚原生 Excel 汇总公式（自动开启工作簿公式重算）
+     */
+    public ExcelBuilder summaryFormula(int columnIndex, SummaryAggregationType aggregationType) {
+        Assert.isTrue(columnIndex >= 0, "columnIndex 不能为负数");
+        Assert.notNull(aggregationType, "aggregationType 不可为空");
+        if (this.summaryFormulaByCol == null) {
+            this.summaryFormulaByCol = new LinkedHashMap<>();
+        }
+        this.summaryFormulaByCol.put(columnIndex, aggregationType);
+        return this;
+    }
+
+    /**
+     * 为后续 Sheet 指定实体字段名挂载页脚原生 Excel 汇总公式（兼容动态列投影，自动开启公式重算）
+     */
+    public ExcelBuilder summaryFormula(String fieldName, SummaryAggregationType aggregationType) {
+        Assert.hasText(fieldName, "fieldName 不可为空");
+        Assert.notNull(aggregationType, "aggregationType 不可为空");
+        if (this.summaryFormulaByField == null) {
+            this.summaryFormulaByField = new LinkedHashMap<>();
+        }
+        this.summaryFormulaByField.put(fieldName, aggregationType);
+        return this;
+    }
+
+    /**
+     * 为后续 Sheet 指定列索引写入服务端预计算的静态汇总值
+     */
+    public ExcelBuilder summaryValue(int columnIndex, Object value) {
+        Assert.isTrue(columnIndex >= 0, "columnIndex 不能为负数");
+        if (this.summaryStaticByCol == null) {
+            this.summaryStaticByCol = new LinkedHashMap<>();
+        }
+        this.summaryStaticByCol.put(columnIndex, value);
+        return this;
+    }
+
+    /**
+     * 为后续 Sheet 指定实体字段名写入服务端预计算的静态汇总值（兼容动态列投影）
+     */
+    public ExcelBuilder summaryValue(String fieldName, Object value) {
+        Assert.hasText(fieldName, "fieldName 不可为空");
+        if (this.summaryStaticByField == null) {
+            this.summaryStaticByField = new LinkedHashMap<>();
+        }
+        this.summaryStaticByField.put(fieldName, value);
         return this;
     }
 
@@ -307,7 +463,8 @@ public class ExcelBuilder implements AutoCloseable, Closeable {
             Assert.state(!finished, "ExcelBuilder 已关闭，无法继续写入工作表");
             Assert.notNull(headClass, "headClass 实体类型不可为空");
             ExcelWriter writer = ensureExcelWriter();
-            ExcelWriterSheetBuilder sheetBuilder = FesodSheet.writerSheet(sheetNo, sheetName).head(headClass);
+            String safeSheetName = (sheetName != null && !sheetName.isBlank()) ? SheetNameFormatter.sanitize(sheetName) : null;
+            ExcelWriterSheetBuilder sheetBuilder = FesodSheet.writerSheet(sheetNo, safeSheetName).head(headClass);
             Collection<String> includes = (includeColumns != null) ? includeColumns : this.includeColumnFieldNames;
             Collection<String> excludes = (excludeColumns != null) ? excludeColumns : this.excludeColumnFieldNames;
             List<String> projectedColumns = ExcelUtil.resolveProjectedColumns(headClass, includes, excludes);
@@ -315,23 +472,25 @@ public class ExcelBuilder implements AutoCloseable, Closeable {
                 sheetBuilder.includeColumnFieldNames(projectedColumns);
                 sheetBuilder.orderByIncludeColumn(true);
             }
-            if (sheetConfigurator != null) {
-                sheetConfigurator.accept(sheetBuilder, headClass);
+            if ((this.watermarkText != null && !this.watermarkText.isBlank()) || (this.protectionPassword != null && !this.protectionPassword.isBlank())) {
+                sheetBuilder.registerWriteHandler(new WatermarkSheetWriteHandler(this.watermarkText, this.protectionPassword, this.watermarkAngle));
+            }
+            if (ColumnLockSheetWriteHandler.hasColumnLock(headClass)) {
+                sheetBuilder.registerWriteHandler(new ColumnLockSheetWriteHandler(headClass, this.protectionPassword));
             }
             if (ImageRowHeightWriteHandler.hasExcelImage(headClass)) {
                 sheetBuilder.registerWriteHandler(new ImageRowHeightWriteHandler(headClass));
                 sheetBuilder.registerConverter(new SmartImageConverter());
             }
-            if ((this.watermarkText != null && !this.watermarkText.isBlank()) || (this.protectionPassword != null && !this.protectionPassword.isBlank())) {
-                sheetBuilder.registerWriteHandler(new WatermarkSheetWriteHandler(this.watermarkText, this.protectionPassword));
+            if (sheetConfigurator != null) {
+                sheetConfigurator.accept(sheetBuilder, headClass);
             }
+            applySheetEnhancements(sheetBuilder);
             applyStyle(sheetBuilder, headClass);
-            if (ColumnLockSheetWriteHandler.hasColumnLock(headClass)) {
-                sheetBuilder.registerWriteHandler(new ColumnLockSheetWriteHandler(headClass, this.protectionPassword));
-            }
             WriteSheet writeSheet = sheetBuilder.build();
             Collection<T> writeData = (data != null) ? data : Collections.emptyList();
             writer.write(writeData, writeSheet);
+            this.totalWrittenRows += writeData.size();
             resetSheetStyle();
             return this;
         } catch (Throwable t) {
@@ -367,19 +526,44 @@ public class ExcelBuilder implements AutoCloseable, Closeable {
             ExcelWriter writer = ensureExcelWriter();
             List<List<String>> fesodHead = ExcelUtil.normalizeHead(headList);
             List<?> normalizedData = ExcelUtil.normalizeData(dataList, headList);
-            ExcelWriterSheetBuilder sheetBuilder = FesodSheet.writerSheet(sheetNo, sheetName).head(fesodHead);
+            String safeSheetName = (sheetName != null && !sheetName.isBlank()) ? SheetNameFormatter.sanitize(sheetName) : null;
+            ExcelWriterSheetBuilder sheetBuilder = FesodSheet.writerSheet(sheetNo, safeSheetName).head(fesodHead);
             if ((this.watermarkText != null && !this.watermarkText.isBlank()) || (this.protectionPassword != null && !this.protectionPassword.isBlank())) {
-                sheetBuilder.registerWriteHandler(new WatermarkSheetWriteHandler(this.watermarkText, this.protectionPassword));
+                sheetBuilder.registerWriteHandler(new WatermarkSheetWriteHandler(this.watermarkText, this.protectionPassword, this.watermarkAngle));
             }
+            applySheetEnhancements(sheetBuilder);
             applyStyle(sheetBuilder, null);
             WriteSheet writeSheet = sheetBuilder.build();
             Collection<?> writeData = (normalizedData != null) ? (Collection<?>) normalizedData : Collections.emptyList();
             writer.write(writeData, writeSheet);
+            this.totalWrittenRows += writeData.size();
             resetSheetStyle();
             return this;
         } catch (Throwable t) {
             this.hasWriteFailure = true;
             throw ExcelSecurityUtil.translateWriteException(t, "写入 Excel 工作表失败");
+        }
+    }
+
+    private void applySheetEnhancements(ExcelWriterSheetBuilder sheetBuilder) {
+        if (this.freezePaneEnabled) {
+            sheetBuilder.registerWriteHandler(new FreezePaneSheetWriteHandler(this.freezeColSplit, this.freezeRowSplit));
+        }
+        if (this.autoFilterEnabled) {
+            sheetBuilder.registerWriteHandler(new AutoFilterSheetWriteHandler(this.autoFilterFirstCol, this.autoFilterLastCol));
+        }
+        boolean hasSummary = (summaryFormulaByCol != null && !summaryFormulaByCol.isEmpty())
+                || (summaryFormulaByField != null && !summaryFormulaByField.isEmpty())
+                || (summaryStaticByCol != null && !summaryStaticByCol.isEmpty())
+                || (summaryStaticByField != null && !summaryStaticByField.isEmpty());
+        if (hasSummary) {
+            sheetBuilder.registerWriteHandler(new SummaryRowWriteHandler(
+                    summaryLabel,
+                    summaryLabelColIndex,
+                    summaryFormulaByCol,
+                    summaryFormulaByField,
+                    summaryStaticByCol,
+                    summaryStaticByField));
         }
     }
 
@@ -391,7 +575,20 @@ public class ExcelBuilder implements AutoCloseable, Closeable {
         this.maxColumnWidth = null;
         this.fontName = null;
         this.watermarkText = null;
+        this.watermarkAngle = ExcelWatermarkUtil.DEFAULT_ANGLE;
         this.protectionPassword = null;
+        this.freezePaneEnabled = false;
+        this.freezeColSplit = 0;
+        this.freezeRowSplit = -1;
+        this.autoFilterEnabled = false;
+        this.autoFilterFirstCol = null;
+        this.autoFilterLastCol = null;
+        this.summaryLabel = SummaryRowWriteHandler.DEFAULT_LABEL;
+        this.summaryLabelColIndex = 0;
+        this.summaryFormulaByCol = null;
+        this.summaryFormulaByField = null;
+        this.summaryStaticByCol = null;
+        this.summaryStaticByField = null;
         this.includeColumnFieldNames = null;
         this.excludeColumnFieldNames = null;
     }
@@ -517,6 +714,12 @@ public class ExcelBuilder implements AutoCloseable, Closeable {
             } finally {
                 finished = true;
                 cleanupTempResources();
+                ExcelMetricsRecorder metrics = ExcelMetricsRecorder.Holder.get();
+                metrics.recordOperation("export", hasWriteFailure ? "error" : "success",
+                        Duration.ofNanos(System.nanoTime() - startNanos));
+                if (!hasWriteFailure && totalWrittenRows > 0) {
+                    metrics.recordRows("export", "exported", totalWrittenRows);
+                }
             }
         }
     }

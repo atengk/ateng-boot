@@ -210,4 +210,45 @@ class CoreContractControllerTest {
                 .andExpect(jsonPath("$.data.code", is(4001)))
                 .andExpect(jsonPath("$.data.propagatedTraceId", is("rpc-inventory-trace-009")));
     }
+
+    @Test
+    @DisplayName("测试 ValidationGroups 创建与更新分组校验及 64 位 Long 字符串/数值双轨序列化")
+    void testGroupedValidationAndNumericLongContract() throws Exception {
+        // Create 分组：customerId 为 null 通过，非空拦截
+        mockMvc.perform(post("/sample/core/contract/customers/create")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"customerName\":\"星河云科技\"}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code", is(200)))
+                .andExpect(jsonPath("$.data", is("CREATED:星河云科技")));
+
+        mockMvc.perform(post("/sample/core/contract/customers/create")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"customerId\":1001,\"customerName\":\"星河云科技\"}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code", is(400)))
+                .andExpect(jsonPath("$.success", is(false)));
+
+        // Update 分组：customerId 必填，缺失拦截
+        mockMvc.perform(post("/sample/core/contract/customers/update")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"customerName\":\"星河云科技\"}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code", is(400)))
+                .andExpect(jsonPath("$.success", is(false)));
+
+        mockMvc.perform(post("/sample/core/contract/customers/update")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"customerId\":1001,\"customerName\":\"星河云科技\"}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code", is(200)))
+                .andExpect(jsonPath("$.data", is("UPDATED:1001:星河云科技")));
+
+        // 64 位 Long 双轨序列化：snowflakeOrderId 为 JSON 字符串，itemQuantity 经 NumericLongSerializer 保留 JSON 数值
+        mockMvc.perform(get("/sample/core/contract/numeric-long-demo"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code", is(200)))
+                .andExpect(jsonPath("$.data.snowflakeOrderId", is("104485532445560832")))
+                .andExpect(jsonPath("$.data.itemQuantity", is(128)));
+    }
 }

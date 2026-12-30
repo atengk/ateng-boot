@@ -122,10 +122,11 @@ class CoreSystemAndAuditControllerTest {
                 .andExpect(jsonPath("$.data.stopWatchReport", containsString("1.慢调用方法执行与脱敏告警")))
                 .andExpect(jsonPath("$.data.stopWatchReport", containsString("4.受管临时目录确定性清理")));
 
-        // 强断言：物理磁盘临时文件已彻底销毁，零残留
+        // 强断言：物理磁盘临时文件已彻底销毁，零残留；且经由 Spring 代理成功触发 @SlowAlert 事件发布
         Path appTempDir = FileUtil.getAppTempDirectory("sample-core");
         Path cleanedFilePath = appTempDir.resolve("export-audit.txt");
         assertThat(Files.exists(cleanedFilePath)).isFalse();
+        assertThat(slowAlertEventListener.getEventCount()).isEqualTo(1);
     }
 
     @Test
@@ -410,7 +411,9 @@ class CoreSystemAndAuditControllerTest {
                 .andExpect(jsonPath("$.data.internalOrReserved", is(true)))
                 .andExpect(jsonPath("$.data.publicAddress", is(false)))
                 .andExpect(jsonPath("$.data.probeMatrix['::ffff:127.0.0.1']", is(true)))
-                .andExpect(jsonPath("$.data.probeMatrix['8.8.8.8']", is(false)));
+                .andExpect(jsonPath("$.data.probeMatrix['8.8.8.8']", is(false)))
+                .andExpect(jsonPath("$.data.tieredPolicyCheck.metadataOrSpecialReserved", is(true)))
+                .andExpect(jsonPath("$.data.tieredPolicyCheck.privateNetwork", is(false)));
 
         // 2. IPv4-mapped IPv6 回环映射地址 -> 拦截
         mockMvc.perform(get("/sample/core/system/ssrf-address-check")

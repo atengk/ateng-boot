@@ -811,4 +811,138 @@ class AtengRedisAutoConfigurationTest {
                             .getSocketOptions().getKeepAlive().isEnabled()).isTrue();
                 });
     }
+
+    @Test
+    @DisplayName("Redisson URL 凭据与 DB 提取、Sentinel 用户名密码、Cluster 从库与 ReadMode 全量映射验证")
+    void shouldMapUrlCredentialsSentinelAuthAndClusterSlaveProperties() {
+        AtengRedisAutoConfiguration autoConfiguration = new AtengRedisAutoConfiguration();
+
+        // 1. Single URL 解析 user:pass@host:port/db（含 URL 编码密码）
+        org.springframework.boot.autoconfigure.data.redis.RedisProperties urlProps =
+                new org.springframework.boot.autoconfigure.data.redis.RedisProperties();
+        urlProps.setUrl("rediss://alice:p%40ssword@redis.internal:6389/4");
+        urlProps.setClientName("ateng-url-client");
+        Config urlConfig = autoConfiguration.createRedissonConfigFromSpringProperties(urlProps);
+        assertThat(urlConfig.useSingleServer().getAddress()).isEqualTo("rediss://redis.internal:6389");
+        assertThat(urlConfig.useSingleServer().getUsername()).isEqualTo("alice");
+        assertThat(urlConfig.useSingleServer().getPassword()).isEqualTo("p@ssword");
+        assertThat(urlConfig.useSingleServer().getDatabase()).isEqualTo(4);
+        assertThat(urlConfig.useSingleServer().getClientName()).isEqualTo("ateng-url-client");
+
+        // 2. Single URL 仅密码段约定
+        org.springframework.boot.autoconfigure.data.redis.RedisProperties passOnlyProps =
+                new org.springframework.boot.autoconfigure.data.redis.RedisProperties();
+        passOnlyProps.setUrl("redis://onlypass@10.0.0.5:6379/2");
+        Config passOnlyConfig = autoConfiguration.createRedissonConfigFromSpringProperties(passOnlyProps);
+        assertThat(passOnlyConfig.useSingleServer().getAddress()).isEqualTo("redis://10.0.0.5:6379");
+        assertThat(passOnlyConfig.useSingleServer().getUsername()).isNull();
+        assertThat(passOnlyConfig.useSingleServer().getPassword()).isEqualTo("onlypass");
+        assertThat(passOnlyConfig.useSingleServer().getDatabase()).isEqualTo(2);
+
+        // 3. Sentinel 哨兵用户名密码 + Master/Slave 池与 ReadMode
+        org.springframework.boot.autoconfigure.data.redis.RedisProperties sentinelProps =
+                new org.springframework.boot.autoconfigure.data.redis.RedisProperties();
+        org.springframework.boot.autoconfigure.data.redis.RedisProperties.Sentinel sentinel =
+                new org.springframework.boot.autoconfigure.data.redis.RedisProperties.Sentinel();
+        sentinel.setMaster("prod-master");
+        sentinel.setNodes(List.of("10.0.0.10:26379", "10.0.0.11:26379"));
+        sentinel.setUsername("sentinel-user");
+        sentinel.setPassword("sentinel-pass");
+        sentinelProps.setSentinel(sentinel);
+        sentinelProps.setDatabase(3);
+        sentinelProps.setClientName("sentinel-app");
+
+        io.github.atengk.boot.redis.properties.RedisProperties atengProps =
+                new io.github.atengk.boot.redis.properties.RedisProperties();
+        atengProps.getRedisson().setConnectionPoolSize(48);
+        atengProps.getRedisson().setSlaveConnectionPoolSize(32);
+        atengProps.getRedisson().setSlaveConnectionMinimumIdleSize(6);
+        atengProps.getRedisson().setReadMode("MASTER_SLAVE");
+        atengProps.getRedisson().setScanInterval(Duration.ofSeconds(5));
+
+        Config sentinelConfig = autoConfiguration.createRedissonConfigFromSpringProperties(sentinelProps, atengProps);
+        assertThat(sentinelConfig.isSentinelConfig()).isTrue();
+        assertThat(sentinelConfig.useSentinelServers().getSentinelUsername()).isEqualTo("sentinel-user");
+        assertThat(sentinelConfig.useSentinelServers().getSentinelPassword()).isEqualTo("sentinel-pass");
+        assertThat(sentinelConfig.useSentinelServers().getMasterConnectionPoolSize()).isEqualTo(48);
+        assertThat(sentinelConfig.useSentinelServers().getSlaveConnectionPoolSize()).isEqualTo(32);
+        assertThat(sentinelConfig.useSentinelServers().getSlaveConnectionMinimumIdleSize()).isEqualTo(6);
+        assertThat(sentinelConfig.useSentinelServers().getReadMode()).isEqualTo(org.redisson.config.ReadMode.MASTER_SLAVE);
+        assertThat(sentinelConfig.useSentinelServers().getScanInterval()).isEqualTo(5000);
+        assertThat(sentinelConfig.useSentinelServers().getClientName()).isEqualTo("sentinel-app");
+
+        // 4. Cluster 集群从库与扫描周期映射
+        org.springframework.boot.autoconfigure.data.redis.RedisProperties clusterProps =
+                new org.springframework.boot.autoconfigure.data.redis.RedisProperties();
+        org.springframework.boot.autoconfigure.data.redis.RedisProperties.Cluster cluster =
+                new org.springframework.boot.autoconfigure.data.redis.RedisProperties.Cluster();
+        cluster.setNodes(List.of("10.0.0.1:7000", "10.0.0.2:7001"));
+        clusterProps.setCluster(cluster);
+        clusterProps.setClientName("cluster-app");
+        atengProps.getRedisson().setReadMode("SLAVE");
+        atengProps.getRedisson().setScanInterval(Duration.ofSeconds(3));
+
+        Config clusterConfig = autoConfiguration.createRedissonConfigFromSpringProperties(clusterProps, atengProps);
+        assertThat(clusterConfig.isClusterConfig()).isTrue();
+        assertThat(clusterConfig.useClusterServers().getSlaveConnectionPoolSize()).isEqualTo(32);
+        assertThat(clusterConfig.useClusterServers().getReadMode()).isEqualTo(org.redisson.config.ReadMode.SLAVE);
+        assertThat(clusterConfig.useClusterServers().getScanInterval()).isEqualTo(3000);
+        assertThat(clusterConfig.useClusterServers().getClientName()).isEqualTo("cluster-app");
+    }
+
+    @Test
+    @DisplayName("SafeCacheEnvelopeSerializer、受管 Pub/Sub 监听容器、ratelimit 开关、指标自动装配与静态门面销毁复位")
+    void shouldWireEnvelopeSerializerManagedContainerMetricsRateLimitSwitchAndResetStaticFacades() {
+        // 1. 默认装配 SafeCacheEnvelopeSerializer + 受管 Pub/Sub 监听容器 + RedisMetrics
+        new ApplicationContextRunner()
+                .withConfiguration(AutoConfigurations.of(
+                        AtengRedisAutoConfiguration.class,
+                        RedisMetricsConfiguration.class
+                ))
+                .withUserConfiguration(TestMockConfiguration.class)
+                .withBean(io.micrometer.core.instrument.MeterRegistry.class,
+                        io.micrometer.core.instrument.simple.SimpleMeterRegistry::new)
+                .run(context -> {
+                    assertThat(context).hasNotFailed();
+                    assertThat(context).hasSingleBean(io.github.atengk.boot.redis.serializer.SafeCacheEnvelopeSerializer.class);
+                    assertThat(context).hasSingleBean(io.github.atengk.boot.redis.metrics.RedisMetricsRecorder.class);
+                    assertThat(context.getBean(io.github.atengk.boot.redis.metrics.RedisMetricsRecorder.class))
+                            .isInstanceOf(io.github.atengk.boot.redis.metrics.RedisMetrics.class);
+
+                    org.springframework.data.redis.listener.RedisMessageListenerContainer container =
+                            context.getBean(org.springframework.data.redis.listener.RedisMessageListenerContainer.class);
+                    assertThat(container).isInstanceOf(AtengRedisAutoConfiguration.ManagedRedisMessageListenerContainer.class);
+                    assertThat(RedisUtil.getTemplate()).isNotNull();
+                    assertThat(RedisAtomicUtil.getInstance()).isNotNull();
+                });
+
+        // 容器关闭后，静态门面必须对称复位清空，严禁残留僵尸引用
+        assertThatThrownBy(RedisUtil::getTemplate).isInstanceOf(IllegalStateException.class);
+        assertThatThrownBy(RedisAtomicUtil::getInstance).isInstanceOf(IllegalStateException.class);
+
+        // 2. ratelimit.enabled=false 与 metrics.enabled=false 条件关闭
+        new ApplicationContextRunner()
+                .withConfiguration(AutoConfigurations.of(
+                        AtengRedisAutoConfiguration.class,
+                        RedisMetricsConfiguration.class
+                ))
+                .withUserConfiguration(TestMockConfiguration.class)
+                .withBean(io.micrometer.core.instrument.MeterRegistry.class,
+                        io.micrometer.core.instrument.simple.SimpleMeterRegistry::new)
+                .withPropertyValues(
+                        "ateng.boot.redis.ratelimit.enabled=false",
+                        "ateng.boot.redis.metrics.enabled=false"
+                )
+                .run(context -> {
+                    assertThat(context).hasNotFailed();
+                    assertThat(context).doesNotHaveBean("redisRateLimiterClient");
+                    assertThat(context.getBean(io.github.atengk.boot.redis.metrics.RedisMetricsRecorder.class))
+                            .isSameAs(io.github.atengk.boot.redis.metrics.RedisMetricsRecorder.NOOP);
+                });
+
+        // 3. 非法配置通过 Spring Validator 启动期 Fail-Fast
+        contextRunner.withUserConfiguration(TestMockConfiguration.class)
+                .withPropertyValues("ateng.boot.redis.lock.max-multi-lock-keys=0")
+                .run(context -> assertThat(context).hasFailed());
+    }
 }

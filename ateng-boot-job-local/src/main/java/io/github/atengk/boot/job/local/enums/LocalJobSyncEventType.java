@@ -41,5 +41,10 @@ public enum LocalJobSyncEventType {
     /**
      * 按任务名称重建并重新加载动态受管任务
      */
-    RELOAD
+    RELOAD,
+
+    /**
+     * 协作式取消并中断正在运行的在途受管任务实例（瞬态止血指令，不落元数据仓储）
+     */
+    INTERRUPT
 }

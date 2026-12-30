@@ -48,6 +48,7 @@ class RabbitListenerGlobalAdviceTest {
 
     @AfterEach
     void tearDown() {
+        MessageContextPropagator.setAllowInboundIgnoreTenant(false);
         MDC.clear();
         UserContextHolder.clear();
         TenantContextHolder.clear();
@@ -91,16 +92,26 @@ class RabbitListenerGlobalAdviceTest {
         assertThat(methodExecuted.get()).isTrue();
         assertThat(result).isEqualTo("SUCCESS_RESULT");
 
-        // 验证方法内提取到的四维上下文
+        // 验证方法内提取到的四维上下文（默认 Fail-Closed 忽略外部入站 X-Ignore-Tenant: true）
         assertThat(innerTrace.get()).isEqualTo("inbound-trace-888");
         assertThat(innerUser.get()).isEqualTo("inbound-user-999");
         assertThat(innerTenant.get()).isEqualTo("inbound-tenant-777");
-        assertThat(innerIgnoreTenant.get()).isTrue();
+        assertThat(innerIgnoreTenant.get()).isFalse();
 
         // 验证执行完成后外部现场 100% 确定性恢复
         assertThat(MDC.get(MessageContextPropagator.MDC_TRACE_ID_KEY)).isEqualTo("outer-trace");
         assertThat(UserContextHolder.get()).isEqualTo("outer-user");
         assertThat(TenantContextHolder.getTenantId()).isEqualTo("outer-tenant");
+
+        // 显式开启可信入站通道开关后，允许激活 X-Ignore-Tenant 并在退出后恢复现场
+        MessageContextPropagator.setAllowInboundIgnoreTenant(true);
+        try {
+            advice.invoke(invocation);
+            assertThat(innerIgnoreTenant.get()).isTrue();
+            assertThat(TenantContextHolder.isIgnoreTenant()).isFalse();
+        } finally {
+            MessageContextPropagator.setAllowInboundIgnoreTenant(false);
+        }
     }
 
     @Test

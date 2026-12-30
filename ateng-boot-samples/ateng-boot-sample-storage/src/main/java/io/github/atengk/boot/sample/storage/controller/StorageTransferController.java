@@ -71,6 +71,27 @@ public class StorageTransferController {
     }
 
     /**
+     * 零样板流式直接输出到 HttpServletResponse（前置验存不污染错误响应，自动附带 nosniff 与 RFC 6266 中文下载头）
+     *
+     * @param path     目标相对路径
+     * @param filename 客户端友好下载文件名（可选，为空回退对象原名）
+     * @param source   目标存储源标识（可选）
+     * @param response HTTP 响应对象
+     */
+    @GetMapping("/download-response")
+    public void downloadToResponse(
+            @RequestParam("path") @NotBlank(message = "下载路径不能为空") String path,
+            @RequestParam(value = "filename", required = false) String filename,
+            @RequestParam(value = "source", required = false) String source,
+            HttpServletResponse response) {
+        if (source != null && !source.isBlank()) {
+            storageTemplate.use(source).downloadToResponse(path, response, filename);
+        } else {
+            storageTemplate.downloadToResponse(path, response, filename);
+        }
+    }
+
+    /**
      * 分段切片字节范围读取（Byte-Range Read，适用于大文件断点续传与音视频流式 Seek 定位）
      *
      * @param path        目标对象相对路径

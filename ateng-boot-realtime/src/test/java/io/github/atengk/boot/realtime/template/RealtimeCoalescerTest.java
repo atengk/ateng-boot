@@ -24,6 +24,7 @@ import org.springframework.web.socket.TextMessage;
 import org.springframework.web.socket.WebSocketSession;
 
 import java.time.Duration;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -211,7 +212,7 @@ class RealtimeCoalescerTest {
 
         TaskScheduler mockScheduler = mock(TaskScheduler.class);
         ScheduledFuture future = mock(ScheduledFuture.class);
-        when(mockScheduler.scheduleAtFixedRate(any(Runnable.class), eq(Duration.ofSeconds(10)))).thenReturn(future);
+        when(mockScheduler.scheduleAtFixedRate(any(Runnable.class), any(Instant.class), eq(Duration.ofSeconds(10)))).thenReturn(future);
 
         RealtimeSessionManager sessionManager = new RealtimeSessionManager(props);
         RealtimeGroupManager groupManager = new RealtimeGroupManager();
@@ -221,7 +222,7 @@ class RealtimeCoalescerTest {
         coalescer.start();
         template.setCoalescer(coalescer);
 
-        verify(mockScheduler).scheduleAtFixedRate(any(Runnable.class), eq(Duration.ofSeconds(10)));
+        verify(mockScheduler).scheduleAtFixedRate(any(Runnable.class), any(Instant.class), eq(Duration.ofSeconds(10)));
 
         WebSocketSession ws = mockOpenWs("ws-shut");
         SessionKey key = SessionKey.of("u-shut", "pc", "c-shut");

@@ -18,3 +18,8 @@ ateng:
       enabled: true
     realtime:
       cluster-mode: auto
+
+management:
+  health:
+    redis:
+      enabled: true

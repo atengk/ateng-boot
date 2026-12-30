@@ -50,6 +50,8 @@ public enum ResultCodeSegment {
      */
     BUSINESS_RESERVED(6000, 9999, "业务系统与垂直领域扩展预留");
 
+    private static final ResultCodeSegment[] VALUES = values();
+
     /**
      * 号段起始边界（闭区间）
      */
@@ -76,13 +78,23 @@ public enum ResultCodeSegment {
     }
 
     /**
+     * 判断指定状态码契约对象是否位于当前号段区间内（闭区间）
+     *
+     * @param resultCode 状态码对象
+     * @return 若对象及其 code 非空且位于当前号段内返回 true，否则返回 false
+     */
+    public boolean contains(IResultCode resultCode) {
+        return resultCode != null && resultCode.getCode() != null && contains(resultCode.getCode());
+    }
+
+    /**
      * 根据数值状态码反查归属的标准领域号段
      *
      * @param code 状态码数值
      * @return 对应的号段枚举；若不属于任何预定号段则返回 null
      */
     public static ResultCodeSegment of(int code) {
-        for (ResultCodeSegment segment : values()) {
+        for (ResultCodeSegment segment : VALUES) {
             if (segment.contains(code)) {
                 return segment;
             }

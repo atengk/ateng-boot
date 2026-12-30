@@ -3,6 +3,7 @@ package io.github.atengk.boot.sample.mybatisplus.service.impl;
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import io.github.atengk.boot.core.util.JsonUtil;
 import io.github.atengk.boot.mybatisplus.slowsql.SlowSqlEvent;
+import io.github.atengk.boot.sample.mybatisplus.config.SampleGovernanceExtensionConfig;
 import io.github.atengk.boot.sample.mybatisplus.entity.UserEntity;
 import io.github.atengk.boot.sample.mybatisplus.mapper.UserMapper;
 import io.github.atengk.boot.sample.mybatisplus.model.UserDynamicVO;
@@ -25,10 +26,15 @@ public class SlowSqlAlertScenarioServiceImpl implements SlowSqlAlertScenarioServ
 
     private final UserMapper userMapper;
     private final SampleSlowSqlAlertProvider alertProvider;
+    private final SampleGovernanceExtensionConfig extensionConfig;
 
-    public SlowSqlAlertScenarioServiceImpl(UserMapper userMapper, SampleSlowSqlAlertProvider alertProvider) {
+    public SlowSqlAlertScenarioServiceImpl(
+            UserMapper userMapper,
+            SampleSlowSqlAlertProvider alertProvider,
+            SampleGovernanceExtensionConfig extensionConfig) {
         this.userMapper = userMapper;
         this.alertProvider = alertProvider;
+        this.extensionConfig = extensionConfig;
     }
 
     @Override
@@ -64,7 +70,26 @@ public class SlowSqlAlertScenarioServiceImpl implements SlowSqlAlertScenarioServ
 
     @Override
     public List<UserDynamicVO> triggerSlowSqlWithPasswordParam(String username, String password) {
-        List<UserEntity> list = userMapper.selectByUsernameAndPassword(username, password);
+        return triggerSlowSqlWithPasswordParam(username, password, 0L);
+    }
+
+    @Override
+    public List<UserDynamicVO> triggerSlowSqlWithPasswordParam(String username, String password, long delayMs) {
+        long clampedMs = Math.max(0L, Math.min(delayMs, 2000L));
+        List<UserEntity> list;
+        if (clampedMs > 0L && extensionConfig != null) {
+            if (extensionConfig.isH2SleepAliasReady()) {
+                list = userMapper.selectByUsernameAndPasswordWithDelay(username, password, clampedMs);
+            } else if ("MYSQL".equals(extensionConfig.getDetectedDatabaseKind())) {
+                list = userMapper.selectByUsernameAndPasswordWithMysqlDelay(username, password, clampedMs / 1000.0d);
+            } else if ("POSTGRESQL".equals(extensionConfig.getDetectedDatabaseKind())) {
+                list = userMapper.selectByUsernameAndPasswordWithPgDelay(username, password, clampedMs / 1000.0d);
+            } else {
+                list = userMapper.selectByUsernameAndPassword(username, password);
+            }
+        } else {
+            list = userMapper.selectByUsernameAndPassword(username, password);
+        }
         if (list == null || list.isEmpty()) {
             return Collections.emptyList();
         }

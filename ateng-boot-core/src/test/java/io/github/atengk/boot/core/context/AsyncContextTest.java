@@ -11,6 +11,7 @@ import org.springframework.context.i18n.SimpleTimeZoneAwareLocaleContext;
 import java.util.Locale;
 import java.util.TimeZone;
 import java.util.concurrent.*;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -368,5 +369,25 @@ class AsyncContextTest {
         assertThrows(ExecutionException.class, () -> supplierFuture.get(2, TimeUnit.SECONDS));
         assertEquals(Locale.GERMANY,
                 executor.submit(() -> LocaleContextHolder.getLocaleContext().getLocale()).get(2, TimeUnit.SECONDS));
+    }
+
+    @Test
+    @DisplayName("AsyncContext.wrap 捕获延迟 LocaleContext 后即使父请求已回收，异步线程读取 Locale 仍正常返回")
+    void shouldNotFailWhenLazyLocaleContextRecycledAfterAsyncWrap() throws Exception {
+        AtomicBoolean requestRecycled = new AtomicBoolean(false);
+        LocaleContextHolder.setLocaleContext(() -> {
+            if (requestRecycled.get()) {
+                throw new IllegalStateException("The request object has been recycled and is no longer associated with this facade");
+            }
+            return Locale.SIMPLIFIED_CHINESE;
+        });
+
+        Callable<Locale> wrapped = AsyncContext.wrap((Callable<Locale>) LocaleContextHolder::getLocale);
+        // 模拟 HTTP 主线程结束并回收请求对象
+        requestRecycled.set(true);
+        LocaleContextHolder.resetLocaleContext();
+
+        Locale resolvedInWorker = executor.submit(wrapped).get(2, TimeUnit.SECONDS);
+        assertEquals(Locale.SIMPLIFIED_CHINESE, resolvedInWorker);
     }
 }

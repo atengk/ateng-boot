@@ -41,4 +41,9 @@ public class SsrfAddressCheckVO implements Serializable {
      * 常见 IPv4/IPv6/IPv4-mapped SSRF 靶向探针矩阵判定结果（true 表示被拦截为内网/保留地址）
      */
     private Map<String, Boolean> probeMatrix;
+
+    /**
+     * 分级 SSRF 策略判定详情（回环/通配、RFC1918 私网、云元数据/特殊保留地址）
+     */
+    private Map<String, Boolean> tieredPolicyCheck;
 }

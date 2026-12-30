@@ -33,8 +33,13 @@ class PasswordUtilTest {
         assertNotNull(encoded1);
         assertNotNull(encoded2);
         assertNotEquals(encoded1, encoded2);
-        assertTrue(encoded1.startsWith("$pbkdf2-sha256$310000$"));
+        assertTrue(encoded1.startsWith("$pbkdf2-sha256$" + PasswordUtil.DEFAULT_ITERATIONS + "$"));
         assertEquals(5, encoded1.split("\\$", -1).length);
+
+        // 兼容存量 310,000 迭代哈希验密，并正确提示升级
+        String legacy310k = PasswordUtil.hash(raw, 310_000);
+        assertTrue(PasswordUtil.matches(raw, legacy310k));
+        assertTrue(PasswordUtil.needsUpgrade(legacy310k));
 
         assertTrue(PasswordUtil.matches(raw, encoded1));
         assertTrue(PasswordUtil.matches(raw, encoded2));

@@ -20,11 +20,17 @@ public final class PasswordUtil {
 
     public static final String ALGORITHM_PBKDF2_SHA256 = "PBKDF2WithHmacSHA256";
     public static final String PREFIX_PBKDF2_SHA256 = "pbkdf2-sha256";
-    public static final int DEFAULT_ITERATIONS = 310_000;
+    /**
+     * 默认 PBKDF2-HMAC-SHA256 迭代次数（对齐 OWASP Password Storage 2023+ 推荐基线）
+     */
+    public static final int DEFAULT_ITERATIONS = 600_000;
     public static final int MIN_ITERATIONS = 10_000;
-    public static final int MAX_ITERATIONS = 5_000_000;
+    public static final int MAX_ITERATIONS = 2_000_000;
     public static final int DEFAULT_SALT_LENGTH = 16;
     public static final int MIN_SALT_LENGTH = 8;
+    public static final int MAX_SALT_LENGTH = 64;
+    public static final int MAX_PASSWORD_LENGTH = 1024;
+    public static final int MAX_ENCODED_LENGTH = 256;
     public static final int DEFAULT_KEY_LENGTH_BITS = 256;
     public static final int DEFAULT_KEY_LENGTH_BYTES = DEFAULT_KEY_LENGTH_BITS / 8;
 
@@ -44,10 +50,10 @@ public final class PasswordUtil {
     }
 
     /**
-     * 使用默认安全参数（PBKDF2WithHmacSHA256、310,000 次迭代、16 字节随机盐）对原始口令生成自描述慢哈希串
+     * 使用默认安全参数（PBKDF2WithHmacSHA256、600,000 次迭代、16 字节随机盐）对原始口令生成自描述慢哈希串
      *
-     * @param rawPassword 原始明文口令（保留前后空格语义，禁止 null 或全空白串）
-     * @return 形如 {@code $pbkdf2-sha256$310000$<base64Salt>$<base64Hash>} 的自描述存储串
+     * @param rawPassword 原始明文口令（保留前后空格语义，禁止 null、全空白串或超长口令）
+     * @return 形如 {@code $pbkdf2-sha256$600000$<base64Salt>$<base64Hash>} 的自描述存储串
      */
     public static String hash(CharSequence rawPassword) {
         return hash(rawPassword, DEFAULT_ITERATIONS);
@@ -56,7 +62,7 @@ public final class PasswordUtil {
     /**
      * 使用指定迭代次数对原始口令生成自描述慢哈希串
      *
-     * @param rawPassword 原始明文口令（保留前后空格语义，禁止 null 或全空白串）
+     * @param rawPassword 原始明文口令（保留前后空格语义，禁止 null、全空白串或超过 {@link #MAX_PASSWORD_LENGTH}）
      * @param iterations  PBKDF2 迭代次数，必须在 [{@link #MIN_ITERATIONS}, {@link #MAX_ITERATIONS}] 区间内
      * @return 自描述存储串
      */
@@ -64,6 +70,7 @@ public final class PasswordUtil {
         if (isBlank(rawPassword)) {
             throw new IllegalArgumentException("原始口令不能为空或全空白字符");
         }
+        validatePasswordLength(rawPassword.length());
         char[] chars = toCharArray(rawPassword);
         try {
             return hashInternal(chars, iterations);
@@ -75,7 +82,7 @@ public final class PasswordUtil {
     /**
      * 使用默认安全参数对字符数组口令生成自描述慢哈希串（不修改调用方传入的字符数组）
      *
-     * @param rawPassword 原始明文口令字符数组（禁止 null、空数组或全空白字符）
+     * @param rawPassword 原始明文口令字符数组（禁止 null、空数组、全空白字符或超长数组）
      * @return 自描述存储串
      */
     public static String hash(char[] rawPassword) {
@@ -85,7 +92,7 @@ public final class PasswordUtil {
     /**
      * 使用指定迭代次数对字符数组口令生成自描述慢哈希串（不修改调用方传入的字符数组）
      *
-     * @param rawPassword 原始明文口令字符数组（禁止 null、空数组或全空白字符）
+     * @param rawPassword 原始明文口令字符数组（禁止 null、空数组、全空白字符或超过 {@link #MAX_PASSWORD_LENGTH}）
      * @param iterations  PBKDF2 迭代次数，必须在 [{@link #MIN_ITERATIONS}, {@link #MAX_ITERATIONS}] 区间内
      * @return 自描述存储串
      */
@@ -93,19 +100,22 @@ public final class PasswordUtil {
         if (isBlank(rawPassword)) {
             throw new IllegalArgumentException("原始口令不能为空或全空白字符");
         }
+        validatePasswordLength(rawPassword.length);
         return hashInternal(rawPassword, iterations);
     }
 
     /**
      * 使用常量时间比对校验原始口令与已存储的自描述哈希串是否匹配
+     * 当 {@code encodedPassword} 格式合法但 {@code rawPassword} 为空白或超长时，仍按目标迭代次数执行等时伪校验，
+     * 消除与 {@link #constantTimeDummyCheck(CharSequence)} 之间的用户名枚举时序差异
      *
      * @param rawPassword     待校验的原始明文口令
      * @param encodedPassword 已存储的自描述哈希串
      * @return 匹配返回 {@code true}；口令错误、输入为空或哈希串格式非法时安全返回 {@code false}
      */
     public static boolean matches(CharSequence rawPassword, String encodedPassword) {
-        if (isBlank(rawPassword)) {
-            return false;
+        if (isBlank(rawPassword) || rawPassword.length() > MAX_PASSWORD_LENGTH) {
+            return equalizedFalseMatch(encodedPassword);
         }
         char[] chars = toCharArray(rawPassword);
         try {
@@ -123,8 +133,8 @@ public final class PasswordUtil {
      * @return 匹配返回 {@code true}；口令错误、输入为空或哈希串格式非法时安全返回 {@code false}
      */
     public static boolean matches(char[] rawPassword, String encodedPassword) {
-        if (isBlank(rawPassword)) {
-            return false;
+        if (isBlank(rawPassword) || rawPassword.length > MAX_PASSWORD_LENGTH) {
+            return equalizedFalseMatch(encodedPassword);
         }
         return matchesInternal(rawPassword, encodedPassword);
     }
@@ -171,7 +181,7 @@ public final class PasswordUtil {
      */
     public static boolean constantTimeDummyCheck(CharSequence rawPassword, int iterations) {
         validateIterations(iterations, "iterations");
-        if (isBlank(rawPassword)) {
+        if (isBlank(rawPassword) || rawPassword.length() > MAX_PASSWORD_LENGTH) {
             return dummyCheckInternal(DUMMY_FALLBACK_PASSWORD, iterations);
         }
         char[] chars = toCharArray(rawPassword);
@@ -201,8 +211,23 @@ public final class PasswordUtil {
      */
     public static boolean constantTimeDummyCheck(char[] rawPassword, int iterations) {
         validateIterations(iterations, "iterations");
-        char[] effectiveChars = isBlank(rawPassword) ? DUMMY_FALLBACK_PASSWORD : rawPassword;
+        char[] effectiveChars = (isBlank(rawPassword) || rawPassword.length > MAX_PASSWORD_LENGTH)
+                ? DUMMY_FALLBACK_PASSWORD
+                : rawPassword;
         return dummyCheckInternal(effectiveChars, iterations);
+    }
+
+    private static boolean equalizedFalseMatch(String encodedPassword) {
+        ParsedHash parsed = parseEncodedHash(encodedPassword);
+        if (parsed == null) {
+            return false;
+        }
+        try {
+            return dummyCheckInternal(DUMMY_FALLBACK_PASSWORD, parsed.iterations());
+        } finally {
+            Arrays.fill(parsed.salt(), (byte) 0);
+            Arrays.fill(parsed.hash(), (byte) 0);
+        }
     }
 
     private static boolean dummyCheckInternal(char[] passwordChars, int iterations) {
@@ -249,7 +274,7 @@ public final class PasswordUtil {
     }
 
     private static ParsedHash parseEncodedHash(String encodedPassword) {
-        if (isBlank(encodedPassword)) {
+        if (isBlank(encodedPassword) || encodedPassword.length() > MAX_ENCODED_LENGTH) {
             return null;
         }
         String[] parts = encodedPassword.split("\\$", -1);
@@ -276,10 +301,20 @@ public final class PasswordUtil {
         } catch (IllegalArgumentException ex) {
             return null;
         }
-        if (salt.length < MIN_SALT_LENGTH || hash.length != DEFAULT_KEY_LENGTH_BYTES) {
+        if (salt.length < MIN_SALT_LENGTH || salt.length > MAX_SALT_LENGTH
+                || hash.length != DEFAULT_KEY_LENGTH_BYTES) {
+            Arrays.fill(salt, (byte) 0);
+            Arrays.fill(hash, (byte) 0);
             return null;
         }
         return new ParsedHash(iterations, salt, hash);
+    }
+
+    private static void validatePasswordLength(int length) {
+        if (length > MAX_PASSWORD_LENGTH) {
+            throw new IllegalArgumentException(
+                    "原始口令长度不能超过 " + MAX_PASSWORD_LENGTH + " 个字符，实际长度: " + length);
+        }
     }
 
     private static byte[] pbkdf2(char[] password, byte[] salt, int iterations, int keyLengthBits) {

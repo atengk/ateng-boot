@@ -10,7 +10,12 @@ import io.github.atengk.boot.satoken.handler.SaTokenExcludedExceptionResolver;
 import io.github.atengk.boot.satoken.handler.SaTokenExceptionHandler;
 import io.github.atengk.boot.satoken.spi.SaTokenExceptionExclusionMatcher;
 import io.github.atengk.boot.satoken.util.LoginHelper;
+import ch.qos.logback.classic.Level;
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
 import org.junit.jupiter.api.AfterEach;
+import org.slf4j.LoggerFactory;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.springframework.boot.autoconfigure.AutoConfigurations;
@@ -275,6 +280,7 @@ class SaTokenPropertiesTest {
         assertThat(defaults.getTenant()).isNotNull();
         assertThat(defaults.getTenant().getHeaderName()).isEqualTo("X-Tenant-Id");
         assertThat(defaults.getTenant().isAllowAnonymousHeader()).isFalse();
+        assertThat(defaults.getTenant().getAllowAnonymousHeaderPaths()).isNotNull().isEmpty();
         assertThat(defaults.getTenant().isAllowSuperAdminSwitch()).isFalse();
         assertThat(defaults.getTenant().getPlatformTenantIds()).isEmpty();
 
@@ -282,6 +288,8 @@ class SaTokenPropertiesTest {
                 .withPropertyValues(
                         "ateng.boot.satoken.tenant.header-name=X-Custom-Tenant",
                         "ateng.boot.satoken.tenant.allow-anonymous-header=true",
+                        "ateng.boot.satoken.tenant.allow-anonymous-header-paths[0]=/app/**",
+                        "ateng.boot.satoken.tenant.allow-anonymous-header-paths[1]=/public/**",
                         "ateng.boot.satoken.tenant.allow-super-admin-switch=true",
                         "ateng.boot.satoken.tenant.platform-tenant-ids[0]=0",
                         "ateng.boot.satoken.tenant.platform-tenant-ids[1]=platform"
@@ -291,10 +299,71 @@ class SaTokenPropertiesTest {
                     SaTokenProperties props = context.getBean(SaTokenProperties.class);
                     assertThat(props.getTenant().getHeaderName()).isEqualTo("X-Custom-Tenant");
                     assertThat(props.getTenant().isAllowAnonymousHeader()).isTrue();
+                    assertThat(props.getTenant().getAllowAnonymousHeaderPaths()).containsExactly("/app/**", "/public/**");
                     assertThat(props.getTenant().isAllowSuperAdminSwitch()).isTrue();
                     assertThat(props.getTenant().getPlatformTenantIds()).containsExactly("0", "platform");
                     assertThat(context).hasSingleBean(io.github.atengk.boot.satoken.spi.TenantHeaderSwitchValidator.class);
                 });
+    }
+
+    @Test
+    @DisplayName("验证 allow-anonymous-header=true 与非空 allow-anonymous-header-paths 并存时启动期输出 WARN 提示")
+    void testWarnWhenAllowAnonymousHeaderAndPathsBothConfigured() {
+        Logger autoConfigLogger = (Logger) LoggerFactory.getLogger(AtengSaTokenAutoConfiguration.class);
+        ListAppender<ILoggingEvent> appender = new ListAppender<>();
+        appender.start();
+        autoConfigLogger.addAppender(appender);
+        try {
+            // 1. 同时开启全局开关与非空路径白名单 -> 必须输出 WARN 提示防范误配
+            contextRunner
+                    .withPropertyValues(
+                            "ateng.boot.satoken.tenant.allow-anonymous-header=true",
+                            "ateng.boot.satoken.tenant.allow-anonymous-header-paths[0]=/app/**"
+                    )
+                    .run(context -> {
+                        assertThat(context).hasNotFailed();
+                        assertThat(appender.list)
+                                .anySatisfy(event -> {
+                                    assertThat(event.getLevel()).isEqualTo(Level.WARN);
+                                    assertThat(event.getFormattedMessage())
+                                            .contains("allow-anonymous-header")
+                                            .contains("allow-anonymous-header-paths");
+                                });
+                    });
+
+            appender.list.clear();
+
+            // 2. 仅配置路径白名单（全局开关为 false）-> 推荐用法，不输出冗余告警
+            contextRunner
+                    .withPropertyValues(
+                            "ateng.boot.satoken.tenant.allow-anonymous-header=false",
+                            "ateng.boot.satoken.tenant.allow-anonymous-header-paths[0]=/app/**"
+                    )
+                    .run(context -> {
+                        assertThat(context).hasNotFailed();
+                        assertThat(appender.list)
+                                .noneMatch(event -> event.getLevel() == Level.WARN
+                                        && event.getFormattedMessage().contains("allow-anonymous-header-paths"));
+                    });
+
+            appender.list.clear();
+
+            // 3. 开启全局开关但路径白名单仅含空白项 -> 不误报冗余告警
+            contextRunner
+                    .withPropertyValues(
+                            "ateng.boot.satoken.tenant.allow-anonymous-header=true",
+                            "ateng.boot.satoken.tenant.allow-anonymous-header-paths[0]=   "
+                    )
+                    .run(context -> {
+                        assertThat(context).hasNotFailed();
+                        assertThat(appender.list)
+                                .noneMatch(event -> event.getLevel() == Level.WARN
+                                        && event.getFormattedMessage().contains("allow-anonymous-header-paths"));
+                    });
+        } finally {
+            autoConfigLogger.detachAppender(appender);
+            appender.stop();
+        }
     }
 
     @Test

@@ -2,13 +2,18 @@ package io.github.atengk.boot.sample.storage.controller;
 
 import io.github.atengk.boot.core.model.Result;
 import io.github.atengk.boot.sample.storage.service.FileStorageDemoService;
+import io.github.atengk.boot.storage.cleaner.StorageLifecycleCleaner;
 import io.github.atengk.boot.storage.context.StorageContextHolder;
+import io.github.atengk.boot.storage.model.PrefixCleanupResult;
+import io.github.atengk.boot.storage.model.StorageLifecycleCleanupSummary;
 import io.github.atengk.boot.storage.model.StorageObject;
+import io.github.atengk.boot.storage.template.StorageOperations;
 import io.github.atengk.boot.storage.template.StorageTemplate;
+import jakarta.validation.constraints.Min;
 import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.NotNull;
-import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.validation.annotation.Validated;
 import org.springframework.web.bind.annotation.DeleteMapping;
 import org.springframework.web.bind.annotation.GetMapping;
@@ -21,15 +26,16 @@ import org.springframework.web.multipart.MultipartFile;
 
 import java.io.IOException;
 import java.io.InputStream;
+import java.time.Duration;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 
 /**
- * 存储多源路由、跨源双活备份与云原生 S3 治理控制器
+ * 存储多源路由、跨源双活备份、生命周期过期清理与云原生 S3 治理控制器
  * 演示声明式 @Storage 与编程式 use(...) 跨源双活备份、对象业务标签（Tagging）生命周期治理、
- * 冷热分层与服务端加密元数据探查、连通性探针（ping）与连接池运行诊断
+ * 前缀 TTL 过期清理（StorageLifecycleCleaner / cleanExpiredObjects）、冷热分层与服务端加密元数据探查、连通性探针（ping）与连接池运行诊断
  *
  * @author Ateng
  * @since 2026-11-08
@@ -38,11 +44,20 @@ import java.util.concurrent.CompletableFuture;
 @Validated
 @RestController
 @RequestMapping("/sample/storage/governance")
-@RequiredArgsConstructor
 public class StorageGovernanceController {
 
     private final StorageTemplate storageTemplate;
     private final FileStorageDemoService fileStorageDemoService;
+    private final StorageLifecycleCleaner lifecycleCleaner;
+
+    public StorageGovernanceController(
+            StorageTemplate storageTemplate,
+            FileStorageDemoService fileStorageDemoService,
+            @Autowired(required = false) StorageLifecycleCleaner lifecycleCleaner) {
+        this.storageTemplate = storageTemplate;
+        this.fileStorageDemoService = fileStorageDemoService;
+        this.lifecycleCleaner = lifecycleCleaner;
+    }
 
     /**
      * 上传机密合同到 backup 隔离备份源（演示 @Storage 声明式切源）
@@ -273,5 +288,36 @@ public class StorageGovernanceController {
         });
         audit.put("outerAfter", StorageContextHolder.getDataSource());
         return Result.success(audit);
+    }
+
+    /**
+     * 手动触发一轮后台配置的全部前缀 TTL 生命周期过期对象清理规则（StorageLifecycleCleaner）
+     *
+     * @return 本轮全局生命周期清理汇总统计（总扫描/过期/删除/失败/空目录回收数）
+     */
+    @PostMapping("/lifecycle/clean-expired")
+    public Result<StorageLifecycleCleanupSummary> triggerLifecycleClean() {
+        StorageLifecycleCleanupSummary summary = (lifecycleCleaner != null)
+                ? lifecycleCleaner.triggerClean()
+                : StorageLifecycleCleanupSummary.empty();
+        return Result.success(summary);
+    }
+
+    /**
+     * 按需针对指定业务前缀执行编程式 TTL 过期对象清理（cleanExpiredObjects，内置根路径与穿越防误删护栏）
+     *
+     * @param prefix        目标安全子前缀（如 "temp/exports/"）
+     * @param maxAgeSeconds 过期存活秒数阈值（必须 >= 1）
+     * @param source        目标存储源标识（可选，默认当前活动源）
+     * @return 单前缀清理结果明细
+     */
+    @PostMapping("/lifecycle/clean-prefix")
+    public Result<PrefixCleanupResult> cleanExpiredByPrefix(
+            @RequestParam("prefix") @NotBlank(message = "清理前缀不能为空") String prefix,
+            @RequestParam(value = "maxAgeSeconds", defaultValue = "86400") @Min(value = 1, message = "过期时长必须大于 0") long maxAgeSeconds,
+            @RequestParam(value = "source", required = false) String source) {
+        StorageOperations ops = (source != null && !source.isBlank()) ? storageTemplate.use(source) : storageTemplate;
+        PrefixCleanupResult result = ops.cleanExpiredObjects(prefix, Duration.ofSeconds(maxAgeSeconds));
+        return Result.success(result);
     }
 }

@@ -123,11 +123,13 @@ class AtengApiSignAutoConfigurationTest {
             assertThat(props.getSign().isFailOpen()).isTrue();
 
             SignKeyProvider provider = context.getBean(SignKeyProvider.class);
-            assertThat(provider.getVerifyKey("app", SignAlgorithm.HMAC_SHA256)).isEqualTo("hmac-secret");
-            assertThat(provider.getVerifyKey("app", SignAlgorithm.RSA)).isEqualTo("rsa-pub");
-            assertThat(provider.getSignKey("app", SignAlgorithm.RSA)).isEqualTo("rsa-priv");
-            assertThat(provider.getVerifyKey("app", SignAlgorithm.SM2)).isEqualTo("sm2-pub");
-            assertThat(provider.getSignKey("app", SignAlgorithm.SM2)).isEqualTo("sm2-priv");
+            assertThat(provider.getVerifyKey("default", SignAlgorithm.HMAC_SHA256)).isEqualTo("hmac-secret");
+            assertThat(provider.getVerifyKey("default", SignAlgorithm.RSA)).isEqualTo("rsa-pub");
+            assertThat(provider.getSignKey("default", SignAlgorithm.RSA)).isEqualTo("rsa-priv");
+            assertThat(provider.getVerifyKey("default", SignAlgorithm.SM2)).isEqualTo("sm2-pub");
+            assertThat(provider.getSignKey("default", SignAlgorithm.SM2)).isEqualTo("sm2-priv");
+            // 未登记的未知 appId 必须 Fail-Closed 返回 null 防无限重放
+            assertThat(provider.getVerifyKey("unknown-app", SignAlgorithm.HMAC_SHA256)).isNull();
         });
     }
 

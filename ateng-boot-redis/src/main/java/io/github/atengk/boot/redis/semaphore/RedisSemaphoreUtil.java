@@ -1,5 +1,7 @@
 package io.github.atengk.boot.redis.semaphore;
 
+import io.github.atengk.boot.redis.semaphore.enums.SemaphoreMode;
+import org.redisson.api.RPermitExpirableSemaphore;
 import org.redisson.api.RSemaphore;
 import org.springframework.util.Assert;
 
@@ -7,7 +9,7 @@ import java.time.Duration;
 
 /**
  * 分布式信号量全局静态操作门面工具类
- * 静态委托给受管单例 RedisSemaphoreTemplate，提供无侵入快速调用范式
+ * 静态委托给受管单例 {@link RedisSemaphoreTemplate}，提供无侵入快速调用与配额调配范式
  *
  * @author Ateng
  * @since 2026-10-27
@@ -30,41 +32,33 @@ public final class RedisSemaphoreUtil {
     }
 
     /**
-     * 单许可证非阻塞受管闭包（快速失败，无降级）
+     * 容器销毁时对称复位静态门面引用
      */
+    public static void reset() {
+        staticTemplate = null;
+    }
+
     public static <T, E extends Throwable> T execute(String name, int totalPermits, SemaphoreSupplier<T, E> supplier) throws E {
         return getTemplate().execute(name, totalPermits, supplier);
     }
 
-    /**
-     * 单许可证带超时等待受管闭包（无降级）
-     */
     public static <T, E extends Throwable> T execute(String name, int totalPermits, Duration waitTimeout,
                                                      SemaphoreSupplier<T, E> supplier) throws E {
         return getTemplate().execute(name, totalPermits, waitTimeout, supplier);
     }
 
-    /**
-     * 单许可证带超时等待与降级回调受管闭包
-     */
     public static <T, E extends Throwable> T execute(String name, int totalPermits, Duration waitTimeout,
                                                      SemaphoreSupplier<T, E> supplier,
                                                      SemaphoreSupplier<T, E> fallback) throws E {
         return getTemplate().execute(name, totalPermits, waitTimeout, supplier, fallback);
     }
 
-    /**
-     * 多许可证带超时等待受管闭包（无降级）
-     */
     public static <T, E extends Throwable> T execute(String name, int totalPermits, int acquirePermits,
                                                      Duration waitTimeout,
                                                      SemaphoreSupplier<T, E> supplier) throws E {
         return getTemplate().execute(name, totalPermits, acquirePermits, waitTimeout, supplier);
     }
 
-    /**
-     * 全参数带返回值受管信号量执行闭包
-     */
     public static <T, E extends Throwable> T execute(String name, int totalPermits, int acquirePermits,
                                                      Duration waitTimeout,
                                                      SemaphoreSupplier<T, E> supplier,
@@ -72,42 +66,35 @@ public final class RedisSemaphoreUtil {
         return getTemplate().execute(name, totalPermits, acquirePermits, waitTimeout, supplier, fallback);
     }
 
-    /**
-     * 单许可证非阻塞受管闭包（无返回值，快速失败）
-     */
+    public static <T, E extends Throwable> T execute(String name, int totalPermits, int acquirePermits,
+                                                     Duration waitTimeout, Duration leaseTime,
+                                                     SemaphoreMode mode, String message,
+                                                     SemaphoreSupplier<T, E> supplier,
+                                                     SemaphoreSupplier<T, E> fallback) throws E {
+        return getTemplate().execute(name, totalPermits, acquirePermits, waitTimeout, leaseTime, mode, message, supplier, fallback);
+    }
+
     public static <E extends Throwable> void execute(String name, int totalPermits, SemaphoreAction<E> action) throws E {
         getTemplate().execute(name, totalPermits, action);
     }
 
-    /**
-     * 单许可证带超时等待受管闭包（无返回值）
-     */
     public static <E extends Throwable> void execute(String name, int totalPermits, Duration waitTimeout,
                                                      SemaphoreAction<E> action) throws E {
         getTemplate().execute(name, totalPermits, waitTimeout, action);
     }
 
-    /**
-     * 单许可证带超时等待与降级回调受管闭包（无返回值）
-     */
     public static <E extends Throwable> void execute(String name, int totalPermits, Duration waitTimeout,
                                                      SemaphoreAction<E> action,
                                                      SemaphoreAction<E> fallback) throws E {
         getTemplate().execute(name, totalPermits, waitTimeout, action, fallback);
     }
 
-    /**
-     * 多许可证带超时等待受管闭包（无返回值）
-     */
     public static <E extends Throwable> void execute(String name, int totalPermits, int acquirePermits,
                                                      Duration waitTimeout,
                                                      SemaphoreAction<E> action) throws E {
         getTemplate().execute(name, totalPermits, acquirePermits, waitTimeout, action);
     }
 
-    /**
-     * 全参数无返回值受管信号量执行闭包
-     */
     public static <E extends Throwable> void execute(String name, int totalPermits, int acquirePermits,
                                                      Duration waitTimeout,
                                                      SemaphoreAction<E> action,
@@ -115,86 +102,98 @@ public final class RedisSemaphoreUtil {
         getTemplate().execute(name, totalPermits, acquirePermits, waitTimeout, action, fallback);
     }
 
-    /**
-     * 尝试获取指定数量的信号量许可证（支持超时等待）
-     */
+    public static String tryAcquireExpirable(String name, Duration waitTimeout, Duration leaseTime) {
+        return getTemplate().tryAcquireExpirable(name, waitTimeout, leaseTime);
+    }
+
+    public static boolean releaseExpirable(String name, String permitId) {
+        return getTemplate().releaseExpirable(name, permitId);
+    }
+
+    public static int acquiredPermits(String name) {
+        return getTemplate().acquiredPermits(name);
+    }
+
+    public static RPermitExpirableSemaphore getExpirableSemaphore(String name) {
+        return getTemplate().getExpirableSemaphore(name);
+    }
+
     public static boolean tryAcquire(String name, int permits, Duration waitTimeout) {
         return getTemplate().tryAcquire(name, permits, waitTimeout);
     }
 
-    /**
-     * 非阻塞尝试获取指定数量的信号量许可证
-     */
     public static boolean tryAcquire(String name, int permits) {
         return getTemplate().tryAcquire(name, permits);
     }
 
-    /**
-     * 尝试获取单枚信号量许可证（支持超时等待）
-     */
     public static boolean tryAcquire(String name, Duration waitTimeout) {
         return getTemplate().tryAcquire(name, waitTimeout);
     }
 
-    /**
-     * 非阻塞尝试获取单枚信号量许可证
-     */
     public static boolean tryAcquire(String name) {
         return getTemplate().tryAcquire(name);
     }
 
-    /**
-     * 释放指定数量的信号量许可证
-     */
     public static void release(String name, int permits) {
         getTemplate().release(name, permits);
     }
 
-    /**
-     * 释放单枚信号量许可证
-     */
     public static void release(String name) {
         getTemplate().release(name);
     }
 
-    /**
-     * 原子尝试初始化信号量许可证配额（仅在未设置时生效）
-     */
+    public static int drainPermits(String name) {
+        return getTemplate().drainPermits(name);
+    }
+
     public static boolean trySetPermits(String name, int totalPermits) {
         return getTemplate().trySetPermits(name, totalPermits);
     }
 
-    /**
-     * 为信号量动态增补许可证配额
-     */
+    public static boolean trySetPermits(String name, int totalPermits, SemaphoreMode mode) {
+        return getTemplate().trySetPermits(name, totalPermits, mode);
+    }
+
     public static void addPermits(String name, int permits) {
         getTemplate().addPermits(name, permits);
     }
 
-    /**
-     * 强行重置信号量许可证总量配额
-     */
+    public static void addPermits(String name, int permits, SemaphoreMode mode) {
+        getTemplate().addPermits(name, permits, mode);
+    }
+
+    public static void reducePermits(String name, int permits) {
+        getTemplate().reducePermits(name, permits);
+    }
+
+    public static void reducePermits(String name, int permits, SemaphoreMode mode) {
+        getTemplate().reducePermits(name, permits, mode);
+    }
+
     public static boolean resetPermits(String name, int totalPermits) {
         return getTemplate().resetPermits(name, totalPermits);
     }
 
-    /**
-     * 获取指定信号量当前剩余可用许可证数
-     */
+    public static boolean resetPermits(String name, int totalPermits, SemaphoreMode mode) {
+        return getTemplate().resetPermits(name, totalPermits, mode);
+    }
+
     public static int availablePermits(String name) {
         return getTemplate().availablePermits(name);
     }
 
-    /**
-     * 销毁并删除指定信号量
-     */
+    public static int availablePermits(String name, SemaphoreMode mode) {
+        return getTemplate().availablePermits(name, mode);
+    }
+
     public static boolean delete(String name) {
         return getTemplate().delete(name);
     }
 
-    /**
-     * 获取底层原生 RSemaphore 实例
-     */
+    public static boolean delete(String name, SemaphoreMode mode) {
+        return getTemplate().delete(name, mode);
+    }
+
     public static RSemaphore getSemaphore(String name) {
         return getTemplate().getSemaphore(name);
     }

@@ -30,7 +30,7 @@ class SampleSocialApplicationTests {
     private SocialProviderRegistry socialProviderRegistry;
 
     @Test
-    @DisplayName("上下文平滑加载并自动聚合 7 类内置与 2 类自定义平台适配器")
+    @DisplayName("上下文平滑加载并自动聚合 8 类内置与 2 类自定义平台适配器")
     void contextLoads() {
         assertNotNull(socialHttpClient, "SocialHttpClient 应由自动装配注入");
         assertNotNull(socialAuthTemplate, "SocialAuthTemplate 应由自动装配注入");
@@ -43,6 +43,7 @@ class SampleSocialApplicationTests {
                         "DINGTALK",
                         "FEISHU",
                         "WECHAT_OPEN",
+                        "APPLE",
                         "OIDC",
                         "WECHAT_MINI_PROGRAM",
                         "ENTERPRISE_SSO"

@@ -2,9 +2,13 @@ package io.github.atengk.boot.core.code;
 
 import io.github.atengk.boot.core.exception.BusinessException;
 
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 
@@ -129,14 +133,16 @@ public final class ResultCodeUtil {
             return;
         }
 
-        Map<Integer, IResultCode> seen = new HashMap<>(codes.size());
+        int initialCapacity = Math.max(16, (int) (codes.size() / 0.75f) + 1);
+        Map<Integer, IResultCode> seen = new HashMap<>(initialCapacity);
         for (IResultCode codeObj : codes) {
             if (codeObj == null) {
                 continue;
             }
             Integer code = codeObj.getCode();
             if (code == null) {
-                continue;
+                throw new BusinessException(CommonResultCode.BAD_REQUEST,
+                        "检测到非法状态码定义: [" + codeObj.getClass().getSimpleName() + "." + codeObj + "] 的 code 为 null");
             }
             IResultCode conflict = seen.putIfAbsent(code, codeObj);
             if (conflict != null) {
@@ -146,5 +152,51 @@ public final class ResultCodeUtil {
                                 + "] 与 [" + codeObj.getClass().getSimpleName() + "." + codeObj + " -> " + codeObj.getMsg() + "] 重复定义");
             }
         }
+    }
+
+    /**
+     * 批量校验整组状态码契约全部落在期望领域号段内且互不重复
+     *
+     * @param codes           状态码集合
+     * @param expectedSegment 期望归属号段（非空）
+     * @throws BusinessException 当存在越界或重复状态码时抛出
+     */
+    public static void assertAllInSegment(Collection<? extends IResultCode> codes, ResultCodeSegment expectedSegment) {
+        Objects.requireNonNull(expectedSegment, "expectedSegment 不能为空");
+        if (codes == null || codes.isEmpty()) {
+            return;
+        }
+        for (IResultCode codeObj : codes) {
+            if (codeObj != null) {
+                assertInSegment(codeObj, expectedSegment);
+            }
+        }
+        assertUnique(codes);
+    }
+
+    /**
+     * 扫描并返回重复冲突的状态码映射（无冲突时返回不可变空 Map，适合启动期巡检报告）
+     *
+     * @param codes 状态码集合
+     * @return key 为冲突整数状态码，value 为碰撞的所有状态码契约列表
+     */
+    public static Map<Integer, List<IResultCode>> findDuplicates(Collection<? extends IResultCode> codes) {
+        if (codes == null || codes.isEmpty()) {
+            return Collections.emptyMap();
+        }
+        Map<Integer, List<IResultCode>> grouped = new LinkedHashMap<>();
+        for (IResultCode codeObj : codes) {
+            if (codeObj == null || codeObj.getCode() == null) {
+                continue;
+            }
+            grouped.computeIfAbsent(codeObj.getCode(), k -> new ArrayList<>()).add(codeObj);
+        }
+        Map<Integer, List<IResultCode>> duplicates = new LinkedHashMap<>();
+        for (Map.Entry<Integer, List<IResultCode>> entry : grouped.entrySet()) {
+            if (entry.getValue().size() > 1) {
+                duplicates.put(entry.getKey(), Collections.unmodifiableList(entry.getValue()));
+            }
+        }
+        return Collections.unmodifiableMap(duplicates);
     }
 }

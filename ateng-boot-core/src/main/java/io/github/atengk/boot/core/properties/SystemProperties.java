@@ -40,4 +40,15 @@ public class SystemProperties {
      * 应用正常关闭时是否输出存活 Uptime 摘要（默认 true）
      */
     private boolean shutdownUptimeEnabled = true;
+
+    /**
+     * 应用关闭时是否自动清理应用专属临时沙箱目录（默认 true；同机多实例共享目录且未开启 PID 隔离时可按需关闭）
+     */
+    private boolean tempDirCleanupEnabled = true;
+
+    /**
+     * 是否按进程 PID 隔离应用专属临时沙箱目录（默认 false，保持 {@code ateng-boot-tmp/<appName>} 向后兼容路径；
+     * 同机多实例部署建议设为 true，自动隔离为 {@code ateng-boot-tmp/<appName>-pid-<pid>}）
+     */
+    private boolean tempDirIsolateByPid = false;
 }

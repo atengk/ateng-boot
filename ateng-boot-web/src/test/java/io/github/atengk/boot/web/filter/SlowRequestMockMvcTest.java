@@ -79,6 +79,13 @@ class SlowRequestMockMvcTest {
             Thread.sleep(150);
             return new byte[]{1, 2, 3, 4};
         }
+
+        @GetMapping("/ws-upgrade")
+        public void wsUpgrade(HttpServletResponse response) throws InterruptedException {
+            response.setStatus(HttpServletResponse.SC_SWITCHING_PROTOCOLS);
+            response.setHeader(HttpHeaders.UPGRADE, "websocket");
+            Thread.sleep(150);
+        }
     }
 
     @BeforeEach
@@ -178,12 +185,19 @@ class SlowRequestMockMvcTest {
     }
 
     @Test
-    @DisplayName("MockMvc 请求头携带 Upgrade 握手时自动放行 WebSocket 不输出告警日志")
+    @DisplayName("MockMvc 仅当服务端真实完成 101/Upgrade 协议切换时放行 WebSocket，防伪造请求头绕过慢告警")
     void shouldSkipWebSocketUpgradeHeader() throws Exception {
+        // 1. 客户端伪造 Upgrade 请求头访问普通慢接口 -> 仍应记录慢请求告警
         mockMvc.perform(post("/mock/slow")
                         .header(HttpHeaders.UPGRADE, "websocket"))
                 .andExpect(status().isOk());
+        assertThat(appender.list).hasSize(1);
+        appender.list.clear();
 
+        // 2. 服务端真实切换 101 + Upgrade 响应头 -> 放行不告警
+        mockMvc.perform(get("/mock/ws-upgrade")
+                        .header(HttpHeaders.UPGRADE, "websocket"))
+                .andExpect(status().isSwitchingProtocols());
         assertThat(appender.list).isEmpty();
     }
 }

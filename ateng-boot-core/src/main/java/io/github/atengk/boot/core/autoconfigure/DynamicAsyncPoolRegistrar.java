@@ -64,8 +64,8 @@ public class DynamicAsyncPoolRegistrar implements ImportBeanDefinitionRegistrar,
                     ? poolName.substring(0, poolName.length() - "TaskExecutor".length())
                     : poolName;
 
-            if (registry.containsBeanDefinition(beanName)) {
-                log.debug("ateng-boot: 线程池 Bean [{}] 已存在，跳过动态注册", beanName);
+            if (registry.containsBeanDefinition(beanName) || registry.isAlias(beanName)) {
+                log.debug("ateng-boot: 线程池 Bean 或别名 [{}] 已存在，跳过动态注册", beanName);
                 continue;
             }
 
@@ -75,16 +75,16 @@ public class DynamicAsyncPoolRegistrar implements ImportBeanDefinitionRegistrar,
 
             if (virtualMode) {
                 builder = BeanDefinitionBuilder.genericBeanDefinition(
-                        SimpleAsyncTaskExecutor.class,
-                        () -> AsyncExecutorFactory.createVirtualExecutor(effectivePoolName, pool)
+                        AsyncExecutorFactory.ObservableVirtualTaskExecutor.class,
+                        () -> (AsyncExecutorFactory.ObservableVirtualTaskExecutor) AsyncExecutorFactory.createVirtualExecutor(effectivePoolName, pool)
                 );
                 builder.setDestroyMethodName("close");
             } else {
+                // ThreadPoolTaskExecutor 已实现 DisposableBean，容器关闭时自动触发 destroy() -> shutdown()，无需重复指定 destroyMethod
                 builder = BeanDefinitionBuilder.genericBeanDefinition(
                         ThreadPoolTaskExecutor.class,
                         () -> AsyncExecutorFactory.createPlatformExecutor(effectivePoolName, pool)
                 );
-                builder.setDestroyMethodName("shutdown");
             }
 
             registry.registerBeanDefinition(beanName, builder.getBeanDefinition());

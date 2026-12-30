@@ -38,7 +38,7 @@ class WebSecurityHeadersAndEtagSampleTest {
                 .andExpect(status().isOk())
                 .andExpect(header().string("X-Content-Type-Options", "nosniff"))
                 .andExpect(header().string("X-Frame-Options", "SAMEORIGIN"))
-                .andExpect(header().string("X-XSS-Protection", "1; mode=block"))
+                .andExpect(header().string("X-XSS-Protection", "0"))
                 .andExpect(header().string("Referrer-Policy", "strict-origin-when-cross-origin"))
                 .andExpect(header().doesNotExist("Server"))
                 .andExpect(jsonPath("$.code").value(200))
@@ -52,7 +52,7 @@ class WebSecurityHeadersAndEtagSampleTest {
                 .andExpect(status().isOk())
                 .andExpect(header().string("X-Frame-Options", "DENY"))
                 .andExpect(header().string("X-Content-Type-Options", "nosniff"))
-                .andExpect(header().string("X-XSS-Protection", "1; mode=block"))
+                .andExpect(header().string("X-XSS-Protection", "0"))
                 .andExpect(header().string("Referrer-Policy", "strict-origin-when-cross-origin"))
                 .andExpect(jsonPath("$.code").value(200))
                 .andExpect(jsonPath("$.data").value("自定义安全响应头已设置"));

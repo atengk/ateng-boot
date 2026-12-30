@@ -9,6 +9,10 @@ spring:
 
 ateng:
   boot:
+    web:
+      shutdown:
+        drain-timeout: 1s
+        quiet-period: 100ms
     redis:
       enabled: false
     realtime:
@@ -81,3 +85,15 @@ sa-token:
   is-read-body: false
   is-read-head: true
   is-read-cookie: false
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,metrics,info
+  endpoint:
+    health:
+      show-details: always
+  health:
+    redis:
+      enabled: false

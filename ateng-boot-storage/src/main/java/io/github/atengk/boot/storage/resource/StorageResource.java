@@ -18,13 +18,17 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Instant;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
 
 /**
  * Spring 原生资源契约存储适配器
- * 实现 Spring 框架原生 Resource 与 WritableResource 接口
- * 支持 Spring MVC Controller 极简流式输出与断点续传（HTTP Range）
+ * <p>
+ * 实现 Spring 框架原生 {@link org.springframework.core.io.Resource} 与 {@link WritableResource} 接口，
+ * 支持 Spring MVC Controller 极简流式输出与 HTTP Range 断点续传；同时保证写异常中止绝不上传脏文件，
+ * 并严格区分对象不存在（{@link FileNotFoundException}）与权限/网络故障（{@link IOException}）。
+ * </p>
  *
  * @author Ateng
  * @since 2026-10-17
@@ -40,7 +44,7 @@ public class StorageResource extends AbstractResource implements WritableResourc
 
     private final Consumer<StorageObject> uploadedCallback;
 
-    private StorageObject cachedMetadata;
+    private volatile StorageObject cachedMetadata;
 
     /**
      * 构造存储资源适配器
@@ -116,7 +120,13 @@ public class StorageResource extends AbstractResource implements WritableResourc
         try {
             return driver.download(path);
         } catch (StorageException e) {
-            throw new FileNotFoundException("Storage object not found or inaccessible: " + path + ", cause: " + e.getMessage());
+            if (e.getResultCode() == StorageResultCode.OBJECT_NOT_FOUND) {
+                FileNotFoundException fnfe = new FileNotFoundException(
+                        "Storage object not found: " + path + ", cause: " + e.getMessage());
+                fnfe.initCause(e);
+                throw fnfe;
+            }
+            throw new IOException("Failed to open storage input stream for path: " + path + ", cause: " + e.getMessage(), e);
         }
     }
 
@@ -142,16 +152,36 @@ public class StorageResource extends AbstractResource implements WritableResourc
 
             @Override
             public void write(int b) throws IOException {
-                checkWriteSizeLimit(1);
-                out.write(b);
-                writtenBytes++;
+                try {
+                    checkWriteSizeLimit(1);
+                    out.write(b);
+                    writtenBytes++;
+                } catch (Throwable ex) {
+                    aborted.set(true);
+                    throw ex;
+                }
             }
 
             @Override
             public void write(byte[] b, int off, int len) throws IOException {
-                checkWriteSizeLimit(len);
-                out.write(b, off, len);
-                writtenBytes += len;
+                try {
+                    checkWriteSizeLimit(len);
+                    out.write(b, off, len);
+                    writtenBytes += len;
+                } catch (Throwable ex) {
+                    aborted.set(true);
+                    throw ex;
+                }
+            }
+
+            @Override
+            public void flush() throws IOException {
+                try {
+                    out.flush();
+                } catch (Throwable ex) {
+                    aborted.set(true);
+                    throw ex;
+                }
             }
 
             private void checkWriteSizeLimit(int incomingBytes) {
@@ -201,12 +231,15 @@ public class StorageResource extends AbstractResource implements WritableResourc
 
     @Override
     public long contentLength() throws IOException {
-        return getMetadata().getSize();
+        StorageObject meta = loadMetadata();
+        return (meta != null && meta.getSize() != null) ? meta.getSize() : 0L;
     }
 
     @Override
     public long lastModified() throws IOException {
-        return getMetadata().getLastModified().toEpochMilli();
+        StorageObject meta = loadMetadata();
+        Instant lastModified = meta != null ? meta.getLastModified() : null;
+        return lastModified != null ? lastModified.toEpochMilli() : 0L;
     }
 
     @Override
@@ -226,7 +259,9 @@ public class StorageResource extends AbstractResource implements WritableResourc
      */
     public String getContentType() {
         try {
-            return getMetadata().getContentType();
+            StorageObject meta = loadMetadata();
+            String contentType = meta != null ? meta.getContentType() : null;
+            return (contentType != null && !contentType.isBlank()) ? contentType : "application/octet-stream";
         } catch (Exception e) {
             return "application/octet-stream";
         }
@@ -234,19 +269,49 @@ public class StorageResource extends AbstractResource implements WritableResourc
 
     /**
      * 获取存储对象元数据
+     * <p>
+     * 仅在底层确认为对象不存在（{@code OBJECT_NOT_FOUND}）时抛出 {@link FileNotFoundException}；
+     * 其余鉴权/网络类 {@link StorageException} 保持原样抛出而不伪装为 404。
+     * </p>
      *
      * @return 强类型元数据对象
      * @throws FileNotFoundException 当目标对象不存在时抛出
      */
     public StorageObject getMetadata() throws FileNotFoundException {
-        if (cachedMetadata != null) {
-            return cachedMetadata;
+        StorageObject cached = this.cachedMetadata;
+        if (cached != null) {
+            return cached;
         }
         try {
-            this.cachedMetadata = driver.getMetadata(path);
-            return this.cachedMetadata;
+            StorageObject loaded = driver.getMetadata(path);
+            this.cachedMetadata = loaded;
+            return loaded;
         } catch (StorageException e) {
-            throw new FileNotFoundException("Storage metadata not found for path: " + path);
+            if (e.getResultCode() == StorageResultCode.OBJECT_NOT_FOUND) {
+                FileNotFoundException fnfe = new FileNotFoundException("Storage metadata not found for path: " + path);
+                fnfe.initCause(e);
+                throw fnfe;
+            }
+            throw e;
+        }
+    }
+
+    private StorageObject loadMetadata() throws IOException {
+        StorageObject cached = this.cachedMetadata;
+        if (cached != null) {
+            return cached;
+        }
+        try {
+            StorageObject loaded = driver.getMetadata(path);
+            this.cachedMetadata = loaded;
+            return loaded;
+        } catch (StorageException e) {
+            if (e.getResultCode() == StorageResultCode.OBJECT_NOT_FOUND) {
+                FileNotFoundException fnfe = new FileNotFoundException("Storage metadata not found for path: " + path);
+                fnfe.initCause(e);
+                throw fnfe;
+            }
+            throw new IOException("Failed to fetch storage metadata for path: " + path + ", cause: " + e.getMessage(), e);
         }
     }
 }

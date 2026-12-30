@@ -5,13 +5,14 @@ import com.baomidou.mybatisplus.core.conditions.query.QueryWrapper;
 import com.baomidou.mybatisplus.core.metadata.IPage;
 import com.baomidou.mybatisplus.core.toolkit.Constants;
 import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
+import io.github.atengk.boot.core.code.CommonResultCode;
+import io.github.atengk.boot.core.exception.BusinessException;
 import io.github.atengk.boot.core.model.PageResult;
-import io.github.atengk.boot.core.util.JsonUtil;
 import io.github.atengk.boot.mybatisplus.dynamicsql.DynamicSqlDefinition;
 import io.github.atengk.boot.mybatisplus.dynamicsql.DynamicSqlRegistry;
 import com.baomidou.mybatisplus.core.mapper.BaseMapper;
-import io.github.atengk.boot.mybatisplus.mapper.AtengBaseMapper;
 import io.github.atengk.boot.mybatisplus.util.PageUtil;
+import io.github.atengk.boot.mybatisplus.util.PersistenceJsonSupport;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.ibatis.mapping.BoundSql;
 import org.apache.ibatis.mapping.MappedStatement;
@@ -78,9 +79,9 @@ public class DynamicQueryTemplate {
             java.util.regex.Pattern.compile("(?i)\\bORDER\\s+BY\\b");
 
     /**
-     * 运行时动态自适应 Statement 注册锁（依托 ReentrantLock 杜绝虚拟线程 Carrier Pinning，遵循 ADR-0029）
+     * 运行时动态自适应 Statement 注册锁（与 DynamicSqlRegistry 共享同一 ReentrantLock 串行化 Configuration 变更，杜绝虚拟线程 Carrier Pinning）
      */
-    private final ReentrantLock adaptiveStatementLock = new ReentrantLock();
+    private final ReentrantLock adaptiveStatementLock;
 
     public DynamicQueryTemplate(SqlSessionTemplate sqlSessionTemplate) {
         this(sqlSessionTemplate, null);
@@ -89,6 +90,7 @@ public class DynamicQueryTemplate {
     public DynamicQueryTemplate(SqlSessionTemplate sqlSessionTemplate, DynamicSqlRegistry dynamicSqlRegistry) {
         this.sqlSessionTemplate = Objects.requireNonNull(sqlSessionTemplate, "SqlSessionTemplate 不能为 null");
         this.dynamicSqlRegistry = dynamicSqlRegistry;
+        this.adaptiveStatementLock = (dynamicSqlRegistry != null) ? dynamicSqlRegistry.getRegistryLock() : new ReentrantLock();
         this.mappedStatementsField = resolveMappedStatementsField(sqlSessionTemplate.getConfiguration());
         if (dynamicSqlRegistry != null) {
             dynamicSqlRegistry.addStatementChangeListener(this::invalidateCache);
@@ -240,7 +242,7 @@ public class DynamicQueryTemplate {
     }
 
     /**
-     * 基于 StatementId 执行单条查询并投影为 VO
+     * 基于 StatementId 执行单条查询并投影为 VO（底层携带单页 Page(1, 1, false) 防大表全量拉取）
      *
      * @param statementName 语句名称
      * @param request       动态查询请求
@@ -249,12 +251,19 @@ public class DynamicQueryTemplate {
      * @return 映射后的强类型 VO，无记录时返回 null
      */
     public <V> V selectOne(String statementName, DynamicQueryRequest request, Class<V> voClass) {
-        List<V> list = selectList(statementName, request, voClass);
-        return (list != null && !list.isEmpty()) ? list.get(0) : null;
+        Objects.requireNonNull(statementName, "statementName 不能为 null");
+        Objects.requireNonNull(voClass, "目标类型 voClass 不能为 null");
+        if (request == null) {
+            return null;
+        }
+        String statementId = findStatementId(statementName);
+        Map<String, String> mapping = resolveProjections(statementId);
+        QueryWrapper<V> wrapper = DynamicQueryHelper.buildWrapper(request, voClass, mapping);
+        return executeSelectOneStatement(statementId, wrapper, voClass);
     }
 
     /**
-     * 基于 StatementId 与 DTO 执行单条查询并投影为 VO
+     * 基于 StatementId 与 DTO 执行单条查询并投影为 VO（底层携带单页 Page(1, 1, false) 防大表全量拉取）
      *
      * @param statementName 语句名称
      * @param queryDto      业务查询 DTO
@@ -263,8 +272,33 @@ public class DynamicQueryTemplate {
      * @return 映射后的强类型 VO，无记录时返回 null
      */
     public <V> V selectOne(String statementName, Object queryDto, Class<V> voClass) {
-        List<V> list = selectList(statementName, queryDto, voClass);
-        return (list != null && !list.isEmpty()) ? list.get(0) : null;
+        if (queryDto instanceof DynamicQueryRequest request) {
+            return selectOne(statementName, request, voClass);
+        }
+        Objects.requireNonNull(statementName, "statementName 不能为 null");
+        Objects.requireNonNull(voClass, "目标类型 voClass 不能为 null");
+        if (queryDto == null) {
+            return null;
+        }
+        String statementId = findStatementId(statementName);
+        Map<String, String> mapping = resolveProjections(statementId);
+        QueryWrapper<V> wrapper = DynamicQueryHelper.buildWrapper(queryDto, voClass, mapping);
+        return executeSelectOneStatement(statementId, wrapper, voClass);
+    }
+
+    private <V> V executeSelectOneStatement(String statementId, QueryWrapper<V> wrapper, Class<V> voClass) {
+        Page<V> page = new Page<>(1, 1, false);
+        Map<String, Object> paramMap = new HashMap<>(4);
+        paramMap.put("page", page);
+        paramMap.put(Constants.WRAPPER, wrapper);
+        paramMap.put("ew", wrapper);
+
+        String targetStatementId = prepareTargetStatement(statementId);
+        List<?> rawList = sqlSessionTemplate.selectList(targetStatementId, paramMap);
+        if (rawList == null || rawList.isEmpty()) {
+            return null;
+        }
+        return DynamicSqlProjectionResolver.convertValueWithCamelSupport(rawList.get(0), voClass);
     }
 
     /**
@@ -424,7 +458,7 @@ public class DynamicQueryTemplate {
         QueryWrapper<Object> wrapper = DynamicQueryHelper.buildWrapper(request, (Class<Object>) entityClass);
         Page<Object> page = PageUtil.toUnsortedPage(request);
         IPage<Object> resultPage = mapper.selectPage(page, wrapper);
-        return PageUtil.toPageResult(resultPage, item -> JsonUtil.convertValue(item, voClass));
+        return PageUtil.toPageResult(resultPage, item -> PersistenceJsonSupport.convertEntityToVo(item, voClass));
     }
 
     /**
@@ -472,7 +506,7 @@ public class DynamicQueryTemplate {
                 ? PageUtil.toUnsortedPage(pq)
                 : PageUtil.toUnsortedPage(null);
         IPage<Object> resultPage = mapper.selectPage(page, wrapper);
-        return PageUtil.toPageResult(resultPage, item -> JsonUtil.convertValue(item, voClass));
+        return PageUtil.toPageResult(resultPage, item -> PersistenceJsonSupport.convertEntityToVo(item, voClass));
     }
 
     /**
@@ -589,7 +623,7 @@ public class DynamicQueryTemplate {
     }
 
     /**
-     * 基于单表实体类型执行单条查询并投影为 VO
+     * 基于单表实体类型执行单条查询并投影为 VO（通过 Page(1, 1, false) 防大表全量拉取）
      *
      * @param request     动态查询请求
      * @param entityClass 目标实体类型
@@ -598,12 +632,13 @@ public class DynamicQueryTemplate {
      * @return VO 实例，无记录时返回 null
      */
     public <V> V selectOne(DynamicQueryRequest request, Class<?> entityClass, Class<V> voClass) {
-        List<V> list = selectList(request, entityClass, voClass);
-        return (list != null && !list.isEmpty()) ? list.get(0) : null;
+        Objects.requireNonNull(voClass, "voClass 不能为 null");
+        Object entity = selectOne(request, entityClass);
+        return entity != null ? PersistenceJsonSupport.convertEntityToVo(entity, voClass) : null;
     }
 
     /**
-     * 基于单表实体类型执行单条查询并返回实体
+     * 基于单表实体类型执行单条查询并返回实体（通过 Page(1, 1, false) 防大表全量拉取）
      *
      * @param request     动态查询请求
      * @param entityClass 目标实体类型
@@ -611,12 +646,20 @@ public class DynamicQueryTemplate {
      * @return 实体实例，无记录时返回 null
      */
     public <T> T selectOne(DynamicQueryRequest request, Class<T> entityClass) {
-        List<T> list = selectList(request, entityClass);
-        return (list != null && !list.isEmpty()) ? list.get(0) : null;
+        Objects.requireNonNull(entityClass, "entityClass 不能为 null");
+        if (request == null) {
+            return null;
+        }
+        BaseMapper<T> mapper = getEntityMapper(entityClass);
+        QueryWrapper<T> wrapper = DynamicQueryHelper.buildWrapper(request, entityClass);
+        Page<T> page = new Page<>(1, 1, false);
+        IPage<T> resultPage = mapper.selectPage(page, wrapper);
+        List<T> records = resultPage != null ? resultPage.getRecords() : null;
+        return (records != null && !records.isEmpty()) ? records.get(0) : null;
     }
 
     /**
-     * 基于单表实体类型与 DTO 执行单条查询并投影为 VO
+     * 基于单表实体类型与 DTO 执行单条查询并投影为 VO（通过 Page(1, 1, false) 防大表全量拉取）
      *
      * @param queryDto    查询 DTO 对象
      * @param entityClass 目标实体类型
@@ -625,12 +668,13 @@ public class DynamicQueryTemplate {
      * @return VO 实例，无记录时返回 null
      */
     public <V> V selectOne(Object queryDto, Class<?> entityClass, Class<V> voClass) {
-        List<V> list = selectList(queryDto, entityClass, voClass);
-        return (list != null && !list.isEmpty()) ? list.get(0) : null;
+        Objects.requireNonNull(voClass, "voClass 不能为 null");
+        Object entity = selectOne(queryDto, entityClass);
+        return entity != null ? PersistenceJsonSupport.convertEntityToVo(entity, voClass) : null;
     }
 
     /**
-     * 基于单表实体类型与 DTO 执行单条查询并返回实体
+     * 基于单表实体类型与 DTO 执行单条查询并返回实体（通过 Page(1, 1, false) 防大表全量拉取）
      *
      * @param queryDto    查询 DTO 对象
      * @param entityClass 目标实体类型
@@ -638,8 +682,19 @@ public class DynamicQueryTemplate {
      * @return 实体实例，无记录时返回 null
      */
     public <T> T selectOne(Object queryDto, Class<T> entityClass) {
-        List<T> list = selectList(queryDto, entityClass);
-        return (list != null && !list.isEmpty()) ? list.get(0) : null;
+        if (queryDto instanceof DynamicQueryRequest request) {
+            return selectOne(request, entityClass);
+        }
+        Objects.requireNonNull(entityClass, "entityClass 不能为 null");
+        if (queryDto == null) {
+            return null;
+        }
+        BaseMapper<T> mapper = getEntityMapper(entityClass);
+        QueryWrapper<T> wrapper = DynamicQueryHelper.buildWrapper(queryDto, entityClass);
+        Page<T> page = new Page<>(1, 1, false);
+        IPage<T> resultPage = mapper.selectPage(page, wrapper);
+        List<T> records = resultPage != null ? resultPage.getRecords() : null;
+        return (records != null && !records.isEmpty()) ? records.get(0) : null;
     }
 
     /**
@@ -730,9 +785,10 @@ public class DynamicQueryTemplate {
         if (statementId == null || statementId.trim().isEmpty()) {
             return Collections.emptyMap();
         }
-        return projectionCache.computeIfAbsent(statementId.trim(), id -> {
+        String resolvedId = findStatementId(statementId);
+        return projectionCache.computeIfAbsent(resolvedId, id -> {
             if (dynamicSqlRegistry != null) {
-                io.github.atengk.boot.mybatisplus.dynamicsql.DynamicSqlDefinition def = dynamicSqlRegistry.getDefinition(id);
+                DynamicSqlDefinition def = dynamicSqlRegistry.getDefinition(id);
                 if (def != null && def.getProjections() != null && !def.getProjections().isEmpty()) {
                     return def.getProjections();
                 }
@@ -762,25 +818,33 @@ public class DynamicQueryTemplate {
                 projectionCache.remove(shortKey);
                 statementSqlCache.remove(shortKey);
                 DynamicSqlProjectionResolver.invalidate(shortKey);
-                safelyRemoveStatement(shortKey + "$dynamicAdaptive");
             }
         }
     }
 
     private void safelyRemoveStatement(String id) {
-        if (mappedStatementsField != null) {
-            try {
-                @SuppressWarnings("unchecked")
-                Map<String, ?> map = (Map<String, ?>) mappedStatementsField.get(sqlSessionTemplate.getConfiguration());
-                if (map != null) {
-                    map.remove(id);
-                    if (id.contains(".")) {
-                        String shortName = id.substring(id.lastIndexOf('.') + 1);
+        if (mappedStatementsField == null) {
+            return;
+        }
+        adaptiveStatementLock.lock();
+        try {
+            @SuppressWarnings("unchecked")
+            Map<String, ?> map = (Map<String, ?>) mappedStatementsField.get(sqlSessionTemplate.getConfiguration());
+            if (map != null) {
+                map.remove(id);
+                if (id.contains(".")) {
+                    String shortName = id.substring(id.lastIndexOf('.') + 1);
+                    Object existing = map.get(shortName);
+                    if (existing instanceof MappedStatement existingMs && id.equals(existingMs.getId())) {
                         map.remove(shortName);
                     }
                 }
-            } catch (Throwable e) {
-                log.debug("反射移除 Statement [{}] 跳过: {}", id, e.getMessage());
+            }
+        } catch (Throwable e) {
+            log.debug("反射移除 Statement [{}] 跳过: {}", id, e.getMessage());
+        } finally {
+            if (adaptiveStatementLock.isHeldByCurrentThread()) {
+                adaptiveStatementLock.unlock();
             }
         }
     }
@@ -863,8 +927,11 @@ public class DynamicQueryTemplate {
     }
 
     /**
-     * 创建或复用自适应动态 Statement（JSqlParser AST 自动条件追加）
-     * 采用 ReentrantLock 双重检查锁替代 synchronized，杜绝 JDK 21+ 虚拟线程 Carrier Pinning（遵循 ADR-0029）
+     * 创建或复用自适应动态 Statement（JSqlParser AST 与顶层子句扫描自动条件追加）
+     * <p>
+     * 采用共享 {@link ReentrantLock} 双重检查锁替代 {@code synchronized}，杜绝 JDK 21+ 虚拟线程 Carrier Pinning（ADR-0029）。
+     * 严格 Fail-Closed：当自适应改写或编译失败时立即抛出 {@link BusinessException}，严禁静默回退至未挂过滤条件的原始 Statement 造成全表数据泄露。
+     * </p>
      */
     private String getOrCreateAdaptiveStatement(String statementId, String originalSql) {
         String adaptiveId = statementId + "$dynamicAdaptive";
@@ -895,79 +962,152 @@ public class DynamicQueryTemplate {
 
             safelyRegisterStatement(configuration, adaptiveId, adaptiveMs);
             return adaptiveId;
+        } catch (BusinessException be) {
+            throw be;
         } catch (Throwable e) {
-            log.warn("自适应改写 Statement [{}] 失败，回退为原始 Statement: {}", statementId, e.getMessage());
-            return statementId;
+            throw new BusinessException(CommonResultCode.INTERNAL_SERVER_ERROR,
+                    "自适应改写动态查询语句 [" + statementId + "] 失败，为防止无条件全表泄露已阻断执行: " + e.getMessage(), e);
         } finally {
-            adaptiveStatementLock.unlock();
+            if (adaptiveStatementLock.isHeldByCurrentThread()) {
+                adaptiveStatementLock.unlock();
+            }
         }
     }
 
     /**
-     * 构造自适应动态查询脚本：优先保留 DynamicSqlRegistry 原始 XML 标签（<where>/<if>/<choose> 等），
-     * 避免通过 getBoundSql(null) 提前求值导致 extraParams 条件片段丢失
+     * 构造自适应动态查询脚本：
+     * <ol>
+     *     <li>优先保留 {@link DynamicSqlRegistry} 原始 XML 动态标签（{@code <where>/<if>/<choose>}），对裸 SQL 比较符执行 XML 实体安全转义；</li>
+     *     <li>若存在 {@code </where>}，精准定位最后一个 {@code </where>} 并在其内部追加过滤条件，避免误匹配 CTE/子查询内部标签；</li>
+     *     <li>若无 {@code </where>}，扫描最外层（括号深度 0、排除引号与注释）的 {@code GROUP BY / HAVING / ORDER BY / LIMIT / OFFSET / FETCH / FOR UPDATE / FOR SHARE} 边界，
+     *     确保过滤条件始终注入于聚合、排序与分页锁定子句之前，且动态排序仅在无既有 {@code ORDER BY} 时注入至 {@code LIMIT/FETCH/FOR} 之前。</li>
+     * </ol>
      */
     private String buildAdaptiveSql(String statementId, String fallbackSql) {
         DynamicSqlDefinition definition = (dynamicSqlRegistry != null) ? dynamicSqlRegistry.getDefinition(statementId) : null;
-        String rawScript = (definition != null && definition.getSqlScript() != null && !definition.getSqlScript().isBlank())
+        boolean fromRegistry = (definition != null && definition.getSqlScript() != null && !definition.getSqlScript().isBlank());
+        String rawScript = fromRegistry
                 ? stripOuterScriptTags(definition.getSqlScript())
-                : fallbackSql;
+                : DynamicSqlDefinition.escapeBareSqlXmlOperators(fallbackSql);
 
-        java.util.regex.Matcher closeWhereMatcher = CLOSE_WHERE_PATTERN.matcher(rawScript);
-        if (closeWhereMatcher.find()) {
-            int insertPos = closeWhereMatcher.start();
-            String beforeCloseWhere = rawScript.substring(0, insertPos);
-            String fromCloseWhere = rawScript.substring(insertPos);
+        String orderBySnippet = "<if test=\"ew != null and ew.expression != null and ew.expression.orderBy != null and !ew.expression.orderBy.isEmpty()\"> ${ew.expression.orderBy.sqlSegment}</if>";
+
+        // 1. 优先匹配最后一个 </where> 闭合标签（避免子查询内部 </where> 误命中）
+        int lastCloseWherePos = findLastCloseWhereIndex(rawScript);
+        if (lastCloseWherePos >= 0) {
+            String beforeCloseWhere = rawScript.substring(0, lastCloseWherePos);
+            String fromCloseWhere = rawScript.substring(lastCloseWherePos);
             boolean hasOrderByAfterWhere = ORDER_BY_CLAUSE_PATTERN.matcher(fromCloseWhere).find();
-            // 仅将过滤条件注入 </where> 内部，避免将 Wrapper 中的 ORDER BY 混入 </where> 导致与后续 ORDER BY 冲突
-            String sortFallback = hasOrderByAfterWhere
-                    ? ""
-                    : "<if test=\"ew != null and ew.expression != null and ew.expression.orderBy != null and !ew.expression.orderBy.isEmpty()\"> ${ew.expression.orderBy.sqlSegment}</if>";
+            String tail = hasOrderByAfterWhere
+                    ? fromCloseWhere
+                    : injectOrderByBeforeTerminalClause(fromCloseWhere, orderBySnippet);
             return "<script>" + beforeCloseWhere
                     + "<if test=\"ew != null and ew.nonEmptyOfNormal\"> AND ${ew.expression.normal.sqlSegment}</if>"
-                    + fromCloseWhere
-                    + sortFallback
+                    + tail
                     + "</script>";
         }
 
+        // 2. 扫描最外层 GROUP BY / HAVING / ORDER BY / LIMIT / OFFSET / FETCH / FOR UPDATE / FOR SHARE 边界
         boolean hasWhere = hasWhereClause(rawScript);
-        int orderByPos = findTopLevelOrderByIndex(rawScript);
-        if (orderByPos >= 0) {
-            String beforeOrderBy = rawScript.substring(0, orderByPos);
-            String fromOrderBy = rawScript.substring(orderByPos);
+        int trailingClausePos = findEarliestTopLevelTrailingClauseIndex(rawScript);
+        if (trailingClausePos >= 0) {
+            String beforeTrailing = rawScript.substring(0, trailingClausePos);
+            String fromTrailing = rawScript.substring(trailingClausePos);
             String prefix = hasWhere ? " AND " : " WHERE ";
-            return "<script>" + beforeOrderBy
+            boolean hasOrderByInTrailing = findTopLevelOrderByIndex(fromTrailing) >= 0;
+            String tail = hasOrderByInTrailing
+                    ? fromTrailing
+                    : injectOrderByBeforeTerminalClause(fromTrailing, orderBySnippet);
+            return "<script>" + beforeTrailing
                     + "<if test=\"ew != null and ew.nonEmptyOfNormal\">" + prefix + "${ew.expression.normal.sqlSegment}</if> "
-                    + fromOrderBy + "</script>";
+                    + tail + "</script>";
         }
+
+        // 3. 无尾置子句的纯查询
         if (hasWhere) {
-            return "<script>" + rawScript +
-                    "<choose>" +
-                    "<when test=\"ew != null and !ew.emptyOfWhere\"> AND ${ew.sqlSegment}</when>" +
-                    "<when test=\"ew != null and ew.expression != null and ew.expression.orderBy != null and !ew.expression.orderBy.isEmpty()\"> ${ew.expression.orderBy.sqlSegment}</when>" +
-                    "</choose></script>";
+            return "<script>" + rawScript
+                    + "<choose>"
+                    + "<when test=\"ew != null and !ew.emptyOfWhere\"> AND ${ew.sqlSegment}</when>"
+                    + "<when test=\"ew != null and ew.expression != null and ew.expression.orderBy != null and !ew.expression.orderBy.isEmpty()\"> ${ew.expression.orderBy.sqlSegment}</when>"
+                    + "</choose></script>";
         }
         return "<script>" + rawScript + " ${ew.customSqlSegment}</script>";
     }
 
+    private static int findLastCloseWhereIndex(String script) {
+        java.util.regex.Matcher matcher = CLOSE_WHERE_PATTERN.matcher(script);
+        int lastStart = -1;
+        while (matcher.find()) {
+            lastStart = matcher.start();
+        }
+        return lastStart;
+    }
+
+    private static String injectOrderByBeforeTerminalClause(String tailSql, String orderBySnippet) {
+        int terminalPos = findEarliestTopLevelTerminalClauseIndex(tailSql);
+        if (terminalPos >= 0) {
+            return tailSql.substring(0, terminalPos) + orderBySnippet + " " + tailSql.substring(terminalPos);
+        }
+        return tailSql + orderBySnippet;
+    }
+
     /**
-     * 查找 SQL 最外层（括号深度为 0 且非单引号字符串内部）末次出现的 {@code ORDER BY} 起始下标
+     * 查找 SQL 最外层最早出现的任意尾置子句（GROUP BY / HAVING / ORDER BY / LIMIT / OFFSET / FETCH / FOR UPDATE / FOR SHARE）起始下标
      */
-    private static int findTopLevelOrderByIndex(String sql) {
+    private static int findEarliestTopLevelTrailingClauseIndex(String sql) {
+        return findEarliestTopLevelKeywordIndex(sql, true);
+    }
+
+    /**
+     * 查找 SQL 最外层最早出现的终止子句（LIMIT / OFFSET / FETCH / FOR UPDATE / FOR SHARE）起始下标（用于在其之前插入 ORDER BY）
+     */
+    private static int findEarliestTopLevelTerminalClauseIndex(String sql) {
+        return findEarliestTopLevelKeywordIndex(sql, false);
+    }
+
+    private static int findEarliestTopLevelKeywordIndex(String sql, boolean includeGroupHavingOrder) {
         if (sql == null || sql.isEmpty()) {
             return -1;
         }
         int len = sql.length();
         boolean inSingleQuote = false;
+        boolean inDoubleQuote = false;
         int parenDepth = 0;
-        int lastOrderByIndex = -1;
         for (int i = 0; i < len; i++) {
             char ch = sql.charAt(i);
-            if (ch == '\'') {
+            if (!inSingleQuote && !inDoubleQuote) {
+                // 跳过单行注释 -- ...
+                if (ch == '-' && i + 1 < len && sql.charAt(i + 1) == '-') {
+                    int nl = sql.indexOf('\n', i + 2);
+                    if (nl < 0) {
+                        break;
+                    }
+                    i = nl;
+                    continue;
+                }
+                // 跳过块注释 /* ... */
+                if (ch == '/' && i + 1 < len && sql.charAt(i + 1) == '*') {
+                    int end = sql.indexOf("*/", i + 2);
+                    if (end < 0) {
+                        break;
+                    }
+                    i = end + 1;
+                    continue;
+                }
+            }
+            if (ch == '\'' && !inDoubleQuote) {
+                if (inSingleQuote && i + 1 < len && sql.charAt(i + 1) == '\'') {
+                    i++;
+                    continue;
+                }
                 inSingleQuote = !inSingleQuote;
                 continue;
             }
-            if (inSingleQuote) {
+            if (ch == '"' && !inSingleQuote) {
+                inDoubleQuote = !inDoubleQuote;
+                continue;
+            }
+            if (inSingleQuote || inDoubleQuote) {
                 continue;
             }
             if (ch == '(') {
@@ -980,24 +1120,124 @@ public class DynamicQueryTemplate {
                 }
                 continue;
             }
-            if (parenDepth == 0 && i + 5 <= len && sql.regionMatches(true, i, "ORDER", 0, 5)) {
-                boolean leftBoundary = i == 0 || !isSqlIdentifierChar(sql.charAt(i - 1));
-                int cursor = i + 5;
-                if (leftBoundary && cursor < len && Character.isWhitespace(sql.charAt(cursor))) {
-                    while (cursor < len && Character.isWhitespace(sql.charAt(cursor))) {
-                        cursor++;
+            if (parenDepth == 0) {
+                if (includeGroupHavingOrder) {
+                    if (matchTwoWordClause(sql, i, "GROUP", "BY")
+                            || matchSingleKeyword(sql, i, "HAVING")
+                            || matchTwoWordClause(sql, i, "ORDER", "BY")) {
+                        return i;
                     }
-                    if (cursor + 2 <= len && sql.regionMatches(true, cursor, "BY", 0, 2)) {
-                        int afterBy = cursor + 2;
-                        boolean rightBoundary = afterBy == len || !isSqlIdentifierChar(sql.charAt(afterBy));
-                        if (rightBoundary) {
-                            lastOrderByIndex = i;
-                        }
-                    }
+                }
+                if (matchSingleKeyword(sql, i, "LIMIT")
+                        || matchSingleKeyword(sql, i, "OFFSET")
+                        || matchSingleKeyword(sql, i, "FETCH")
+                        || matchTwoWordClause(sql, i, "FOR", "UPDATE")
+                        || matchTwoWordClause(sql, i, "FOR", "SHARE")) {
+                    return i;
                 }
             }
         }
+        return -1;
+    }
+
+    /**
+     * 查找 SQL 最外层（括号深度为 0 且非引号/注释内部）末次出现的 {@code ORDER BY} 起始下标
+     */
+    private static int findTopLevelOrderByIndex(String sql) {
+        if (sql == null || sql.isEmpty()) {
+            return -1;
+        }
+        int len = sql.length();
+        boolean inSingleQuote = false;
+        boolean inDoubleQuote = false;
+        int parenDepth = 0;
+        int lastOrderByIndex = -1;
+        for (int i = 0; i < len; i++) {
+            char ch = sql.charAt(i);
+            if (!inSingleQuote && !inDoubleQuote) {
+                if (ch == '-' && i + 1 < len && sql.charAt(i + 1) == '-') {
+                    int nl = sql.indexOf('\n', i + 2);
+                    if (nl < 0) {
+                        break;
+                    }
+                    i = nl;
+                    continue;
+                }
+                if (ch == '/' && i + 1 < len && sql.charAt(i + 1) == '*') {
+                    int end = sql.indexOf("*/", i + 2);
+                    if (end < 0) {
+                        break;
+                    }
+                    i = end + 1;
+                    continue;
+                }
+            }
+            if (ch == '\'' && !inDoubleQuote) {
+                if (inSingleQuote && i + 1 < len && sql.charAt(i + 1) == '\'') {
+                    i++;
+                    continue;
+                }
+                inSingleQuote = !inSingleQuote;
+                continue;
+            }
+            if (ch == '"' && !inSingleQuote) {
+                inDoubleQuote = !inDoubleQuote;
+                continue;
+            }
+            if (inSingleQuote || inDoubleQuote) {
+                continue;
+            }
+            if (ch == '(') {
+                parenDepth++;
+                continue;
+            }
+            if (ch == ')') {
+                if (parenDepth > 0) {
+                    parenDepth--;
+                }
+                continue;
+            }
+            if (parenDepth == 0 && matchTwoWordClause(sql, i, "ORDER", "BY")) {
+                lastOrderByIndex = i;
+            }
+        }
         return lastOrderByIndex;
+    }
+
+    private static boolean matchSingleKeyword(String sql, int pos, String keyword) {
+        int len = sql.length();
+        int kwLen = keyword.length();
+        if (pos + kwLen > len || !sql.regionMatches(true, pos, keyword, 0, kwLen)) {
+            return false;
+        }
+        boolean leftBoundary = pos == 0 || !isSqlIdentifierChar(sql.charAt(pos - 1));
+        int after = pos + kwLen;
+        boolean rightBoundary = after == len || !isSqlIdentifierChar(sql.charAt(after));
+        return leftBoundary && rightBoundary;
+    }
+
+    private static boolean matchTwoWordClause(String sql, int pos, String first, String second) {
+        int len = sql.length();
+        int fLen = first.length();
+        if (pos + fLen > len || !sql.regionMatches(true, pos, first, 0, fLen)) {
+            return false;
+        }
+        if (pos > 0 && isSqlIdentifierChar(sql.charAt(pos - 1))) {
+            return false;
+        }
+        int cursor = pos + fLen;
+        if (cursor >= len || !Character.isWhitespace(sql.charAt(cursor))) {
+            return false;
+        }
+        while (cursor < len && Character.isWhitespace(sql.charAt(cursor))) {
+            cursor++;
+        }
+        int sLen = second.length();
+        if (cursor + sLen > len || !sql.regionMatches(true, cursor, second, 0, sLen)) {
+            return false;
+        }
+        int after = cursor + sLen;
+        return after == len || !isSqlIdentifierChar(sql.charAt(after));
     }
 
     private static boolean isSqlIdentifierChar(char ch) {
@@ -1029,28 +1269,53 @@ public class DynamicQueryTemplate {
             }
         } catch (Throwable ignored) {
         }
-        return sql.toUpperCase(Locale.ROOT).contains(" WHERE ");
+        return hasTopLevelWhereKeyword(sql);
+    }
+
+    private static boolean hasTopLevelWhereKeyword(String sql) {
+        int len = sql.length();
+        boolean inSingleQuote = false;
+        int parenDepth = 0;
+        for (int i = 0; i < len; i++) {
+            char ch = sql.charAt(i);
+            if (ch == '\'') {
+                inSingleQuote = !inSingleQuote;
+                continue;
+            }
+            if (inSingleQuote) {
+                continue;
+            }
+            if (ch == '(') {
+                parenDepth++;
+            } else if (ch == ')' && parenDepth > 0) {
+                parenDepth--;
+            } else if (parenDepth == 0 && matchSingleKeyword(sql, i, "WHERE")) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**
-     * 安全注册 MappedStatement 至 Configuration（解除 StrictMap 冲突）
+     * 安全注册 MappedStatement 至 Configuration（解除 StrictMap 冲突并保护跨 Mapper 短名所有权）
      */
     @SuppressWarnings("unchecked")
     private void safelyRegisterStatement(Configuration configuration, String id, MappedStatement ms) {
         if (mappedStatementsField != null) {
             try {
-                Map<String, MappedStatement> map = (Map<String, MappedStatement>) mappedStatementsField.get(configuration);
-                if (map != null) {
-                    if (map.containsKey(id)) {
-                        Map<String, MappedStatement> patch = new HashMap<>();
-                        patch.put(id, ms);
-                        if (id.contains(".")) {
-                            String shortKey = id.substring(id.lastIndexOf('.') + 1);
+                Map<String, Object> map = (Map<String, Object>) mappedStatementsField.get(configuration);
+                if (map != null && map.containsKey(id)) {
+                    Map<String, Object> patch = new HashMap<>(4);
+                    patch.put(id, ms);
+                    if (id.contains(".")) {
+                        String shortKey = id.substring(id.lastIndexOf('.') + 1);
+                        Object existingShort = map.get(shortKey);
+                        if (existingShort == null || (existingShort instanceof MappedStatement existingMs && id.equals(existingMs.getId()))) {
                             patch.put(shortKey, ms);
                         }
-                        map.putAll(patch);
-                        return;
                     }
+                    map.putAll(patch);
+                    return;
                 }
             } catch (Throwable e) {
                 log.debug("putAll 原子覆盖尝试失败，将回退至官方注册机制: {}", e.getMessage());

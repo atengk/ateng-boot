@@ -47,17 +47,69 @@ public class OrderDelayScenarioService {
     }
 
     /**
-     * 编程式全参数投递订单延时取消任务
+     * 编程式全参数投递订单延时取消任务（可选携带 taskId 以支持 O(1) 墓碑撤单）
      *
      * @param orderId 订单 ID
      * @param delay   延时时长
      * @param reason  取消原因
      */
     public void sendOrderCancelTask(String orderId, Duration delay, String reason) {
+        sendOrderCancelTask(orderId, delay, reason, null);
+    }
+
+    /**
+     * 编程式投递订单延时取消任务（支持指定 taskId）
+     *
+     * @param orderId 订单 ID
+     * @param delay   延时时长
+     * @param reason  取消原因
+     * @param taskId  可选任务唯一标识
+     */
+    public void sendOrderCancelTask(String orderId, Duration delay, String reason, String taskId) {
         String effectiveReason = StringUtils.hasText(reason) ? reason : "订单未支付超时自动取消";
         OrderDelayPayload payload = new OrderDelayPayload(orderId, effectiveReason, System.currentTimeMillis());
-        log.info("[OrderDelay] 编程式投递延时取消任务: queue={}, orderId={}, delay={}", QUEUE_ORDER_CANCEL, orderId, delay);
-        redisDelayedQueue.offer(QUEUE_ORDER_CANCEL, payload, delay);
+        log.info("[OrderDelay] 编程式投递延时取消任务: queue={}, orderId={}, taskId={}, delay={}",
+                QUEUE_ORDER_CANCEL, orderId, taskId, delay);
+        if (StringUtils.hasText(taskId)) {
+            redisDelayedQueue.offer(QUEUE_ORDER_CANCEL, taskId, payload, delay);
+        } else {
+            redisDelayedQueue.offer(QUEUE_ORDER_CANCEL, payload, delay);
+        }
+    }
+
+    /**
+     * 事务提交后投递订单延时取消任务（无事务时平滑立即投递）
+     *
+     * @param orderId 订单 ID
+     * @param delay   延时时长
+     * @param reason  取消原因
+     */
+    public void sendOrderCancelTaskAfterCommit(String orderId, Duration delay, String reason) {
+        String effectiveReason = StringUtils.hasText(reason) ? reason : "订单未支付超时自动取消";
+        OrderDelayPayload payload = new OrderDelayPayload(orderId, effectiveReason, System.currentTimeMillis());
+        log.info("[OrderDelay] 注册事务提交后投递延时任务: queue={}, orderId={}, delay={}", QUEUE_ORDER_CANCEL, orderId, delay);
+        redisDelayedQueue.offerAfterCommit(QUEUE_ORDER_CANCEL, payload, delay);
+    }
+
+    /**
+     * 基于 O(1) 墓碑标记取消指定 taskId 的待到期延时任务
+     *
+     * @param taskId 投递时绑定的任务 ID
+     * @return 是否标记成功
+     */
+    public boolean cancelOrderTask(String taskId) {
+        log.info("[OrderDelay] O(1) 墓碑撤单: queue={}, taskId={}", QUEUE_ORDER_CANCEL, taskId);
+        return redisDelayedQueue.cancelByTaskId(QUEUE_ORDER_CANCEL, taskId);
+    }
+
+    /**
+     * 查询指定 taskId 是否已处于已取消状态
+     *
+     * @param taskId 任务 ID
+     * @return 是否已取消
+     */
+    public boolean isOrderTaskCancelled(String taskId) {
+        return redisDelayedQueue.isTaskCancelled(QUEUE_ORDER_CANCEL, taskId);
     }
 
     /**

@@ -1,6 +1,6 @@
 # 17. 企业级行级多租户安全隔离与自动填充架构决策
 
-- **状态**：`Accepted`（注：第 4 节中关于 `TenantEntity` 与非数字租户写入 `Long` 字段时的静默跳过约定，已由 [ADR-0109](./0109-mybatis-plus-orthogonal-contracts-and-dual-entity-ladder-architecture.md) 演进取代为泛型接口 `TenantAware<T>` 与 Fail-Fast 类型守卫）
+- **状态**：`Accepted`（注：第 4 节中关于 `TenantEntity` 与非数字租户写入 `Long` 字段时的静默跳过约定，已由 [ADR-0109](./0109-mybatis-plus-orthogonal-contracts-and-dual-entity-ladder-architecture.md) 演进取代为泛型接口 `TenantAware<T>` 与 Fail-Fast 类型守卫；租户字面量类型、空租户默认 `DENY_ALL` 策略、跨租户 `UPDATE` 护栏及多租户前置防全表删改机制已由 [ADR-0124](./0124-mybatis-plus-security-concurrency-dialect-and-governance-hardening-architecture.md) 全面加固）
 
 ## 背景与痛点
 

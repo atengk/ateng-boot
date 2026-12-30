@@ -1,6 +1,9 @@
 package io.github.atengk.boot.job.local.handler;
 
 import io.github.atengk.boot.job.local.model.JobContext;
+import org.springframework.aop.framework.Advised;
+import org.springframework.aop.framework.AopProxyUtils;
+import org.springframework.aop.support.AopUtils;
 import org.springframework.util.ReflectionUtils;
 
 import java.lang.reflect.InvocationTargetException;
@@ -25,7 +28,9 @@ import java.lang.reflect.Method;
 public class MethodInvokingJobHandler implements JobHandler {
 
     private final Object targetBean;
+    private final Object invokeTarget;
     private final Method method;
+    private final Method invocableMethod;
     private final Class<?> dtoType;
     private final int contextIndex;
     private final int dtoIndex;
@@ -36,8 +41,19 @@ public class MethodInvokingJobHandler implements JobHandler {
         }
         this.targetBean = targetBean;
         this.method = method;
-        ReflectionUtils.makeAccessible(method);
-        Class<?>[] parameterTypes = method.getParameterTypes();
+        // 兼容 JDK 动态代理与 CGLIB 代理：优先解析代理接口可调用方法以完整保留 @Transactional 等 AOP 切面语义
+        Method selected = AopUtils.selectInvocableMethod(method, targetBean.getClass());
+        if (selected.getDeclaringClass().isInstance(targetBean)) {
+            this.invokeTarget = targetBean;
+            this.invocableMethod = selected;
+        } else {
+            // 非接口公开方法在 JDK 动态代理上无法通过代理直调，安全解包真实目标对象兜底执行
+            Object unwrapped = unwrapTargetBean(targetBean);
+            this.invokeTarget = unwrapped;
+            this.invocableMethod = method;
+        }
+        ReflectionUtils.makeAccessible(this.invocableMethod);
+        Class<?>[] parameterTypes = this.invocableMethod.getParameterTypes();
 
         if (parameterTypes.length == 0) {
             this.dtoType = null;
@@ -95,9 +111,9 @@ public class MethodInvokingJobHandler implements JobHandler {
 
         try {
             if (args == null) {
-                return method.invoke(targetBean);
+                return invocableMethod.invoke(invokeTarget);
             } else {
-                return method.invoke(targetBean, args);
+                return invocableMethod.invoke(invokeTarget, args);
             }
         } catch (InvocationTargetException ex) {
             Throwable targetException = ex.getTargetException();
@@ -125,5 +141,25 @@ public class MethodInvokingJobHandler implements JobHandler {
 
     public boolean isPassContext() {
         return contextIndex != -1;
+    }
+
+    private static Object unwrapTargetBean(Object bean) {
+        if (AopUtils.isAopProxy(bean)) {
+            Object singleton = AopProxyUtils.getSingletonTarget(bean);
+            if (singleton != null) {
+                return singleton;
+            }
+            if (bean instanceof Advised advised) {
+                try {
+                    Object target = advised.getTargetSource().getTarget();
+                    if (target != null) {
+                        return target;
+                    }
+                } catch (Exception ignored) {
+                    // 回退原始对象
+                }
+            }
+        }
+        return bean;
     }
 }

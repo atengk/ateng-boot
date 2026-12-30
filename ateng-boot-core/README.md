@@ -8,29 +8,29 @@
 
 | 特性分类 | 特性名称 | 核心门面 / 注解 / SPI | 关键配置项 (`ateng.boot.*`) | 关键 API 签名 / 核心行为 | 锚定验证源头 (*Test / Sample) |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **API 响应契约** | 强类型通用统一响应模型 | `Result<T>` | - | `Result.success()`, `Result.success(data)`, `Result.fail(...)`, `getOrThrow()`（失败抛出 `BusinessException` 时自动透传 `traceId`）, `map()`, `peek()`, `ifFail()`, `orElseGet()`, `orElseThrow()` | `ResultTest.java`, `CoreContractControllerTest.java`, `CoreResilienceScenarioServiceTest.java` |
+| **API 响应契约** | 强类型通用统一响应模型 | `Result<T>` | - | `Result.success()`, `Result.success(data)`, `Result.fail(...)`, `getOrThrow()`（失败抛出 `BusinessException` 时自动透传 `traceId`）, `map()`, `peek()`, `ifFail()`, `orElseGet()`, `orElseThrow()`, `orElseThrowSupply(Supplier)` | `ResultTest.java`, `CoreContractControllerTest.java`, `CoreResilienceScenarioServiceTest.java` |
 | **标准状态码与号段治理** | 统一状态码契约、预置枚举与千位号段治理 | `IResultCode`, `CommonResultCode`, `ResultCodeSegment`, `ResultCodeUtil` | - | `CommonResultCode.SUCCESS(200)`, `BAD_REQUEST(400)`, `UNAUTHORIZED(401)`, `FORBIDDEN(403)`, `NOT_FOUND(404)`, `INTERNAL_SERVER_ERROR(500)`; `ResultCodeSegment.SYSTEM_CORE/AUTH_SECURITY/...`; `ResultCodeUtil.getSegment(code)`, `isInSegment(...)`, `assertInSegment(int, segment)`, `assertInSegment(IResultCode, segment)`, `assertUnique(...)` | `CommonResultCodeTest.java`, `ResultCodeUtilTest.java`, `CoreContractControllerTest.java`, `CoreResilienceScenarioServiceTest.java` |
 | **分页传输契约** | 防越界分页入参、强类型排序、安全清洗与纯净出参模型 | `PageQuery`, `SortItem`, `PageResult<T>` | - | `PageQuery.getCurrent()`, `PageQuery.getSize()`, `PageQuery.safeCurrent()`, `PageQuery.safeSize()`, `PageQuery.normalize()`, `PageQuery.offset()` (防溢出计算), `PageQuery.addAsc/Desc()`, `SortItem.asc/desc()`, `PageResult.of(list, total, current, size)`, `PageResult.map(mapper)`, `hasPrevious()`, `hasNext()`, `isEmpty()` | `PageQueryTest.java`, `SortItemTest.java`, `PageResultTest.java`, `CoreContractControllerTest.java`, `CoreResilienceScenarioServiceTest.java` |
 | **因果异常体系** | 业务受控异常、双模堆栈治理、跨进程 `traceId` 透传与幂等专用异常 | `BusinessException`, `IdempotentException` | - | `BusinessException(resultCode)`, `BusinessException(code, msg, cause)`（有 cause 默认保留完整调用栈与因果链，无 cause 零抓栈开销）, `BusinessException(..., writableStackTrace)`, `withTraceId(traceId)` / `getTraceId()`（支持跨进程透传并由 `Result.getOrThrow()` 自动绑定）; `new IdempotentException("请求重复")` 防重拦截 | `BusinessExceptionTest.java`, `ResultTest.java`, `IdempotentExceptionTest.java`, `CoreContractControllerTest.java`, `CoreResilienceScenarioServiceTest.java`, `CoreResilienceAndPipelineControllerTest.java` |
 | **业务语义断言** | 快速失败业务语义前置防卫门面 | `BusinessAssert` | - | `isTrue(...)`, `isFalse(...)`, `notNull(...)`, `isNull(...)`, `hasText(...)`, `notEmpty(...)`, `equals(...)`, `{}` 占位符惰性格式化, `Supplier<String>`, 数值区间断言 (`gt`, `gte`, `lt`, `lte`, `between`) | `BusinessAssertTest.java`, `CoreContractControllerTest.java`, `CoreResilienceScenarioServiceTest.java` |
-| **分层双防校验** | 批量列表防漏检、分组标记与编程式防卫 | `ValidList<E>`, `ValidationGroups`, `ValidatorUtil` | - | `ValidList<E>` 解决 Spring 默认直接注入 `List<T>` 漏检 JSR-303 问题；`ValidationGroups.Create/Update`；`ValidatorUtil.validate(obj)` 非 Web 边界快速失败 | `ValidListTest.java`, `ValidatorUtilTest.java`, `CoreContractControllerTest.java`, `CoreDataProcessingScenarioServiceTest.java` |
+| **分层双防校验** | 批量列表防漏检、分组标记与高精度编程式防卫 | `ValidList<E>`, `ValidationGroups`, `ValidatorUtil` | - | `ValidList<E>` 解决 Spring 默认直接注入 `List<T>` 漏检 JSR-303 问题；`ValidationGroups.Create/Update/Query/Status`；`ValidatorUtil.validate(obj)` 非 Web 边界快速失败；`isSocialCreditCode` 执行 GB 32100-2015 Mod-31 校验，`isIdCard` 含闰年校验 | `ValidListTest.java`, `ValidatorUtilTest.java`, `CoreContractControllerTest.java` (`POST /sample/core/contract/customers/create`, `/update`), `CoreDataProcessingScenarioServiceTest.java` |
 | **强类型通用枚举** | 通用枚举契约、标准选项模型、别名注解、高速解析门面与 JSR-303 格式防卫 | `IBaseEnum<T>`, `OptionItem<T>`, `@EnumAlias`, `EnumUtil`, `@InEnum`, `InEnumValidator` | - | `IBaseEnum.getCode()`, `getLabel()`, `matches(code)`, `toOption()`, `getValue()`; `OptionItem.of(...)`; `EnumUtil.fromCode(...)`, `getByCodeOrThrow(...)`, `getLabelByCode(...)`, `isValidCode(...)`, `toOptions(...)`, `getAllCodes(...)`; `@InEnum(value = OrderStatusEnum.class)` 第一道防线校验拦截 | `EnumUtilTest.java`, `InEnumValidatorTest.java`, `CoreContractControllerTest.java` |
-| **分布式发号器与短码** | 2026 纪元雪花发号器、逆向反解与 Base62 短码 | `IdUtil`, `Snowflake`, `SnowflakeIdInfo` | - | `IdUtil.nextId()`, `IdUtil.nextIdStr()`, `IdUtil.getSnowflake()`, `IdUtil.setSnowflake(snowflake)` / `IdUtil.resetSnowflake()`, `IdUtil.parseSnowflake(id)` / `Snowflake.parse(id)` 逆向反解元数据，`IdUtil.toBase62(long)`, `IdUtil.fromBase62(str)`, `IdUtil.fastSimpleUUID()`, `IdUtil.fastUUID()`, `IdUtil.nanoId()` | `IdUtilTest.java`, `SnowflakeTest.java`, `AtengCoreAutoConfigurationTest.java`, `CoreSecurityControllerTest.java` (`GET /sample/core/security/distributed-id`), `CoreResilienceScenarioServiceTest.java` |
-| **四维异步传播与快照扩展** | 受管线程池上下文捕获、还原与自定义快照 SPI | `AsyncContext`, `ContextCopyingTaskDecorator`, `AsyncContextSnapshotProvider` | `ateng.boot.async.*` | `AsyncContext.wrap(runnable)`, `wrap(callable)`, `wrapSupplier(supplier)`, 传递 $\langle\text{MDC}, \text{User}, \text{TenantId}, \text{IgnoreTenant}\rangle$ 快照；SPI `AsyncContextSnapshotProvider` 扩展外部上下文透传 | `AsyncContextTest.java`, `AtengAsyncAutoConfigurationTest.java`, `ContextCopyingTaskDecoratorTest.java`, `MessageContextPropagatorTest.java`, `CoreContextScenarioServiceTest.java`, `CoreAsyncAndContextControllerTest.java` |
-| **多业务异步底座与治理** | 多业务受管线程池、动态调参、状态监控、超时汇聚与短路策略 | `AsyncProperties`, `AsyncPoolProperties`, `DynamicAsyncPoolRegistrar`, `AsyncExecutorFactory`, `AtengAsyncAutoConfiguration`, `AsyncExecutionMode`, `AsyncRejectedPolicy`, `AsyncUtil`, `ThreadPoolStatus` | `ateng.boot.async.enabled`, `core-pool-size`, `max-pool-size`, `queue-capacity`, `keep-alive`, `thread-name-prefix`, `virtual-thread-name-prefix`, `concurrency-limit`, `wait-for-tasks-to-complete-on-shutdown`, `await-termination`, `mode`, `rejected-policy` (`WARN_CALLER_RUNS`, `WARN_ABORT`), `pools.*` | 声明式多业务线程池注册；`AsyncUtil.getStatus(poolName)` 提取 `ThreadPoolStatus` 监控指标；`AsyncUtil.resize(corePoolSize, maxPoolSize)` / `AsyncUtil.resize(poolName, corePoolSize, maxPoolSize)` 动态热调参；`AsyncUtil.run(...)`, `AsyncUtil.supply(...)`, `AsyncUtil.allOf(...)`, `AsyncUtil.supplyAll(pool, suppliers, timeout)` (强类型超时聚合), `AsyncUtil.allOf(futures, timeout)`, `AsyncUtil.allMatches(pool, tasks, predicate, timeout)` (早期短路预检) | `AtengAsyncAutoConfigurationTest.java`, `AsyncUtilTest.java`, `CoreReportExportScenarioServiceTest.java`, `CoreContextScenarioServiceTest.java`, `CoreAsyncAndContextControllerTest.java` |
+| **分布式发号器与短码** | 2026 纪元雪花发号器、RFC 9562 `UUIDv7` 与 Base62 短码 | `IdUtil`, `Snowflake`, `SnowflakeIdInfo` | - | `IdUtil.nextId()`, `IdUtil.nextIdStr()`, `IdUtil.getSnowflake()`, `IdUtil.setSnowflake(snowflake)` / `resetSnowflakeIfSame(...)` / `resetSnowflake()`, `IdUtil.parseSnowflake(id)` 逆向反解元数据，`IdUtil.toBase62(long)`, `IdUtil.fromBase62(str)`, `IdUtil.uuidV7()`, `IdUtil.simpleUuidV7()`, `IdUtil.fastSimpleUUID()`, `IdUtil.fastUUID()`, `IdUtil.nanoId()`, `IdUtil.secureNanoId()` | `IdUtilTest.java`, `SnowflakeTest.java`, `CoreUtilityHardeningTest.java`, `AtengCoreAutoConfigurationTest.java`, `CoreSecurityControllerTest.java` (`GET /sample/core/security/distributed-id`), `CoreResilienceScenarioServiceTest.java` |
+| **核心四维上下文与扩展快照 SPI** | 受管线程池核心四维上下文捕获、声明式作用域与多语言 SPI | `AsyncContext`, `ContextCopyingTaskDecorator`, `AsyncContextSnapshotProvider`, `LocaleAsyncContextSnapshotProvider` | `ateng.boot.async.*` | `AsyncContext.capture()`, `ContextSnapshot#openScope()`, `wrap(runnable/callable)`, `wrapSupplier(supplier)`, `registerSnapshotProviderIfAbsent(...)`, 传递核心四维上下文 $\langle\text{MDC}, \text{User}, \text{TenantId}, \text{IgnoreTenant}\rangle$ + 可扩展上下文快照 SPI（内置 `LocaleAsyncContextSnapshotProvider` 自动透传 `LocaleContextHolder`） | `AsyncContextTest.java`, `AtengAsyncAutoConfigurationTest.java`, `ContextCopyingTaskDecoratorTest.java`, `CoreAsyncAndContextControllerTest.java` (`POST /sample/core/async/context-governance`), `CoreContextScenarioServiceTest.java` |
+| **多业务异步底座、可观测虚拟线程与定时调度** | 多业务受管线程池、虚拟线程活跃观测、定时调度器、动态调参与超时短路汇聚 | `AsyncProperties`, `AsyncPoolProperties`, `DynamicAsyncPoolRegistrar`, `AsyncExecutorFactory`, `ObservableVirtualTaskExecutor`, `AtengAsyncAutoConfiguration`, `AsyncExecutionMode`, `AsyncRejectedPolicy`, `AsyncUtil`, `ThreadPoolStatus` | `ateng.boot.async.enabled`, `core-pool-size`, `max-pool-size`, `queue-capacity`, `keep-alive`, `thread-name-prefix`, `virtual-thread-name-prefix`, `concurrency-limit`, `wait-for-tasks-to-complete-on-shutdown`, `await-termination`, `mode`, `rejected-policy` (`CALLER_RUNS`, `ABORT`, `DISCARD`, `DISCARD_OLDEST`, `WARN_CALLER_RUNS`, `WARN_ABORT`, `WARN_DISCARD`, `WARN_DISCARD_OLDEST`), `pools.*` | `AsyncProperties` 实现 Spring 原生 `Validator` 零三方校验器依赖启动防卫；`ObservableVirtualTaskExecutor` 实时上报虚拟线程 `activeCount`；`AsyncExecutorFactory.createScheduledExecutor(...)` 上下文感知受管定时调度；`AsyncUtil.getStatus/resize/run/supply/allOf/supplyAll/allMatches` | `AtengAsyncAutoConfigurationTest.java`, `DynamicAsyncPoolRegistrarTest.java`, `AsyncUtilTest.java`, `CoreReportExportScenarioServiceTest.java`, `CoreContextScenarioServiceTest.java`, `CoreAsyncAndContextControllerTest.java` |
 | **命名线程工厂** | 线程池命名与异常处理标准件 | `NamedThreadFactory` | - | `NamedThreadFactory(prefix)`, `newThread(runnable)`（支持自定义前缀、守护属性与 UncaughtExceptionHandler，消除匿名线程池） | `NamedThreadFactoryTest.java`, `CoreContextScenarioServiceTest.java` |
-| **上下文持有者** | 用户身份与多租户双维栈式隔离与惰性防泄漏 | `UserContextHolder`, `TenantContextHolder`, `UserSnapshot`, `TenantSnapshot` | - | `UserContextHolder`: `set(String/Long)`, `setUserId(String/Long)`, `get()`, `getExplicit()`, `getUserId()`, `getUserIdAsLong()`, `isRunAs()`, `getOriginalUserId()`, `runWithUser(String/Long, ...)`, `capture()`, `capturePrevious()`, `restore(UserSnapshot)`, `clear()`; `TenantContextHolder`: `setTenantId(String/Long)`, `getTenantId()`, `get()`, `getExplicit()`, `getAsLong()`, `getTenantIdAsLong()`, `isIgnoreTenant()`, `setIgnoreTenant(boolean)`, `runWithTenant(String/Long, ...)`, `runWithoutTenant(...)`, `capture()`, `capturePrevious()`, `restore(TenantSnapshot)`, `clear()` | `UserContextHolderTest.java`, `TenantContextHolderTest.java`, `CoreContextScenarioServiceTest.java` |
+| **上下文持有者** | 用户身份与多租户双维有界栈式隔离与惰性防泄漏 | `UserContextHolder`, `TenantContextHolder`, `ContextStackSupport`, `UserSnapshot`, `TenantSnapshot` | - | 共享包内 `ContextStackSupport`（深度上限 `64` 防栈溢出）；`UserContextHolder`: `set`/`setUserId`/`get`/`getExplicit`/`getUserIdAsLong`/`isRunAs`/`getOriginalUserId`/`runWithUser`/`capture`/`restore`/`clear`; `TenantContextHolder`: `setTenantId`/`getTenantId`/`getExplicit`/`getTenantIdAsLong`/`isIgnoreTenant`/`setIgnoreTenant`/`runWithTenant`/`runWithoutTenant`/`capture`/`restore`/`clear` | `UserContextHolderTest.java`, `TenantContextHolderTest.java`, `ContextStackSupportTest.java`, `CoreAsyncAndContextControllerTest.java`, `CoreContextScenarioServiceTest.java` |
 | **审计/租户/白名单 SPI** | 跨中间件解耦上下文与免租户过滤表扩展点 | `CurrentUserProvider`, `CurrentTenantProvider`, `TenantIgnoreTableProvider` | - | `CurrentUserProvider`: `getCurrentUser()`, `getOriginalUser()`, `isRunAs()`; `CurrentTenantProvider`: `getCurrentTenantId()`（对接 Sa-Token / MyBatis-Plus）；`TenantIgnoreTableProvider`: `getIgnoreTables()`（`@FunctionalInterface`，聚合免行级租户过滤表清单，例如 Flyway 自动贡献全量历史表） | `UserContextHolderTest.java`, `TenantContextHolderTest.java`, `DefaultTenantLineHandlerTest.java`, `FlywayMybatisPlusBarrierTest.java`, `CoreContextScenarioServiceTest.java` |
-| **安全序列化与内存深克隆** | 零 `@class` 污染高性能 Jackson 门面、上下文感知长整型转串与数值保真序列化 | `JsonUtil`, `NumericLongSerializer`, `ContextualLongToStringSerializer` | - | `toJsonString(obj)`, `toJsonStringWithLongToString(obj)`, `toJsonBytes(obj)`, `toPrettyJsonString(obj)`, `createLongToStringObjectMapper()`, `parseObject(...)`（含 `byte[]` + `TypeReference`）, `parseList(...)`（含 `byte[]`）, `parseMap(...)`（含 `byte[]`）, `reset()`, `isValidJson(json)`, `readTree(...)`, `deepClone(obj)`；`NumericLongSerializer` 与 `ContextualLongToStringSerializer` 继承 `StdScalarSerializer` 并支持 `serializeWithType`，兼容 Jackson `DefaultTyping` 多态类型标识（如 Redisson `JsonJacksonCodec`），保真 `Result.timestamp`、`PageResult`/`PageQuery`、审计耗时与非主键元数据为 JSON `number` 并响应 `@JsonFormat(shape = NUMBER / NUMBER_INT)` 覆写 | `JsonUtilTest.java`, `JsonUtilDeepCloneTest.java`, `NumericLongSerializerTest.java`, `CoreDataProcessingScenarioServiceTest.java`, `CoreDataAndTreeControllerTest.java` (`POST /sample/core/data/json-and-bean`) |
+| **安全序列化与内存深克隆** | 零 `@class` 污染高性能 Jackson 门面、上下文感知长整型转串与数值保真序列化 | `JsonUtil`, `NumericLongSerializer`, `ContextualLongToStringSerializer` | - | `toJsonString(obj)`, `toJsonStringWithLongToString(obj)`, `toJsonBytes(obj)`, `toPrettyJsonString(obj)`, `createLongToStringObjectMapper()`, `parseObject(...)`（含 `byte[]` + `TypeReference`）, `parseList(...)`（含 `byte[]`）, `parseMap(...)`（含 `byte[]`）, `reset()`, `isValidJson(json)`, `readTree(...)`, `deepClone(obj)`；`NumericLongSerializer` 与 `ContextualLongToStringSerializer` 继承 `StdScalarSerializer` 并支持 `serializeWithType`，保真非主键数值并响应 `@JsonFormat(shape = NUMBER / NUMBER_INT)` 覆写 | `JsonUtilTest.java`, `JsonUtilDeepCloneTest.java`, `NumericLongSerializerTest.java`, `ContextualLongToStringSerializerTest.java`, `CoreContractControllerTest.java` (`GET /sample/core/contract/numeric-long-demo`), `CoreDataAndTreeControllerTest.java` (`POST /sample/core/data/json-and-bean`) |
 | **敏感数据脱敏** | 15 大类敏感信息动态掩码与内存真明文防护 | `@FieldSensitive`, `DesensitizeUtil`, `SensitiveJsonSerializer`, `SensitiveType` | - | `DesensitizeUtil.mobilePhone(str)`, `idCard(str)`, `unifiedCreditCode(str)`, `secretKey(str)`, `passport(str)` 等，保证“内存真明文”防脏写 | `DesensitizeUtilTest.java`, `SensitiveJsonSerializerTest.java`, `CoreSecurityControllerTest.java`, `CoreSecurityScenarioServiceTest.java` |
 | **退避指数重试** | 纯原生轻量无第三方重试与动态退避配置 | `RetryUtil`, `RetryUtil.RetryConfig`, `RetryUtil.RetryListener` | - | `execute(supplier, config, fallback)`, `executeAction(runnable, config, fallback)`; `RetryConfig.builder().maxAttempts(...).delay(...).multiplier(...).maxDelay(...).jitter(...).retryPredicate(...).onRetry(...).delayFunction(ex -> Duration)` 支持 Equal Jitter 抖动、自定义异常驱动退避函数与 Fallback 降级 | `RetryUtilTest.java`, `CoreResilienceScenarioServiceTest.java`, `CoreResilienceAndPipelineControllerTest.java` |
 | **加解密、流式摘要与 Hex** | 原生 AES/SM4 (CBC/ECB/GCM/Packed)、Base64URL、流式摘要与恒定比对 | `CryptoUtil`, `DigestUtil`, `HexUtil` | - | `CryptoUtil`: `generateKey`, `generateSm4Key`, `generateIv`, `generateGcmIv`, `encodeBase64/Url`, `decodeBase64/Url`, `constantTimeEquals`（恒定时间防侧信道）, `encryptGcm/decryptGcm`（含 `aad`）, `encryptGcmPacked/decryptGcmPacked`（`12B IV + 密文 + 16B Tag` 标准 Base64 自包含封装）, `encryptCbc/decryptCbc`, `encryptSm4Cbc/decryptSm4Cbc`, `encryptSm4Ecb/decryptSm4Ecb`, `encryptSm4Gcm/decryptSm4Gcm`, `encryptSm4GcmPacked/decryptSm4GcmPacked`; `DigestUtil`: `sha256/sha512/sm3`（含 `byte[]` / `String` / 非关闭 `InputStream` 流式重载）与 `*Hex`, `md5Hex`; `HexUtil`: `encodeHex`, `decodeHex` | `CryptoUtilTest.java`, `DigestUtilTest.java`, `HexUtilTest.java`, `CoreSecurityControllerTest.java` (`POST /sample/core/security/crypto`, `POST /sample/core/security/kdf-and-stream`), `CoreSecurityScenarioServiceTest.java` |
 | **安全文件与流处理** | 路径穿越防御、隐性垃圾过滤、安全有界读取与临时文件 | `FileUtil` | - | `FileUtil.cleanFilename(name)`（防御 `../` 路径穿越）, `cleanPath(path)`, `resolveSafePath(baseDir, subPath)` (安全子路径解析防逃逸), `isSystemJunkFile(path)` (过滤 .DS_Store / desktop.ini), `filterValidPaths(paths)`, `getExtName(name)`, `formatSize(bytes)`, `readNBytesSafe(stream, maxBytes)` (防 OOM 安全有界读取), `createTempFile(...)` | `FileUtilTest.java`, `CoreDataProcessingScenarioServiceTest.java`, `CoreSystemAndAuditControllerTest.java` |
-| **集合切片与大批量安全流转** | 零内存拷贝分批切片、函数式去重与大批量流转原语 | `CollectionUtil`, `BatchSliceUtil`, `MoreCollectors` | - | `CollectionUtil.partition(list, batchSize)`（基于 subList 视图切片，防 OOM 批量流转）, `BatchSliceUtil.slice(list, sliceSize)`, `BatchSliceUtil.forEachSlice(list, sliceSize, consumer)`, `CollectionUtil.distinctByKey(keyExtractor)`, `MoreCollectors.toSafeMap(...)`, `MoreCollectors.toDistinctList(...)` | `CollectionUtilTest.java`, `BatchSliceUtilTest.java`, `MoreCollectorsTest.java`, `CoreDataProcessingScenarioServiceTest.java`, `CoreDataAndTreeControllerTest.java` |
-| **树形森林装配与析取** | O(N) 线性组装、递归剪枝、展平与路径探寻 | `TreeUtil` | - | `TreeUtil.build(...)`, `buildForest(...)`, `filter(...)`, `flatten(roots, childrenGetter)` / `flattenTree(...)` (先序深度优先展平), `findPath(...)` (面包屑导航路径), `getLeafNodes(...)` (提取所有叶子终端节点) | `TreeUtilTest.java`, `CoreDataProcessingScenarioServiceTest.java`, `CoreDataAndTreeControllerTest.java` |
+| **集合切片与大批量安全流转** | 零内存拷贝分批切片、分批映射聚合与安全收集器 | `CollectionUtil`, `BatchSliceUtil`, `MoreCollectors` | - | `CollectionUtil.partition(list, batchSize)`（基于 subList 视图切片，防 OOM 批量流转）, `BatchSliceUtil.slice(list, sliceSize)`, `forEachSlice(list, sliceSize, consumer)`, `mapSlice(list, sliceSize, mapper)`（分批映射聚合）, `MoreCollectors.toSafeMap(...)`, `distinctByKey(...)` | `CollectionUtilTest.java`, `BatchSliceUtilTest.java`, `MoreCollectorsTest.java`, `CoreUtilityHardeningTest.java`, `CoreDataAndTreeControllerTest.java` |
+| **树形森林装配与析取** | O(N) 线性组装（防空 ID 脏节点）、递归剪枝、展平与路径探寻 | `TreeUtil` | - | `TreeUtil.build(...)`（自动过滤 `id == null` 脏节点）, `buildForest(...)`, `filter(...)`, `flatten(roots, childrenGetter)` / `flattenTree(...)`, `findPath(...)`, `getLeafNodes(...)` | `TreeUtilTest.java`, `CoreUtilityHardeningTest.java`, `CoreDataProcessingScenarioServiceTest.java`, `CoreDataAndTreeControllerTest.java` |
 | **类型安全引用** | SerializedLambda 强类型字段推导与受管 LRU 缓存 | `LambdaUtil`, `PropertyFunc` | `ateng.boot.core.cache.default-max-capacity`, `default-ttl` | `LambdaUtil.getFieldName(func)`（解析 `User::getName` -> `"name"`，带本地并发缓存）, `LambdaUtil.resolve(func)`, `LambdaUtil.configureCache(maxCapacity, ttl)` (外置配置自动绑定注入) | `LambdaUtilTest.java`, `CoreDataProcessingScenarioServiceTest.java`, `CoreDataAndTreeControllerTest.java` |
-| **标准日期与工作日** | 标准日期常量、无损互转与工作日推演 | `DatePattern`, `DateTimeUtil` | - | `DateTimeUtil.toLocalDateTime(date)`, `toDate(ldt)`, `toEpochMilli(ldt)`, `beginOfDay(ldt)`, `endOfDay(ldt)`, `betweenDays(...)`, `isWorkday(date)`, `plusWorkdays(date, workdays)`, `betweenWorkdays(start, end)` | `DatePatternTest.java`, `DateTimeUtilTest.java`, `CoreDataProcessingScenarioServiceTest.java`, `CoreDataAndTreeControllerTest.java` |
-| **高性能随机件** | 无锁安全随机与列表抽样洗牌 | `RandomUtil` | - | `RandomUtil.randomNumbers(len)`, `randomString(len)`, `randomInt(min, max)`, `randomEle(list)`, `randomEles(list, count)`, `shuffle(list)`, `shuffleNew(list)` | `RandomUtilTest.java`, `CoreDataProcessingScenarioServiceTest.java`, `CoreDataAndTreeControllerTest.java` |
+| **标准日期、安全日尾与工作日** | 标准日期常量、无损互转、MySQL 安全日尾、周月季年边界与工作日推演 | `DatePattern`, `DateTimeUtil` | - | `DateTimeUtil.toLocalDateTime(date)`, `toDate(ldt)`, `toEpochMilli(ldt)`, `beginOfDay(ldt)`, `endOfDay(ldt)`, `endOfDayMillis(...)`, `endOfDaySeconds(...)`（MySQL `DATETIME(3)/(0)` 防进位）, `beginOfWeek/Month/Quarter/Year`, `endOfWeek/Month/Quarter/Year`, `betweenDays(...)`, `isWorkday(date)`, `plusWorkdays(date, workdays)`, `betweenWorkdays(start, end)` | `DatePatternTest.java`, `DateTimeUtilTest.java`, `CoreUtilityHardeningTest.java`, `CoreDataAndTreeControllerTest.java` |
+| **高性能随机与 CSPRNG 令牌** | 无锁抽样洗牌与密码学安全随机令牌家族 | `RandomUtil` | - | `RandomUtil.randomNumbers(len)`（底层委托 `SecureRandom`）, `secureRandomNumbers(len)`, `secureRandomString(len)`, `secureRandomBytes(len)`, `secureRandomHex(len)`, `secureTokenBase64Url(len)`, `randomString(len)`, `randomInt(min, max)`, `randomEle(list)`, `randomEles(list, count)`, `shuffle(list)`, `shuffleNew(list)` | `RandomUtilTest.java`, `CoreUtilityHardeningTest.java`, `CoreSecurityControllerTest.java`, `CoreDataAndTreeControllerTest.java` |
 | **通用辅助原语** | 对象属性安全拷贝、不可变元组与 Spring 容器门面 | `BeanUtil`, `Pair`, `Triple`, `SpringUtil`, `AtengCoreAutoConfiguration` | - | `BeanUtil.copy(...)`, `copyList(...)`, `BeanUtil.copyIgnoreNull(source, target)`, `Pair.of(...)`, `Triple.of(...)`, `SpringUtil.getBean(...)`, `containsBean(...)`, `isDev/isProd/isTest()`, `getServerPort()` | `BeanUtilTest.java`, `PairTripleTest.java`, `SpringUtilTest.java`, `CoreDataProcessingScenarioServiceTest.java`, `CoreDataAndTreeControllerTest.java`, `CoreSystemAndAuditControllerTest.java` |
 | **事务同步门面与状态枚举** | 事务生命周期门面、上下文穿透与事务状态枚举 | `TransactionUtil`, `TransactionCompletionStatus` | - | `executeBeforeCommit(task)`, `executeAfterCommit(task)`, `executeAfterRollback(task)`, `executeAfterCompletion(action)`, `executeAfterCommitAsync(task)` / `executeAfterCommitAsync(task, executor)`, `publishAfterCommit(event)`, `isActualTransactionActive()`, `isSynchronizationActive()`, `TransactionCompletionStatus.COMMITTED/ROLLED_BACK/UNKNOWN` | `TransactionUtilTest.java`, `CoreContextScenarioServiceTest.java`, `CoreAsyncAndContextControllerTest.java` |
 | **操作审计契约与事件发布** | 操作日志模型、操作动作枚举与解耦事件 | `OperateLogModel`, `OperateTypeEnum` (`IBaseEnum<Integer>`), `OperateLogEvent` | - | `OperateLogModel.builder()`, `getUserAgent()/getBrowser()/getOs()`, `model.isSuccess()`, `model.addExtra(k, v)`, `OperateTypeEnum.of(code)` / `fromValue(val)` / `getLabel()`、`EnumUtil.toOptions(OperateTypeEnum.class)` / `fromCode(...)` / `getLabelByCode(...)`、`new OperateLogEvent(source, model)` 异步事件解耦发布（`costTime` 标配 `NumericLongSerializer`） | `OperateLogModelTest.java`, `InEnumValidatorTest.java`, `NumericLongSerializerTest.java`, `CoreResilienceScenarioServiceTest.java`, `CoreSystemAndAuditControllerTest.java` |
@@ -38,28 +38,28 @@
 | **持久层无侵入 SQL 审计** | SQL 审计结构体与语法类型判定 | `SqlLogModel`, `SqlTypeEnum` | - | `SqlLogModel.builder()`, `model.getSql()`, `model.getCostTime()`, `SqlTypeEnum.of(code)`, `SqlTypeEnum.fromValue(value)`, `isDml()`, `isQuery()` 识别 SELECT/INSERT/UPDATE/DELETE/OTHER | `SqlLogModelTest.java`, `CoreSystemAndAuditControllerTest.java` |
 | **进程内滑动窗口流控** | 高性能单机内存滑动窗口限流器 | `SlidingWindowCounter` | - | `SlidingWindowCounter(duration, sliceCount)`, `incrementAndGet(delta)`, `tryAcquire(delta, threshold)`, `getCount()`, `reset()` (基于环形时间切片，零外部中间件平滑限流与防刷) | `SlidingWindowCounterTest.java`, `CoreResilienceScenarioServiceTest.java`, `CoreResilienceAndPipelineControllerTest.java` |
 | **纳秒级任务秒表** | 阶梯多任务秒表与函数剖析门面 | `StopWatch` | - | `new StopWatch(id)`, `start(taskName)`, `stop()`, `getTotalTimeMillis()`, `prettyPrint()`, `measureMillis(runnable)`, `measure(supplier)` | `StopWatchTest.java`, `CoreDataProcessingScenarioServiceTest.java`, `CoreSystemAndAuditControllerTest.java` |
-| **网络通信地址与网段匹配** | 内核路由嗅探、CIDR 网段匹配、虚拟网卡过滤与 SSRF 内网/保留地址判定 | `NetUtil`, `CidrMatcher`, `NetProperties` | `ateng.boot.core.net.preferred-ip`, `ateng.boot.core.net.preferred-networks`, `ateng.boot.core.net.ignored-interfaces` | `NetUtil.getLocalIpv4()` 智能解析最佳内网 IP（五级决策链）, `NetUtil.getLocalMacBytes()`, `isPortAvailable(port)`, `findAvailablePort(min, max)`, `isInternalOrReservedAddress(InetAddress/String)` / `isPublicAddress(...)` (覆盖 IPv4/IPv6/IPv4-mapped/NAT64/6to4/CGNAT/ULA/Benchmark); `new CidrMatcher(patterns).matches(ip)`, `CidrMatcher.matches(ip, cidr)`, `stripPort(rawIp)` | `NetUtilTest.java`, `CidrMatcherTest.java`, `CoreDataProcessingScenarioServiceTest.java`, `CoreSystemScenarioServiceTest.java`, `CoreSystemAndAuditControllerTest.java` (`GET /sample/core/system/ssrf-address-check`) |
+| **网络通信地址与网段匹配** | 内核路由嗅探、CIDR 双向匹配、虚拟网卡过滤与分级 SSRF 判定 | `NetUtil`, `CidrMatcher`, `NetProperties` | `ateng.boot.core.net.preferred-ip`, `ateng.boot.core.net.preferred-networks`, `ateng.boot.core.net.ignored-interfaces` | `NetUtil.getLocalIpv4()`（五级决策链）, `getLocalMacBytes()`, `isPortAvailable`, `findAvailablePort`, 分级 SSRF 判定 `isInternalOrReservedAddress` / `isPublicAddress` / `isLoopbackOrWildcard` / `isPrivateNetwork` / `isMetadataOrSpecialReserved`；`CidrMatcher` 支持 IPv4/IPv6 与 IPv4-mapped IPv6 双向等价匹配及 `stripPort` | `NetUtilTest.java`, `CidrMatcherTest.java`, `CoreUtilityHardeningTest.java`, `CoreSystemScenarioServiceTest.java`, `CoreSystemAndAuditControllerTest.java` (`GET /sample/core/system/ssrf-address-check`) |
 | **安全类型转换** | 纯原生强类型安全转换与集合/迭代解包 | `ConvertUtil` | - | `ConvertUtil.toLong(obj, defaultVal)`, `toInt(obj, defaultVal)`, `toDouble(obj, defaultVal)`, `toBoolean(obj, defaultVal)`, `toBigDecimal(obj, defaultVal)`, `toStr(obj, defaultVal)`, `toList(obj)` / `toList(obj, type)`, `toSet(obj)` / `toSet(obj, type)`（兼容 `Iterable` / `Iterator` / 数组安全解包，杜绝 NPE 与 `ClassCastException`） | `ConvertUtilTest.java`, `CoreDataProcessingScenarioServiceTest.java`, `CoreDataAndTreeControllerTest.java` |
 | **异常分析与堆栈截断** | 因果链深度分析与有界堆栈序列化 | `ExceptionUtil` | - | `ExceptionUtil.getRootCause(throwable)` (内置循环依赖防护), `getMessage(throwable)`, `stackTraceToString(throwable, maxLen)` (防日志/数据库撑爆优雅截断) | `ExceptionUtilTest.java`, `CoreDataProcessingScenarioServiceTest.java`, `CoreSystemAndAuditControllerTest.java` |
 | **通用字符串算法** | 高性能占位符替换、驼峰下划线互转与安全截断 | `StringUtil` | - | `StringUtil.format(template, args)`, `toCamelCase(str)`, `toUnderlineCase(str)`, `containsAny(...)`, `containsIgnoreCase(...)`, `truncate(...)`, `mask(...)` | `StringUtilTest.java`, `CoreDataProcessingScenarioServiceTest.java`, `CoreDataAndTreeControllerTest.java` |
-| **跨中间件消息传播契约与载荷序列化 SPI** | 消息头标准常量、五维上下文激活与对称还原、序列化 SPI、毒丸判定与异常 | `MessageHeaderConstants`, `MessageContextPropagator`, `MessagePayloadSerializer`, `DefaultJsonMessagePayloadSerializer`, `FatalExceptionClassifier`, `MessageDeliveryException` | - | `MessageHeaderConstants.TRACE_ID`, `TENANT_ID`, `USER_ID`, `TIMESTAMP`; `MessageContextPropagator.inject(headers[, bizKey])`, `activate(headers)` (返回 `ContextScope` 对称还原现场), `runInContext(headers, task)`, `callInContext(headers, callable)`, `extractString(headers, key)`; SPI `MessagePayloadSerializer.serialize/deserialize`; `FatalExceptionClassifier.isFatal(ex)` | `MessageContextPropagatorTest.java`, `FatalExceptionClassifierTest.java`, `MessageDeliveryExceptionTest.java`, `CoreAsyncAndContextControllerTest.java` |
-| **纯原生有界 LRU 缓存** | 纯原生有界 LRU 缓存原语与底层防 OOM 加固 | `ConcurrentLruCache<K, V>` | - | `ConcurrentLruCache(maxCapacity, ttl)`, `get(key)`, `put(key, val)`, `computeIfAbsent(key, mappingFunc)`, `remove(key)`, `clear()`, `size()`, `containsKey(key)`, `cleanUp()` | `ConcurrentLruCacheTest.java`, `CoreDataProcessingScenarioServiceTest.java`, `CoreDataAndTreeControllerTest.java` |
-| **安全受限 SpEL 求值门面** | 安全受限 SpEL 表达式求值门面与受管 AST 缓存 | `SpelUtil` | `ateng.boot.core.cache.default-max-capacity`, `default-ttl` | `SpelUtil.evaluate(expr, root, vars, type)`, `SpelUtil.evaluateMethod(method, args, expr, type)`, `evaluateTrusted(...)`, `parseExpression(expr)`, `SpelUtil.configureCache(maxCapacity, ttl)` (外置配置自动绑定注入), `getCacheSize()`, `clearCache()` | `SpelUtilTest.java`, `CoreDataProcessingScenarioServiceTest.java`, `CoreDataAndTreeControllerTest.java` |
-| **函数式业务管道** | 轻量函数式管道编排与中断异常隔离 | `Pipeline<C>`, `PipelineStage<C>`, `PipelineInterruptible`, `PipelineResult`, `PipelineErrorHandler` | - | `Pipeline.builder().addStage(...).build()`, `pipeline.execute(ctx)`, `result.isSuccess()`, `result.isTerminated()`, `result.orThrow()` | `PipelineTest.java`, `CorePipelineScenarioServiceTest.java`, `CoreResilienceAndPipelineControllerTest.java` |
+| **跨中间件消息传播契约与载荷序列化 SPI** | 核心四维上下文 + 扩展 SPI 默认 Fail-Closed 激活、序列化 SPI、非致命白名单与投递异常 | `MessageHeaderConstants`, `MessageContextPropagator`, `ContextProperties`, `CoreContextPolicyInitializer`, `MessagePayloadSerializer`, `DefaultJsonMessagePayloadSerializer`, `FatalExceptionClassifier`, `MessageDeliveryException` | `ateng.boot.core.context.allow-inbound-ignore-tenant`（默认 `false`，Fail-Closed） | `MessageContextPropagator.inject(headers[, bizKey])`, `activate(headers)`（默认忽略入站 `X-Ignore-Tenant: true` 防越权）, `activate(headers, allowInboundIgnoreTenant)` 局部授权, `runInContext` / `callInContext`, `extractString`; SPI `MessagePayloadSerializer`; `FatalExceptionClassifier.isFatal(ex)` / `registerTransient` / `unregisterTransient`; `MessageDeliveryException` | `MessageContextPropagatorTest.java`, `FatalExceptionClassifierTest.java`, `MessageDeliveryExceptionTest.java`, `AtengCoreAutoConfigurationTest.java`, `CoreAsyncAndContextControllerTest.java` (`POST /sample/core/async/tx-and-mq`) |
+| **纯原生单飞有界 LRU 缓存** | `nanoTime` 单调时钟、按 Key Single-Flight 锁外计算、单条目 TTL 与锁外淘汰监听 | `ConcurrentLruCache<K, V>`, `EvictionListener`, `EvictionReason` | `ateng.boot.core.cache.default-max-capacity`, `default-ttl` | `ConcurrentLruCache(maxCapacity[, ttl[, evictionListener]])`, `get(key)`, `put(k, v[, entryTtl])`, `putIfAbsent(k, v[, entryTtl])`, `computeIfAbsent(k[, entryTtl], fn)`（按 Key Single-Flight 锁外执行 + 同线程递归死锁检出）, `remove`, `clear`, `size`, `containsKey`, `cleanUp` | `ConcurrentLruCacheTest.java`, `ConcurrentLruCacheHardeningTest.java`, `CoreDataAndTreeControllerTest.java` (`POST /sample/core/data/batch-and-cache`) |
+| **安全受限 SpEL 求值门面** | 反 RCE & 反 DoS/ReDoS 只读沙箱与受管 AST 缓存 | `SpelUtil`, `SpelUtil.EvaluationOptions` | `ateng.boot.core.cache.default-max-capacity`, `default-ttl` | `SpelUtil.evaluate(..., EvaluationOptions)`, `evaluateMethod(...)`, `evaluateTrusted(...)`, `parseExpression(expr[, options])`（长度/AST 深度/节点数/集合变换深度/禁 `matches` ReDoS/禁写操作，校验失败不入缓存）, `configureCache`, `getCacheSize`, `clearCache` | `SpelUtilTest.java`, `CoreUtilityHardeningTest.java`, `CoreDataAndTreeControllerTest.java` (`POST /sample/core/data/spel-and-primitives`) |
+| **函数式业务管道** | 轻量函数式管道编排、中断短路与阶段异常回调 | `Pipeline<C>`, `PipelineStage<C>`, `PipelineInterruptible`, `PipelineResult`, `PipelineErrorHandler` | - | `Pipeline.builder().addStage(...).setErrorHandler(...).build()`, `pipeline.execute(ctx[, errorHandler[, callback]])`, `result.isSuccess()`, `result.isTerminated()`, `result.orThrow()` | `PipelineTest.java`, `CorePipelineScenarioServiceTest.java`, `CoreResilienceAndPipelineControllerTest.java` |
 | **原生安全 HMAC 加签** | 纯原生密钥散列 (`HMAC-SHA256/512` 与国密 `HmacSM3`) 及恒定时间比对 | `HmacUtil` | - | `HmacUtil.hmacSha256/Hex/Base64`, `hmacSha512/Hex/Base64` (`HMAC_SHA512`), `hmacSm3/Hex/Base64` (`HMAC_SM3`), `hmacSha1/Hex/Base64`, `hmacMd5/Hex/Base64`, `verify(byte[], byte[])`, `verifyHex`, `verifyBase64`（底层复用 `CryptoUtil.constantTimeEquals` 恒定时间安全比对，`verifyHex` 使用 `Locale.ROOT`） | `HmacUtilTest.java`, `CoreSecurityControllerTest.java` (`POST /sample/core/security/sign-and-verify`, `POST /sample/core/security/kdf-and-stream`), `CoreSecurityScenarioServiceTest.java` |
-| **口令慢哈希与防枚举** | 纯 JDK 原生 `PBKDF2WithHmacSHA256` 加盐慢哈希、防时序与防枚举校验 | `PasswordUtil` | -（静态常量：`DEFAULT_ITERATIONS=310000`, `MIN_ITERATIONS=10000`, `MAX_ITERATIONS=5000000`） | `PasswordUtil.hash(CharSequence/char[])`, `hash(raw, iterations)`, `matches(CharSequence/char[], encodedPassword)`, `needsUpgrade(encodedPassword[, targetIterations])`, `constantTimeDummyCheck(CharSequence/char[][, iterations])`（固定返回 `false`，用于“账号不存在”分支抵御时序枚举） | `PasswordUtilTest.java`, `CoreSecurityControllerTest.java` (`POST /sample/core/security/password`), `CoreSecurityScenarioServiceTest.java` |
-| **原生 RSA 非对称原语** | 纯 JDK 2048/3072/4096 位 `RSA-OAEP-SHA256` 与双模数字签名 | `RsaUtil` | -（`DEFAULT_KEY_SIZE=2048`, `OAEP_SHA256_OVERHEAD=66`） | `RsaUtil.generateKeyPair([2048/3072/4096])`, `encodePublicKeyBase64/ToPem`, `encodePrivateKeyBase64/ToPem`, `parsePublicKey`, `parsePrivateKey`（仅 PKCS#8，检出 PKCS#1 立即引导转换）, `getOaepMaxPlaintextBytes`, `encryptOaep/encryptOaepBase64`, `decryptOaep/decryptOaepBase64`（显式 `MGF1-SHA256`）, `signSha256/Base64`, `verifySha256/Base64`, `signPss/Base64`, `verifyPss/Base64`（`RSASSA-PSS`, `saltLen=32`） | `RsaUtilTest.java`, `CoreSecurityControllerTest.java` (`POST /sample/core/security/asymmetric-crypto`), `CoreSecurityScenarioServiceTest.java` |
+| **口令慢哈希与防枚举** | 纯 JDK 原生 `PBKDF2WithHmacSHA256` OWASP 2023+ 加盐慢哈希、防时序与防枚举校验 | `PasswordUtil` | -（静态常量：`DEFAULT_ITERATIONS=600000`, `MIN_ITERATIONS=10000`, `MAX_ITERATIONS=2000000`） | `PasswordUtil.hash(CharSequence/char[])`, `hash(raw, iterations)`, `matches(CharSequence/char[], encodedPassword)`, `needsUpgrade(encodedPassword[, targetIterations])`, `constantTimeDummyCheck(CharSequence/char[][, iterations])`（固定返回 `false`，用于“账号不存在”分支抵御时序枚举） | `PasswordUtilTest.java`, `CoreCryptoHardeningTest.java`, `CoreSecurityControllerTest.java` (`POST /sample/core/security/password`), `CoreSecurityScenarioServiceTest.java` |
+| **原生 RSA 非对称与 JWK 原语** | 纯 JDK 2048/3072/4096 位 `RSA-OAEP-SHA256`、双模签验与 RFC 7517/7638 JWK | `RsaUtil` | -（`DEFAULT_KEY_SIZE=2048`, `MIN_KEY_SIZE=2048`, `MAX_KEY_SIZE=8192`, `OAEP_SHA256_OVERHEAD=66`） | `RsaUtil.generateKeyPair([2048/3072/4096])`, `encodePublicKeyBase64/ToPem`, `encodePrivateKeyBase64/ToPem`, `parsePublicKey`, `parsePrivateKey`（严格校验模数位长与奇数指数，检出 PKCS#1 引导转换）, `encryptOaep/decryptOaep`（显式 `MGF1-SHA256`）, `signSha256/verifySha256`, `signPss/verifyPss`, `toJwkMap`, `parsePublicKeyFromJwk`, `computeJwkThumbprint`（RFC 7638 43 位 `kid`） | `RsaUtilTest.java`, `CoreCryptoHardeningTest.java`, `CoreSecurityControllerTest.java` (`POST /sample/core/security/asymmetric-crypto`), `CoreSecurityScenarioServiceTest.java` |
 | **原生国密 SM2 原语** | 纯 JDK 雅可比坐标 GB/T 32918 国密椭圆曲线加解密与 SM2/SM3 签验 | `Sm2Util`, `Sm2Util.Sm2Point`, `Sm2Util.Sm2KeyPair` | -（推荐 256 位常量 `P/A/B/N/GX/GY/G`, `DEFAULT_USER_ID="1234567812345678"`） | `Sm2Util.generateKeyPair()`（拒绝采样 `[1, N-2]`）, `defaultUserId()`, `isValidPrivateKey`, `isOnCurve`, `add`, `multiply`, `toFixedBytes/toBytes32`, `kdf`, `parsePrivateKey`, `parsePublicKey`（Hex/压缩/Base64/PEM/DER）, `encodePublicKeyToPem/encodePrivateKeyToPem`, `encrypt/Base64/ToDer/ToDerBase64`, `decrypt/Base64`（兼容 `C1C3C2` 65B/64B 与 ASN.1 DER，恒定时间 `C3` 校验）, `derToC1c3c2/c1c3c2ToDer`（多字节 DER 长度 >64KB）, `sign/signRaw/signBase64`, `verify/verifyBase64`（兼容 DER 与 Raw 64B）, `derSignatureToRaw/rawSignatureToDer`, `computeZa` | `Sm2UtilTest.java`, `CoreSecurityControllerTest.java` (`POST /sample/core/security/asymmetric-crypto`), `CoreSecurityScenarioServiceTest.java` |
 | **RFC 5869 密钥派生** | 纯原生 `HKDF-SHA256` 与国密 `HKDF-SM3` 提取-扩展多域密钥派生 | `HkdfUtil` | -（`SHA256_HASH_LEN=32`, `SM3_HASH_LEN=32`, `MAX_EXPAND_FACTOR=255`） | `HkdfUtil.extract(salt, ikm)`, `expand(prk, info, length)`, `deriveKey(ikm, salt, info, length)`, `extractSm3`, `expandSm3`, `deriveKeySm3`（空盐自动填充 32B `0x00`，所有 `PRK`/`T(i)` 瞬态数组在 `finally` 清零） | `HkdfUtilTest.java`, `CoreSecurityControllerTest.java` (`POST /sample/core/security/kdf-and-stream`), `CoreSecurityScenarioServiceTest.java` |
 | **RFC 4648 Base32 编解码** | 纯 JDK 17 原生 Base32 编码/解码（支持无填充与 TOTP 容错校验） | `Base32Util` | -（`ALPHABET="ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"`, `PADDING_CHAR='='`） | `Base32Util.encode(byte[, padding])`, `encodeWithoutPadding`, `encodeUtf8`, `encodeUtf8WithoutPadding`, `decode(str[, ignoreWhitespaceAndHyphen])`, `decodeToUtf8`, `isValid`（严格校验字母表、填充、余数长度与 RFC 4648 §3.5 非零尾位） | `Base32UtilTest.java`, `CoreSecurityControllerTest.java` (`POST /sample/core/security/base32`) |
-| **数据传输与硬件校验和** | 纯原生数据传输与硬件报文校验和计算 | `ChecksumUtil` | - | `ChecksumUtil.crc32(data)`, `crc32Hex(data)`, `crc32c(data)`, `crc32cHex(data)`, `adler32(data)`, `adler32Hex(data)`, `verifyCrc32`, `verifyCrc32c`, `verifyAdler32`，支持 `InputStream` 流式计算 | `ChecksumUtilTest.java`, `CoreSecurityControllerTest.java`, `CoreSecurityScenarioServiceTest.java` |
+| **数据传输与硬件校验和** | 纯原生数据传输与硬件报文校验和计算（含不关流更新重载） | `ChecksumUtil` | - | `ChecksumUtil.crc32(data)`, `crc32Hex(data)`, `crc32c(data)`, `crc32cHex(data)`, `adler32(data)`, `adler32Hex(data)`, `verifyCrc32`, `verifyCrc32c`, `verifyAdler32`, `update(Checksum, InputStream)`（不关闭调用方流） | `ChecksumUtilTest.java`, `CoreSecurityControllerTest.java`, `CoreSecurityScenarioServiceTest.java` |
 | **单机流量整形与限流** | 纯无锁 CAS 纳秒级平滑令牌桶限流器 | `TokenBucketLimiter` | - | `new TokenBucketLimiter(capacity, refillRatePerSecond)`, `tryAcquire()`, `tryAcquire(permits)`, `tryAcquire(permits, timeout)`, `acquire()`, `acquire(permits)`, `getAvailableTokens()` | `TokenBucketLimiterTest.java`, `CoreResilienceScenarioServiceTest.java`, `CoreResilienceAndPipelineControllerTest.java` |
-| **核心配置外置化与发号器装配** | Core 配置属性绑定、受管雪花发号器与缓存自动装配 | `CoreProperties`, `SnowflakeProperties`, `CacheProperties`, `AtengCoreAutoConfiguration`, `CoreCacheInitializer`, `CoreSnowflakeInitializer`, `Snowflake` | `ateng.boot.core.snowflake.enabled`, `worker-id`, `datacenter-id`, `epoch`, `clock-backoff-tolerance`, `ateng.boot.core.cache.default-max-capacity`, `default-ttl` | 自动装配 `@Bean Snowflake`，自适应网卡/IP推导；时钟回拨熔断转译；`CoreSnowflakeInitializer` 同步受管 `Snowflake` 至 `IdUtil` 并在销毁时对称解绑；`CoreCacheInitializer` 自动将 `cache` 配置绑定至 `SpelUtil` 与 `LambdaUtil` | `AtengCoreAutoConfigurationTest.java`, `SnowflakeTest.java`, `CoreSecurityControllerTest.java`, `CoreResilienceScenarioServiceTest.java` |
-| **系统环境基线防卫** | 启动前置正交校准网络、Headless/Socket 超时与时区编码 | `SystemEnvironmentPostProcessor`, `SystemProperties` | `ateng.boot.core.system.enabled`, `timezone`, `timezone-guard-enabled`, `slow-bean-threshold`, `shutdown-uptime-enabled` | 通过 `META-INF/spring.factories` (`EnvironmentPostProcessor`) 触发三阶段正交防卫：无条件绑定 `ateng.boot.core.net.*` 至 `NetUtil`（不受 `system.enabled` 影响），激活 Headless 与底层 Socket `10000ms` 默认超时，按 `timezone-guard-enabled` 独立控制 `Asia/Shanghai` 时区与 `UTF-8` 校准 | `SystemEnvironmentPostProcessorTest.java`, `CoreSystemScenarioServiceTest.java`, `CoreSystemAndAuditControllerTest.java` |
+| **核心配置外置化与发号器装配** | Core 配置属性 Spring 原生校验、受管雪花发号器与上下文策略装配 | `CoreProperties`, `SnowflakeProperties`, `CacheProperties`, `ContextProperties`, `AtengCoreAutoConfiguration`, `CoreCacheInitializer`, `CoreSnowflakeInitializer`, `CoreContextPolicyInitializer`, `Snowflake` | `ateng.boot.core.snowflake.*`, `ateng.boot.core.cache.*`, `ateng.boot.core.context.allow-inbound-ignore-tenant` | `CoreProperties` 实现 Spring 原生 `Validator`（无 Hibernate Validator 依赖亦可 Fail-Fast）；`CoreSnowflakeInitializer` 原子 CAS 同步/解绑 `IdUtil`；`CoreContextPolicyInitializer` 同步/复位入站 Fail-Closed 策略；`CoreCacheInitializer` 绑定 `SpelUtil`/`LambdaUtil` 缓存 | `AtengCoreAutoConfigurationTest.java`, `SnowflakeTest.java`, `CoreSecurityControllerTest.java`, `CoreResilienceScenarioServiceTest.java` |
+| **系统环境基线防卫** | 启动前置正交校准网络、Headless/Socket 超时与时区编码 | `SystemEnvironmentPostProcessor`, `SystemProperties` | `ateng.boot.core.system.enabled`, `timezone`, `timezone-guard-enabled`, `slow-bean-threshold`, `shutdown-uptime-enabled`, `temp-dir-cleanup-enabled`, `temp-dir-isolate-by-pid` | 通过 `META-INF/spring.factories` (`EnvironmentPostProcessor`) 触发三阶段正交防卫：无条件绑定 `ateng.boot.core.net.*` 至 `NetUtil`（不受 `system.enabled` 影响），激活 Headless 与底层 Socket `10000ms` 默认超时，按 `timezone-guard-enabled` 独立控制 `Asia/Shanghai` 时区与 `UTF-8` 校准 | `SystemEnvironmentPostProcessorTest.java`, `CoreSystemScenarioServiceTest.java`, `CoreSystemAndAuditControllerTest.java` |
 | **零 XML 工业级日志引擎** | Spring Boot 原生格式对齐、`traceId` 关联注入与双文件滚动切片落盘 | `LoggingEnvironmentPostProcessor`, `LoggingProperties` | `ateng.boot.core.logging.enabled`, `console.enabled`（兼容保留）, `file.enabled`, `file.path`, `file.max-file-size`, `file.max-history`, `file.total-size-cap`, `file.split-error`, `file.clean-history-on-start` | 复用 Spring Boot 官方默认格式与 ANSI 配色，仅通过 `logging.pattern.correlation` 注入 MDC `traceId`（有值输出 `[<traceId>]`，无值留空）；支持正交退让与纯配置开启磁盘双文件落盘 (`${spring.application.name}-info.log` / `-error.log`，缺省 `application-info.log` / `-error.log`)、大小时间滚动切片与启动自清理 | `LoggingEnvironmentPostProcessorTest.java`, `CoreSystemScenarioServiceTest.java`, `CoreSystemAndAuditControllerTest.java` |
 | **方法级慢调用主动告警** | 声明式慢方法执行耗时毫秒级监控、复合敏感参数脱敏与领域事件发布 | `@SlowAlert`, `SlowAlertAspect`, `SlowAlertEvent`, `SlowAlertProperties` | `ateng.boot.core.slow-alert.enabled`, `default-threshold`, `include-args`, `max-args-length` | `@SlowAlert(threshold = 30, includeArgs = true)` 监控耗时，超阈值输出 `[SLOW-ALERT]` WARN 并发布 `SlowAlertEvent`（含 `traceId`/异常隔离），入参复合键脱敏与 1KB 截断防爆 | `SlowAlertAspectTest.java`, `AtengCoreAutoConfigurationTest.java`, `SampleSlowAlertEventListener.java`, `CoreSystemScenarioServiceTest.java`, `CoreSystemAndAuditControllerTest.java` (`POST /sample/core/system/slow-alert`) |
 | **慢 Bean 初始化耗时诊断** | Spring 容器启动期慢 Bean 耗时精准诊断定位与运行时快照回溯 | `SlowBeanDiagnosticPostProcessor`, `SlowBeanDiagnosticPostProcessor.SlowBeanInfo` | `ateng.boot.core.system.slow-bean-threshold` | 监听 Spring 容器 Bean 初始化耗时，超阈值（默认 500ms）输出 `[SLOW-BEAN]` 告警，并支持通过 `getRecordedSlowBeans()` / `getSlowBeans()` 获取不可变耗时快照 | `SlowBeanDiagnosticPostProcessorTest.java`, `CoreSystemScenarioServiceTest.java`, `CoreSystemAndAuditControllerTest.java` (`POST /sample/core/system/slow-alert`) |
-| **受管临时目录与生命周期治理** | 应用专属隔离临时目录、安全递归清理与关机存活时长摘要 | `FileUtil`, `AppTempDirCleanupListener`, `AppShutdownListener` | `ateng.boot.core.system.shutdown-uptime-enabled` | `FileUtil.getAppTempDirectory(appName)` 生成受管隔离临时目录，`cleanDirectorySafely(dir)` 递归安全清理，JVM 关闭钩子自动清理临时目录并输出优雅关机 Uptime 摘要 | `FileUtilTest.java`, `AppTempDirCleanupListenerTest.java`, `AppShutdownListenerTest.java`, `CoreSystemScenarioServiceTest.java`, `CoreSystemAndAuditControllerTest.java` |
+| **受管临时目录与生命周期治理** | 应用专属隔离临时目录（支持 PID 隔离）、安全递归清理与关机存活时长摘要 | `FileUtil`, `AppTempDirCleanupListener`, `AppShutdownListener` | `ateng.boot.core.system.shutdown-uptime-enabled`, `temp-dir-cleanup-enabled`, `temp-dir-isolate-by-pid` | `FileUtil.getAppTempDirectory(appName)` 生成受管隔离临时目录，`cleanDirectorySafely(dir)` 递归安全清理；`AppTempDirCleanupListener` 支持按进程 PID 隔离并在关机时可控清理；`AppShutdownListener` 输出优雅关机 Uptime 摘要 | `FileUtilTest.java`, `AppTempDirCleanupListenerTest.java`, `AppShutdownListenerTest.java`, `CoreSystemScenarioServiceTest.java`, `CoreSystemAndAuditControllerTest.java` |
 | **构件版本号动态解析** | 基于 `pom.properties` 与 `MANIFEST.MF` 的双级构件版本嗅探与安全回退 | `VersionUtil` | - | `VersionUtil.getVersion(anchorClass)`, `getVersion(anchorClass, groupId, artifactId)`, `getVersionOrDefault(anchorClass, defaultVersion)`, `getVersionOrDefault(anchorClass, groupId, artifactId, defaultVersion)`, `VersionUtil.UNKNOWN_VERSION`（`"unknown"`）；优先读取坐标专属 `pom.properties`（抗 Shade 覆写），缺失时回退 JAR 清单 `Implementation-Version` | `VersionUtilTest.java`, `CoreSystemAndAuditControllerTest.java` (`GET /sample/core/system/framework-version`) |
 | **零依赖防注入模板渲染** | 扁平 `${var}` 占位符单趟替换、变量提取、缺失策略与五大分通道转义器 | `TemplateRenderUtil`, `ChannelEscapeMode`, `MissingVariableStrategy`, `RenderOptions` | - | `TemplateRenderUtil.render(tpl, vars[, channelMode/missingStrategy/options])`, `extractVariables(tpl)`, `escapeValue(val, channelMode/options)`（禁 `.` 反射与 `$!{}` 裸输出；覆盖 `PLAIN_TEXT`, `EMAIL_HEADER`, `HTML`, `MARKDOWN`, `SMS` 转义预设） | `TemplateRenderUtilTest.java`, `CoreDataAndTreeControllerTest.java` (`POST /sample/core/data/template-render`) |
 
@@ -560,7 +560,16 @@ boolean v3 = ValidatorUtil.isIdCard("11010519491231002X");
 boolean v4 = ValidatorUtil.isEmail("admin@company.com");
 boolean v5 = ValidatorUtil.isIpv4("192.168.1.1") && ValidatorUtil.isIp("::1");
 boolean v6 = ValidatorUtil.isCarLicense("粤B12345D");
-boolean v7 = ValidatorUtil.isSocialCreditCode("91110000000000001X");
+boolean v7 = ValidatorUtil.isSocialCreditCode("91350100M000100Y43");
+
+// Controller 分组校验：按 ValidationGroups.Create / Update 隔离新增与更新约束
+// 代码锚定：POST /sample/core/contract/customers/create（customerId 须为空）
+//          POST /sample/core/contract/customers/update（customerId 必填）
+@PostMapping("/customers/create")
+public Result<String> createCustomerGrouped(
+        @RequestBody @Validated({ValidationGroups.Create.class, Default.class}) GroupedCustomerRequest request) {
+    return Result.success("CREATED:" + request.getCustomerName());
+}
 ```
 
 ---
@@ -704,16 +713,21 @@ public class CoreSecurityController {
         // 4. 雪花 ID 逆向反解结构化不可变元数据 (SnowflakeIdInfo)
         SnowflakeIdInfo info = IdUtil.parseSnowflake(id);
 
-        // 5. 高性能无锁 UUID 与 URL 安全 NanoId 短代号
-        String simpleUuid = IdUtil.fastSimpleUUID(); // 32 位无横线 UUID
-        String uuid = IdUtil.fastUUID();             // 36 位标准 UUID
-        String nanoId = IdUtil.nanoId();             // 21 位 URL 安全短代号
+        // 5. 高性能无锁 UUID、RFC 9562 时间序 UUIDv7、URL 安全 NanoId 与密码学随机令牌
+        String simpleUuid = IdUtil.fastSimpleUUID(); // 32 位无横线 UUIDv4
+        String uuid = IdUtil.fastUUID();             // 36 位标准 UUIDv4
+        String uuidV7 = IdUtil.uuidV7();             // 36 位 RFC 9562 单调递增时间序 UUIDv7（B+ 树友好）
+        String simpleUuidV7 = IdUtil.simpleUuidV7(); // 32 位无横线 UUIDv7
+        String nanoId = IdUtil.nanoId();             // 21 位高性能 NanoId（非安全场景）
+        String secureNanoId = IdUtil.secureNanoId(); // 21 位 SecureRandom 密码学安全 NanoId（面向邀请码/令牌）
+        String secureToken = RandomUtil.secureTokenBase64Url(24); // 24 字节无填充 Base64URL 高熵令牌
 
         IdGenerateVO vo = IdGenerateVO.builder()
                 .id(id).idStr(idStr).base62(base62).restoredId(restoredId)
                 .datacenterId(info.datacenterId()).workerId(info.workerId())
                 .sequence(info.sequence()).timestamp(info.timestamp()).dateTime(info.dateTime())
-                .simpleUuid(simpleUuid).uuid(uuid).nanoId(nanoId).build();
+                .simpleUuid(simpleUuid).uuid(uuid).uuidV7(uuidV7).simpleUuidV7(simpleUuidV7)
+                .nanoId(nanoId).secureNanoId(secureNanoId).secureToken(secureToken).build();
 
         return Result.success(vo);
     }
@@ -742,7 +756,11 @@ public class CoreSecurityController {
     "dateTime": "2026-11-07T20:45:00",
     "simpleUuid": "4a6df7a0bc1249b8918231012ab987de",
     "uuid": "4a6df7a0-bc12-49b8-9182-31012ab987de",
-    "nanoId": "V1StGXR8_Z5jdHi6B-myT"
+    "uuidV7": "0194f0ab-7c12-7a80-8c1b-3f5c8e12a901",
+    "simpleUuidV7": "0194f0ab7c127a808c1b3f5c8e12a901",
+    "nanoId": "V1StGXR8_Z5jdHi6B-myT",
+    "secureNanoId": "a9K2mP7xQ4_vR8nL1-wYz",
+    "secureToken": "N2x5U2VjdXJlVG9rZW5CYXNlNjRVcmw1"
   },
   "timestamp": 1794052800000,
   "success": true,
@@ -1052,9 +1070,9 @@ try (InputStream stream = new ByteArrayInputStream(rawPayload.getBytes(StandardC
 
 #### 核心安全参数与防卫边界（无额外 YAML 配置，常量开箱即用）
 - **自描述存储格式**：`$pbkdf2-sha256$<iterations>$<base64Salt>$<base64Hash>`（采用无填充 URL-safe Base64，便于数据库存储与跨系统迁移）。
-- **默认密码学基线**：默认迭代 `310_000` 次（`DEFAULT_ITERATIONS`）、16 字节（128-bit）随机盐（`DEFAULT_SALT_LENGTH`）、32 字节（256-bit）派生密钥（`DEFAULT_KEY_LENGTH_BITS`）。
+- **默认密码学基线**：对齐 OWASP 现代口令存储规范，默认迭代 `600_000` 次（`DEFAULT_ITERATIONS`）、16 字节（128-bit）随机盐（`DEFAULT_SALT_LENGTH`）、32 字节（256-bit）派生密钥（`DEFAULT_KEY_LENGTH_BITS`）；存量低迭代哈希（如 `310_000`）验证完全向后兼容，并通过 `needsUpgrade(...)` 引导登录期平滑重哈希升级。
 - **生成侧 Fail-Fast 与内存擦除**：`hash(...)` 面对 `null`、空串或全空白串直接抛出 `IllegalArgumentException`，但**严格保留有效口令前后空格不裁剪**；底层临时 `char[]` 与 `PBEKeySpec` 在 `finally` 块中确定性清零（且 `char[]` 重载不篡改调用方原始数组）。
-- **校验侧安全降级与防枚举/防 DoS 熔断**：`matches(...)` 与 `needsUpgrade(...)` 面对空输入、畸形段数、不支持前缀、非法 Base64 或盐/摘要字节长度异常时一律安全返回 `false`；迭代次数硬约束于 `[10_000, 5_000_000]`（`MIN_ITERATIONS` ~ `MAX_ITERATIONS`），防止恶意篡改超大迭代次数引发 CPU DoS；另提供 `constantTimeDummyCheck(...)`（固定返回 `false`），当认证流程遇到“账号不存在”时执行同等迭代成本的 PBKDF2 计算以抵御用户名时序枚举攻击。
+- **校验侧安全降级与防枚举/防 DoS 熔断**：`matches(...)` 与 `needsUpgrade(...)` 面对空输入、畸形段数、不支持前缀、非法 Base64 或盐/摘要字节长度异常时一律安全返回 `false`；迭代次数硬约束于 `[10_000, 2_000_000]`（`MIN_ITERATIONS` ~ `MAX_ITERATIONS`），防止恶意篡改超大迭代次数引发 CPU DoS；另提供 `constantTimeDummyCheck(...)`（固定返回 `false`），当认证流程遇到“账号不存在”时执行同等迭代成本的 PBKDF2 计算以抵御用户名时序枚举攻击。
 
 #### 核心代码范式
 代码锚定样例：[`PasswordCheckRequest.java`](../ateng-boot-samples/ateng-boot-sample-core/src/main/java/io/github/atengk/boot/sample/core/dto/PasswordCheckRequest.java)、[`CoreSecurityController.java`](../ateng-boot-samples/ateng-boot-sample-core/src/main/java/io/github/atengk/boot/sample/core/controller/CoreSecurityController.java)（`POST /sample/core/security/password`）、[`CoreSecurityScenarioService.java`](../ateng-boot-samples/ateng-boot-sample-core/src/main/java/io/github/atengk/boot/sample/core/service/CoreSecurityScenarioService.java)
@@ -1090,13 +1108,13 @@ boolean dummyCheckRejected = !PasswordUtil.constantTimeDummyCheck(rawPassword); 
   "msg": "操作成功",
   "data": {
     "username": "alice.chen",
-    "encodedPassword": "$pbkdf2-sha256$310000$<16字节URL-safe随机盐>$<32字节派生摘要>",
-    "secondEncodedPassword": "$pbkdf2-sha256$310000$<另一随机盐>$<另一派生摘要>",
+    "encodedPassword": "$pbkdf2-sha256$600000$<16字节URL-safe随机盐>$<32字节派生摘要>",
+    "secondEncodedPassword": "$pbkdf2-sha256$600000$<另一随机盐>$<另一派生摘要>",
     "saltUnique": true,
     "matched": true,
     "wrongPasswordRejected": true,
     "legacyNeedsUpgrade": true,
-    "upgradedPassword": "$pbkdf2-sha256$310000$<新随机盐>$<新派生摘要>",
+    "upgradedPassword": "$pbkdf2-sha256$600000$<新随机盐>$<新派生摘要>",
     "currentNeedsUpgrade": false,
     "dummyCheckRejected": true
   },
@@ -1117,8 +1135,8 @@ boolean dummyCheckRejected = !PasswordUtil.constantTimeDummyCheck(rawPassword); 
 3. SM2 加解密空明文易引发 KDF 全零判定死循环，`C3` 摘要采用普通比较存在时序风险。
 
 `RsaUtil` 与 `Sm2Util` 在 `ateng-boot-core` 统一提供纯 JDK 17 零外部依赖的非对称密码原语：
-- **`RsaUtil`**：仅支持 2048/3072/4096 位密钥与标准 X.509 公钥 / PKCS#8 私钥（检出传统 OpenSSL PKCS#1 立即抛出明确转换提示），单块 OAEP 严格锁定显式 `MGF1-SHA256`（超长自动拒绝，长文本应使用 `RSA-OAEP + AES-GCM` 混合加密），同时支持 `SHA256withRSA` 与 `RSASSA-PSS`（`MGF1-SHA256`, `saltLen=32`）；
-- **`Sm2Util`**：基于 GB/T 32918.5-2017 标准 256 位推荐参数与雅可比投影坐标系实现高效点乘，密钥生成与随机数 `k` 均采用拒绝采样，加解密强制非空明文防卫并完整兼容 `C1C3C2`（65B/64B）与 ASN.1 DER（支持大于 64KB 多字节长度），签名同时支持 DER 与裸 64 字节 `r || s` 并支持自定义 `userId`。
+- **`RsaUtil`**：支持 `[2048, 8192]` 位宽校验（默认生成 2048/3072/4096 位并拦截弱密钥与非法偶数/小公钥指数）与标准 X.509 公钥 / PKCS#8 私钥（检出传统 OpenSSL PKCS#1 立即抛出明确转换提示），内置 RFC 7517 公钥 JWK 双向导出解析（`toJwkMap` / `parsePublicKeyFromJwk`）与 RFC 7638 `computeJwkThumbprint` 计算 `kid`，单块 OAEP 严格锁定显式 `MGF1-SHA256`（超长自动拒绝，长文本应使用 `RSA-OAEP + AES-GCM` 混合加密），同时支持 `SHA256withRSA` 与 `RSASSA-PSS`（`MGF1-SHA256`, `saltLen=32`）；
+- **`Sm2Util`**：基于 GB/T 32918.5-2017 标准 256 位推荐参数与雅可比投影坐标系实现高效点乘，密钥生成与随机数 `k` 均采用拒绝采样，加解密强制非空明文防卫并完整兼容 `C1C3C2`（65B/64B）与 ASN.1 DER（严格拒绝尾随垃圾字节并支持大于 64KB 多字节长度），签名同时支持 DER 与裸 64 字节 `r || s` 并支持自定义 `userId`。
 
 #### 核心代码范式
 代码锚定样例：[`AsymmetricCryptoRequest.java`](../ateng-boot-samples/ateng-boot-sample-core/src/main/java/io/github/atengk/boot/sample/core/dto/AsymmetricCryptoRequest.java)、[`CoreSecurityController.java`](../ateng-boot-samples/ateng-boot-sample-core/src/main/java/io/github/atengk/boot/sample/core/controller/CoreSecurityController.java)（`POST /sample/core/security/asymmetric-crypto`）、[`CoreSecurityScenarioService.java`](../ateng-boot-samples/ateng-boot-sample-core/src/main/java/io/github/atengk/boot/sample/core/service/CoreSecurityScenarioService.java)
@@ -1140,6 +1158,11 @@ String sha256Sig = RsaUtil.signSha256Base64("POST\n/api/settlement", rsaPriPem);
 boolean sha256Ok = RsaUtil.verifySha256Base64("POST\n/api/settlement", sha256Sig, rsaPubPem);
 String pssSig = RsaUtil.signPssBase64("POST\n/api/settlement", rsaPriPem);
 boolean pssOk = RsaUtil.verifyPssBase64("POST\n/api/settlement", pssSig, rsaPubPem);
+
+// 1b. RFC 7517 公钥 JWK 双向互转与 RFC 7638 规范化 Thumbprint (kid) 计算（JWKS 密钥轮换）
+Map<String, Object> publicJwk = RsaUtil.toJwkMap(rsaPair.getPublic());
+String jwkKid = RsaUtil.computeJwkThumbprint(rsaPair.getPublic());
+boolean jwkRoundTripOk = rsaPair.getPublic().equals(RsaUtil.parsePublicKeyFromJwk(publicJwk));
 
 // 2. 国密 SM2 密钥对、C1C3C2 / ASN.1 DER 双向加解密与 DER / Raw 64B 签验
 Sm2Util.Sm2KeyPair sm2Pair = Sm2Util.generateKeyPair();
@@ -1163,6 +1186,8 @@ boolean sm2RawOk = Sm2Util.verify("POST\n/api/settlement".getBytes(StandardChars
   "msg": "操作成功",
   "data": {
     "rsaKeyPemRoundTripValid": true,
+    "rsaJwkKid": "RFC7638-SHA256-Base64URL-Thumbprint",
+    "rsaJwkRoundTripValid": true,
     "rsaOaepCiphertext": "Base64(RSA-OAEP-SHA256 单块密文)",
     "rsaOaepDecrypted": "aesSessionKey=k-20261127-prod",
     "rsaSha256Verified": true,
@@ -1309,7 +1334,7 @@ ateng:
       thread-name-prefix: sample-core-async- # 主线程池线程名称前缀（默认 ateng-async-）
       virtual-thread-name-prefix: ateng-vt-async- # 虚拟线程前缀（默认 ateng-vt-async-）
       concurrency-limit: -1         # 虚拟线程并发度限制（-1 表示无界；限制时可防下游 HikariCP 连接池击穿）
-      rejected-policy: CALLER_RUNS  # 平台线程饱和拒绝策略（默认 CALLER_RUNS；支持 CALLER_RUNS / WARN_CALLER_RUNS / WARN_ABORT / ABORT / DISCARD / DISCARD_OLDEST）
+      rejected-policy: CALLER_RUNS  # 平台线程饱和拒绝策略（默认 CALLER_RUNS；支持 CALLER_RUNS / WARN_CALLER_RUNS / WARN_ABORT / WARN_DISCARD / WARN_DISCARD_OLDEST / ABORT / DISCARD / DISCARD_OLDEST）
       wait-for-tasks-to-complete-on-shutdown: true # 容器关闭时是否等待任务完成（优雅停机，默认 true）
       await-termination: 60s        # 优雅停机最大等待时间（强类型 Duration，默认 60s）
 
@@ -1420,10 +1445,10 @@ TenantContextHolder.restore(tenantSnapshot);
 ### 5.3 全链路四维透传 (`AsyncContext`, `ContextCopyingTaskDecorator`) 与扩展快照 SPI (`AsyncContextSnapshotProvider`)
 
 #### 业务场景与痛点
-当异步任务被提交给受管线程池（`@Async`、`CompletableFuture`、`AsyncUtil`）时，主线程的上下文极易丢失。`ateng-boot-core` 构建了 $\langle\text{MDC}, \text{User}, \text{TenantId}, \text{IgnoreTenant}\rangle$ **四维全链路快照透传机制**，并通过 `AsyncContextSnapshotProvider` SPI 支持下游业务动态扩展“第五维及以上”自定义上下文（如分库分表键、安全凭据等）。
+当异步任务被提交给受管线程池（`@Async`、`CompletableFuture`、`AsyncUtil`）或定时调度器时，主线程的上下文极易丢失。`ateng-boot-core` 构建了**核心四维上下文（MDC、User、TenantId、IgnoreTenant）+ 可扩展上下文快照 SPI（`AsyncContextSnapshotProvider`）**的全链路快照透传机制，内置 `LocaleAsyncContextSnapshotProvider` 自动透传 Spring 语种 `LocaleContextHolder`，并提供 `AsyncContext.capture().openScope()` 声明式 `AutoCloseable` 作用域与 `AsyncExecutorFactory.createScheduledExecutor(...)` 上下文感知定时调度器工厂。
 
 #### 扩展快照 SPI 实现
-代码锚定样例：[`SampleCustomContextSnapshotProvider.java`](../ateng-boot-samples/ateng-boot-sample-core/src/main/java/io/github/atengk/boot/sample/core/context/SampleCustomContextSnapshotProvider.java)
+代码锚定样例：[`SampleCustomContextSnapshotProvider.java`](../ateng-boot-samples/ateng-boot-sample-core/src/main/java/io/github/atengk/boot/sample/core/context/SampleCustomContextSnapshotProvider.java)、[`CoreAsyncAndContextController.java`](../ateng-boot-samples/ateng-boot-sample-core/src/main/java/io/github/atengk/boot/sample/core/controller/CoreAsyncAndContextController.java)（`POST /sample/core/async/context-governance`）
 
 ```java
 package io.github.atengk.boot.sample.core.context;
@@ -1432,7 +1457,7 @@ import io.github.atengk.boot.core.context.AsyncContextSnapshotProvider;
 import org.springframework.stereotype.Component;
 
 /**
- * 业务自定义上下文快照扩展提供者（第五维数据）
+ * 业务自定义可扩展上下文快照提供者（扩展上下文快照 SPI）
  * 标注 @Component 后由 AtengAsyncAutoConfiguration 自动收集并注入 AsyncContext，零侵入无感生效
  */
 @Component
@@ -1469,7 +1494,7 @@ public class SampleCustomContextSnapshotProvider implements AsyncContextSnapshot
 ```java
 @PostMapping("/propagate")
 public Result<AsyncPropagateVO> propagateContext(@RequestBody @Valid AsyncPropagateRequest request) {
-    // 1. 主线程注入四维与第五维上下文
+    // 1. 主线程注入核心四维上下文与自定义扩展快照上下文
     UserContextHolder.set(request.getUserId());
     TenantContextHolder.setTenantId(request.getTenantId());
     SampleCustomContextHolder.set(request.getCustomContextData());
@@ -1606,7 +1631,7 @@ public Result<AsyncBatchSupplyVO> batchSupply(@RequestBody @Valid AsyncBatchSupp
             .<Supplier<String>>map(metric -> () -> {
                 String threadName = Thread.currentThread().getName();
                 log.info("专属 report 线程池并发计算指标 [thread={}]: {}", threadName, metric);
-                return "METRIC_VALUE_" + metric.toUpperCase();
+                return "FINANCE_METRIC_" + metric.toUpperCase();
             })
             .toList();
 
@@ -1674,9 +1699,9 @@ public Result<AsyncRiskCheckVO> riskCheck(@RequestBody @Valid AsyncRiskCheckRequ
   "msg": "操作成功",
   "data": {
     "results": [
-      "METRIC_VALUE_CPU",
-      "METRIC_VALUE_MEMORY",
-      "METRIC_VALUE_DISK"
+      "FINANCE_METRIC_CPU",
+      "FINANCE_METRIC_MEMORY",
+      "FINANCE_METRIC_DISK"
     ],
     "executionTimeMs": 15,
     "totalTasks": 3
@@ -1690,7 +1715,7 @@ public Result<AsyncRiskCheckVO> riskCheck(@RequestBody @Valid AsyncRiskCheckRequ
 #### 核心机制与性能边界
 - **强类型有序汇聚 (`supplyAll`)**：结果列表严格保持入参任务的初始提交顺序，内部自动装配调用方父线程上下文快照，超时抛出受管 `BusinessException(INTERNAL_SERVER_ERROR)`，杜绝无界挂死；
 - **首个不匹配即短路 (`allMatches`)**：内部采用早期完成控制（Early Completion），只要任一任务产出的结果使谓词返回 `false`，即刻标记聚合结果并短路，消除高负载场景无效计算；
-- **在线弹性调优 (`resize`)**：支持无感实时微调受管线程池核心与最大并发容量，配合 `getStatus` 实时透视各业务舱壁运行水线与任务完成水线。
+- **在线弹性调优与虚拟线程可观测 (`resize` & `ObservableVirtualTaskExecutor`)**：支持无感实时微调受管平台线程池核心与最大并发容量；虚拟线程子池自动装配 `ObservableVirtualTaskExecutor` 实时统计活跃并发任务数（`activeCount`），配合 `AsyncUtil.getStatus(pool)` 统一透视双模执行器运行水线；`AsyncExecutorFactory.createScheduledExecutor(...)` 提供自带上下文透传的 `ThreadPoolTaskScheduler` 定时调度器工厂。
 
 ---
 
@@ -1730,24 +1755,35 @@ TransactionUtil.executeAfterCompletion(status -> {
 
 ---
 
-### 5.6 跨中间件消息传播契约 (`MessageContextPropagator`, `MessagePayloadSerializer`, `FatalExceptionClassifier`)
+### 5.6 跨中间件消息传播契约 (`MessageContextPropagator`, `MessagePayloadSerializer`, `FatalExceptionClassifier` & `MessageDeliveryException`)
 
 #### 业务场景与痛点
-在跨系统消息队列（RabbitMQ / Kafka / RocketMQ）交互中：
+在跨系统消息队列（RabbitMQ / Kafka / RocketMQ）与长连接（TCP）交互中：
 1. **链路追踪与租户中断**：消息发出与消费后常丢失 `traceId` 与 `tenantId`；
-2. **上下文污染与泄漏风险**：在消费端接收消息并提取上下文覆盖当前工作线程后，若缺乏确定性还原机制，工作线程被线程池复用时会引发严重的数据越权与日志串标；
-3. **载荷序列化规范**：统一提供零依赖强类型字节序列化门面；
-4. **毒丸异常与死信防护**：对于载荷格式损坏或无法自愈的毒丸异常（如 `IllegalArgumentException`），若盲目无限重试会导致消费队列无限阻塞并撑爆重试队列。`FatalExceptionClassifier` 快速识别毒丸异常，指导不予重试直接路由死信队列。
+2. **上下文污染与入站免租户提权风险**：工作线程复用若未确定性还原上下文会引发串租户越权；外部消息头若伪造 `X-Ignore-Tenant: true` 且消费端无防卫放行，将直接绕过多租户行级隔离；
+3. **载荷序列化与出站投递异常契约**：统一提供零依赖强类型字节序列化门面及跨中间件出站投递异常 `MessageDeliveryException`（结构化承载 `broker`、`destination`、`messageKey` 并 100% 保留底层 `cause`）；
+4. **毒丸异常与死信防护**：对于载荷格式损坏或无法自愈的毒丸异常（如 `IllegalArgumentException`），若盲目无限重试会导致消费队列阻塞并撑爆重试队列。`FatalExceptionClassifier` 快速识别毒丸异常指导直投死信，并提供 `registerTransient` / `unregisterTransient` 对称白名单逃生舱覆盖特定可恢复异常子类。
+
+#### 就近专属 YAML 配置 (入站免租户安全开关)
+```yaml
+ateng:
+  boot:
+    core:
+      context:
+        # 是否允许消费端默认信任并激活入站消息头携带的 X-Ignore-Tenant=true（默认 false，Fail-Closed 安全关闭防越权）
+        # 仅在全链路受控可信内网中间件集群且确需跨进程忽略租户时开启，或按场景局部调用 activate(headers, true)
+        allow-inbound-ignore-tenant: false
+```
 
 #### 核心代码范式
-代码锚定样例：[`CoreAsyncAndContextController.java`](../ateng-boot-samples/ateng-boot-sample-core/src/main/java/io/github/atengk/boot/sample/core/controller/CoreAsyncAndContextController.java)
+代码锚定样例：[`CoreAsyncAndContextController.java`](../ateng-boot-samples/ateng-boot-sample-core/src/main/java/io/github/atengk/boot/sample/core/controller/CoreAsyncAndContextController.java)（`POST /sample/core/async/tx-and-mq`）
 
 ```java
 import io.github.atengk.boot.core.constant.MessageHeaderConstants;
 import io.github.atengk.boot.core.context.MessageContextPropagator;
+import io.github.atengk.boot.core.exception.MessageDeliveryException;
 import io.github.atengk.boot.core.helper.FatalExceptionClassifier;
 import io.github.atengk.boot.core.spi.MessagePayloadSerializer;
-import io.github.atengk.boot.core.util.HexUtil;
 import org.slf4j.MDC;
 
 // 1. 跨中间件出站消息头上下文注入（标准透传 traceId, tenantId, userId, timestamp）
@@ -1755,15 +1791,18 @@ Map<String, Object> headers = new HashMap<>();
 MessageContextPropagator.inject(headers, "ORDER-20261107-001");
 String messageTraceId = MessageContextPropagator.extractString(headers, MessageHeaderConstants.TRACE_ID);
 
-// 2. 消费端接收消息并激活上下文，依托 try-with-resources 对称还原线程现场（防跨租户越权与泄漏）
+// 2. 消费端接收消息并激活上下文：默认 Fail-Closed 阻断伪造的 X-Ignore-Tenant=true，并在退出时对称还原线程现场
 try (MessageContextPropagator.ContextScope scope = MessageContextPropagator.activate(headers)) {
-    // 作用域内自动生效消息透传的 traceId、tenantId、userId
-    log.info("消息消费中当前生效上下文: traceId={}", MDC.get(MessageHeaderConstants.TRACE_ID));
+    // 作用域内生效消息透传的 traceId、tenantId、userId；默认不激活外部 X-Ignore-Tenant
+    log.info("消息消费中当前生效上下文: traceId={}", MDC.get("traceId"));
     orderConsumer.handleOrderEvent(headers);
 }
-// 退出作用域后，当前工作线程 100% 对称还原为消费前的原始上下文
+// 2.1 受控可信内部消息局部显式授权激活 X-Ignore-Tenant=true（退出作用域后严格还原为 false）
+try (MessageContextPropagator.ContextScope trusted = MessageContextPropagator.activate(headers, true)) {
+    crossTenantAuditConsumer.handleTrustedEvent(headers);
+}
 
-// 2.1 函数式便捷包裹执行（自动激活并在 finally 对称还原）
+// 2.2 函数式便捷包裹执行（自动激活并在 finally 对称还原）
 MessageContextPropagator.runInContext(headers, () -> orderConsumer.handleOrderEvent(headers));
 String processResult = MessageContextPropagator.callInContext(headers, () -> orderConsumer.handleWithAck(headers));
 
@@ -1772,16 +1811,25 @@ MessagePayloadSerializer serializer = MessagePayloadSerializer.defaultSerializer
 byte[] payloadBytes = serializer.serialize(orderPayload);
 String restoredPayload = serializer.deserialize(payloadBytes, String.class);
 
-// 4. 不可自愈毒丸异常智能判定（防消息队列死循环阻塞）
+// 4. 不可自愈毒丸异常智能判定与可重试白名单对称逃生舱
 Exception poisonPill = new IllegalArgumentException("格式错误不可自愈");
 if (FatalExceptionClassifier.isFatal(poisonPill)) {
-    // 判定为毒丸异常，立即阻断重试并直投死信队列 (DLQ)
     deadLetterQueue.send(headers, payloadBytes);
 }
+// 针对特定可自愈子类临时放行重试，用毕对称注销
+FatalExceptionClassifier.registerTransient(RecoverableSchemaDriftException.class);
+try {
+    boolean fatal = FatalExceptionClassifier.isFatal(new RecoverableSchemaDriftException("schema lag")); // false
+} finally {
+    FatalExceptionClassifier.unregisterTransient(RecoverableSchemaDriftException.class);
+}
+
+// 5. 跨中间件出站投递异常转译（100% 保留 broker / destination / messageKey 与原始 cause 链）
+// throw new MessageDeliveryException("rabbitmq", "order.events.exchange", bizKey, "Broker Confirm 超时", ioEx);
 ```
 
 #### 核心机制与对称还原保证
-- **`MessageContextPropagator.activate(headers)` 对称还原不变量**：调用 `activate` 时，首先完整快照当前工作线程原有的 $\langle\text{MDC}, \text{User}, \text{TenantId}\rangle$ 现场，再注入消息头携带的上下文；
+- **`MessageContextPropagator.activate(headers)` Fail-Closed 与对称还原不变量**：调用 `activate` 时，首先完整快照当前工作线程原有的 $\langle\text{MDC}, \text{User}, \text{TenantId}, \text{IgnoreTenant}\rangle$ 现场，再注入消息头携带的上下文；默认受 `ateng.boot.core.context.allow-inbound-ignore-tenant=false` 保护，忽略非受信入站 `X-Ignore-Tenant=true`，防止外部伪造绕过多租户行级隔离；
 - **确定性清理 (`ContextScope`)**：返回的 `ContextScope` 实现 `AutoCloseable` 接口，配合 Java 原生 `try-with-resources` 语法糖，在退出业务代码块时（无论正常结束还是抛出异常），确定性在 `close()` 中将工作线程无损恢复为原始快照，彻底消灭线程池复用时的上下文残留。
 
 ---
@@ -1902,7 +1950,7 @@ RetryUtil.executeAction(() -> {
 在无需或不便引入 Redis 等外部中间件的单体服务、本地批处理或微服务边界中，接口防刷、短信频次控制、敏感 IP 频次统计及重复告警去重极其普遍。
 若使用简单的固定窗口，在窗口交界处易产生 2 倍瞬时流量洪峰击穿系统；若使用传统令牌桶则需复杂的背景线程持续填充。
 `SlidingWindowCounter` 基于**环形时间切片（Ring Slices）与原子累加器**实现：
-- **纯内存高性能无外部依赖**：基于 `System.currentTimeMillis()` 动态切片滑动与 `LongAdder` 累加，无外部网络 IO 与序列化开销；
+- **纯内存高性能无外部依赖**：基于 `System.nanoTime()` 单调时钟动态切片滑动（免疫 NTP 时钟回拨）与 `LongAdder` 累加，无外部网络 IO 与序列化开销；
 - **滑动窗口平滑削峰**：支持自定义窗口总时长（如 1 秒）与切片分片数量（如 5 片、10 片），窗口平滑向前推进，杜绝交界处流量突刺；
 - **双重防刷与限流门面**：提供 `incrementAndGet(delta)` 计数并返回当前窗口累计总数；提供 `tryAcquire(delta, threshold)` 原子判定许可，未超限放行并自增，超限立即拦截快速失败。
 
@@ -2071,6 +2119,11 @@ Pipeline<OrderPipelineContext> orderPipeline = Pipeline.<OrderPipelineContext>bu
                 ctx.setDiscountAmount(new BigDecimal("20.00"));
             }
         }))
+        // 统一阶段异常补偿钩子 (PipelineErrorHandler)：捕获阶段未受控异常，记录补偿回滚动作并保留原始因果链
+        .setErrorHandler((stage, context, ex) -> {
+            context.recordStage("异常补偿:" + stage.getName());
+            log.warn("管道阶段 [{}] 抛出未受控异常，已执行前置资源补偿: {}", stage.getName(), ex.getMessage());
+        })
         .build();
 
 // 3. 执行管道并获取结构化结果
@@ -2242,10 +2295,12 @@ for (List<OrderDTO> batch : batches) {
     orderService.processBatchOrders(batch);
 }
 
-// 2. BatchSliceUtil 流式切片遍历消费（语义化分批管道）
+// 2. BatchSliceUtil 流式切片遍历消费与分批映射归约（语义化分批管道）
 BatchSliceUtil.forEachSlice(orders, 500, batch -> {
     orderSyncService.pushToDataWarehouse(batch);
 });
+List<String> orderNos = BatchSliceUtil.mapSlice(orders, 500,
+        batch -> batch.stream().map(OrderDTO::getOrderNo).toList());
 
 // 3. 防 NPE 与防 DuplicateKey 的安全收集器（原生 Collectors.toMap 当 Value 为 null 时会抛出 NPE）
 Map<Long, String> orderRemarkMap = orders.stream()
@@ -2430,9 +2485,13 @@ LocalDateTime ldt = DateTimeUtil.toLocalDateTime(date);
 Long epochMilli = DateTimeUtil.toEpochMilli(ldt);
 LocalDate localDate = DateTimeUtil.toLocalDate(epochMilli);
 
-// 2. 天首天尾起止
-LocalDateTime dayStart = DateTimeUtil.beginOfDay(ldt); // 2026-10-18T00:00:00
-LocalDateTime dayEnd = DateTimeUtil.endOfDay(ldt);     // 2026-10-18T23:59:59.999999999
+// 2. 天首天尾起止（提供纳秒级 endOfDay、SQL 毫秒级防进位 endOfDayMillis、秒级 endOfDaySeconds 与季度起止）
+LocalDateTime dayStart = DateTimeUtil.beginOfDay(ldt);              // 2026-10-18T00:00:00
+LocalDateTime dayEnd = DateTimeUtil.endOfDay(ldt);                  // 2026-10-18T23:59:59.999999999
+LocalDateTime dayEndMillis = DateTimeUtil.endOfDayMillis(ldt);      // 2026-10-18T23:59:59.999 (MySQL DATETIME(3) 防次日进位)
+LocalDateTime dayEndSeconds = DateTimeUtil.endOfDaySeconds(ldt);    // 2026-10-18T23:59:59 (MySQL DATETIME(0) 安全截止)
+LocalDateTime quarterStart = DateTimeUtil.beginOfQuarter(ldt);      // 2026-10-01T00:00:00
+LocalDateTime quarterEnd = DateTimeUtil.endOfQuarter(ldt);          // 2026-12-31T23:59:59.999999999
 Date todayStart = DateTimeUtil.beginOfTodayDate();
 
 // 3. 标准格式化与解析
@@ -2449,8 +2508,9 @@ Duration duration = DateTimeUtil.betweenDuration(ldt, ldt.plusMinutes(90)); // P
 
 #### 场景痛点与特性
 传统业务代码中频繁使用 `new Random()` 或 `Math.random()`，在高并发多线程争用下底层 CAS 种子自旋竞争导致吞吐断崖式下跌；而在需要定长短信验证码、指定区间闭合随机整数、随机抽样与洗牌时，容易写出边界越界、符号位溢出（如 `max == Integer.MAX_VALUE` 时加 1 溢出）或破坏原列表的脆弱代码。
-`RandomUtil` 依托 `ThreadLocalRandom` 提供无锁并发高性能实现：
-- **无锁验证码与随机串**：`randomNumbers(len)` 生成定长纯数字验证码（支持包含前导 0）；`randomString(len)` 生成数字大小写混合串；`randomStringLower(len)` / `randomStringUpper(len)` 生成指定格式随机串；
+`RandomUtil` 同时提供高性能无锁非敏感随机（`ThreadLocalRandom`）与密码学安全随机（`SecureRandom`）双轨 API：
+- **密码学安全令牌与验证码 (`SecureRandom`，安全敏感场景首选)**：`secureTokenBase64Url(byteLen)` 生成无填充 Base64URL 高熵会话/CSRF/API 令牌；`secureRandomNumbers(len)`（`randomNumbers(len)` 默认直接委托）与 `secureRandomString(len)` / `secureRandomBytes(len)` / `secureRandomHex(len)` 生成防预测登录验证码与密钥材料；
+- **无锁非敏感随机串 (`ThreadLocalRandom`，压测/模拟/抽样)**：`randomString(len)`、`randomStringLower(len)` / `randomStringUpper(len)`；
 - **双向闭区间数值防溢出**：`randomInt(min, max)` 与 `randomLong(min, max)` 生成严格闭区间 `[min, max]` 数值，具备大小边界自动对调与 `Integer.MAX_VALUE` 防溢出保护；
 - **防空抽样与无损洗牌**：`randomEle(list/array)` 单元素安全随机提取；`randomEles(list, count)` 无放回安全抽样（不破坏原列表）；`shuffle(list)` 就地打乱与 `shuffleNew(list)` 防变副本书写。
 
@@ -2461,11 +2521,13 @@ import io.github.atengk.boot.core.util.RandomUtil;
 import java.util.Arrays;
 import java.util.List;
 
-// 1. 生成 6 位纯数字短信验证码
-String smsCode = RandomUtil.randomNumbers(6); // 如 "391845"
+// 1. 密码学安全随机（登录短信验证码、重置密码 Token、防预测 API Key）
+String secureSmsCode = RandomUtil.secureRandomNumbers(6);       // 基于 SecureRandom（randomNumbers(6) 等价委托）
+String apiSecret = RandomUtil.secureRandomString(32);           // 32 位高熵安全随机串
+String sessionToken = RandomUtil.secureTokenBase64Url(24);      // 24 字节无填充 Base64URL 令牌
 
-// 2. 生成 16 位混合随机密钥串
-String secretKey = RandomUtil.randomString(16);
+// 2. 非安全场景无锁高性能随机（压测数据、非敏感编码）
+String mockTag = RandomUtil.randomString(16);
 
 // 3. 闭区间 [10, 50] 随机整数（自动防溢出与边界对调）
 int randomInt = RandomUtil.randomInt(10, 50);
@@ -2615,10 +2677,10 @@ String truncated = StringUtil.truncate("这是一个非常长的业务备注文�
 
 #### 场景痛点与特性
 在高性能中间件底座与多租户业务系统中，若直接使用缺乏容量上限防护的 `ConcurrentHashMap` 缓存动态租户配额、SpEL 解析树或认证令牌，在遭遇高基数海量请求时极易导致无界内存膨胀甚至 OOM 宕机。`ateng-boot-core` 下沉纯原生高性能并发有界缓存标准件：
-- **纯 JDK 17 原生零臃肿**：依托 access-order `LinkedHashMap` 与 `ReentrantLock` 构建，无任何第三方缓存包引入；
+- **纯 JDK 17 原生零臃肿**：依托 `HashMap` 索引 + 自维护 O(1) 双向链表 + `ReentrantLock` 构建，无任何第三方缓存包引入；
 - **容量上限与访问热度自动淘汰**：达到最大容量阈值时自动以 LRU 策略淘汰最久未访问条目，杜绝内存泄漏；
-- **可选 TTL 强类型存活过期**：支持 `Duration` 时间颗粒度过期防腐，兼顾惰性清理与主动 `cleanUp()` 扫描；
-- **线程安全与原子计算防击穿**：提供并发安全的 `computeIfAbsent` 原语，底层严格遵循防御性锁释放范式，消除高并发击穿与重复计算。
+- **单调时钟 TTL 与条目级独立过期**：内部采用 `System.nanoTime()` 单调时钟判定过期（免疫 NTP 系统时钟回拨导致的缓存永不过期或批量提前雪崩），同时支持默认 TTL 与条目级独立 TTL（`put(key, value, ttl)`）；
+- **按 Key 分段 Single-Flight 防击穿与淘汰监听器**：`computeIfAbsent` 在全局缓存锁**外部**按 Key 维度协调单飞加载，防止慢回源阻塞其他不相关 Key 的读写；支持注册 `EvictionListener<K, V>` 在容量淘汰或过期移除后于**锁外安全回调**关闭资源或上报监控。
 
 #### 就近专属 YAML 配置
 ```yaml
@@ -2654,16 +2716,21 @@ tenantCache.put("tenant-vip-003", new TenantQuotaVO("tenant-vip-003", "VIP尊享
 boolean hasEnterpriseTenant = tenantCache.containsKey("tenant-enterprise-002"); // false (已被物理淘汰出内存)
 boolean hasStandardTenant = tenantCache.containsKey("tenant-standard-001");     // true (命中保留)
 
-// 5. 线程安全原子计算写入（防并发击穿与重复加载）
+// 5. 条目级独立 TTL 写入与按 Key 分段 Single-Flight 并发防击穿计算
+tenantCache.put("tenant-promo-005", new TenantQuotaVO("tenant-promo-005", "活动临时租户", 300, 0), Duration.ofSeconds(60));
 TenantQuotaVO computedTenant = tenantCache.computeIfAbsent(
         "tenant-computed-004",
         id -> new TenantQuotaVO(id, "动态计算算力租户", 800, 0)
 );
+
+// 6. 可选淘汰监听器（在锁外安全回调，严防死锁并隔离监听器异常）
+ConcurrentLruCache<String, TenantQuotaVO> observableCache = new ConcurrentLruCache<>(
+        64, Duration.ofMinutes(15), (key, value, cause) -> log.debug("缓存淘汰: key={}, cause={}", key, cause));
 ```
 
 #### 核心生产边界与非功能语义
 - **锁粒度与防御性释放铁律**：内部写操作与访问热度调整采用独占 `ReentrantLock` 保护，并在 `finally` 块中通过状态判断范式可靠释放锁，严禁产生锁泄露；
-- **内存防溢出与容量刚性约束**：重写 `LinkedHashMap.removeEldestEntry`，严格保障当前容器实际大小永不超越 `maxCapacity`，彻底杜绝单机内存无界雪崩；
+- **内存防溢出与容量刚性约束**：写入超限时按双向链表头尾 O(1) 弹出最久未访问节点，严格保障当前容器实际大小永不超越 `maxCapacity`，彻底杜绝单机内存无界雪崩；
 - **惰性清理与主动回收协同**：读取与写入时顺带触发过期探测；必要时可定时调度 `cleanUp()` 进行主动巡检，释放无效条目内存。
 
 ### 7.17 安全受限 SpEL 表达式求值门面与 AST 缓存 (`SpelUtil`)
@@ -2673,7 +2740,7 @@ TenantQuotaVO computedTenant = tenantCache.computeIfAbsent(
 #### 场景痛点与特性
 在分布式锁动态 Key 计算、操作审计占位符求值与业务规则解析中，直接使用 SpEL 默认配置极易触发高危 RCE 注入漏洞（如恶意反射调用 `Runtime.exec`）；且高频重复解析表达式会导致严重 CPU 尖刺与 GC 压力。
 `SpelUtil` 提供跨中间件通用的安全受限表达式求值门面：
-- **安全沙箱 (防 RCE)**：默认采用 `SimpleEvaluationContext.forReadOnlyDataBinding()`，严格阻断类型加载（`T(...)`）、构造器与任意实例方法调用；
+- **安全沙箱 (防 RCE) 与抗 DoS 守卫 (`EvaluationOptions`)**：默认采用 `SimpleEvaluationContext.forReadOnlyDataBinding()` 严格阻断类型加载（`T(...)`）、构造器与任意实例方法调用；同时内置 `EvaluationOptions` 限制最大表达式长度（默认 `512` 字符）、AST 最大深度（默认 `32`）、AST 节点数（默认 `128`）、集合投影/筛选嵌套深度（默认 `2`）并禁用 `matches` 正则 ReDoS、幂运算放大与写操作，彻底防御恶意表达式引发的 CPU/栈溢出 DoS；
 - **AST 编译 LRU 缓存**：内部组合容量 1024 的 `ConcurrentLruCache<String, Expression>`，消除高并发重复解析开销；
 - **方法参数动态绑定**：基于 `DefaultParameterNameDiscoverer` 提取形参名，并同时支持 `#paramName` 与 `#p0`/`#a0` 别名解析；
 - **显式可信逃生舱**：提供带显式安全警示的 `evaluateTrusted` 开放完整反射能力，满足受控管理台脚本的反射求值诉求。
@@ -2702,7 +2769,14 @@ try {
     log.warn("SpEL 安全沙箱成功拦截恶意反射调用: {}", ex.getMessage());
 }
 
-// 5. AST 编译解析树缓存状态探测、动态调优与清理
+// 5. 抗 DoS 显式安全选项求值 (EvaluationOptions：限制最大表达式长度与复杂度边界)
+SpelUtil.EvaluationOptions strictOptions = SpelUtil.EvaluationOptions.builder()
+        .maxExpressionLength(128)
+        .build();
+String guardedValue = SpelUtil.evaluate("#prefix + '-' + #seq",
+        Map.of("prefix", "ORD", "seq", 9999), String.class, strictOptions);
+
+// 6. AST 编译解析树缓存状态探测、动态调优与清理
 int cacheSize = SpelUtil.getCacheSize();
 SpelUtil.configureCache(2048, Duration.ofMinutes(45)); // 容器启动期由 CoreCacheInitializer 自动绑定配置
 SpelUtil.clearCache();
@@ -2727,7 +2801,7 @@ ateng:
 ### 7.18 安全序列化门面、数值保真与脱敏安全深克隆 (`JsonUtil`, `NumericLongSerializer` & `deepClone`)
 基于东八区、JSR-310 日期模块与零 `@class` 漏洞的生产级 Jackson 门面。提供上下文感知长整型转字符串支持（`NumericLongSerializer` 与 `ContextualLongToStringSerializer` 均继承 `StdScalarSerializer` 支持 `serializeWithType` 与整数 JSON Schema 访问器，原生兼容 `DefaultTyping` 多态类型标识及 Redisson `JsonJacksonCodec` 泛型缓存往返；`toJsonStringWithLongToString` / `createLongToStringObjectMapper()` 支持字段级 `@JsonFormat(shape = JsonFormat.Shape.NUMBER / NUMBER_INT)` 与 `@JsonSerialize(using = NumericLongSerializer.class)` 数值保真，确保 `Result.timestamp`、`PageResult` 分页要素、`PageQuery`、审计耗时行数、`ThreadPoolStatus.completedTaskCount` 与 `SnowflakeIdInfo` 非主键元数据始终输出 JSON `number`）、`byte[]` 二进制反序列化、容器与测试场景静态隔离复位（`JsonUtil.reset()`），并独家提供严格遵从 [ADR-0012](../docs/adr/0012-lifecycle-separated-data-security.md) “内存真明文”不变量的脱敏安全深克隆（`deepClone`），在内存中克隆对象时无条件抑制 `@FieldSensitive` 打码序列化器，彻底消除掩码星号污染业务层与持久层的隐患：
 
-代码锚定样例：[`CoreDataAndTreeController.java`](../ateng-boot-samples/ateng-boot-sample-core/src/main/java/io/github/atengk/boot/sample/core/controller/CoreDataAndTreeController.java)（`POST /sample/core/data/json-and-bean`）、[`CoreDataProcessingScenarioService.java`](../ateng-boot-samples/ateng-boot-sample-core/src/main/java/io/github/atengk/boot/sample/core/service/CoreDataProcessingScenarioService.java)
+代码锚定样例：[`CoreDataAndTreeController.java`](../ateng-boot-samples/ateng-boot-sample-core/src/main/java/io/github/atengk/boot/sample/core/controller/CoreDataAndTreeController.java)（`POST /sample/core/data/json-and-bean`）、[`CoreContractController.java`](../ateng-boot-samples/ateng-boot-sample-core/src/main/java/io/github/atengk/boot/sample/core/controller/CoreContractController.java)（`GET /sample/core/contract/numeric-long-demo`）、[`CoreDataProcessingScenarioService.java`](../ateng-boot-samples/ateng-boot-sample-core/src/main/java/io/github/atengk/boot/sample/core/service/CoreDataProcessingScenarioService.java)
 
 ```java
 import com.fasterxml.jackson.core.type.TypeReference;
@@ -2879,6 +2953,10 @@ ateng:
         slow-bean-threshold: 500ms
         # 应用关闭时是否输出存活 Uptime 摘要（默认 true）
         shutdown-uptime-enabled: true
+        # 应用停机时是否自动清理受管临时目录（默认 true）
+        temp-dir-cleanup-enabled: true
+        # 是否按当前进程 PID 对受管临时目录进行隔离（默认 false，保持 ${appName} 向后兼容；同机多实例部署建议设为 true，自动隔离为 ${appName}-pid-${pid}）
+        temp-dir-isolate-by-pid: false
 
       # 网络通信与网卡探测配置 (NetProperties)
       net:
@@ -2921,10 +2999,14 @@ ZoneId zoneId = ZoneId.systemDefault(); // Asia/Shanghai
 String connectTimeout = System.getProperty("sun.net.client.defaultConnectTimeout"); // 10000
 String activeProfile = SpringUtil.getActiveProfile(); // "default"
 
-// 6. 出站 Webhook / HTTP 客户端 SSRF 内网与保留地址段判定（0 DNS 查询，Fail-Closed）
-boolean blockMetadata = NetUtil.isInternalOrReservedAddress("169.254.169.254"); // true
-boolean blockMappedLoopback = NetUtil.isInternalOrReservedAddress("::ffff:127.0.0.1"); // true
-boolean allowPublic = NetUtil.isPublicAddress("8.8.8.8"); // true
+// 6. 出站 Webhook / HTTP 客户端 SSRF 分级策略与保留地址段判定（0 DNS 查询，Fail-Closed）
+boolean blockMetadata = NetUtil.isInternalOrReservedAddress("169.254.169.254");      // true（总入口全阻断）
+boolean blockMappedLoopback = NetUtil.isInternalOrReservedAddress("::ffff:127.0.0.1"); // true（含 IPv4-mapped IPv6）
+boolean isLoopback = NetUtil.isLoopbackOrWildcard("127.0.0.1");                      // true（环回/通配）
+boolean isPrivate = NetUtil.isPrivateNetwork("10.12.0.8");                           // true（RFC1918/CGNAT/ULA，内网可按策略放行）
+boolean isMetadata = NetUtil.isMetadataOrSpecialReserved("169.254.169.254");         // true（云元数据/组播/基准保留段，始终阻断）
+boolean mappedCidr = CidrMatcher.matches("::ffff:192.168.1.88", "192.168.1.0/24");   // true（IPv4-mapped 自动同口径匹配）
+boolean allowPublic = NetUtil.isPublicAddress("8.8.8.8");                            // true
 ```
 
 #### 核心生产边界与非功能语义
@@ -3093,10 +3175,10 @@ List<SlowBeanInfo> slowBeans = SlowBeanDiagnosticPostProcessor.getSlowBeans();
 
 #### 核心机制与特性
 在文件上传、报表流式导出与数据批处理过程中，若临时文件散落于宿主机各处且未及时回收，极易引发磁盘占满或目录遍历逃逸。`FileUtil` 提供工业级临时文件生命周期防线：
-- **路径穿越防御清洗 (`cleanFilename`)**：递归剔除 `\0` 空字符、`../` 相对路径标记与反斜杠，确保文件名纯净安全；
-- **应用专属受管工作空间 (`getAppTempDirectory`)**：路径规范统一收敛于 `${java.io.tmpdir}/ateng-boot/${appName}/`，具备自动递归建目录能力；
+- **路径穿越与跨平台路径规范化 (`cleanFilename`, `cleanPath`, `resolveSafePath`)**：`cleanFilename` 剔除 `\0` 与目录穿越片段；`cleanPath` 统一正斜杠并规范化合法相对路径与标准 Windows 绝对盘符路径（`C:/...`），同时刚性拦截 UNC 路径（`\\server\share`、`//server/share`）、盘符相对路径（`C:foo`）与逃逸根目录的 `..`；`resolveSafePath(baseDir, subPath)` 严格拒绝 `subPath` 携带任何绝对根或盘符并双重校验目标不逃出 `baseDir`；
+- **应用进程隔离受管工作空间 (`getAppTempDirectory`)**：默认收敛于 `${java.io.tmpdir}/ateng-boot/${appName}` 保持向后兼容；同机多实例部署开启 `temp-dir-isolate-by-pid: true` 后自动隔离为 `${java.io.tmpdir}/ateng-boot/${appName}-pid-${pid}`，杜绝一个实例停机误删其他存活实例的临时文件；
 - **防 OOM 有界流式安全读取 (`readNBytesSafe`)**：支持限定最大读取字节数，严格探测流实际大小，杜绝超大流撑爆内存；
-- **确定性递归清理 (`cleanDirectorySafely`)**：递归清理目录内所有临时文件，并在 JVM 关闭钩子（`AppTempDirCleanupListener`）中提供终极保底销毁；
+- **确定性递归清理 (`cleanDirectorySafely`)**：递归清理目录内所有临时文件，并在停机监听器（`AppTempDirCleanupListener`，受 `temp-dir-cleanup-enabled` 控制）中提供终极保底销毁；
 - **优雅停机存活摘要 (`AppShutdownListener`)**：应用关闭时自动计算并输出存活 Uptime 摘要。
 
 #### 核心代码范式
@@ -3211,7 +3293,36 @@ try {
 
 ---
 
-## 9. 模块配置属性参考 (`application.yml`)
+## 9. 生产扩展接管与核心非功能边界
+
+### 9.1 扩展接管矩阵（SPI / `@ConditionalOnMissingBean` / 领域事件）
+
+`ateng-boot-core` 遵循防御性自动装配四铁律，所有公共扩展点均支持零侵入注入或替换：
+
+| 扩展点 / 契约接口 | 扩展方式 | 默认行为 | 典型生产接管场景 |
+| :--- | :--- | :--- | :--- |
+| `AsyncContextSnapshotProvider` | 声明 Spring `@Component` 自动收集 | 内置 `LocaleAsyncContextSnapshotProvider` 透传语种 | 跨线程池透传灰度路由标、分库分表键、自定义安全凭据 |
+| `CurrentUserProvider` | 调用 `UserContextHolder.setUserProvider(...)` 或框架自动桥接 | 无显式用户时返回 `null` | `ateng-boot-satoken` 等认证模块自动桥接当前登录用户 ID |
+| `CurrentTenantProvider` | 调用 `TenantContextHolder.setTenantProvider(...)` | 无显式租户时返回 `null` | 从 JWT / 网关头 / 会话动态回退解析当前租户 ID |
+| `TenantIgnoreTableProvider` | 声明 Spring `@Component` 自动收集 | 空集合 | `ateng-boot-flyway` 等基础模块注册版本历史免多租户过滤表名 |
+| `MessagePayloadSerializer` | 自定义实现替代默认序列化器 | `MessagePayloadSerializer.defaultSerializer()`（纯 Jackson） | 切换 Protobuf / Kryo 或自定义压缩序列化消息载荷 |
+| `Snowflake` | 自定义 `@Bean` 覆盖（`@ConditionalOnMissingBean`） | 按 `ateng.boot.core.snowflake.*` 四级自适应推导装配 | 接入 Redis / ZooKeeper / 数据库中心化分配防碰撞 `workerId` |
+| `TaskExecutor`（主池 `taskExecutor`） | 自定义 `@Bean("taskExecutor")` 覆盖（`@ConditionalOnMissingBean`） | 按 `ateng.boot.async.*` 装配并标配 `ContextCopyingTaskDecorator` | 接入企业自研监控埋点线程池并继续包装 `ContextCopyingTaskDecorator` |
+| `AsyncConfigurer` | 自定义 `@Bean` 覆盖（`@ConditionalOnMissingBean(AsyncConfigurer.class)`） | 绑定受管 `taskExecutor` 并输出脱敏结构化 ERROR 日志防 `@Async void` 静默吞异常 | 自定义 `@Async` 执行器路由或接管 `AsyncUncaughtExceptionHandler` 上报 Sentry / 告警网关 |
+| `Jackson2ObjectMapperBuilderCustomizer` | 声明额外 Customizer Bean 增量叠加 | 注册 JSR-310、东八区、`SensitiveJsonSerializer` 与上下文 Long 转串 | 增量定制项目级序列化策略，**严禁覆盖全局 `ObjectMapper`** |
+| `SlowAlertEvent` / `OperateLogEvent` | 声明 `@EventListener`（建议配合 `@Async`） | 同步发布至 Spring 事件总线，切面兜底隔离监听器异常 | 异步推送慢调用告警至飞书/钉钉/Prometheus，异步写操作审计日志至 MySQL/ES |
+
+### 9.2 核心生产级非功能边界
+
+1. **零外部校验器依赖的配置启动期 Fail-Fast**：`CoreProperties` 与 `AsyncProperties` 直接实现 Spring 原生 `org.springframework.validation.Validator` 契约，即使工程未引入 `hibernate-validator`（如纯消息/Redis/批处理微服务），非法 `workerId`、非法 `corePoolSize > maxPoolSize`、负数或非法 `Duration` 依然在启动期直接快速失败，绝不产生 `NoProviderFoundException`。
+2. **虚拟线程防 Carrier Pinning 契约**：底座所有涉及锁竞争或潜在 I/O 的组件（`Snowflake`、`ConcurrentLruCache`、`AsyncUtil`、受管缓存等）统一采用 `ReentrantLock` 替代 `synchronized`，并在 `finally` 中遵循“持有状态判断后解锁”范式，完全兼容 JDK 21+ 虚拟线程运行时。
+3. **跨进程入站上下文 Fail-Closed 防越权**：`MessageContextPropagator.activate(headers)` 默认忽略外部伪造的 `X-Ignore-Tenant: true`（`ateng.boot.core.context.allow-inbound-ignore-tenant=false`），同时确保任何场景退出 `ContextScope` 后确定性无损恢复工作线程原始快照。
+4. **“内存真明文”与瞬态密钥擦除双不变量**：`@FieldSensitive` 仅在序列化出界时生效，业务层与 `JsonUtil.deepClone` 恒持真实明文；`PasswordUtil`、`CryptoUtil` 与 `HkdfUtil` 内部瞬态 `char[]`/`byte[]` 密钥与派生中间缓冲区在 `finally` 中确定性原地清零。
+5. **无界挂死与资源泄漏零容忍**：默认注入 10s Socket 连接/读写超时；异步批协调（`allOf`、`supplyAll`、`allMatches`）强制传入有限 `Duration` 超时；`ConcurrentLruCache` 单调时钟 + 有界容量防 OOM；`FileUtil.readNBytesSafe` 强制字节上限；受管临时目录按 PID 隔离并在优雅停机时回收。
+
+---
+
+## 10. 模块配置属性参考 (`application.yml`)
 
 `ateng-boot-core` 提供核心底座全局配置属性（`CoreProperties`）与自适应双模受管异步任务执行器（`AtengAsyncAutoConfiguration`），支持开箱即用与按需定制：
 
@@ -3238,6 +3349,14 @@ ateng:
         slow-bean-threshold: 500ms
         # 应用关闭时是否输出存活 Uptime 摘要（默认 true）
         shutdown-uptime-enabled: true
+        # 应用停机时是否自动清理受管临时目录（默认 true）
+        temp-dir-cleanup-enabled: true
+        # 是否按进程 PID 隔离受管临时目录（默认 false，向后兼容；同机多实例部署建议设为 true，目录为 ${appName}-pid-${pid}）
+        temp-dir-isolate-by-pid: false
+      # 跨中间件上下文传播安全配置 (ContextProperties)
+      context:
+        # 是否允许消费端默认信任入站消息头携带的 X-Ignore-Tenant=true（默认 false，Fail-Closed）
+        allow-inbound-ignore-tenant: false
       # 零 XML 工业级日志引擎与持久化配置
       logging:
         # 日志引擎总开关（默认 true）
@@ -3320,7 +3439,7 @@ ateng:
       virtual-thread-name-prefix: "ateng-vt-async-"
       # 虚拟线程并发任务限制数（默认 -1 即无界；可按需配置限制防下游 HikariCP 连接池击穿）
       concurrency-limit: -1
-      # 平台线程饱和拒绝策略（默认 CALLER_RUNS；支持 CALLER_RUNS / WARN_CALLER_RUNS / WARN_ABORT / ABORT / DISCARD / DISCARD_OLDEST）
+      # 平台线程饱和拒绝策略（默认 CALLER_RUNS；支持 CALLER_RUNS / WARN_CALLER_RUNS / WARN_ABORT / WARN_DISCARD / WARN_DISCARD_OLDEST / ABORT / DISCARD / DISCARD_OLDEST）
       rejected-policy: WARN_CALLER_RUNS
       # 容器关闭时是否等待任务执行完成（优雅停机，默认 true）
       wait-for-tasks-to-complete-on-shutdown: true
@@ -3338,7 +3457,7 @@ ateng:
           queue-capacity: 50            # 专属阻塞队列容量（默认 1000）
           keep-alive: 60s               # 空闲线程存活时间（强类型 Duration，默认 60s）
           thread-name-prefix: "sample-export-async-" # 专属线程名前缀（缺省时自动推导为 ateng-async-export-）
-          rejected-policy: WARN_CALLER_RUNS # 饱和拒绝策略（CALLER_RUNS / WARN_CALLER_RUNS / WARN_ABORT / ABORT / DISCARD / DISCARD_OLDEST）
+          rejected-policy: WARN_CALLER_RUNS # 饱和拒绝策略（CALLER_RUNS / WARN_CALLER_RUNS / WARN_ABORT / WARN_DISCARD / WARN_DISCARD_OLDEST / ABORT / DISCARD / DISCARD_OLDEST）
           wait-for-tasks-to-complete-on-shutdown: true # 容器关闭时是否等待任务执行完毕（默认 true）
           await-termination: 60s        # 优雅停机最大等待时间（强类型 Duration，默认 60s）
 
@@ -3358,4 +3477,4 @@ ateng:
 
 ---
 
-> 完整交互式体验工程与 cURL 体验清单，请参阅：[ateng-boot-sample-core README](../ateng-boot-samples/ateng-boot-sample-core/README.md)；核心领域词汇表与架构决策，请参阅：[CONTEXT.md](./CONTEXT.md) 与 [ADR-0025](../docs/adr/0025-core-module-expansion-and-future-proof-middleware-foundations.md)。
+> 完整交互式体验工程与 cURL 体验清单，请参阅：[ateng-boot-sample-core README](../ateng-boot-samples/ateng-boot-sample-core/README.md)；核心领域词汇表与架构决策，请参阅：[CONTEXT.md](./CONTEXT.md)、[ADR-0025](../docs/adr/0025-core-module-expansion-and-future-proof-middleware-foundations.md) 与 [ADR-0122](../docs/adr/0122-core-security-concurrency-and-reliability-hardening-architecture.md)。

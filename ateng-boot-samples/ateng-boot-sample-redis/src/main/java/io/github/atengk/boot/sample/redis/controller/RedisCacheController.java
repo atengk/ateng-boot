@@ -6,6 +6,10 @@ import io.github.atengk.boot.sample.redis.model.ProductVO;
 import io.github.atengk.boot.sample.redis.model.cache.SysDictVO;
 import io.github.atengk.boot.sample.redis.model.cache.UserProfileVO;
 import io.github.atengk.boot.sample.redis.service.CacheScenarioService;
+import jakarta.validation.constraints.Min;
+import jakarta.validation.constraints.NotBlank;
+import jakarta.validation.constraints.NotEmpty;
+import jakarta.validation.constraints.NotNull;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.validation.annotation.Validated;
@@ -50,6 +54,18 @@ public class RedisCacheController {
     }
 
     /**
+     * 单级泛型列表字典缓存查询（验证 SafeCacheEnvelopeSerializer 无 @class 泛型反序列化）
+     *
+     * @param group 字典分组
+     * @return 字典列表
+     */
+    @GetMapping("/dict/list/{group}")
+    public Result<List<SysDictVO>> getDictList(@PathVariable("group") @NotBlank(message = "group 不能为空") String group) {
+        log.info("[RedisCacheController] 查询单级泛型列表字典缓存: group={}", group);
+        return Result.success(cacheScenarioService.getSysDictList(group));
+    }
+
+    /**
      * 驱逐单级字典缓存
      *
      * @param code 字典编码
@@ -82,7 +98,8 @@ public class RedisCacheController {
      * @return 商品映射 Map
      */
     @PostMapping("/products/batch")
-    public Result<Map<Long, ProductVO>> batchGetProducts(@RequestBody List<Long> productIds) {
+    public Result<Map<Long, ProductVO>> batchGetProducts(
+            @RequestBody @NotEmpty(message = "productIds 不能为空") List<@NotNull @Min(1) Long> productIds) {
         log.info("[RedisCacheController] 批量查询商品缓存: ids={}", productIds);
         Map<Long, ProductVO> map = cacheScenarioService.batchGetProducts(productIds);
         return Result.success(map);
@@ -95,9 +112,22 @@ public class RedisCacheController {
      * @return 成功状态
      */
     @DeleteMapping("/product/{id}")
-    public Result<Boolean> evictProduct(@PathVariable("id") Long id) {
+    public Result<Boolean> evictProduct(@PathVariable("id") @Min(1) Long id) {
         log.info("[RedisCacheController] 驱逐商品缓存: id={}", id);
         cacheScenarioService.evictProduct(id);
+        return Result.success(true);
+    }
+
+    /**
+     * 事务提交后延迟驱逐商品缓存（避免并发事务脏读回填）
+     *
+     * @param id 商品 ID
+     * @return 成功状态
+     */
+    @PostMapping("/product/{id}/evict-after-commit")
+    public Result<Boolean> evictProductAfterCommit(@PathVariable("id") @Min(1) Long id) {
+        log.info("[RedisCacheController] 事务提交后驱逐商品缓存: id={}", id);
+        cacheScenarioService.evictProductAfterCommit(id);
         return Result.success(true);
     }
 
@@ -162,5 +192,17 @@ public class RedisCacheController {
     public Result<BloomFilterMetricsVO> getBlacklistMetrics() {
         BloomFilterMetricsVO metrics = cacheScenarioService.getBlacklistMetrics();
         return Result.success(metrics);
+    }
+
+    /**
+     * 双槽原子重建扩容黑名单布隆过滤器（零停机平滑切换）
+     *
+     * @param seedUserIds 种子用户列表
+     * @return 写入新槽位的元素数量
+     */
+    @PostMapping("/blacklist/rebuild")
+    public Result<Long> rebuildBlacklist(@RequestBody @NotEmpty(message = "种子用户列表不能为空") List<@NotBlank String> seedUserIds) {
+        log.info("[RedisCacheController] 执行布隆过滤器双槽原子重建: seedCount={}", seedUserIds.size());
+        return Result.success(cacheScenarioService.rebuildBlacklist(seedUserIds));
     }
 }

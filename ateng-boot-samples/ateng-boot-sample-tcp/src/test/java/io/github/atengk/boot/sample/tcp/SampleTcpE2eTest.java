@@ -277,12 +277,13 @@ class SampleTcpE2eTest {
                 .containsEntry("traceId", "e2e-trace-777")
                 .containsEntry("tenantId", "e2e-tenant-888")
                 .containsEntry("userId", "e2e-user-999")
-                .containsEntry("ignoreTenant", true);
+                // 默认 Fail-Closed 拦截外部入站报文 X-Ignore-Tenant: true
+                .containsEntry("ignoreTenant", false);
         assertThat(scenarioService.getLastObservedContext())
                 .containsEntry("traceId", "e2e-trace-777")
                 .containsEntry("tenantId", "e2e-tenant-888")
                 .containsEntry("userId", "e2e-user-999")
-                .containsEntry("ignoreTenant", true);
+                .containsEntry("ignoreTenant", false);
 
         // 16. 验证运行期动态处理器热插拔与注销对称闭环
         CountDownLatch dynLatch = new CountDownLatch(1);

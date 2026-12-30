@@ -189,4 +189,24 @@ class TwoLevelCacheManagerTest {
                     assertThat(context).doesNotHaveBean(TwoLevelCacheManager.class);
                 });
     }
+
+    @Test
+    @DisplayName("加固验证：maxCaches 动态空间上限护栏与 removeCache 运维回收")
+    void testMaxCachesGuardAndRemoveCache() {
+        redisProperties.getTwoLevel().setMaxCaches(2);
+        TwoLevelCacheManager boundedManager = new TwoLevelCacheManager(redisTemplate, redisProperties, listenerContainer);
+        boundedManager.afterPropertiesSet();
+
+        assertThat(boundedManager.getCache("c1")).isNotNull();
+        assertThat(boundedManager.getCache("c2")).isNotNull();
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> boundedManager.getCache("c3"))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("上限");
+
+        assertThat(boundedManager.removeCache("c1")).isTrue();
+        assertThat(boundedManager.getTwoLevelCacheMap()).doesNotContainKey("c1");
+        assertThat(boundedManager.getCache("c3")).isNotNull();
+        boundedManager.destroy();
+        assertThat(boundedManager.getTwoLevelCacheMap()).isEmpty();
+    }
 }

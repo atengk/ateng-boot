@@ -37,7 +37,11 @@ public class DefaultOperateLogStorageProvider implements OperateLogStorageProvid
             log.info("[OPERATE_LOG] {}", json);
         } catch (Exception e) {
             log.warn("[OPERATE_LOG] 审计记录序列化失败: traceId={}, module={}, error={}",
-                    logModel.getTraceId(), logModel.getModule(), e.getMessage());
+                    sanitize(logModel.getTraceId()), sanitize(logModel.getModule()), e.getMessage());
         }
+    }
+
+    private static String sanitize(String value) {
+        return value == null ? "" : value.replace('\r', '_').replace('\n', '_');
     }
 }

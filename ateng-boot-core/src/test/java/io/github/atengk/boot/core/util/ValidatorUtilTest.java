@@ -94,10 +94,15 @@ class ValidatorUtilTest {
     }
 
     @Test
-    @DisplayName("测试统一社会信用代码校验")
+    @DisplayName("测试统一社会信用代码校验（GB 32100-2015 模 31 加权校验位）")
     void testIsSocialCreditCode() {
-        assertThat(ValidatorUtil.isSocialCreditCode("91110000000000001X")).isTrue();
-        assertThat(ValidatorUtil.isSocialCreditCode("92310115MA1H8ABCDE")).isTrue();
+        // GB 32100-2015 官方示例及合法模 31 校验码样本
+        assertThat(ValidatorUtil.isSocialCreditCode("91350100M000100Y43")).isTrue();
+        assertThat(ValidatorUtil.isSocialCreditCode("91110000000000001H")).isTrue();
+
+        // 校验位被篡改应失败
+        assertThat(ValidatorUtil.isSocialCreditCode("91350100M000100Y44")).isFalse();
+        assertThat(ValidatorUtil.isSocialCreditCode("91110000000000001X")).isFalse();
 
         // 包含不允许字符 (I, O, Z, S, V) 或长度错误
         assertThat(ValidatorUtil.isSocialCreditCode("91110000000000001I")).isFalse();

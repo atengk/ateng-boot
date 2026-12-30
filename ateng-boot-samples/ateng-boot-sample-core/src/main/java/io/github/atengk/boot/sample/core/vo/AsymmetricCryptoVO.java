@@ -95,4 +95,14 @@ public class AsymmetricCryptoVO implements Serializable {
      * SM2 C3 篡改密文解密是否触发脱敏异常拦截
      */
     private boolean sm2TamperBlocked;
+
+    /**
+     * RSA 公钥 RFC 7638 SHA-256 JWK Thumbprint（43 位标准 kid 指纹）
+     */
+    private String rsaJwkKid;
+
+    /**
+     * RSA 公钥 JWK 导出与对称回解一致性校验是否通过
+     */
+    private boolean rsaJwkRoundTripValid;
 }

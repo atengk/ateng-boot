@@ -56,6 +56,20 @@
             <optional>true</optional>
         </dependency>
 
+        <!-- Spring Boot Actuator 健康探针支持 (可选依赖，按需启用独立模式健康探针) -->
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-actuator</artifactId>
+            <optional>true</optional>
+        </dependency>
+
+        <!-- Micrometer 核心可观测指标支持 (可选依赖，按需启用低基数指标采集) -->
+        <dependency>
+            <groupId>io.micrometer</groupId>
+            <artifactId>micrometer-core</artifactId>
+            <optional>true</optional>
+        </dependency>
+
         <!-- 编译期配置注解处理器 (自动生成 IDE 智能配置补全元数据) -->
         <dependency>
             <groupId>org.springframework.boot</groupId>

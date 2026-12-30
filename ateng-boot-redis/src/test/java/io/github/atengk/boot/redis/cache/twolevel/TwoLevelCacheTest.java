@@ -100,13 +100,13 @@ class TwoLevelCacheTest {
     @Test
     @DisplayName("L1 未命中但 L2 命中：查询 Redis，回填本地 L1，后续调用直接命中 L1")
     void testL1MissL2HitAndBackfill() {
-        when(valueOperations.get("product:1001")).thenReturn("Laptop");
+        when(valueOperations.get("product::1001")).thenReturn("Laptop");
 
         // 第一次查询：L1 miss，L2 hit
         Cache.ValueWrapper wrapper1 = cache.get("1001");
         assertThat(wrapper1).isNotNull();
         assertThat(wrapper1.get()).isEqualTo("Laptop");
-        verify(valueOperations, times(1)).get("product:1001");
+        verify(valueOperations, times(1)).get("product::1001");
 
         // 验证已自动回填 L1
         assertThat(l1Cache.get("1001")).isEqualTo("Laptop");
@@ -115,17 +115,17 @@ class TwoLevelCacheTest {
         Cache.ValueWrapper wrapper2 = cache.get("1001");
         assertThat(wrapper2).isNotNull();
         assertThat(wrapper2.get()).isEqualTo("Laptop");
-        verify(valueOperations, times(1)).get("product:1001");
+        verify(valueOperations, times(1)).get("product::1001");
     }
 
     @Test
     @DisplayName("两级均未命中：返回 null")
     void testBothMiss() {
-        when(valueOperations.get("product:9999")).thenReturn(null);
+        when(valueOperations.get("product::9999")).thenReturn(null);
 
         Cache.ValueWrapper wrapper = cache.get("9999");
         assertThat(wrapper).isNull();
-        verify(valueOperations, times(1)).get("product:9999");
+        verify(valueOperations, times(1)).get("product::9999");
     }
 
     @Test
@@ -145,7 +145,7 @@ class TwoLevelCacheTest {
 
         // 验证回填了 L1 和 L2
         assertThat(l1Cache.get("1002")).isEqualTo("Smartphone");
-        verify(valueOperations).set(eq("product:1002"), eq("Smartphone"), any(Duration.class));
+        verify(valueOperations).set(eq("product::1002"), eq("Smartphone"), any(Duration.class));
         verify(redisTemplate).convertAndSend(eq(TOPIC), any(CacheEvictMessage.class));
     }
 
@@ -158,7 +158,7 @@ class TwoLevelCacheTest {
         assertThat(l1Cache.get("1003")).isEqualTo("Tablet");
 
         // 2. 验证写入 L2
-        verify(valueOperations).set(eq("product:1003"), eq("Tablet"), any(Duration.class));
+        verify(valueOperations).set(eq("product::1003"), eq("Tablet"), any(Duration.class));
 
         // 3. 验证广播失效消息
         ArgumentCaptor<CacheEvictMessage> captor = ArgumentCaptor.forClass(CacheEvictMessage.class);
@@ -180,7 +180,7 @@ class TwoLevelCacheTest {
         assertThat(l1Cache.get("emptyKey")).isEqualTo(DefaultTwoLevelCache.NULL_SENTINEL);
 
         // 2. L2 存入哨兵与 short nullTtl
-        verify(valueOperations).set(eq("product:emptyKey"), eq(DefaultTwoLevelCache.NULL_SENTINEL), eq(Duration.ofMinutes(5)));
+        verify(valueOperations).set(eq("product::emptyKey"), eq(DefaultTwoLevelCache.NULL_SENTINEL), eq(Duration.ofMinutes(5)));
 
         // 3. 读取时包装为 null
         Cache.ValueWrapper wrapper = cache.get("emptyKey");
@@ -199,7 +199,7 @@ class TwoLevelCacheTest {
         assertThat(l1Cache.get("1004")).isNull();
 
         // 2. L2 键被删除
-        verify(redisTemplate).delete("product:1004");
+        verify(redisTemplate).delete("product::1004");
 
         // 3. 发送广播
         verify(redisTemplate).convertAndSend(eq(TOPIC), any(CacheEvictMessage.class));
@@ -245,7 +245,7 @@ class TwoLevelCacheTest {
         org.springframework.data.redis.core.Cursor<String> cursor = mock(org.springframework.data.redis.core.Cursor.class);
         lenient().when(redisTemplate.scan(any(org.springframework.data.redis.core.ScanOptions.class))).thenReturn(cursor);
         lenient().when(cursor.hasNext()).thenReturn(true, true, false);
-        lenient().when(cursor.next()).thenReturn("product:1008", "product:1009");
+        lenient().when(cursor.next()).thenReturn("product::1008", "product::1009");
 
         cache.clear();
 
@@ -253,8 +253,8 @@ class TwoLevelCacheTest {
         assertThat(l1Cache.get("1008")).isNull();
         assertThat(l1Cache.get("1009")).isNull();
 
-        // 2. 批量删除 Redis 扫描出来的键
-        verify(redisTemplate).delete(java.util.List.of("product:1008", "product:1009"));
+        // 2. 优先 UNLINK 非阻塞清理（默认 mock 返回 0L/null 时降级 delete）
+        verify(redisTemplate).unlink(java.util.List.of("product::1008", "product::1009"));
 
         // 3. 广播全量清空通知
         verify(redisTemplate).convertAndSend(eq(TOPIC), argThat((CacheEvictMessage msg) ->
@@ -285,6 +285,88 @@ class TwoLevelCacheTest {
         redisProperties.setKeyPrefix("myapp:");
 
         String builtKey = cache.buildRedisKey("1008");
-        assertThat(builtKey).isEqualTo("myapp:product:1008");
+        assertThat(builtKey).isEqualTo("myapp:product::1008");
+    }
+
+    public static class ProductVO {
+        private Long id;
+        private String title;
+
+        public ProductVO() {
+        }
+
+        public ProductVO(Long id, String title) {
+            this.id = id;
+            this.title = title;
+        }
+
+        public Long getId() {
+            return id;
+        }
+
+        public void setId(Long id) {
+            this.id = id;
+        }
+
+        public String getTitle() {
+            return title;
+        }
+
+        public void setTitle(String title) {
+            this.title = title;
+        }
+    }
+
+    @Test
+    @DisplayName("加固验证：安全类型信封 POJO/List<VO> L2 往返零 ClassCastException、L2 PTTL 裁剪 L1、防御深拷贝与 SimpleKey 广播")
+    @SuppressWarnings("unchecked")
+    void testSafeEnvelopeRoundTripPttlSyncDefensiveCopyAndSimpleKey() {
+        io.github.atengk.boot.redis.serializer.SafeCacheEnvelopeSerializer envelopeSerializer =
+                new io.github.atengk.boot.redis.serializer.SafeCacheEnvelopeSerializer();
+        redisProperties.getTwoLevel().getL1().setDefensiveCopy(true);
+        redisProperties.getTwoLevel().getL1().setSyncL2Ttl(true);
+
+        DefaultTwoLevelCache envCache = new DefaultTwoLevelCache(
+                CACHE_NAME,
+                new ConcurrentLruMemoryCache(100, Duration.ofMinutes(5)),
+                redisTemplate,
+                objectMapper,
+                envelopeSerializer,
+                io.github.atengk.boot.redis.metrics.RedisMetricsRecorder.NOOP,
+                INSTANCE_ID,
+                TOPIC,
+                redisProperties,
+                Duration.ofMinutes(30),
+                true,
+                Duration.ofMinutes(5),
+                "::"
+        );
+
+        // 1. 模拟 L2 序列化/反序列化往返（真实 JSON -> Map -> unwrapRawObject -> ProductVO）
+        ProductVO origin = new ProductVO(888L, "Pro Laptop");
+        Object wrappedForRedis = envelopeSerializer.wrapForStorage(origin);
+        // 模拟 Generic Jackson 读回为 LinkedHashMap
+        Object simulatedRedisRaw = objectMapper.convertValue(wrappedForRedis, java.util.Map.class);
+        when(valueOperations.get("product::vo1")).thenReturn(simulatedRedisRaw);
+        when(redisTemplate.getExpire("product::vo1", java.util.concurrent.TimeUnit.MILLISECONDS)).thenReturn(60L);
+
+        Cache.ValueWrapper restoredWrapper = envCache.get("vo1");
+        assertThat(restoredWrapper).isNotNull();
+        assertThat(restoredWrapper.get()).isInstanceOf(ProductVO.class);
+        ProductVO restored = (ProductVO) restoredWrapper.get();
+        assertThat(restored.getId()).isEqualTo(888L);
+        assertThat(restored.getTitle()).isEqualTo("Pro Laptop");
+
+        // 2. L1 防御深拷贝：外部修改返回值不影响 L1 缓存内部副本
+        restored.setTitle("MUTATED");
+        ProductVO secondRead = (ProductVO) envCache.get("vo1").get();
+        assertThat(secondRead.getTitle()).isEqualTo("Pro Laptop");
+
+        // 3. SimpleKey 跨节点广播规范化一致
+        org.springframework.cache.interceptor.SimpleKey sk = new org.springframework.cache.interceptor.SimpleKey("u1", 2026);
+        envCache.put(sk, "SK_VAL");
+        assertThat(envCache.get(sk).get()).isEqualTo("SK_VAL");
+        envCache.evictLocal(envCache.toL1Key(sk));
+        assertThat(envCache.getL1Cache().get(envCache.toL1Key(sk))).isNull();
     }
 }

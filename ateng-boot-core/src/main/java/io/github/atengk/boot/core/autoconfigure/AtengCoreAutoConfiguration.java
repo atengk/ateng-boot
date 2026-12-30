@@ -1,17 +1,21 @@
 package io.github.atengk.boot.core.autoconfigure;
 
 import io.github.atengk.boot.core.aspect.SlowAlertAspect;
+import io.github.atengk.boot.core.context.MessageContextPropagator;
 import io.github.atengk.boot.core.diagnostic.SlowBeanDiagnosticPostProcessor;
 import io.github.atengk.boot.core.id.Snowflake;
 import io.github.atengk.boot.core.lifecycle.AppShutdownListener;
 import io.github.atengk.boot.core.lifecycle.AppTempDirCleanupListener;
+import io.github.atengk.boot.core.properties.ContextProperties;
 import io.github.atengk.boot.core.properties.CoreProperties;
 import io.github.atengk.boot.core.properties.SnowflakeProperties;
+import io.github.atengk.boot.core.properties.SystemProperties;
 import io.github.atengk.boot.core.util.IdUtil;
 import io.github.atengk.boot.core.util.LambdaUtil;
 import io.github.atengk.boot.core.util.SpelUtil;
 import io.github.atengk.boot.core.util.SpringUtil;
 import org.springframework.beans.factory.DisposableBean;
+import org.springframework.beans.factory.InitializingBean;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.SmartInitializingSingleton;
 import org.springframework.boot.autoconfigure.AutoConfiguration;
@@ -20,9 +24,11 @@ import org.springframework.boot.autoconfigure.condition.ConditionalOnClass;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
+import org.springframework.boot.context.properties.bind.Binder;
 import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
+import org.springframework.core.env.Environment;
 
 import java.time.Duration;
 
@@ -70,20 +76,55 @@ public class AtengCoreAutoConfiguration {
     }
 
     /**
-     * 自动装配 SpringUtil 静态门面 Bean
+     * 自动绑定跨消息通道上下文安全策略配置至 {@link MessageContextPropagator}，并在容器销毁时复位为 Fail-Closed
+     *
+     * @param properties Core 核心配置属性
+     * @return 上下文策略初始化组件
+     */
+    @Bean
+    @ConditionalOnMissingBean(CoreContextPolicyInitializer.class)
+    public CoreContextPolicyInitializer coreContextPolicyInitializer(CoreProperties properties) {
+        return new CoreContextPolicyInitializer(properties != null ? properties.getContext() : null);
+    }
+
+    /**
+     * 跨消息通道上下文安全策略生命周期同步组件
+     */
+    public static class CoreContextPolicyInitializer implements InitializingBean, DisposableBean {
+
+        private final boolean allowInboundIgnoreTenant;
+
+        public CoreContextPolicyInitializer(ContextProperties contextProperties) {
+            this.allowInboundIgnoreTenant = contextProperties != null && contextProperties.isAllowInboundIgnoreTenant();
+        }
+
+        @Override
+        public void afterPropertiesSet() {
+            MessageContextPropagator.setAllowInboundIgnoreTenant(allowInboundIgnoreTenant);
+        }
+
+        @Override
+        public void destroy() {
+            MessageContextPropagator.setAllowInboundIgnoreTenant(false);
+        }
+    }
+
+    /**
+     * 自动装配 SpringUtil 静态门面 Bean（声明为 static，规避配置类提前实例化）
      *
      * @return SpringUtil 实例
      */
     @Bean
     @ConditionalOnMissingBean(SpringUtil.class)
-    public SpringUtil springUtil() {
+    public static SpringUtil springUtil() {
         return new SpringUtil();
     }
 
     /**
      * 自动装配分布式全局唯一 Snowflake 雪花发号器
      * 优先选用 CoreProperties 中显式配置的 workerId/datacenterId/epoch/tolerance，
-     * 未显式配置时优雅平滑回退至自适应网卡 MAC、本机 IP 或安全随机数推导
+     * 未显式配置时优雅平滑回退至自适应网卡 MAC、本机 IP 或安全随机数推导；
+     * 与 {@link IdUtil} 的静态绑定由 {@link CoreSnowflakeInitializer} 统一对称托管
      *
      * @param properties Core 核心配置属性
      * @return Snowflake 实例
@@ -97,11 +138,12 @@ public class AtengCoreAutoConfiguration {
         Long datacenterId = snowflakeProps != null ? snowflakeProps.getDatacenterId() : null;
         long epoch = snowflakeProps != null ? snowflakeProps.getEpoch() : Snowflake.DEFAULT_EPOCH;
         Duration tolerance = snowflakeProps != null ? snowflakeProps.getClockBackoffTolerance() : null;
-        long maxBackwardMs = tolerance != null ? Math.max(0, tolerance.toMillis()) : Snowflake.DEFAULT_MAX_BACKWARD_MS;
+        if (tolerance != null && tolerance.isNegative()) {
+            throw new IllegalArgumentException("Snowflake 时钟回拨容忍时长 clockBackoffTolerance 不能为负数: " + tolerance);
+        }
+        long maxBackwardMs = tolerance != null ? tolerance.toMillis() : Snowflake.DEFAULT_MAX_BACKWARD_MS;
 
-        Snowflake snowflake = new Snowflake(workerId, datacenterId, epoch, maxBackwardMs);
-        IdUtil.setSnowflake(snowflake);
-        return snowflake;
+        return new Snowflake(workerId, datacenterId, epoch, maxBackwardMs);
     }
 
     /**
@@ -143,15 +185,16 @@ public class AtengCoreAutoConfiguration {
 
         @Override
         public void destroy() {
-            // 仅清理自身绑定的发号器引用，防止多上下文并行场景误重置其他上下文实例
-            if (this.boundSnowflake != null && IdUtil.getSnowflake() == this.boundSnowflake) {
-                IdUtil.resetSnowflake();
+            // 原子 CAS 仅清理自身绑定的发号器引用，防止多上下文并行场景误重置其他上下文实例
+            if (this.boundSnowflake != null) {
+                IdUtil.resetSnowflakeIfSame(this.boundSnowflake);
+                this.boundSnowflake = null;
             }
         }
     }
 
     /**
-     * 自动装配慢 Bean 初始化耗时诊断后处理器（声明为 static 且注入 Environment，避免引发配置属性类过早实例化）
+     * 自动装配慢 Bean 初始化耗时诊断后处理器（声明为 static 且经由 Binder 读取，支持宽松绑定与 Duration 语法）
      *
      * @param environment Spring 运行时环境
      * @return SlowBeanDiagnosticPostProcessor 实例
@@ -159,8 +202,10 @@ public class AtengCoreAutoConfiguration {
     @Bean
     @ConditionalOnMissingBean(SlowBeanDiagnosticPostProcessor.class)
     @ConditionalOnProperty(prefix = "ateng.boot.core.system", name = "enabled", havingValue = "true", matchIfMissing = true)
-    public static SlowBeanDiagnosticPostProcessor slowBeanDiagnosticPostProcessor(org.springframework.core.env.Environment environment) {
-        Duration threshold = environment.getProperty("ateng.boot.core.system.slow-bean-threshold", Duration.class, Duration.ofMillis(500));
+    public static SlowBeanDiagnosticPostProcessor slowBeanDiagnosticPostProcessor(Environment environment) {
+        Duration threshold = Binder.get(environment)
+                .bind("ateng.boot.core.system.slow-bean-threshold", Duration.class)
+                .orElse(Duration.ofMillis(500));
         return new SlowBeanDiagnosticPostProcessor(threshold);
     }
 
@@ -182,14 +227,18 @@ public class AtengCoreAutoConfiguration {
      * 自动装配应用受管临时目录关机清理监听器
      *
      * @param environment Spring 运行时环境
+     * @param properties  Core 核心配置属性
      * @return AppTempDirCleanupListener 实例
      */
     @Bean
     @ConditionalOnMissingBean(AppTempDirCleanupListener.class)
     @ConditionalOnProperty(prefix = "ateng.boot.core.system", name = "enabled", havingValue = "true", matchIfMissing = true)
-    public AppTempDirCleanupListener appTempDirCleanupListener(org.springframework.core.env.Environment environment) {
+    public AppTempDirCleanupListener appTempDirCleanupListener(Environment environment, CoreProperties properties) {
         String appName = environment.getProperty("spring.application.name", "application");
-        return new AppTempDirCleanupListener(appName);
+        SystemProperties systemProps = properties.getSystem();
+        boolean cleanupEnabled = systemProps == null || systemProps.isTempDirCleanupEnabled();
+        boolean isolateByPid = systemProps != null && systemProps.isTempDirIsolateByPid();
+        return new AppTempDirCleanupListener(appName, cleanupEnabled, isolateByPid);
     }
 
     /**

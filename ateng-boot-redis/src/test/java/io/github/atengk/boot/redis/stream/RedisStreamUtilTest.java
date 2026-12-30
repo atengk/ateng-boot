@@ -1,5 +1,6 @@
 package io.github.atengk.boot.redis.stream;
 
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -11,6 +12,7 @@ import org.springframework.data.redis.connection.stream.PendingMessagesSummary;
 import org.springframework.data.redis.connection.stream.ReadOffset;
 import org.springframework.data.redis.connection.stream.Record;
 import org.springframework.data.redis.connection.stream.RecordId;
+import org.springframework.data.redis.connection.stream.StreamInfo;
 import org.springframework.data.redis.connection.stream.StreamOffset;
 import org.springframework.data.redis.connection.stream.StreamReadOptions;
 
@@ -20,6 +22,7 @@ import java.util.List;
 import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -38,6 +41,11 @@ class RedisStreamUtilTest {
     @BeforeEach
     void setUp() {
         RedisStreamUtil.init(streamTemplate);
+    }
+
+    @AfterEach
+    void tearDown() {
+        RedisStreamUtil.reset();
     }
 
     @Test
@@ -144,5 +152,26 @@ class RedisStreamUtilTest {
         assertThat(RedisStreamUtil.replayDeadLetter("s", "1-0")).isTrue();
         assertThat(RedisStreamUtil.replayDeadLetters("s", 5)).isEqualTo(1);
         assertThat(RedisStreamUtil.clearDeadLetters("s")).isTrue();
+
+        // 新增能力委托与 reset 对称复位
+        when(streamTemplate.send("s", "p", 500L, true)).thenReturn(id1);
+        when(streamTemplate.deleteConsumer("s", "g", "c1")).thenReturn(true);
+        StreamInfo.XInfoStream infoMock = mock(StreamInfo.XInfoStream.class);
+        StreamInfo.XInfoGroups groupsMock = mock(StreamInfo.XInfoGroups.class);
+        StreamInfo.XInfoConsumers consumersMock = mock(StreamInfo.XInfoConsumers.class);
+        when(streamTemplate.info("s")).thenReturn(infoMock);
+        when(streamTemplate.groups("s")).thenReturn(groupsMock);
+        when(streamTemplate.consumers("s", "g")).thenReturn(consumersMock);
+
+        assertThat(RedisStreamUtil.send("s", "p", 500L, true)).isEqualTo(id1);
+        RedisStreamUtil.sendAfterCommit("s", "p");
+        verify(streamTemplate).sendAfterCommit("s", "p");
+        assertThat(RedisStreamUtil.deleteConsumer("s", "g", "c1")).isTrue();
+        assertThat(RedisStreamUtil.info("s")).isSameAs(infoMock);
+        assertThat(RedisStreamUtil.groups("s")).isSameAs(groupsMock);
+        assertThat(RedisStreamUtil.consumers("s", "g")).isSameAs(consumersMock);
+
+        RedisStreamUtil.reset();
+        assertThatThrownBy(() -> RedisStreamUtil.size("s")).isInstanceOf(IllegalStateException.class);
     }
 }

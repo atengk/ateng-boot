@@ -10,18 +10,20 @@ import java.awt.Color;
 import java.awt.Font;
 import java.awt.FontMetrics;
 import java.awt.Graphics2D;
+import java.awt.HeadlessException;
 import java.awt.RenderingHints;
 import java.awt.geom.AffineTransform;
 import java.awt.image.BufferedImage;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
-import java.security.SecureRandom;
 import java.util.Base64;
 import java.util.Objects;
+import java.util.concurrent.ThreadLocalRandom;
 
 /**
  * 基于纯 JDK {@link BufferedImage} 与 {@link Graphics2D} 的 PNG 图形验证码渲染器
- * 使用 JDK 逻辑字体（{@link Font#SANS_SERIF}）绘制旋转字符、干扰线与噪点，输出标准 Base64 PNG Data URL
+ * 使用 JDK 逻辑字体（{@link Font#SANS_SERIF}）绘制旋转字符、干扰线与噪点，输出标准 Base64 PNG Data URL；
+ * 针对无头容器缺字体异常（{@link HeadlessException}/{@link LinkageError}/{@link InternalError}）与编码器缺失执行语义化转译
  *
  * @author Ateng
  * @since 2026-11-17
@@ -39,8 +41,6 @@ public class PngCaptchaRenderer implements CaptchaRenderer {
             new Color(15, 118, 110)
     };
 
-    private final SecureRandom random = new SecureRandom();
-
     @Override
     public String render(String displayText, CaptchaProperties properties) {
         if (displayText == null || displayText.isBlank()) {
@@ -56,6 +56,7 @@ public class PngCaptchaRenderer implements CaptchaRenderer {
 
         int lineCount = Math.max(0, properties.getNoiseLineCount());
         int dotCount = Math.max(0, properties.getNoiseDotCount());
+        ThreadLocalRandom random = ThreadLocalRandom.current();
 
         BufferedImage image = new BufferedImage(width, height, BufferedImage.TYPE_INT_RGB);
         Graphics2D g2d = null;
@@ -71,7 +72,7 @@ public class PngCaptchaRenderer implements CaptchaRenderer {
             // 2. 绘制干扰线
             g2d.setStroke(new BasicStroke(1.4f));
             for (int i = 0; i < lineCount; i++) {
-                g2d.setColor(randomTintColor(140));
+                g2d.setColor(randomTintColor(random, 140));
                 int x1 = random.nextInt(width);
                 int y1 = random.nextInt(height);
                 int x2 = random.nextInt(width);
@@ -108,11 +109,14 @@ public class PngCaptchaRenderer implements CaptchaRenderer {
 
             // 4. 绘制噪点
             for (int i = 0; i < dotCount; i++) {
-                g2d.setColor(randomTintColor(120));
+                g2d.setColor(randomTintColor(random, 120));
                 int x = random.nextInt(width);
                 int y = random.nextInt(height);
                 g2d.fillOval(x, y, 2, 2);
             }
+        } catch (LinkageError | InternalError | RuntimeException ex) {
+            throw new BusinessException(CommonResultCode.INTERNAL_SERVER_ERROR.getCode(),
+                    "PNG 图形验证码渲染失败（请检查容器字体环境或切换 SVG 渲染器）", ex);
         } finally {
             if (g2d != null) {
                 g2d.dispose();
@@ -120,15 +124,21 @@ public class PngCaptchaRenderer implements CaptchaRenderer {
         }
 
         try (ByteArrayOutputStream out = new ByteArrayOutputStream()) {
-            ImageIO.write(image, "png", out);
+            boolean written = ImageIO.write(image, "png", out);
+            if (!written) {
+                throw new BusinessException(CommonResultCode.INTERNAL_SERVER_ERROR.getCode(),
+                        "PNG 图形验证码编码器不可用");
+            }
             return PNG_DATA_URL_PREFIX + Base64.getEncoder().encodeToString(out.toByteArray());
+        } catch (BusinessException ex) {
+            throw ex;
         } catch (IOException ex) {
             throw new BusinessException(CommonResultCode.INTERNAL_SERVER_ERROR.getCode(),
-                    "PNG captcha encoding failed: " + ex.getMessage(), ex);
+                    "PNG 图形验证码编码失败", ex);
         }
     }
 
-    private Color randomTintColor(int alpha) {
+    private Color randomTintColor(ThreadLocalRandom random, int alpha) {
         Color base = PALETTE[random.nextInt(PALETTE.length)];
         return new Color(base.getRed(), base.getGreen(), base.getBlue(), alpha);
     }

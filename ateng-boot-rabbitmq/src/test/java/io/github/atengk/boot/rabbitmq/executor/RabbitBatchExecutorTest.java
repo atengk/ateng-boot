@@ -72,6 +72,7 @@ class RabbitBatchExecutorTest {
         if (executorLogger != null && logAppender != null) {
             executorLogger.detachAppender(logAppender);
         }
+        MessageContextPropagator.setAllowInboundIgnoreTenant(false);
         MDC.clear();
         UserContextHolder.clear();
         TenantContextHolder.clear();
@@ -104,8 +105,22 @@ class RabbitBatchExecutorTest {
         });
 
         assertThat(callResult).isEqualTo("CALL_OK");
-        assertThat(capturedContext.get()).isEqualTo("trace-1|tenant-1|user-1|true");
+        // 默认 Fail-Closed：外部入站 X-Ignore-Tenant: true 不得越权绕过多租户隔离
+        assertThat(capturedContext.get()).isEqualTo("trace-1|tenant-1|user-1|false");
         assertOuterContextRestored();
+
+        // 显式开启可信入站开关后可透传 ignoreTenant=true 且仍确定性恢复
+        MessageContextPropagator.setAllowInboundIgnoreTenant(true);
+        try {
+            RabbitBatchExecutor.callInContext(msg, m -> {
+                capturedContext.set(TenantContextHolder.isIgnoreTenant() ? "trusted-ignore-true" : "false");
+                return "TRUSTED_OK";
+            });
+            assertThat(capturedContext.get()).isEqualTo("trusted-ignore-true");
+            assertOuterContextRestored();
+        } finally {
+            MessageContextPropagator.setAllowInboundIgnoreTenant(false);
+        }
 
         assertThatThrownBy(() -> RabbitBatchExecutor.runInContext(msg, m -> {
             throw new IllegalStateException("消费处理异常");
@@ -156,7 +171,7 @@ class RabbitBatchExecutorTest {
         assertThat(snapshots).containsExactly(
                 "O-A|t-A|tenant-A|user-A|false",
                 "O-NONE|t-NONE|null|null|false",
-                "O-B|t-B|tenant-B|user-B|true"
+                "O-B|t-B|tenant-B|user-B|false"
         );
         assertOuterContextRestored();
     }
@@ -335,7 +350,7 @@ class RabbitBatchExecutorTest {
         batchExecutor.runInContext(msg, SampleOrderDto.class, (raw, dto) -> biRunResult.set(
                 raw.getMessageProperties().getHeader(MessageHeaderConstants.BIZ_KEY) + "|" + dto.orderId()
                         + "|" + TenantContextHolder.getTenantId() + "|" + TenantContextHolder.isIgnoreTenant()));
-        assertThat(biRunResult.get()).isEqualTo("O-OVL|O-OVL|ten-ovl|true");
+        assertThat(biRunResult.get()).isEqualTo("O-OVL|O-OVL|ten-ovl|false");
         assertOuterContextRestored();
 
         String singleCallResult = batchExecutor.callInContext(msg, SampleOrderDto.class,

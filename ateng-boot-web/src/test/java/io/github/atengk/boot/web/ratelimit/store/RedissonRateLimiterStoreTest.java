@@ -7,28 +7,31 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
-import org.mockito.InOrder;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
-import org.redisson.api.RFuture;
-import org.redisson.api.RRateLimiter;
-import org.redisson.api.RateType;
+import org.redisson.api.RBucket;
+import org.redisson.api.RScript;
 import org.redisson.api.RedissonClient;
+import org.redisson.client.codec.StringCodec;
 
 import java.time.Duration;
-import java.util.concurrent.CompletableFuture;
+import java.util.Collections;
+import java.util.List;
 import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
-import static org.mockito.Mockito.*;
+import static org.mockito.Mockito.lenient;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
 /**
- * 基于 RedissonClient 的分布式接口限流存储单元测试
+ * 基于 RedissonClient 1-RTT 原子 Lua 连续令牌桶的分布式接口限流存储单元测试
  *
  * @author Ateng
  * @since 2026-11-09
@@ -41,78 +44,101 @@ class RedissonRateLimiterStoreTest {
     private RedissonClient redissonClient;
 
     @Mock
-    private RRateLimiter rateLimiter;
+    private RScript rScript;
+
+    @Mock
+    private RBucket<Object> bucket;
 
     private RedissonRateLimiterStore store;
 
     @BeforeEach
     void setUp() {
-        lenient().when(redissonClient.getRateLimiter(anyString())).thenReturn(rateLimiter);
+        lenient().when(redissonClient.getScript(StringCodec.INSTANCE)).thenReturn(rScript);
+        lenient().when(redissonClient.getBucket(anyString(), eq(StringCodec.INSTANCE))).thenReturn(bucket);
         store = new RedissonRateLimiterStore(redissonClient);
     }
 
     @Test
-    @DisplayName("Redisson 成功获取令牌返回 true")
+    @DisplayName("Redisson 1-RTT Lua 原子获取令牌成功返回 true 及精确剩余配额")
     void shouldReturnTrueWhenRedissonAcquires() {
-        when(rateLimiter.tryAcquire(1)).thenReturn(true);
+        when(rScript.<List<Object>>eval(
+                eq(RScript.Mode.READ_WRITE),
+                eq(RedisRateLimiterStore.TOKEN_BUCKET_LUA_SCRIPT),
+                eq(RScript.ReturnType.MULTI),
+                eq(Collections.singletonList("rate:redisson:1")),
+                eq("5"), eq("10000"), eq("1"), eq("60000")))
+                .thenReturn(List.of(1L, 4L, 0L));
 
-        boolean acquired = store.tryAcquire("rate:redisson:1", 5, 10, TimeUnit.SECONDS);
+        RateLimitResult result = store.tryAcquireWithResult("rate:redisson:1", 5, 10, TimeUnit.SECONDS);
 
-        assertThat(acquired).isTrue();
-        verify(rateLimiter, times(1)).trySetRate(eq(RateType.OVERALL), eq(5L), eq(Duration.ofSeconds(10)));
-        verify(rateLimiter, times(1)).tryAcquire(1);
+        assertThat(result.acquired()).isTrue();
+        assertThat(result.remaining()).isEqualTo(4L);
+        assertThat(result.retryAfterMillis()).isZero();
+        assertThat(store.supportsAtomicResult()).isTrue();
     }
 
     @Test
-    @DisplayName("Redisson 超限时返回 false")
+    @DisplayName("Redisson 1-RTT Lua 限流超限时返回 false 与精确 retryAfterMillis")
     void shouldReturnFalseWhenRedissonExceeds() {
-        when(rateLimiter.tryAcquire(1)).thenReturn(false);
+        when(rScript.<List<Object>>eval(
+                eq(RScript.Mode.READ_WRITE),
+                eq(RedisRateLimiterStore.TOKEN_BUCKET_LUA_SCRIPT),
+                eq(RScript.ReturnType.MULTI),
+                eq(Collections.singletonList("rate:redisson:1")),
+                eq("5"), eq("10000"), eq("1"), eq("60000")))
+                .thenReturn(List.of(0L, 0L, 1800L));
 
-        boolean acquired = store.tryAcquire("rate:redisson:1", 5, 10, TimeUnit.SECONDS);
+        RateLimitResult result = store.tryAcquireWithResult("rate:redisson:1", 5, 10, TimeUnit.SECONDS);
 
-        assertThat(acquired).isFalse();
+        assertThat(result.acquired()).isFalse();
+        assertThat(result.remaining()).isZero();
+        assertThat(result.retryAfterMillis()).isEqualTo(1800L);
+        assertThat(store.tryAcquire("rate:redisson:1", 5, 10, TimeUnit.SECONDS)).isFalse();
     }
 
     @Test
-    @DisplayName("测试 reset 重置配额与删除 RRateLimiter")
+    @DisplayName("测试 reset 通过 StringCodec 删除底层限流桶键并校验空白键")
     void shouldResetKey() {
         store.reset("rate:redisson:1");
-        verify(rateLimiter, times(1)).delete();
+        verify(redissonClient, times(1)).getBucket("rate:redisson:1", StringCodec.INSTANCE);
+        verify(bucket, times(1)).delete();
 
         assertThatThrownBy(() -> store.reset(null))
                 .isInstanceOf(IllegalArgumentException.class);
     }
 
     @Test
-    @DisplayName("底层 Redisson 故障时转译为保留原始因果链的 BusinessException")
+    @DisplayName("底层 Redisson 故障时转译为脱敏并保留原始因果链的 BusinessException")
     void shouldWrapRedissonException() {
-        when(rateLimiter.tryAcquire(1)).thenThrow(new RuntimeException("Redisson timeout"));
+        when(rScript.eval(any(RScript.Mode.class), anyString(), any(RScript.ReturnType.class),
+                anyList(), any(), any(), any(), any()))
+                .thenThrow(new RuntimeException("Redisson timeout"));
 
         assertThatThrownBy(() -> store.tryAcquire("rate:redisson:err", 1, 1, TimeUnit.SECONDS))
                 .isInstanceOf(BusinessException.class)
-                .hasMessageContaining("Redisson rate limiter tryAcquire failed")
+                .hasMessage("Redisson 限流许可获取失败")
                 .hasCauseInstanceOf(RuntimeException.class)
                 .extracting("code")
                 .isEqualTo(CommonResultCode.INTERNAL_SERVER_ERROR.getCode());
     }
 
     @Test
-    @DisplayName("getAvailablePermits 未初始化返回满配额、存在时查询 availablePermits 且绝不触发 trySetRate/tryAcquire")
+    @DisplayName("getAvailablePermits 通过只读 Lua 查询剩余配额，null 回退满配额且故障保留原因链")
     void shouldQueryAvailablePermitsSafely() {
-        when(rateLimiter.isExists()).thenReturn(false).thenReturn(true).thenReturn(true);
-        when(rateLimiter.availablePermits()).thenReturn(3L).thenReturn(0L);
+        when(rScript.<Number>eval(
+                eq(RScript.Mode.READ_ONLY),
+                eq(RedisRateLimiterStore.READ_PERMITS_LUA_SCRIPT),
+                eq(RScript.ReturnType.INTEGER),
+                eq(Collections.singletonList("rate:redisson:probe")),
+                eq("5"), eq("10000")))
+                .thenReturn(null)
+                .thenReturn(3L)
+                .thenReturn(0L);
 
-        // 未初始化 / 已过期 / reset 后：直接返回 count，不初始化也不扣减
         assertThat(store.getAvailablePermits("rate:redisson:probe", 5, 10, TimeUnit.SECONDS)).isEqualTo(5L);
-        verify(rateLimiter, never()).availablePermits();
-
-        // 已初始化：返回剩余配额并绝不写回配额
         assertThat(store.getAvailablePermits("rate:redisson:probe", 5, 10, TimeUnit.SECONDS)).isEqualTo(3L);
         assertThat(store.getAvailablePermits("rate:redisson:probe", 5, 10, TimeUnit.SECONDS)).isEqualTo(0L);
-        verify(rateLimiter, never()).trySetRate(any(), anyLong(), any());
-        verify(rateLimiter, never()).tryAcquire(anyLong());
 
-        // 非法参数快速失败
         assertThatThrownBy(() -> store.getAvailablePermits("  ", 5, 10, TimeUnit.SECONDS))
                 .isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> store.getAvailablePermits("rate:redisson:probe", 0, 10, TimeUnit.SECONDS))
@@ -122,82 +148,97 @@ class RedissonRateLimiterStoreTest {
         assertThatThrownBy(() -> store.getAvailablePermits("rate:redisson:probe", 5, 10, null))
                 .isInstanceOf(IllegalArgumentException.class);
 
-        // 底层故障保留原始因果链
-        when(rateLimiter.isExists()).thenThrow(new RuntimeException("Redisson connection lost"));
+        when(rScript.<Number>eval(
+                eq(RScript.Mode.READ_ONLY),
+                eq(RedisRateLimiterStore.READ_PERMITS_LUA_SCRIPT),
+                eq(RScript.ReturnType.INTEGER),
+                eq(Collections.singletonList("rate:redisson:probe")),
+                eq("5"), eq("10000")))
+                .thenThrow(new RuntimeException("Redisson connection lost"));
         assertThatThrownBy(() -> store.getAvailablePermits("rate:redisson:probe", 5, 10, TimeUnit.SECONDS))
                 .isInstanceOf(BusinessException.class)
-                .hasMessageContaining("Redisson rate limiter getAvailablePermits failed")
+                .hasMessage("Redisson 限流剩余配额查询失败")
                 .hasCauseInstanceOf(RuntimeException.class)
                 .extracting("code")
                 .isEqualTo(CommonResultCode.INTERNAL_SERVER_ERROR.getCode());
     }
 
     @Test
-    @DisplayName("tryAcquire 之后按 max(window * 2, minIdleTtl) 异步刷新空闲 TTL 且支持自定义覆写与禁用")
+    @DisplayName("1-RTT Lua 内部按 max(window * 2, minIdleTtl) 传递自适应 Idle TTL 参数，支持自定义覆写与禁用")
     void shouldRefreshIdleTtlAfterTryAcquireWithAdaptiveAndOverrideRules() {
-        when(rateLimiter.tryAcquire(1)).thenReturn(true);
+        when(rScript.<List<Object>>eval(
+                eq(RScript.Mode.READ_WRITE),
+                eq(RedisRateLimiterStore.TOKEN_BUCKET_LUA_SCRIPT),
+                eq(RScript.ReturnType.MULTI),
+                anyList(), any(), any(), any(), any()))
+                .thenReturn(List.of(1L, 4L, 0L));
 
-        // 1. 默认短窗口 10s -> 保底 60s，且严格在 tryAcquire 之后调用 expireAsync
+        // 1. 默认短窗口 10s -> 保底 60s (60000ms)
         assertThat(store.tryAcquire("rate:redisson:short", 5, 10, TimeUnit.SECONDS)).isTrue();
-        InOrder inOrder = inOrder(rateLimiter);
-        inOrder.verify(rateLimiter).trySetRate(RateType.OVERALL, 5L, Duration.ofSeconds(10));
-        inOrder.verify(rateLimiter).tryAcquire(1);
-        inOrder.verify(rateLimiter).expireAsync(Duration.ofSeconds(60));
+        verify(rScript).eval(eq(RScript.Mode.READ_WRITE), eq(RedisRateLimiterStore.TOKEN_BUCKET_LUA_SCRIPT),
+                eq(RScript.ReturnType.MULTI), eq(Collections.singletonList("rate:redisson:short")),
+                eq("5"), eq("10000"), eq("1"), eq("60000"));
 
-        // 2. 长窗口 120s -> window * 2 = 240s
+        // 2. 长窗口 120s -> window * 2 = 240s (240000ms)
         assertThat(store.tryAcquire("rate:redisson:long", 5, 120, TimeUnit.SECONDS)).isTrue();
-        verify(rateLimiter).expireAsync(Duration.ofSeconds(240));
+        verify(rScript).eval(eq(RScript.Mode.READ_WRITE), eq(RedisRateLimiterStore.TOKEN_BUCKET_LUA_SCRIPT),
+                eq(RScript.ReturnType.MULTI), eq(Collections.singletonList("rate:redisson:long")),
+                eq("5"), eq("120000"), eq("1"), eq("240000"));
 
-        // 3. minIdleTtl = 0s 时退化为纯 window * 2
+        // 3. minIdleTtl = 0s 时退化为纯 window * 2 = 20000ms
         RateLimiterProperties pureDoubleProps = new RateLimiterProperties();
         pureDoubleProps.setMinIdleTtl(Duration.ZERO);
         RedissonRateLimiterStore pureDoubleStore = new RedissonRateLimiterStore(redissonClient, pureDoubleProps);
         assertThat(pureDoubleStore.tryAcquire("rate:redisson:pure", 5, 10, TimeUnit.SECONDS)).isTrue();
-        verify(rateLimiter).expireAsync(Duration.ofSeconds(20));
+        verify(rScript).eval(eq(RScript.Mode.READ_WRITE), eq(RedisRateLimiterStore.TOKEN_BUCKET_LUA_SCRIPT),
+                eq(RScript.ReturnType.MULTI), eq(Collections.singletonList("rate:redisson:pure")),
+                eq("5"), eq("10000"), eq("1"), eq("20000"));
 
-        // 4. 显式配置固定 idleTtl 覆写（大于 window 直接生效，小于 window 时保底至少覆盖 window）
+        // 4. 显式配置固定 idleTtl 覆写（小于 window 时保底至少覆盖 window）
         RateLimiterProperties customProps = new RateLimiterProperties();
         customProps.setIdleTtl(Duration.ofMinutes(5));
         RedissonRateLimiterStore customStore = new RedissonRateLimiterStore(redissonClient, customProps);
         assertThat(customStore.tryAcquire("rate:redisson:custom", 5, 10, TimeUnit.SECONDS)).isTrue();
-        verify(rateLimiter).expireAsync(Duration.ofMinutes(5));
+        verify(rScript).eval(eq(RScript.Mode.READ_WRITE), eq(RedisRateLimiterStore.TOKEN_BUCKET_LUA_SCRIPT),
+                eq(RScript.ReturnType.MULTI), eq(Collections.singletonList("rate:redisson:custom")),
+                eq("5"), eq("10000"), eq("1"), eq("300000"));
 
         RateLimiterProperties clampProps = new RateLimiterProperties();
         clampProps.setIdleTtl(Duration.ofSeconds(30));
         RedissonRateLimiterStore clampStore = new RedissonRateLimiterStore(redissonClient, clampProps);
         assertThat(clampStore.tryAcquire("rate:redisson:clamp", 5, 120, TimeUnit.SECONDS)).isTrue();
-        verify(rateLimiter).expireAsync(Duration.ofSeconds(120));
+        verify(rScript).eval(eq(RScript.Mode.READ_WRITE), eq(RedisRateLimiterStore.TOKEN_BUCKET_LUA_SCRIPT),
+                eq(RScript.ReturnType.MULTI), eq(Collections.singletonList("rate:redisson:clamp")),
+                eq("5"), eq("120000"), eq("1"), eq("120000"));
 
-        // 5. idleTtl = 0s 时关闭过期（不调用 expireAsync）
+        // 5. idleTtl = 0s 时向 Lua 传递 "0" 关闭 PEXPIRE
         RateLimiterProperties disabledProps = new RateLimiterProperties();
         disabledProps.setIdleTtl(Duration.ZERO);
         RedissonRateLimiterStore disabledStore = new RedissonRateLimiterStore(redissonClient, disabledProps);
-        clearInvocations(rateLimiter);
         assertThat(disabledStore.tryAcquire("rate:redisson:disabled", 5, 10, TimeUnit.SECONDS)).isTrue();
-        verify(rateLimiter, never()).expireAsync(any(Duration.class));
+        verify(rScript).eval(eq(RScript.Mode.READ_WRITE), eq(RedisRateLimiterStore.TOKEN_BUCKET_LUA_SCRIPT),
+                eq(RScript.ReturnType.MULTI), eq(Collections.singletonList("rate:redisson:disabled")),
+                eq("5"), eq("10000"), eq("1"), eq("0"));
     }
 
     @Test
-    @DisplayName("expireAsync 同步或异步异常隔离，绝不影响既有 tryAcquire 限流判定")
-    @SuppressWarnings("unchecked")
-    void shouldIsolateIdleTtlRefreshFailures() {
-        when(rateLimiter.tryAcquire(1)).thenReturn(true);
+    @DisplayName("动态修改限流速率参数实时传入 Lua 脚本即时生效，避免旧 RRateLimiter trySetRate 僵化缺陷")
+    void shouldPassUpdatedRateParametersImmediatelyOnEveryCall() {
+        when(rScript.<List<Object>>eval(
+                eq(RScript.Mode.READ_WRITE),
+                eq(RedisRateLimiterStore.TOKEN_BUCKET_LUA_SCRIPT),
+                eq(RScript.ReturnType.MULTI),
+                anyList(), any(), any(), any(), any()))
+                .thenReturn(List.of(1L, 9L, 0L));
 
-        // 1. 同步抛出异常时仍正常放行
-        when(rateLimiter.expireAsync(any(Duration.class))).thenThrow(new RuntimeException("expire sync error"));
-        assertThat(store.tryAcquire("rate:redisson:sync-err", 5, 10, TimeUnit.SECONDS)).isTrue();
+        assertThat(store.tryAcquire("rate:redisson:dynamic", 10, 5, TimeUnit.SECONDS)).isTrue();
+        assertThat(store.tryAcquire("rate:redisson:dynamic", 20, 10, TimeUnit.SECONDS)).isTrue();
 
-        // 2. 异步 RFuture 失败完成时仍正常放行且不抛异常
-        RFuture<Boolean> failedFuture = mock(RFuture.class);
-        CompletableFuture<Boolean> completedFailure = CompletableFuture.failedFuture(new RuntimeException("expire async error"));
-        when(failedFuture.whenComplete(any())).thenAnswer(invocation -> {
-            completedFailure.whenComplete(invocation.getArgument(0));
-            return failedFuture;
-        });
-        reset(rateLimiter);
-        when(rateLimiter.tryAcquire(1)).thenReturn(false);
-        when(rateLimiter.expireAsync(any(Duration.class))).thenReturn(failedFuture);
-        assertThat(store.tryAcquire("rate:redisson:async-err", 5, 10, TimeUnit.SECONDS)).isFalse();
-        verify(rateLimiter).expireAsync(Duration.ofSeconds(60));
+        verify(rScript).eval(eq(RScript.Mode.READ_WRITE), eq(RedisRateLimiterStore.TOKEN_BUCKET_LUA_SCRIPT),
+                eq(RScript.ReturnType.MULTI), eq(Collections.singletonList("rate:redisson:dynamic")),
+                eq("10"), eq("5000"), eq("1"), eq("60000"));
+        verify(rScript).eval(eq(RScript.Mode.READ_WRITE), eq(RedisRateLimiterStore.TOKEN_BUCKET_LUA_SCRIPT),
+                eq(RScript.ReturnType.MULTI), eq(Collections.singletonList("rate:redisson:dynamic")),
+                eq("20"), eq("10000"), eq("1"), eq("60000"));
     }
 }

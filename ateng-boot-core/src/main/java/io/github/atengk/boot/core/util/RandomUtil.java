@@ -1,18 +1,27 @@
 package io.github.atengk.boot.core.util;
 
+import java.security.SecureRandom;
 import java.util.ArrayList;
+import java.util.Base64;
 import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.ThreadLocalRandom;
 
 /**
- * 纯 JDK 17 原生高性能无锁安全随机工具类
- * 基于 ThreadLocalRandom 提供定长纯数字验证码、数字字母混合随机串、闭区间随机数与列表安全抽样洗牌
+ * 纯 JDK 17 原生随机工具类
+ * 区分两类随机源：
+ * <ul>
+ *     <li>安全随机（{@link SecureRandom}）：验证码、令牌、密钥/盐值、不可预测随机串（{@code secure*} 与 {@link #randomNumbers(int)}）；</li>
+ *     <li>高性能伪随机（{@link ThreadLocalRandom}）：无安全诉求的采样、洗牌、测试数据与随机区间数。</li>
+ * </ul>
  *
  * @author Ateng
  * @since 2026-10-18
  */
 public final class RandomUtil {
+
+    private static final SecureRandom SECURE_RANDOM = new SecureRandom();
+    private static final Base64.Encoder BASE64_URL_NO_PADDING = Base64.getUrlEncoder().withoutPadding();
 
     /**
      * 纯数字字符集
@@ -45,13 +54,94 @@ public final class RandomUtil {
     // ==================== 随机验证码与字符串 ====================
 
     /**
-     * 生成指定长度的纯数字验证码字符串（可包含前导 0）
+     * 生成指定长度的密码学安全纯数字验证码字符串（可包含前导 0）
+     * 底层采用 {@link SecureRandom}，可直接用于短信/邮件验证码、一次性动态码等安全敏感场景
      *
      * @param length 验证码长度
      * @return 纯数字字符串；length <= 0 时安全返回空字符串
      */
     public static String randomNumbers(int length) {
-        return randomString(BASE_NUMBER, length);
+        return secureRandomNumbers(length);
+    }
+
+    /**
+     * 基于 {@link SecureRandom} 生成指定长度的纯数字安全随机串（可包含前导 0）
+     *
+     * @param length 随机串长度
+     * @return 纯数字安全随机串；length <= 0 时安全返回空字符串
+     */
+    public static String secureRandomNumbers(int length) {
+        return secureRandomString(BASE_NUMBER, length);
+    }
+
+    /**
+     * 基于 {@link SecureRandom} 生成指定长度的数字与字母混合安全随机字符串
+     *
+     * @param length 随机串长度
+     * @return 安全随机字符串；length <= 0 时安全返回空字符串
+     */
+    public static String secureRandomString(int length) {
+        return secureRandomString(BASE_CHAR_NUMBER, length);
+    }
+
+    /**
+     * 基于 {@link SecureRandom} 与自定义候选字符池生成指定长度的安全随机字符串
+     *
+     * @param baseString 候选字符池
+     * @param length     随机串长度
+     * @return 安全随机字符串；baseString 为空或 length <= 0 时安全返回空字符串
+     */
+    public static String secureRandomString(String baseString, int length) {
+        if (baseString == null || baseString.isEmpty() || length <= 0) {
+            return "";
+        }
+        StringBuilder sb = new StringBuilder(length);
+        int baseLen = baseString.length();
+        for (int i = 0; i < length; i++) {
+            sb.append(baseString.charAt(SECURE_RANDOM.nextInt(baseLen)));
+        }
+        return sb.toString();
+    }
+
+    /**
+     * 基于 {@link SecureRandom} 生成指定字节长度的安全随机字节数组
+     *
+     * @param byteLength 字节长度
+     * @return 安全随机字节数组；byteLength <= 0 时返回空字节数组
+     */
+    public static byte[] secureRandomBytes(int byteLength) {
+        if (byteLength <= 0) {
+            return new byte[0];
+        }
+        byte[] bytes = new byte[byteLength];
+        SECURE_RANDOM.nextBytes(bytes);
+        return bytes;
+    }
+
+    /**
+     * 基于 {@link SecureRandom} 生成指定熵字节长度的小写十六进制安全随机字符串
+     *
+     * @param byteLength 熵字节长度（返回字符串长度为 {@code byteLength * 2}）
+     * @return 小写十六进制安全随机字符串；byteLength <= 0 时返回空字符串
+     */
+    public static String secureRandomHex(int byteLength) {
+        if (byteLength <= 0) {
+            return "";
+        }
+        return HexUtil.encodeHex(secureRandomBytes(byteLength));
+    }
+
+    /**
+     * 基于 {@link SecureRandom} 生成 URL 安全的无填充 Base64Url 随机令牌（如 SessionId、CSRF Token、API Key）
+     *
+     * @param byteLength 熵字节长度（建议安全令牌至少 16~32 字节）
+     * @return 无填充 Base64Url 安全令牌；byteLength <= 0 时返回空字符串
+     */
+    public static String secureTokenBase64Url(int byteLength) {
+        if (byteLength <= 0) {
+            return "";
+        }
+        return BASE64_URL_NO_PADDING.encodeToString(secureRandomBytes(byteLength));
     }
 
     /**
@@ -165,9 +255,8 @@ public final class RandomUtil {
         if (min == Long.MIN_VALUE) {
             return ThreadLocalRandom.current().nextLong();
         }
-        long n = max - min;
-        long r = ThreadLocalRandom.current().nextLong(n);
-        return min + r + (ThreadLocalRandom.current().nextBoolean() ? 1 : 0);
+        // max == Long.MAX_VALUE 且 min > Long.MIN_VALUE：平移 1 位消除 +1 溢出并保持严格均匀分布
+        return ThreadLocalRandom.current().nextLong(min - 1, max) + 1;
     }
 
     /**
@@ -184,18 +273,22 @@ public final class RandomUtil {
     }
 
     /**
-     * 生成指定闭区间 [min, max] 内的随机双精度浮点数
+     * 生成指定半开区间 [min, max) 内的随机双精度浮点数（当 min == max 时直接返回 min）
      *
-     * @param minInclusive 最小值
-     * @param maxInclusive 最大值
+     * @param minInclusive 最小值（必须为有限浮点数）
+     * @param maxExclusive 最大值（必须为有限浮点数）
      * @return 随机浮点数
+     * @throws IllegalArgumentException 边界为 NaN 或无穷大时抛出
      */
-    public static double randomDouble(double minInclusive, double maxInclusive) {
-        if (Double.compare(minInclusive, maxInclusive) == 0) {
+    public static double randomDouble(double minInclusive, double maxExclusive) {
+        if (!Double.isFinite(minInclusive) || !Double.isFinite(maxExclusive)) {
+            throw new IllegalArgumentException("随机浮点数边界必须为有限数值");
+        }
+        if (Double.compare(minInclusive, maxExclusive) == 0) {
             return minInclusive;
         }
-        double min = Math.min(minInclusive, maxInclusive);
-        double max = Math.max(minInclusive, maxInclusive);
+        double min = Math.min(minInclusive, maxExclusive);
+        double max = Math.max(minInclusive, maxExclusive);
         return ThreadLocalRandom.current().nextDouble(min, max);
     }
 
@@ -257,7 +350,7 @@ public final class RandomUtil {
     }
 
     /**
-     * 就地洗牌（使用 Fisher-Yates 算法与 ThreadLocalRandom 高性能打乱列表）
+     * 就地洗牌（基于 Fisher-Yates 算法与 ThreadLocalRandom，对 RandomAccess 与非随机访问链表均为 O(N)）
      *
      * @param list 待打乱列表
      * @param <T>  元素类型
@@ -267,11 +360,7 @@ public final class RandomUtil {
         if (list == null || list.size() <= 1) {
             return list;
         }
-        ThreadLocalRandom random = ThreadLocalRandom.current();
-        for (int i = list.size() - 1; i > 0; i--) {
-            int j = random.nextInt(i + 1);
-            Collections.swap(list, i, j);
-        }
+        Collections.shuffle(list, ThreadLocalRandom.current());
         return list;
     }
 

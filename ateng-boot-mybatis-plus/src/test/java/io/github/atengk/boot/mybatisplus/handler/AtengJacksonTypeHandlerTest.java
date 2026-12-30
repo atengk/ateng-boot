@@ -171,4 +171,55 @@ class AtengJacksonTypeHandlerTest {
         when(cs.getString(3)).thenReturn(null);
         assertThat(handler.getNullableResult(cs, 3)).isEqualTo(Collections.emptyList());
     }
+
+    @Data
+    @NoArgsConstructor
+    @AllArgsConstructor
+    public static class SensitiveJsonPayload {
+        @io.github.atengk.boot.core.annotation.FieldSensitive(io.github.atengk.boot.core.enums.SensitiveType.MOBILE_PHONE)
+        private String phone;
+    }
+
+    public abstract static class AbstractListHandler<E> extends GenericJsonTypeHandler<List<E>> {
+    }
+
+    public static class MultiLevelUserListHandler extends AbstractListHandler<DemoUserPojo> {
+    }
+
+    @Test
+    @DisplayName("6. 验证空容器可写、@FieldSensitive 落盘真明文、多层泛型 ResolvableType、PG Types.OTHER 与脱敏 BusinessException")
+    @SuppressWarnings("unchecked")
+    void shouldSupportMutableEmptyContainersPlaintextPersistenceMultiLevelGenericAndPgOther() throws Exception {
+        // 6.1 空容器保底返回全新可写实例（不再抛出 UnsupportedOperationException）
+        TagListTypeHandler listHandler = new TagListTypeHandler();
+        List<String> emptyList = (List<String>) listHandler.parse(null);
+        emptyList.add("mutable-ok");
+        assertThat(emptyList).containsExactly("mutable-ok");
+        assertThat((List<String>) listHandler.parse(null)).isEmpty();
+
+        // 6.2 含 @FieldSensitive 的对象序列化落库保持 100% 原始明文，不被星号覆写
+        AtengJacksonTypeHandler<SensitiveJsonPayload> sensitiveHandler = new AtengJacksonTypeHandler<>(SensitiveJsonPayload.class);
+        String json = sensitiveHandler.toJson(new SensitiveJsonPayload("13800138000"));
+        assertThat(json).contains("13800138000").doesNotContain("****");
+
+        // 6.3 多层泛型继承链通过 Spring ResolvableType 精确还原 List<DemoUserPojo>
+        MultiLevelUserListHandler multiLevelHandler = new MultiLevelUserListHandler();
+        List<DemoUserPojo> users = (List<DemoUserPojo>) multiLevelHandler.parse(
+                "[{\"username\":\"alice\",\"registerTime\":\"2026-12-25 10:00:00\"}]");
+        assertThat(users).hasSize(1);
+        assertThat(users.get(0)).isInstanceOf(DemoUserPojo.class);
+        assertThat(users.get(0).getUsername()).isEqualTo("alice");
+
+        // 6.4 JdbcType.OTHER 走 Types.OTHER 写入兼容 PostgreSQL json/jsonb
+        PreparedStatement ps = Mockito.mock(PreparedStatement.class);
+        listHandler.setNonNullParameter(ps, 1, List.of("pg"), JdbcType.OTHER);
+        verify(ps).setObject(1, "[\"pg\"]", java.sql.Types.OTHER);
+
+        // 6.5 非法 JSON 抛出脱敏 BusinessException，不泄露原始敏感 JSON 内容
+        String brokenSecretJson = "{\"secret\":\"top-secret-password-999\"";
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> sensitiveHandler.parse(brokenSecretJson))
+                .isInstanceOf(io.github.atengk.boot.core.exception.BusinessException.class)
+                .hasMessageNotContaining("top-secret-password-999")
+                .hasCauseInstanceOf(Exception.class);
+    }
 }

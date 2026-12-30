@@ -685,19 +685,78 @@ public final class BusinessAssert {
         }
     }
 
+    // ==================== notEquals ====================
+
+    /**
+     * 断言两个对象在语义上必须不相等（通过 Objects.equals 判断）
+     *
+     * @param unexpected 非预期对象
+     * @param actual     实际对象
+     * @param msg        断言失败提示文案
+     * @throws BusinessException 当两者相等时抛出
+     */
+    public static void notEquals(Object unexpected, Object actual, String msg) {
+        if (Objects.equals(unexpected, actual)) {
+            throw new BusinessException(CommonResultCode.BAD_REQUEST.getCode(), msg);
+        }
+    }
+
+    /**
+     * 断言两个对象在语义上必须不相等（支持 {} 占位符惰性格式化）
+     *
+     * @param unexpected 非预期对象
+     * @param actual     实际对象
+     * @param msg        断言失败提示文案模板
+     * @param args       占位符替换参数
+     * @throws BusinessException 当两者相等时抛出
+     */
+    public static void notEquals(Object unexpected, Object actual, String msg, Object... args) {
+        if (Objects.equals(unexpected, actual)) {
+            throw new BusinessException(CommonResultCode.BAD_REQUEST.getCode(), format(msg, args));
+        }
+    }
+
+    /**
+     * 断言两个对象在语义上必须不相等
+     *
+     * @param unexpected 非预期对象
+     * @param actual     实际对象
+     * @param code       断言失败响应码
+     * @throws BusinessException 当两者相等时抛出
+     */
+    public static void notEquals(Object unexpected, Object actual, IResultCode code) {
+        if (Objects.equals(unexpected, actual)) {
+            throw new BusinessException(code);
+        }
+    }
+
+    /**
+     * 断言两个对象在语义上必须不相等（支持 Supplier 延迟构建错误信息）
+     *
+     * @param unexpected      非预期对象
+     * @param actual          实际对象
+     * @param messageSupplier 错误信息构建函数
+     * @throws BusinessException 当两者相等时抛出
+     */
+    public static void notEquals(Object unexpected, Object actual, Supplier<String> messageSupplier) {
+        if (Objects.equals(unexpected, actual)) {
+            throw new BusinessException(CommonResultCode.BAD_REQUEST.getCode(), resolveMessage(messageSupplier));
+        }
+    }
+
     // ==================== 数值与区间断言 (gt, gte, lt, lte, between) ====================
 
     /**
-     * 断言目标值必须严格大于基准值 (value > min)
+     * 断言目标值必须严格大于基准值 (value > min)，拒绝 null 与浮点 NaN
      *
      * @param value 目标值
      * @param min   基准最小值
      * @param msg   断言失败提示文案
      * @param <T>   可比较类型泛型
-     * @throws BusinessException 当 value 为 null 或 value &lt;= min 时抛出
+     * @throws BusinessException 当 value/min 为 null、NaN 或 value &lt;= min 时抛出
      */
     public static <T extends Comparable<? super T>> void gt(T value, T min, String msg) {
-        if (value == null || min == null || value.compareTo(min) <= 0) {
+        if (isInvalidComparable(value, min) || value.compareTo(min) <= 0) {
             throw new BusinessException(CommonResultCode.BAD_REQUEST.getCode(), msg);
         }
     }
@@ -710,10 +769,10 @@ public final class BusinessAssert {
      * @param msg   断言失败提示文案模板
      * @param args  占位符替换参数
      * @param <T>   可比较类型泛型
-     * @throws BusinessException 当 value 为 null 或 value &lt;= min 时抛出
+     * @throws BusinessException 当 value/min 为 null、NaN 或 value &lt;= min 时抛出
      */
     public static <T extends Comparable<? super T>> void gt(T value, T min, String msg, Object... args) {
-        if (value == null || min == null || value.compareTo(min) <= 0) {
+        if (isInvalidComparable(value, min) || value.compareTo(min) <= 0) {
             throw new BusinessException(CommonResultCode.BAD_REQUEST.getCode(), format(msg, args));
         }
     }
@@ -725,10 +784,10 @@ public final class BusinessAssert {
      * @param min   基准最小值
      * @param code  断言失败响应码
      * @param <T>   可比较类型泛型
-     * @throws BusinessException 当 value 为 null 或 value &lt;= min 时抛出
+     * @throws BusinessException 当 value/min 为 null、NaN 或 value &lt;= min 时抛出
      */
     public static <T extends Comparable<? super T>> void gt(T value, T min, IResultCode code) {
-        if (value == null || min == null || value.compareTo(min) <= 0) {
+        if (isInvalidComparable(value, min) || value.compareTo(min) <= 0) {
             throw new BusinessException(code);
         }
     }
@@ -740,25 +799,25 @@ public final class BusinessAssert {
      * @param min             基准最小值
      * @param messageSupplier 错误信息构建函数
      * @param <T>             可比较类型泛型
-     * @throws BusinessException 当 value 为 null 或 value &lt;= min 时抛出
+     * @throws BusinessException 当 value/min 为 null、NaN 或 value &lt;= min 时抛出
      */
     public static <T extends Comparable<? super T>> void gt(T value, T min, Supplier<String> messageSupplier) {
-        if (value == null || min == null || value.compareTo(min) <= 0) {
+        if (isInvalidComparable(value, min) || value.compareTo(min) <= 0) {
             throw new BusinessException(CommonResultCode.BAD_REQUEST.getCode(), resolveMessage(messageSupplier));
         }
     }
 
     /**
-     * 断言目标值必须大于或等于基准值 (value >= min)
+     * 断言目标值必须大于或等于基准值 (value >= min)，拒绝 null 与浮点 NaN
      *
      * @param value 目标值
      * @param min   基准最小值
      * @param msg   断言失败提示文案
      * @param <T>   可比较类型泛型
-     * @throws BusinessException 当 value 为 null 或 value &lt; min 时抛出
+     * @throws BusinessException 当 value/min 为 null、NaN 或 value &lt; min 时抛出
      */
     public static <T extends Comparable<? super T>> void gte(T value, T min, String msg) {
-        if (value == null || min == null || value.compareTo(min) < 0) {
+        if (isInvalidComparable(value, min) || value.compareTo(min) < 0) {
             throw new BusinessException(CommonResultCode.BAD_REQUEST.getCode(), msg);
         }
     }
@@ -771,10 +830,10 @@ public final class BusinessAssert {
      * @param msg   断言失败提示文案模板
      * @param args  占位符替换参数
      * @param <T>   可比较类型泛型
-     * @throws BusinessException 当 value 为 null 或 value &lt; min 时抛出
+     * @throws BusinessException 当 value/min 为 null、NaN 或 value &lt; min 时抛出
      */
     public static <T extends Comparable<? super T>> void gte(T value, T min, String msg, Object... args) {
-        if (value == null || min == null || value.compareTo(min) < 0) {
+        if (isInvalidComparable(value, min) || value.compareTo(min) < 0) {
             throw new BusinessException(CommonResultCode.BAD_REQUEST.getCode(), format(msg, args));
         }
     }
@@ -786,10 +845,10 @@ public final class BusinessAssert {
      * @param min   基准最小值
      * @param code  断言失败响应码
      * @param <T>   可比较类型泛型
-     * @throws BusinessException 当 value 为 null 或 value &lt; min 时抛出
+     * @throws BusinessException 当 value/min 为 null、NaN 或 value &lt; min 时抛出
      */
     public static <T extends Comparable<? super T>> void gte(T value, T min, IResultCode code) {
-        if (value == null || min == null || value.compareTo(min) < 0) {
+        if (isInvalidComparable(value, min) || value.compareTo(min) < 0) {
             throw new BusinessException(code);
         }
     }
@@ -801,25 +860,25 @@ public final class BusinessAssert {
      * @param min             基准最小值
      * @param messageSupplier 错误信息构建函数
      * @param <T>             可比较类型泛型
-     * @throws BusinessException 当 value 为 null 或 value &lt; min 时抛出
+     * @throws BusinessException 当 value/min 为 null、NaN 或 value &lt; min 时抛出
      */
     public static <T extends Comparable<? super T>> void gte(T value, T min, Supplier<String> messageSupplier) {
-        if (value == null || min == null || value.compareTo(min) < 0) {
+        if (isInvalidComparable(value, min) || value.compareTo(min) < 0) {
             throw new BusinessException(CommonResultCode.BAD_REQUEST.getCode(), resolveMessage(messageSupplier));
         }
     }
 
     /**
-     * 断言目标值必须严格小于基准值 (value < max)
+     * 断言目标值必须严格小于基准值 (value < max)，拒绝 null 与浮点 NaN
      *
      * @param value 目标值
      * @param max   基准最大值
      * @param msg   断言失败提示文案
      * @param <T>   可比较类型泛型
-     * @throws BusinessException 当 value 为 null 或 value &gt;= max 时抛出
+     * @throws BusinessException 当 value/max 为 null、NaN 或 value &gt;= max 时抛出
      */
     public static <T extends Comparable<? super T>> void lt(T value, T max, String msg) {
-        if (value == null || max == null || value.compareTo(max) >= 0) {
+        if (isInvalidComparable(value, max) || value.compareTo(max) >= 0) {
             throw new BusinessException(CommonResultCode.BAD_REQUEST.getCode(), msg);
         }
     }
@@ -832,10 +891,10 @@ public final class BusinessAssert {
      * @param msg   断言失败提示文案模板
      * @param args  占位符替换参数
      * @param <T>   可比较类型泛型
-     * @throws BusinessException 当 value 为 null 或 value &gt;= max 时抛出
+     * @throws BusinessException 当 value/max 为 null、NaN 或 value &gt;= max 时抛出
      */
     public static <T extends Comparable<? super T>> void lt(T value, T max, String msg, Object... args) {
-        if (value == null || max == null || value.compareTo(max) >= 0) {
+        if (isInvalidComparable(value, max) || value.compareTo(max) >= 0) {
             throw new BusinessException(CommonResultCode.BAD_REQUEST.getCode(), format(msg, args));
         }
     }
@@ -847,10 +906,10 @@ public final class BusinessAssert {
      * @param max   基准最大值
      * @param code  断言失败响应码
      * @param <T>   可比较类型泛型
-     * @throws BusinessException 当 value 为 null 或 value &gt;= max 时抛出
+     * @throws BusinessException 当 value/max 为 null、NaN 或 value &gt;= max 时抛出
      */
     public static <T extends Comparable<? super T>> void lt(T value, T max, IResultCode code) {
-        if (value == null || max == null || value.compareTo(max) >= 0) {
+        if (isInvalidComparable(value, max) || value.compareTo(max) >= 0) {
             throw new BusinessException(code);
         }
     }
@@ -862,25 +921,25 @@ public final class BusinessAssert {
      * @param max             基准最大值
      * @param messageSupplier 错误信息构建函数
      * @param <T>             可比较类型泛型
-     * @throws BusinessException 当 value 为 null 或 value &gt;= max 时抛出
+     * @throws BusinessException 当 value/max 为 null、NaN 或 value &gt;= max 时抛出
      */
     public static <T extends Comparable<? super T>> void lt(T value, T max, Supplier<String> messageSupplier) {
-        if (value == null || max == null || value.compareTo(max) >= 0) {
+        if (isInvalidComparable(value, max) || value.compareTo(max) >= 0) {
             throw new BusinessException(CommonResultCode.BAD_REQUEST.getCode(), resolveMessage(messageSupplier));
         }
     }
 
     /**
-     * 断言目标值必须小于或等于基准值 (value <= max)
+     * 断言目标值必须小于或等于基准值 (value <= max)，拒绝 null 与浮点 NaN
      *
      * @param value 目标值
      * @param max   基准最大值
      * @param msg   断言失败提示文案
      * @param <T>   可比较类型泛型
-     * @throws BusinessException 当 value 为 null 或 value &gt; max 时抛出
+     * @throws BusinessException 当 value/max 为 null、NaN 或 value &gt; max 时抛出
      */
     public static <T extends Comparable<? super T>> void lte(T value, T max, String msg) {
-        if (value == null || max == null || value.compareTo(max) > 0) {
+        if (isInvalidComparable(value, max) || value.compareTo(max) > 0) {
             throw new BusinessException(CommonResultCode.BAD_REQUEST.getCode(), msg);
         }
     }
@@ -893,10 +952,10 @@ public final class BusinessAssert {
      * @param msg   断言失败提示文案模板
      * @param args  占位符替换参数
      * @param <T>   可比较类型泛型
-     * @throws BusinessException 当 value 为 null 或 value &gt; max 时抛出
+     * @throws BusinessException 当 value/max 为 null、NaN 或 value &gt; max 时抛出
      */
     public static <T extends Comparable<? super T>> void lte(T value, T max, String msg, Object... args) {
-        if (value == null || max == null || value.compareTo(max) > 0) {
+        if (isInvalidComparable(value, max) || value.compareTo(max) > 0) {
             throw new BusinessException(CommonResultCode.BAD_REQUEST.getCode(), format(msg, args));
         }
     }
@@ -908,10 +967,10 @@ public final class BusinessAssert {
      * @param max   基准最大值
      * @param code  断言失败响应码
      * @param <T>   可比较类型泛型
-     * @throws BusinessException 当 value 为 null 或 value &gt; max 时抛出
+     * @throws BusinessException 当 value/max 为 null、NaN 或 value &gt; max 时抛出
      */
     public static <T extends Comparable<? super T>> void lte(T value, T max, IResultCode code) {
-        if (value == null || max == null || value.compareTo(max) > 0) {
+        if (isInvalidComparable(value, max) || value.compareTo(max) > 0) {
             throw new BusinessException(code);
         }
     }
@@ -923,26 +982,26 @@ public final class BusinessAssert {
      * @param max             基准最大值
      * @param messageSupplier 错误信息构建函数
      * @param <T>             可比较类型泛型
-     * @throws BusinessException 当 value 为 null 或 value &gt; max 时抛出
+     * @throws BusinessException 当 value/max 为 null、NaN 或 value &gt; max 时抛出
      */
     public static <T extends Comparable<? super T>> void lte(T value, T max, Supplier<String> messageSupplier) {
-        if (value == null || max == null || value.compareTo(max) > 0) {
+        if (isInvalidComparable(value, max) || value.compareTo(max) > 0) {
             throw new BusinessException(CommonResultCode.BAD_REQUEST.getCode(), resolveMessage(messageSupplier));
         }
     }
 
     /**
-     * 断言目标值必须处于闭区间 [min, max] 内 (min <= value <= max)
+     * 断言目标值必须处于闭区间 [min, max] 内 (min <= value <= max)，拒绝 null 与浮点 NaN
      *
      * @param value 目标值
      * @param min   区间最小值
      * @param max   区间最大值
      * @param msg   断言失败提示文案
      * @param <T>   可比较类型泛型
-     * @throws BusinessException 当任一参数为 null、min > max 或 value 超出区间时抛出
+     * @throws BusinessException 当任一参数为 null、NaN、min > max 或 value 超出区间时抛出
      */
     public static <T extends Comparable<? super T>> void between(T value, T min, T max, String msg) {
-        if (value == null || min == null || max == null || min.compareTo(max) > 0
+        if (isInvalidComparable(value, min) || max == null || isNaN(max) || min.compareTo(max) > 0
                 || value.compareTo(min) < 0 || value.compareTo(max) > 0) {
             throw new BusinessException(CommonResultCode.BAD_REQUEST.getCode(), msg);
         }
@@ -957,10 +1016,10 @@ public final class BusinessAssert {
      * @param msg   断言失败提示文案模板
      * @param args  占位符替换参数
      * @param <T>   可比较类型泛型
-     * @throws BusinessException 当任一参数为 null、min > max 或 value 超出区间时抛出
+     * @throws BusinessException 当任一参数为 null、NaN、min > max 或 value 超出区间时抛出
      */
     public static <T extends Comparable<? super T>> void between(T value, T min, T max, String msg, Object... args) {
-        if (value == null || min == null || max == null || min.compareTo(max) > 0
+        if (isInvalidComparable(value, min) || max == null || isNaN(max) || min.compareTo(max) > 0
                 || value.compareTo(min) < 0 || value.compareTo(max) > 0) {
             throw new BusinessException(CommonResultCode.BAD_REQUEST.getCode(), format(msg, args));
         }
@@ -974,10 +1033,10 @@ public final class BusinessAssert {
      * @param max   区间最大值
      * @param code  断言失败响应码
      * @param <T>   可比较类型泛型
-     * @throws BusinessException 当任一参数为 null、min > max 或 value 超出区间时抛出
+     * @throws BusinessException 当任一参数为 null、NaN、min > max 或 value 超出区间时抛出
      */
     public static <T extends Comparable<? super T>> void between(T value, T min, T max, IResultCode code) {
-        if (value == null || min == null || max == null || min.compareTo(max) > 0
+        if (isInvalidComparable(value, min) || max == null || isNaN(max) || min.compareTo(max) > 0
                 || value.compareTo(min) < 0 || value.compareTo(max) > 0) {
             throw new BusinessException(code);
         }
@@ -991,16 +1050,28 @@ public final class BusinessAssert {
      * @param max             区间最大值
      * @param messageSupplier 错误信息构建函数
      * @param <T>             可比较类型泛型
-     * @throws BusinessException 当任一参数为 null、min > max 或 value 超出区间时抛出
+     * @throws BusinessException 当任一参数为 null、NaN、min > max 或 value 超出区间时抛出
      */
     public static <T extends Comparable<? super T>> void between(T value, T min, T max, Supplier<String> messageSupplier) {
-        if (value == null || min == null || max == null || min.compareTo(max) > 0
+        if (isInvalidComparable(value, min) || max == null || isNaN(max) || min.compareTo(max) > 0
                 || value.compareTo(min) < 0 || value.compareTo(max) > 0) {
             throw new BusinessException(CommonResultCode.BAD_REQUEST.getCode(), resolveMessage(messageSupplier));
         }
     }
 
     // ==================== 内部格式化辅助 ====================
+
+    /**
+     * 检查参与数值比较的两个对象是否存在 null 或浮点 NaN（防止 Double.NaN.compareTo(x) 返回 +1 导致断言绕过）
+     */
+    private static boolean isInvalidComparable(Object a, Object b) {
+        return a == null || b == null || isNaN(a) || isNaN(b);
+    }
+
+    private static boolean isNaN(Object value) {
+        return (value instanceof Double d && d.isNaN())
+                || (value instanceof Float f && f.isNaN());
+    }
 
     /**
      * 替换模板字符串中的 "{}" 占位符（惰性格式化，统一收敛复用 StringUtil 原生原语）

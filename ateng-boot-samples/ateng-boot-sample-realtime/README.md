@@ -34,13 +34,17 @@
 
 | 功能场景 | Controller 类 | 请求方式与路径 | 快速体验 cURL 命令 |
 | :--- | :--- | :--- | :--- |
-| **模拟登录签发凭据** | `RealtimeAuthController` | `POST /sample/realtime/auth/login` | `curl -X POST "http://localhost:8080/sample/realtime/auth/login?userId=user1001&tenantId=100&loginType=admin"`（`tenantId` 与 `loginType` 均可选） |
-| **主动注销登录会话** | `RealtimeAuthController` | `POST /sample/realtime/auth/logout` | `curl -X POST "http://localhost:8080/sample/realtime/auth/logout?userId=user1001&tenantId=100&loginType=admin"` |
-| **Sa-Token 踢人下线** | `RealtimeAuthController` | `POST /sample/realtime/auth/kickout` | `curl -X POST "http://localhost:8080/sample/realtime/auth/kickout?userId=user1001&tenantId=100&loginType=admin"` |
-| **Sa-Token 账号封禁** | `RealtimeAuthController` | `POST /sample/realtime/auth/disable` | `curl -X POST "http://localhost:8080/sample/realtime/auth/disable?userId=user1001&disableTime=86400&tenantId=100&loginType=admin"` |
+| **模拟登录签发凭据** | `RealtimeAuthController` | `POST /sample/realtime/auth/login` | `curl -X POST "http://localhost:8080/sample/realtime/auth/login?userId=user1001&tenantId=100&deviceType=WEB"`（`tenantId`、`loginType`、`deviceType` 均可选；传入未注册 `loginType` 返回 `400`） |
+| **主动注销登录会话** | `RealtimeAuthController` | `POST /sample/realtime/auth/logout` | `curl -X POST "http://localhost:8080/sample/realtime/auth/logout?userId=user1001&tenantId=100"` |
+| **Sa-Token 踢人下线** | `RealtimeAuthController` | `POST /sample/realtime/auth/kickout` | `curl -X POST "http://localhost:8080/sample/realtime/auth/kickout?userId=user1001&tenantId=100"` |
+| **Sa-Token 账号封禁** | `RealtimeAuthController` | `POST /sample/realtime/auth/disable` | `curl -X POST "http://localhost:8080/sample/realtime/auth/disable?userId=user1001&disableTime=86400&tenantId=100"` |
 | **兑换一次性 WS 短票据** | `RealtimeTicketController` | `POST /sample/realtime/ticket/ws` | `curl -X POST "http://localhost:8080/sample/realtime/ticket/ws" -H "satoken: YOUR_TOKEN" -H "Content-Type: application/json" -d '{"endpointId":"default","scopes":["screen:view"]}'` |
 | **签发只读大屏分享票据** | `RealtimeTicketController` | `POST /sample/realtime/ticket/screen-share` | `curl -X POST "http://localhost:8080/sample/realtime/ticket/screen-share" -H "satoken: YOUR_TOKEN" -H "Content-Type: application/json" -d '{"screenId":"hall-1"}'` |
+| **主动撤销未核销短票据** | `RealtimeTicketController` | `POST /sample/realtime/ticket/revoke` | `curl -X POST "http://localhost:8080/sample/realtime/ticket/revoke?ticket=rtkt_YOUR_TICKET"` |
 | **用户单播消息** | `RealtimePushController` | `POST /sample/realtime/push/user` | `curl -X POST "http://localhost:8080/sample/realtime/push/user" -H "Content-Type: application/json" -d '{"userId":"user1001","event":"notice:order","content":"订单已支付成功"}'` |
+| **批量多用户去重推送** | `RealtimePushController` | `POST /sample/realtime/push/users` | `curl -X POST "http://localhost:8080/sample/realtime/push/users" -H "Content-Type: application/json" -d '{"userIds":["user1001","user1002"],"tenantId":100,"event":"notice:batch","content":"批量订单状态变更"}'` |
+| **逻辑端点定向广播** | `RealtimePushController` | `POST /sample/realtime/push/endpoint` | `curl -X POST "http://localhost:8080/sample/realtime/push/endpoint?endpointId=screen&event=screen:refresh&content=REFRESH"` |
+| **用户二进制帧推送** | `RealtimePushController` | `POST /sample/realtime/push/binary-user` | `curl -X POST "http://localhost:8080/sample/realtime/push/binary-user?userId=user1001&text=AUDIO_CHUNK_01"` |
 | **事务提交后用户推送** | `RealtimePushController` | `POST /sample/realtime/push/user-after-commit` | `curl -X POST "http://localhost:8080/sample/realtime/push/user-after-commit" -H "Content-Type: application/json" -d '{"userId":"user1001","event":"order:paid","content":"订单事务提交后通知"}'` |
 | **排除指定会话单播** | `RealtimePushController` | `POST /sample/realtime/push/user-except` | `curl -X POST "http://localhost:8080/sample/realtime/push/user-except" -H "Content-Type: application/json" -d '{"userId":"user1001","event":"cart:sync","content":"同步购物车","deviceType":"WEB","excludeClientIds":["tab-01"]}'` |
 | **定向 WS 专线单播** | `RealtimePushController` | `POST /sample/realtime/push/websocket` | `curl -X POST "http://localhost:8080/sample/realtime/push/websocket?userId=user1001&clientId=tab-01&message=专线指令"` |
@@ -49,7 +53,7 @@
 | **全服跨节点广播** | `RealtimePushController` | `POST /sample/realtime/push/broadcast` | `curl -X POST "http://localhost:8080/sample/realtime/push/broadcast" -H "Content-Type: application/json" -d '{"event":"system:announcement","content":"全服大促开启"}'` |
 | **预序列化群组推送** | `RealtimePushController` | `POST /sample/realtime/push/group-prepared` | `curl -X POST "http://localhost:8080/sample/realtime/push/group-prepared" -H "Content-Type: application/json" -d '{"groupId":"screen:hall-1","event":"kpi:sync","content":"99.9%"}'` |
 | **Raw JSON 零序列化透传** | `RealtimePushController` | `POST /sample/realtime/push/group-raw` | `curl -X POST "http://localhost:8080/sample/realtime/push/group-raw" -H "Content-Type: application/json" -d '{"groupId":"screen:hall-1","event":"kpi:raw","content":"{\"event\":\"kpi:raw\",\"data\":1}"}'` |
-| **可丢弃快照快照推送** | `RealtimePushController` | `POST /sample/realtime/push/group-droppable` | `curl -X POST "http://localhost:8080/sample/realtime/push/group-droppable" -H "Content-Type: application/json" -d '{"groupId":"screen:hall-1","event":"kpi:snap","content":"TICK_102"}'` |
+| **可丢弃快照推送** | `RealtimePushController` | `POST /sample/realtime/push/group-droppable` | `curl -X POST "http://localhost:8080/sample/realtime/push/group-droppable" -H "Content-Type: application/json" -d '{"groupId":"screen:hall-1","event":"kpi:snap","content":"TICK_102"}'` |
 | **窗口合流与微批推送** | `RealtimePushController` | `POST /sample/realtime/push/group-coalesced` | `curl -X POST "http://localhost:8080/sample/realtime/push/group-coalesced" -H "Content-Type: application/json" -d '{"groupId":"screen:hall-1","coalesceKey":"orders","event":"orders:batch","content":"ORD-1","mode":"MICRO_BATCH"}'` |
 | **加入协同房间** | `RealtimeGroupController` | `POST /sample/realtime/group/join` | `curl -X POST "http://localhost:8080/sample/realtime/group/join?groupId=room-meeting-101&userId=user1001"` |
 | **群组房间组播** | `RealtimeGroupController` | `POST /sample/realtime/group/send` | `curl -X POST "http://localhost:8080/sample/realtime/group/send" -H "Content-Type: application/json" -d '{"groupId":"room-meeting-101","event":"meeting:chat","content":"会议开始"}'` |
@@ -59,15 +63,18 @@
 | **解散房间并广播** | `RealtimeGroupController` | `POST /sample/realtime/group/dismiss` | `curl -X POST "http://localhost:8080/sample/realtime/group/dismiss?groupId=room-meeting-101"` |
 | **本地在线连接指标** | `RealtimeSessionController` | `GET /sample/realtime/session/metrics` | `curl -X GET "http://localhost:8080/sample/realtime/session/metrics"` |
 | **集群在线连接汇总** | `RealtimeSessionController` | `GET /sample/realtime/session/cluster-metrics` | `curl -X GET "http://localhost:8080/sample/realtime/session/cluster-metrics"` |
+| **端点在线连接数查询** | `RealtimeSessionController` | `GET /sample/realtime/session/endpoint-count` | `curl -X GET "http://localhost:8080/sample/realtime/session/endpoint-count?endpointId=screen"` |
 | **用户在线状态探测** | `RealtimeSessionController` | `GET /sample/realtime/session/user-online` | `curl -X GET "http://localhost:8080/sample/realtime/session/user-online?userId=user1001"` |
 | **主动踢出用户下线** | `RealtimeSessionController` | `POST /sample/realtime/session/kickout-user` | `curl -X POST "http://localhost:8080/sample/realtime/session/kickout-user?userId=user1001&tenantId=100"`（`tenantId` 可选） |
 | **按租户批量切断** | `RealtimeSessionController` | `POST /sample/realtime/session/kickout-tenant` | `curl -X POST "http://localhost:8080/sample/realtime/session/kickout-tenant?tenantId=1001"` |
+| **按逻辑端点批量切断** | `RealtimeSessionController` | `POST /sample/realtime/session/kickout-endpoint` | `curl -X POST "http://localhost:8080/sample/realtime/session/kickout-endpoint?endpointId=screen"` |
 | **发送持久化离线消息** | `RealtimeOfflineController` | `POST /sample/realtime/offline/send-persistent` | `curl -X POST "http://localhost:8080/sample/realtime/offline/send-persistent" -H "Content-Type: application/json" -d '{"userId":"user1001","event":"alert:urgent","content":"系统告警：CPU使用率超限"}'` |
 | **查询未读离线消息数** | `RealtimeOfflineController` | `GET /sample/realtime/offline/count` | `curl -X GET "http://localhost:8080/sample/realtime/offline/count?userId=user1001"` |
 | **只读窥探离线消息** | `RealtimeOfflineController` | `GET /sample/realtime/offline/messages` | `curl -X GET "http://localhost:8080/sample/realtime/offline/messages?userId=user1001"` |
 | **拉取并排空离线消息** | `RealtimeOfflineController` | `POST /sample/realtime/offline/pull` | `curl -X POST "http://localhost:8080/sample/realtime/offline/pull?userId=user1001"` |
 | **清空离线暂存箱** | `RealtimeOfflineController` | `DELETE /sample/realtime/offline/messages` | `curl -X DELETE "http://localhost:8080/sample/realtime/offline/messages?userId=user1001"` |
 | **LLM 打字机流式推流** | `RealtimeSseStreamController` | `GET /sample/realtime/sse/stream-llm` | `curl -N "http://localhost:8080/sample/realtime/sse/stream-llm?prompt=解释实时通信架构"` |
+| **实时健康探针与指标** | `Actuator` | `GET /actuator/health` / `GET /actuator/metrics/ateng.realtime.connections.active` | `curl -X GET "http://localhost:8080/actuator/health"` |
 
 ### 3.2 WebSocket 与 SSE 数据面长连接监听与交互
 
@@ -86,7 +93,11 @@
 ## 4. 全真自动化回归命令
 
 ```bash
+# 默认离线自洽回归（CI 零外部依赖）
 mvn test -pl ateng-boot-realtime,ateng-boot-samples/ateng-boot-sample-realtime -am -T 1C -nsu -B
+
+# Local 真实 Redis 7 大集群与离线原子场景全真联调（需先准备 application-local.yml）
+mvn test -pl ateng-boot-samples/ateng-boot-sample-realtime "-Dspring.profiles.active=local" -nsu -B
 ```
 
 > 详细架构原理、生产边界机制与高阶扩展定制，请参阅核心 Starter 文档：[ateng-boot-realtime README](../../ateng-boot-realtime/README.md)。

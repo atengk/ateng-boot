@@ -17,6 +17,7 @@ import io.github.atengk.boot.core.util.HmacUtil;
 import io.github.atengk.boot.core.util.IdUtil;
 import io.github.atengk.boot.core.util.JsonUtil;
 import io.github.atengk.boot.core.util.PasswordUtil;
+import io.github.atengk.boot.core.util.RandomUtil;
 import io.github.atengk.boot.core.util.RsaUtil;
 import io.github.atengk.boot.core.util.Sm2Util;
 import io.github.atengk.boot.sample.core.dto.AsymmetricCryptoRequest;
@@ -46,9 +47,11 @@ import java.nio.charset.StandardCharsets;
 import java.security.KeyPair;
 import java.security.PrivateKey;
 import java.security.PublicKey;
+import java.security.interfaces.RSAPublicKey;
 import java.time.LocalDateTime;
 import java.util.Arrays;
 import java.util.Base64;
+import java.util.Map;
 
 /**
  * Core 场景二：安全加解密与脱敏服务
@@ -249,9 +252,13 @@ public class CoreSecurityScenarioService {
         String simpleUuid = IdUtil.fastSimpleUUID();
         String uuid = IdUtil.fastUUID();
         String nanoId = IdUtil.nanoId();
+        String uuidV7 = IdUtil.uuidV7();
+        String simpleUuidV7 = IdUtil.simpleUuidV7();
+        String secureNanoId = IdUtil.secureNanoId();
+        String secureToken = RandomUtil.secureTokenBase64Url(24);
 
-        log.info("分布式发号器生成 ID: id={}, base62={}, datacenterId={}, workerId={}, seq={}",
-                id, base62, info.datacenterId(), info.workerId(), info.sequence());
+        log.info("分布式发号器生成 ID: id={}, base62={}, uuidV7={}, datacenterId={}, workerId={}, seq={}",
+                id, base62, uuidV7, info.datacenterId(), info.workerId(), info.sequence());
 
         return IdGenerateVO.builder()
                 .id(id)
@@ -266,6 +273,10 @@ public class CoreSecurityScenarioService {
                 .simpleUuid(simpleUuid)
                 .uuid(uuid)
                 .nanoId(nanoId)
+                .uuidV7(uuidV7)
+                .simpleUuidV7(simpleUuidV7)
+                .secureNanoId(secureNanoId)
+                .secureToken(secureToken)
                 .build();
     }
 
@@ -603,6 +614,13 @@ public class CoreSecurityScenarioService {
         String rsaPssSig = RsaUtil.signPssBase64(request.getSignPayload(), rsaPriPem);
         boolean rsaPssVerified = RsaUtil.verifyPssBase64(request.getSignPayload(), rsaPssSig, rsaPubPem);
 
+        // RFC 7517/7638 RSA JWK 导出、标准 kid 指纹计算与对称回解验证
+        Map<String, Object> rsaJwkMap = RsaUtil.toJwkMap(rsaPair.getPublic());
+        String rsaJwkKid = RsaUtil.computeJwkThumbprint(rsaPair.getPublic());
+        RSAPublicKey parsedJwkPublicKey = RsaUtil.parsePublicKeyFromJwk(rsaJwkMap);
+        boolean rsaJwkRoundTripValid = Arrays.equals(rsaPair.getPublic().getEncoded(), parsedJwkPublicKey.getEncoded())
+                && rsaJwkKid.equals(rsaJwkMap.get("kid"));
+
         boolean wrongDecryptBlocked = false;
         try {
             RsaUtil.decryptOaepBase64(rsaOaepCiphertext, otherRsaPriPem);
@@ -662,6 +680,8 @@ public class CoreSecurityScenarioService {
                 .sm2RawVerified(sm2RawVerified)
                 .sm2UserIdIsolated(sm2UserIdIsolated)
                 .sm2TamperBlocked(sm2TamperBlocked)
+                .rsaJwkKid(rsaJwkKid)
+                .rsaJwkRoundTripValid(rsaJwkRoundTripValid)
                 .build();
     }
 

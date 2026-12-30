@@ -167,4 +167,18 @@ public class MpDynamicQueryAndSqlController {
             @RequestParam(required = false) Long deptId) {
         return Result.success(dynamicSqlScenarioService.existsUsersDynamicDto(searchDTO, deptId));
     }
+
+    /**
+     * 调用声明 XML {@code dataScope*} 属性的外部动态 SQL（{@code user.findUsersScoped}），验证外部 SQL 透明接入 AST 数据权限拦截
+     *
+     * @param deptIds      授权部门 ID 列表（默认 101）
+     * @param selfOperator 本人操作人标识（可选）
+     * @return 过滤后的用户视图列表
+     */
+    @GetMapping("/dynamic-sql/scoped")
+    public Result<List<UserDynamicVO>> findUsersScopedByExternalDynamicSql(
+            @RequestParam(defaultValue = "101") List<Long> deptIds,
+            @RequestParam(required = false) String selfOperator) {
+        return Result.success(dynamicSqlScenarioService.findUsersScopedByXmlDataScope(deptIds, selfOperator));
+    }
 }

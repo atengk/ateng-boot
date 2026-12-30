@@ -5,7 +5,7 @@ import java.util.function.Consumer;
 /**
  * 跨节点分布式集群广播门面接口
  * <p>
- * 提供面向分布式集群的消息发布抽象与生命周期管理，
+ * 提供面向分布式集群的消息发布抽象、在线状态感知、健康探测与生命周期管理，
  * 单机模式下提供保底降级实现，Redisson 就绪时自动升级为 Redis Pub/Sub 广播。
  * </p>
  *
@@ -43,6 +43,26 @@ public interface RealtimeClusterBroadcaster {
      */
     default boolean isUserOnline(Object userId) {
         return false;
+    }
+
+    /**
+     * 查询指定租户作用域下指定用户在全集群范围内是否存在活跃长连接
+     *
+     * @param userId   用户标识
+     * @param tenantId 可选租户标识（为 null 时退化为全局用户在线查询）
+     * @return true 为集群在线，false 为全网离线
+     */
+    default boolean isUserOnline(Object userId, Long tenantId) {
+        return isUserOnline(userId);
+    }
+
+    /**
+     * 轻量探测底层集群通道连通性健康状态（供 Actuator HealthIndicator 探活使用，单机模式恒为 true）
+     *
+     * @return true 表示集群广播基础设施健康可用
+     */
+    default boolean isHealthy() {
+        return true;
     }
 
     /**

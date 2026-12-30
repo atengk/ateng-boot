@@ -59,7 +59,7 @@ public class OnlineUser implements SaJsonType, Serializable {
     private String tokenValue;
 
     /**
-     * 登录终端设备标识（如 PC, APP, H5 等）
+     * 登录终端设备类型（如 PC, APP, WEB, DESKTOP 等）
      */
     private String loginDevice;
 
@@ -77,4 +77,30 @@ public class OnlineUser implements SaJsonType, Serializable {
      * Token 剩余有效时长（秒）
      */
     private Long tokenTimeout;
+
+    /**
+     * 终端设备唯一指纹标识（映射自 {@code SaTerminalInfo#getDeviceId()}；未设置或空白时为 null）
+     */
+    private String deviceId;
+
+    /**
+     * 保留既有 10 参构造器以维持源码与二进制向后兼容
+     *
+     * @param userId       用户唯一标识
+     * @param userAccount  用户登录账号
+     * @param userName     用户姓名或昵称
+     * @param tenantId     所属多租户标识
+     * @param loginType    账号体系类型标识
+     * @param tokenValue   当前会话绑定的 Token 凭据值
+     * @param loginDevice  登录终端设备类型
+     * @param loginIp      登录客户端 IP 地址
+     * @param loginTime    登录时间戳（毫秒）
+     * @param tokenTimeout Token 剩余有效时长（秒）
+     */
+    public OnlineUser(String userId, String userAccount, String userName, String tenantId,
+                      String loginType, String tokenValue, String loginDevice, String loginIp,
+                      Long loginTime, Long tokenTimeout) {
+        this(userId, userAccount, userName, tenantId, loginType, tokenValue, loginDevice,
+                loginIp, loginTime, tokenTimeout, null);
+    }
 }

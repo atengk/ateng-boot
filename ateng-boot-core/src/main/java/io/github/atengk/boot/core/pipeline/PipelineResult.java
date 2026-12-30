@@ -67,6 +67,7 @@ public final class PipelineResult {
      * @return 失败结果对象
      */
     public static PipelineResult failure(String stageName, Throwable cause) {
+        Objects.requireNonNull(cause, "异常原因 cause 不能为 null");
         return new PipelineResult(false, false, stageName, null, cause);
     }
 
@@ -115,6 +116,9 @@ public final class PipelineResult {
             return this;
         }
         if (failureCause != null) {
+            if (failureCause instanceof Error error) {
+                throw error;
+            }
             if (failureCause instanceof BusinessException be) {
                 throw be;
             }
@@ -127,7 +131,8 @@ public final class PipelineResult {
                     : "管道阶段 [" + terminatedStageName + "] 校验未通过中断";
             throw new BusinessException(CommonResultCode.BAD_REQUEST, msg);
         }
-        return this;
+        throw new BusinessException(CommonResultCode.INTERNAL_SERVER_ERROR,
+                "管道阶段 [" + terminatedStageName + "] 执行失败");
     }
 
     /**
@@ -139,7 +144,11 @@ public final class PipelineResult {
     public PipelineResult orThrow(Function<PipelineResult, ? extends RuntimeException> exceptionSupplier) {
         Objects.requireNonNull(exceptionSupplier, "异常构造函数 exceptionSupplier 不能为 null");
         if (!success) {
-            throw exceptionSupplier.apply(this);
+            RuntimeException ex = exceptionSupplier.apply(this);
+            if (ex == null) {
+                return orThrow();
+            }
+            throw ex;
         }
         return this;
     }

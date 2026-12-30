@@ -1,6 +1,7 @@
 package io.github.atengk.boot.web.crypto.cipher;
 
 import io.github.atengk.boot.core.code.CommonResultCode;
+import io.github.atengk.boot.core.concurrent.ConcurrentLruCache;
 import io.github.atengk.boot.core.exception.BusinessException;
 import io.github.atengk.boot.core.util.CryptoUtil;
 import io.github.atengk.boot.core.util.Sm2Util;
@@ -17,7 +18,8 @@ import java.util.Base64;
 
 /**
  * 基于纯 JDK 17 原生国密 SM2 与 SM4-GCM 的信创混合加解密引擎
- * 零 Bouncy Castle 外部依赖，SM2 会话密钥封装委托 Core {@link Sm2Util}（经由 {@link Sm2KeyCipher}），SM4-GCM 复用 Core {@link CryptoUtil}
+ * 零 Bouncy Castle 外部依赖，SM2 密钥解析与加解密直连 Core {@link Sm2Util}（并经由有界 {@link ConcurrentLruCache} 缓存解析结果），
+ * SM4-GCM 复用 Core {@link CryptoUtil}
  *
  * @author Ateng
  * @since 2026-11-27
@@ -25,6 +27,10 @@ import java.util.Base64;
 public class Sm2Sm4GcmApiCipher implements ApiCipher {
 
     private static final int GCM_TAG_BYTES = CryptoUtil.GCM_TAG_LENGTH / 8;
+    private static final int KEY_CACHE_CAPACITY = 256;
+
+    private final ConcurrentLruCache<String, Sm2Util.Sm2Point> publicKeyCache = new ConcurrentLruCache<>(KEY_CACHE_CAPACITY);
+    private final ConcurrentLruCache<String, BigInteger> privateKeyCache = new ConcurrentLruCache<>(KEY_CACHE_CAPACITY);
 
     @Override
     public boolean supports(CryptoAlgorithm algorithm) {
@@ -38,7 +44,7 @@ public class Sm2Sm4GcmApiCipher implements ApiCipher {
         }
         Sm2Util.Sm2Point publicKey;
         try {
-            publicKey = Sm2KeyCipher.parsePublicKey(context.getKey());
+            publicKey = publicKeyCache.computeIfAbsent(context.getKey(), Sm2Util::parsePublicKey);
         } catch (Exception e) {
             throw new BusinessException(CommonResultCode.INTERNAL_SERVER_ERROR, "SM2 加密公钥配置格式非法", e);
         }
@@ -48,7 +54,7 @@ public class Sm2Sm4GcmApiCipher implements ApiCipher {
         byte[] iv = CryptoUtil.generateGcmIv();
         try {
             byte[] cipherBytes = CryptoUtil.encryptSm4Gcm(safePlaintext, sm4Key, iv, context.getAad());
-            byte[] wrappedKey = Sm2KeyCipher.encrypt(sm4Key, publicKey);
+            byte[] wrappedKey = Sm2Util.encrypt(sm4Key, publicKey);
             return new ApiCipherResult(
                     Base64.getEncoder().encodeToString(wrappedKey),
                     Base64.getEncoder().encodeToString(iv),
@@ -97,7 +103,7 @@ public class Sm2Sm4GcmApiCipher implements ApiCipher {
 
         BigInteger privateKey;
         try {
-            privateKey = Sm2KeyCipher.parsePrivateKey(context.getKey());
+            privateKey = privateKeyCache.computeIfAbsent(context.getKey(), Sm2Util::parsePrivateKey);
         } catch (Exception e) {
             throw new BusinessException(CommonResultCode.INTERNAL_SERVER_ERROR, "SM2 解密私钥配置格式非法", e);
         }
@@ -105,7 +111,7 @@ public class Sm2Sm4GcmApiCipher implements ApiCipher {
         byte[] wrappedKey = decodeBase64Strict(encryptedKey, "SM2 封装会话密钥 Base64 格式非法");
         byte[] sm4Key;
         try {
-            sm4Key = Sm2KeyCipher.decrypt(wrappedKey, privateKey);
+            sm4Key = Sm2Util.decrypt(wrappedKey, privateKey);
         } catch (Exception e) {
             throw new BusinessException(CommonResultCode.BAD_REQUEST, "请求 SM2 会话密钥解封失败", e);
         }

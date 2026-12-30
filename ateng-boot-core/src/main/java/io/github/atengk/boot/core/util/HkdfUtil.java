@@ -184,29 +184,41 @@ public final class HkdfUtil {
         validateOutputLength(length, hashLen);
 
         byte[] safeInfo = (info != null) ? info : EMPTY_BYTES;
+        if (safeInfo.length > Integer.MAX_VALUE - hashLen - 1) {
+            throw new IllegalArgumentException("HKDF 上下文 info 长度超出最大允许范围");
+        }
         byte[] okm = new byte[length];
         byte[] t = EMPTY_BYTES;
-        byte[] blockInput = null;
+        byte[] firstBlockInput = new byte[safeInfo.length + 1];
+        byte[] nextBlockInput = null;
         int offset = 0;
         int counter = 1;
 
         try {
+            if (safeInfo.length > 0) {
+                System.arraycopy(safeInfo, 0, firstBlockInput, 0, safeInfo.length);
+            }
             while (offset < length) {
-                blockInput = new byte[t.length + safeInfo.length + 1];
-                if (t.length > 0) {
-                    System.arraycopy(t, 0, blockInput, 0, t.length);
+                byte[] blockInput;
+                if (counter == 1) {
+                    firstBlockInput[safeInfo.length] = 1;
+                    blockInput = firstBlockInput;
+                } else {
+                    if (nextBlockInput == null) {
+                        nextBlockInput = new byte[hashLen + safeInfo.length + 1];
+                        if (safeInfo.length > 0) {
+                            System.arraycopy(safeInfo, 0, nextBlockInput, hashLen, safeInfo.length);
+                        }
+                    }
+                    System.arraycopy(t, 0, nextBlockInput, 0, hashLen);
                     Arrays.fill(t, (byte) 0);
+                    nextBlockInput[hashLen + safeInfo.length] = (byte) counter;
+                    blockInput = nextBlockInput;
                 }
-                if (safeInfo.length > 0) {
-                    System.arraycopy(safeInfo, 0, blockInput, t.length, safeInfo.length);
-                }
-                blockInput[blockInput.length - 1] = (byte) counter;
 
                 t = sm3
                         ? HmacUtil.hmacSm3(blockInput, prk)
                         : HmacUtil.hmacSha256(blockInput, prk);
-                Arrays.fill(blockInput, (byte) 0);
-                blockInput = null;
 
                 int copyLen = Math.min(hashLen, length - offset);
                 System.arraycopy(t, 0, okm, offset, copyLen);
@@ -218,8 +230,9 @@ public final class HkdfUtil {
             if (t.length > 0) {
                 Arrays.fill(t, (byte) 0);
             }
-            if (blockInput != null) {
-                Arrays.fill(blockInput, (byte) 0);
+            Arrays.fill(firstBlockInput, (byte) 0);
+            if (nextBlockInput != null) {
+                Arrays.fill(nextBlockInput, (byte) 0);
             }
         }
     }
