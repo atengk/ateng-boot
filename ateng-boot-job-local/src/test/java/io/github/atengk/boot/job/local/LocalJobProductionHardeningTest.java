@@ -228,6 +228,59 @@ class LocalJobProductionHardeningTest {
     }
 
     @Test
+    @DisplayName("异步队列前置中断不变量：triggerAsync 刚入队尚未进入 Worker 线程时 isExecuting 与 interrupt 同步生效且落 CANCELLED")
+    void testTriggerAsyncQueuedEarlyInterruptHitsPreRegisteredHandle() throws Exception {
+        ThreadPoolTaskScheduler s = newScheduler(2);
+        // 单线程 Worker 池：先占满唯一槽位，让目标任务严格停留在排队态以稳定复现早期中断竞态窗口
+        ThreadPoolTaskExecutor w = newWorker(1, 1, 10);
+        InMemoryJobLogStorageProvider logs = new InMemoryJobLogStorageProvider(20);
+        List<Object> events = new CopyOnWriteArrayList<>();
+
+        LocalJobRegistry registry = new LocalJobRegistry(s, w, null, logs, new JobLocalProperties());
+        registry.setApplicationEventPublisher(events::add);
+        LocalJobTemplate template = new DefaultLocalJobTemplate(registry);
+
+        CountDownLatch blockerEntered = new CountDownLatch(1);
+        CountDownLatch releaseBlocker = new CountDownLatch(1);
+        AtomicReference<String> observedCancelReason = new AtomicReference<>();
+
+        registry.register(JobDefinition.builder()
+                .jobName("workerBlockerJob")
+                .triggerType(TriggerType.MANUAL)
+                .build(), ctx -> {
+            blockerEntered.countDown();
+            releaseBlocker.await(5, TimeUnit.SECONDS);
+            return JobResult.success("unblocked");
+        });
+        registry.register(JobDefinition.builder()
+                .jobName("queuedCancelTargetJob")
+                .triggerType(TriggerType.MANUAL)
+                .build(), ctx -> {
+            if (ctx.isCancelled()) {
+                observedCancelReason.set(ctx.getCancelReason());
+                return JobResult.failure("cancelled before body");
+            }
+            return JobResult.success("unexpectedly ran without cancel");
+        });
+
+        CompletableFuture<JobResult> blockerFuture = template.triggerAsync("workerBlockerJob");
+        assertThat(blockerEntered.await(3, TimeUnit.SECONDS)).isTrue();
+
+        CompletableFuture<JobResult> targetFuture = template.triggerAsync("queuedCancelTargetJob");
+        assertThat(template.isExecuting("queuedCancelTargetJob")).isTrue();
+        // 目标任务仍在队列中尚未进入 Worker，interrupt() 必须确定性命中预注册句柄返回 true
+        assertThat(template.interrupt("queuedCancelTargetJob")).isTrue();
+
+        releaseBlocker.countDown();
+        assertThat(blockerFuture.get(3, TimeUnit.SECONDS).isSuccess()).isTrue();
+        JobResult targetResult = targetFuture.get(3, TimeUnit.SECONDS);
+        assertThat(targetResult.isSuccess()).isFalse();
+        assertThat(observedCancelReason.get()).isEqualTo(ScheduledJobTask.CANCEL_REASON_MANUAL_INTERRUPT);
+        assertThat(template.getJob("queuedCancelTargetJob").getLastStatus()).isEqualTo("CANCELLED");
+        assertThat(events).noneMatch(e -> e instanceof JobFailedEvent);
+    }
+
+    @Test
     @DisplayName("多租户 ITERATE 加固：租户去重、聚合日志有界防 OOM、TenantProvider 异常入账与并行响应中断")
     void testIterateDeduplicationBoundedLogsProviderFailureAndInterrupt() throws Exception {
         ThreadPoolTaskScheduler s = newScheduler(2);
