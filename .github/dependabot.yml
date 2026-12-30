@@ -51,22 +51,29 @@ updates:
       # 1. 全局屏蔽所有 Maven 依赖与插件的 Major 破坏性大版本升级
       - dependency-name: "*"
         update-types: ["version-update:semver-major"]
-      # 2. 严格锁定 Spring Boot 3.3.x LTS 基线及与之强绑定的生态次版本 (对齐 ADR-0006)
+      # 2. 严格锁定 Spring Boot 3.3.x LTS 基线及强绑定生态次版本 (对齐 ADR-0006)
       - dependency-name: "org.springframework.boot:*"
         update-types: ["version-update:semver-major", "version-update:semver-minor"]
       - dependency-name: "org.springdoc:*"
-        update-types: ["version-update:semver-major", "version-update:semver-minor"]
-      - dependency-name: "de.codecentric:spring-boot-admin-*"
-        update-types: ["version-update:semver-major", "version-update:semver-minor"]
-      # 3. 锁定次版本含事实破坏性变更或跨库强耦合组件，以及 0.x 核心发版插件 (须人工立项适配)
-      - dependency-name: "io.milvus:milvus-sdk-java"
         update-types: ["version-update:semver-major", "version-update:semver-minor"]
       - dependency-name: "dev.langchain4j:*"
         update-types: ["version-update:semver-major", "version-update:semver-minor"]
       - dependency-name: "org.bsc.langgraph4j:*"
         update-types: ["version-update:semver-major", "version-update:semver-minor"]
+      # 3. 人工锁定当前已验证基线版本，忽略全部常规自动更新（不限 patch/minor/major，防重复开启 PR）
+      - dependency-name: "org.redisson:redisson"
+      - dependency-name: "software.amazon.awssdk:*"
+      - dependency-name: "commons-net:commons-net"
+      - dependency-name: "commons-io:commons-io"
+      - dependency-name: "org.apache.sshd:*"
+      - dependency-name: "org.apache.pdfbox:pdfbox"
+      - dependency-name: "io.milvus:milvus-sdk-java"
+      - dependency-name: "de.codecentric:spring-boot-admin-*"
+      - dependency-name: "com.alipay.sdk:alipay-sdk-java"
+      - dependency-name: "com.icegreen:greenmail-junit5"
+      - dependency-name: "org.apache.maven.plugins:maven-jar-plugin"
+      - dependency-name: "org.apache.maven.plugins:maven-source-plugin"
       - dependency-name: "org.sonatype.central:central-publishing-maven-plugin"
-        update-types: ["version-update:semver-major", "version-update:semver-minor"]
     groups:
       maven-patches:
         patterns:
