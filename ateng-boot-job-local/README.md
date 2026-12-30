@@ -127,7 +127,7 @@
 <dependency>
     <groupId>io.github.atengk</groupId>
     <artifactId>ateng-boot-job-local</artifactId>
-    <version>1.2.2</version>
+    <version>1.3.0</version>
 </dependency>
 ```
 

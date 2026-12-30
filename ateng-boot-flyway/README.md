@@ -67,7 +67,7 @@ flowchart TD
         <dependency>
             <groupId>io.github.atengk</groupId>
             <artifactId>ateng-boot-bom</artifactId>
-            <version>1.2.2</version>
+            <version>1.3.0</version>
             <type>pom</type>
             <scope>import</scope>
         </dependency>
@@ -102,7 +102,7 @@ flowchart TD
 <dependency>
     <groupId>io.github.atengk</groupId>
     <artifactId>ateng-boot-flyway</artifactId>
-    <version>1.2.2</version>
+    <version>1.3.0</version>
 </dependency>
 ```
 
